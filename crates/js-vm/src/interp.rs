@@ -402,7 +402,6 @@ pub struct Interpreter {
     /// Per-execution `ModuleInstanceId` ↔ graph-slot mapping (transient:
     /// rebuilt every `run_module`). `None` for Script/eval runs.
     module_instances: Option<ModuleInstanceMap>,
-    next_private_brand: u64,
     suspended_async: HashMap<u64, AsyncContinuation>,
     suspended_async_generators: HashMap<u64, AsyncGeneratorAwaitContinuation>,
     next_async_continuation: u64,
@@ -440,7 +439,6 @@ impl Interpreter {
             dynamic_import_requests: VecDeque::new(),
             deferred_modules: None,
             module_instances: None,
-            next_private_brand: 1,
             suspended_async: HashMap::new(),
             suspended_async_generators: HashMap::new(),
             next_async_continuation: 1,
@@ -698,6 +696,20 @@ impl Interpreter {
             .borrow_mut()
             .allocate_module_instance()
             .map_err(|_| InterpError::Internal("module instance id space exhausted".into()))
+    }
+
+    /// Allocate a fresh private-brand id from the engine-wide counter. Private
+    /// brands are **engine/agent** identity (not `CodeId`, not
+    /// `ModuleInstanceId`, not `Realm`): the same class expression evaluated in
+    /// two executions — or a Script class followed by a module class — must not
+    /// share a brand, or `#x` of one would resolve against `#x` of another. The
+    /// counter therefore spans every interpreter the engine creates. Mirrors
+    /// `allocate_module_instance`'s wrapping of the private `persistent`.
+    pub fn allocate_private_brand(&self) -> Result<u64, InterpError> {
+        self.persistent
+            .borrow_mut()
+            .allocate_private_brand()
+            .map_err(|_| InterpError::Internal("private brand id space exhausted".into()))
     }
 
     /// Install the per-execution `ModuleInstanceId` ↔ graph-slot mapping.
@@ -1986,7 +1998,7 @@ impl Interpreter {
                 self.top().stack.push(v);
             }
             Opcode::LdaFunction => {
-                let f = self.function_value(module, module_index, ins.operand as u32);
+                let f = self.function_value(module, module_index, ins.operand as u32)?;
                 self.top().stack.push(Value::function(f));
             }
             Opcode::SetFunctionName => {
@@ -6349,7 +6361,7 @@ impl Interpreter {
         module: &BytecodeModule,
         _graph_slot: Option<usize>,
         id: u32,
-    ) -> JsFunction {
+    ) -> Result<JsFunction, InterpError> {
         // `module_instance` is inherited from the caller frame below; the
         // `graph_slot` parameter is no longer needed here since nested function
         // identity comes from the enclosing frame, not the slot. Kept in the
@@ -6475,11 +6487,10 @@ impl Interpreter {
             .map(|frame| frame.private_brands.clone())
             .unwrap_or_default();
         if !f.private_brands.contains_key(&id) {
-            let brand = self.next_private_brand;
-            self.next_private_brand += 1;
+            let brand = self.allocate_private_brand()?;
             f.private_brands.insert(id, brand);
         }
-        f
+        Ok(f)
     }
 
     /// The `this` value for the current frame (ordinary frame `this`, or the

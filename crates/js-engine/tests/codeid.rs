@@ -16,6 +16,9 @@
 //!   site repeated → identical object; 11 module generator resolves its
 //!   bytecode; 12 module function survives across executions (graph gone);
 //!   13 module direct eval reads caller bytecode.
+//! - Private brand (stage 7A): 19 Script A vs Script B `#x` brand isolation;
+//!   20 module class vs Script class; 21 repeated class expression within one
+//!   execution; 22 eval class vs Script class; 23 wrong-receiver TypeError.
 
 use js_engine::{Engine, EngineConfig, ExecutionMode, MemoryModuleLoader};
 use js_runtime::value::{Value, ValueData};
@@ -492,5 +495,166 @@ fn gate18_cross_graph_call_does_not_alias_to_slot_zero() {
             "instance A called during graph B must stay isolated (no slot-0 aliasing)"
         ),
         v => panic!("expected \"1,1,true,true\", got {v:?}"),
+    }
+}
+
+// ===== Stage 7A: private-brand isolation gates =====
+//
+// A private brand is engine/agent identity: it must be unique across every
+// interpreter the engine creates, so `#x` of a class defined in one execution
+// can never resolve against `#x` of a class defined in another. Before Stage
+// 7A the brand counter lived on `Interpreter` and reset to 1 every `run` /
+// `run_module`, so two structurally-identical classes in two executions shared
+// a brand — and a private read on the wrong class's instance silently returned
+// the other's value instead of throwing TypeError. Each gate observes the
+// collision behaviorally via `read(other) { return other.#x; }`: cross-access
+// throws TypeError iff the brands differ.
+
+/// gate 19 (Stage 7A regression catcher): a class defined in Script A and a
+/// structurally-identical class defined in Script B must get DISTINCT private
+/// brands. `read` is A's method (carries A's brand, retained on the escaped
+/// instance across executions); called with a B instance it reads `other.#x`
+/// keyed by A's brand. Pre-fix both classes got brand 1 (each execution reset
+/// the counter) so the lookup hit B's `#x` and returned 2; post-fix the
+/// engine-wide counter gives B a different brand → key miss → TypeError.
+#[test]
+fn gate19_script_classes_in_distinct_executions_do_not_share_a_brand() {
+    let mut engine = engine();
+    engine
+        .run("class A { #x = 1; read(other) { return other.#x; } }\nglobalThis.__a = new A();")
+        .expect("Script A defines + escapes an A instance");
+    engine
+        .run("class B { #x = 2; }\nglobalThis.__b = new B();")
+        .expect("Script B defines + escapes a B instance");
+    let result = engine
+        .run(
+            "var threw = false;\n\
+             try { globalThis.__a.read(globalThis.__b); } catch (e) { threw = (e instanceof TypeError); }\n\
+             threw;",
+        )
+        .expect("cross-access Script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "Script A #x and Script B #x must not share a private brand (cross-access must throw TypeError)"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 20: a class defined inside a module graph and a class defined in a
+/// later Script must not share a brand. The module execution and the Script
+/// execution use different interpreters; pre-fix both reset the counter to 1
+/// and the brands collided. `install` runs in the module execution and escapes
+/// an A instance; the Script escapes a B instance; a final Script's cross-access
+/// must throw TypeError.
+#[test]
+fn gate20_module_class_and_script_class_do_not_share_a_brand() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "export function install() {\n  class A { #x = 1; read(other) { return other.#x; } }\n  globalThis.__a = new A();\n}\n",
+    );
+    loader.insert("main.js", "import { install } from './m.js';\ninstall();\n");
+    let mut engine = engine();
+    engine.run_module("main.js", &loader).expect("module graph");
+    engine
+        .run("class B { #x = 2; }\nglobalThis.__b = new B();")
+        .expect("Script B");
+    let result = engine
+        .run(
+            "var threw = false;\n\
+             try { globalThis.__a.read(globalThis.__b); } catch (e) { threw = (e instanceof TypeError); }\n\
+             threw;",
+        )
+        .expect("cross-access Script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "module class #x and Script class #x must not share a private brand"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 21: within ONE execution, each evaluation of a class expression
+/// allocates a fresh brand (the engine-wide counter still increments within an
+/// execution). A factory returning a class, called twice, yields two classes
+/// whose `#x` do not collide. This guards against any accidental seeding that
+/// would make same-execution classes share a brand.
+#[test]
+fn gate21_repeated_class_expression_keeps_distinct_brands() {
+    let mut engine = engine();
+    let result = engine.run(
+        "function make() {\n  return class { #x = 1; read(other) { return other.#x; } };\n}\n\
+         const A = make();\nconst B = make();\n\
+         const a = new A();\nconst b = new B();\n\
+         var threw = false;\n\
+         try { a.read(b); } catch (e) { threw = (e instanceof TypeError); }\n\
+         threw;",
+    );
+    let result = result.expect("factory Script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "two evaluations of a class expression must get distinct private brands"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 22: a class created by `eval` and a class created by a later Script
+/// must not share a brand. The eval-compiled class escapes an A instance; the
+/// Script escapes a B instance; the cross-access must throw TypeError. Pre-fix
+/// the eval execution and the Script execution both started the counter at 1.
+#[test]
+fn gate22_eval_class_and_script_class_do_not_share_a_brand() {
+    let mut engine = engine();
+    engine
+        .run(
+            "var A = eval('(class { #x = 1; read(other) { return other.#x; } })');\n\
+             globalThis.__a = new A();",
+        )
+        .expect("eval creates + escapes an A instance");
+    engine
+        .run("class B { #x = 2; }\nglobalThis.__b = new B();")
+        .expect("Script B");
+    let result = engine
+        .run(
+            "var threw = false;\n\
+             try { globalThis.__a.read(globalThis.__b); } catch (e) { threw = (e instanceof TypeError); }\n\
+             threw;",
+        )
+        .expect("cross-access Script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "eval class #x and Script class #x must not share a private brand"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 23: accessing a private member on a receiver that does not have it
+/// throws TypeError. A plain object `{}` has no private elements, so `a.read({})`
+/// (reading A's `#x` brand on it) is a key miss → TypeError. A basic guard that
+/// the brand migration did not break private-access error handling.
+#[test]
+fn gate23_private_access_on_wrong_receiver_throws_type_error() {
+    let mut engine = engine();
+    let result = engine.run(
+        "class A { #x = 1; read(other) { return other.#x; } }\n\
+         const a = new A();\n\
+         var threw = false;\n\
+         try { a.read({}); } catch (e) { threw = (e instanceof TypeError); }\n\
+         threw;",
+    );
+    let result = result.expect("wrong-receiver Script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "private access on a receiver lacking the field must throw TypeError"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
     }
 }

@@ -13,21 +13,25 @@
 //!
 //! # Scope of `CodeId` — what the store does and does not key
 //!
-//! `CodeId` identifies bytecode only. Caches that depend on runtime-instance
-//! state are NOT keyed by `CodeId` alone, and migrate here in a later step
-//! with their correct keys:
+//! `CodeId` identifies bytecode only. Caches/counters that depend on
+//! runtime-instance OR engine-agent state are NOT keyed by `CodeId` alone, and
+//! live here (this struct) with their correct identity:
 //!
 //! - `import.meta` objects belong to a *Module Record / instance*. The same
 //!   bytecode instantiated in two modules — or a single module re-evaluated —
 //!   needs distinct `import.meta`; the key is the module instance, not the
-//!   bytecode.
+//!   bytecode. (Stage 7B migrates that map here.)
 //! - tagged-template objects depend on the calling realm AND the call site.
 //!   A correct key needs at least `(RealmId, CodeId, function_id, site)`;
-//!   `CodeId` alone would collide across realms.
-//! - the private-brand counter is engine/agent level; it does not key on
-//!   `CodeId` at all.
+//!   `CodeId` alone would collide across realms. (Stage 7C adds `RealmId`.)
+//! - the private-brand counter is **engine/agent** identity: it spans every
+//!   interpreter the engine creates and does NOT key on `CodeId`,
+//!   `ModuleInstanceId`, or `Realm`. Two class expressions evaluated in two
+//!   executions must not share a brand, or `#x` of one would resolve against
+//!   `#x` of the other. That counter lives here (Stage 7A).
 //!
-//! For now the store holds bytecode only.
+//! The bytecode store, the `ModuleInstanceId` allocator, and the private-brand
+//! allocator all live here now.
 
 use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId};
@@ -104,6 +108,15 @@ pub struct PersistentVmState {
     /// Interpreter/graph; the id is pure identity, minted once per
     /// instantiation, engine-unique.
     next_module_instance: u64,
+    /// Monotonic counter for private-brand id allocation. A private brand is
+    /// **engine/agent** identity (not `CodeId`, not `ModuleInstanceId`, not
+    /// `Realm`): the same class expression evaluated in two executions — or a
+    /// Script class followed by a module class — must NOT share a brand, or a
+    /// private field `#x` of one class would resolve against `#x` of another
+    /// (the private-element lookup keys on `(brand, description)`). The counter
+    /// therefore spans every interpreter the engine creates; it starts at 0 and
+    /// the first allocated brand is 1 (checked allocation, never wraps).
+    next_private_brand: u64,
     /// Tagged-template objects, keyed by `(CodeId, function_id, site)` — the
     /// bytecode identity of the function that lexically contains the template
     /// literal, plus the literal's site index within that function. The same
@@ -157,6 +170,24 @@ impl PersistentVmState {
             "checked_add from 0 guarantees the first id is 1 (non-zero), and each successor is larger",
         ))
     }
+
+    /// Allocate a fresh, engine-unique private-brand id. A private brand is
+    /// engine/agent identity: it must be unique across every interpreter the
+    /// engine creates (every `execute` / `run_module`), so that the private
+    /// field `#x` of a class defined in one execution can never resolve against
+    /// `#x` of a class defined in another. The id space is checked; on
+    /// (practically unreachable) exhaustion this returns [`CodeStoreError`]
+    /// (reused as the store's "id space exhausted" sentinel) rather than
+    /// wrapping — a wrap would forge a duplicate brand and silently merge two
+    /// unrelated classes' private environments.
+    pub fn allocate_private_brand(&mut self) -> Result<u64, CodeStoreError> {
+        let next = self
+            .next_private_brand
+            .checked_add(1)
+            .ok_or(CodeStoreError)?;
+        self.next_private_brand = next;
+        Ok(next)
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +221,36 @@ mod tests {
         assert!(
             state.allocate_module_instance().is_err(),
             "id space exhaustion must return Err, not wrap"
+        );
+    }
+
+    /// Private-brand ids are unique, monotonic, and checked: each allocation
+    /// mints a fresh id (so two class expressions — even in two executions —
+    /// never share a brand), and saturating the 64-bit space returns `Err`
+    /// rather than wrapping (a wrap would forge a duplicate brand and merge two
+    /// classes' private environments).
+    #[test]
+    fn private_brand_ids_are_unique_and_checked() {
+        let mut state = PersistentVmState::new();
+        let a = state.allocate_private_brand().expect("first brand");
+        let b = state.allocate_private_brand().expect("second brand");
+        let c = state.allocate_private_brand().expect("third brand");
+        assert_eq!(
+            a, 1,
+            "the first brand is 1 (counter starts at 0, checked_add)"
+        );
+        assert_eq!(b, 2);
+        assert_eq!(c, 3);
+        assert_ne!(a, b, "distinct allocations must yield distinct brands");
+        assert_ne!(b, c);
+
+        // Exhaustion: drive the counter to u64::MAX and confirm the next
+        // allocation is rejected (no wrap-around to 1, which would collide
+        // with an already-handed-out brand).
+        state.next_private_brand = u64::MAX;
+        assert!(
+            state.allocate_private_brand().is_err(),
+            "brand id space exhaustion must return Err, not wrap"
         );
     }
 }
