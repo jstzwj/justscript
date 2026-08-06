@@ -1224,20 +1224,39 @@ impl Interpreter {
         self.run_module_in_graph(&modules, 0, locals, code_id)
     }
 
-    /// Run bytecode that is ALREADY registered under `code_id` — no fresh
-    /// registration, so two interpreters (e.g. two realms sharing one
-    /// `PersistentVmState`) can execute the SAME `CodeId` and differ ONLY by
-    /// realm. This is what makes the per-realm tagged-template cache
-    /// isolatable: the caller registers once and runs the returned id in each
-    /// realm, so removing `RealmId` from the cache key would make the realms
-    /// share one template object (the regression the realm-isolation gate
-    /// catches). Does everything `run_module` does (GlobalDeclarationInstantiation
-    /// for classic Scripts, local-cell setup) except registering a new id.
-    pub fn run_module_with_code_id(
+    /// Run bytecode that is ALREADY registered under `code_id`. The module is
+    /// resolved from the `PersistentVmState` code store — the SINGLE source of
+    /// bytecode identity — so a caller CANNOT submit two competing identities
+    /// (a `module` argument AND a `code_id` that disagree, where GDI/locals use
+    /// one and frame resolution uses the other). Two interpreters (e.g. two
+    /// realms sharing one `PersistentVmState`) can therefore execute the SAME
+    /// `CodeId` and differ ONLY by realm, which is what makes the per-realm
+    /// tagged-template cache isolatable.
+    ///
+    /// An unregistered `code_id` returns `InterpError::Internal` rather than
+    /// running against stale or wrong bytecode: a well-formed execution never
+    /// hands out an id without registering it, so a store miss is an invariant
+    /// violation (surfaced as a test failure, not silent misexecution or an
+    /// out-of-bounds risk). Does everything `run_module` does
+    /// (GlobalDeclarationInstantiation for classic Scripts, local-cell setup)
+    /// except registering a new id.
+    pub fn run_registered_code(
         &mut self,
-        module: Rc<BytecodeModule>,
         code_id: js_runtime::code::CodeId,
     ) -> Result<Value, InterpError> {
+        // Resolve the ONE module for this id from the store. The returned Rc is
+        // a cloned handle, so the `PersistentVmState` borrow is released at the
+        // end of this statement — GDI/run below hold no borrow across a RefCell
+        // boundary into dispatch.
+        let module = self
+            .persistent
+            .borrow()
+            .resolve_code(code_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!(
+                    "run_registered_code: code id is not registered in the code store"
+                ))
+            })?;
         if !module.is_module {
             self.global_declaration_instantiation(&module, code_id, false)?;
         }
@@ -9038,6 +9057,28 @@ mod tests {
                 "expected an Internal error mentioning module, got: {msg}"
             ),
             other => panic!("expected InterpError::Internal, got {other:?}"),
+        }
+    }
+
+    /// `run_registered_code` resolves its bytecode from the code store by id
+    /// ALONE (the single source of bytecode identity — no competing `module`
+    /// argument). A `code_id` that was never registered is impossible in well-
+    /// formed execution (an id is only handed out by `register_code`), so a store
+    /// miss MUST surface as `InterpError::Internal` — never a silent fallback to
+    /// stale/wrong bytecode or an out-of-bounds risk. Forged id 99_999 below was
+    /// never registered, so the run rejects it before touching any frame.
+    #[test]
+    fn run_registered_code_rejects_unknown_code_id() {
+        let mut interp = Interpreter::fresh();
+        let unknown = js_runtime::code::CodeId::from_raw(99_999);
+        match interp.run_registered_code(unknown) {
+            Err(InterpError::Internal(msg)) => assert!(
+                msg.contains("code id"),
+                "expected an Internal error mentioning the unregistered code id, got: {msg}"
+            ),
+            other => {
+                panic!("expected InterpError::Internal for an unregistered code id, got {other:?}")
+            }
         }
     }
 

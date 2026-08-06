@@ -916,10 +916,11 @@ fn gate32_two_evals_same_source_distinct_templates() {
 ///
 /// Built at the interpreter level so both realms can share a `CodeId`: the
 /// bytecode is compiled + registered ONCE, then run in two separate realms
-/// (each with its own `RealmId`) via `run_module_with_code_id`. The realms
-/// share the `PersistentVmState` (and thus the template cache); ONLY `RealmId`
-/// distinguishes the two executions — so this gate fails the moment `RealmId`
-/// is removed from the key.
+/// (each with its own `RealmId`) via `run_registered_code` (which resolves the
+/// module from the shared store by id alone — no competing `module` argument).
+/// The realms share the `PersistentVmState` (and thus the template cache); ONLY
+/// `RealmId` distinguishes the two executions — so this gate fails the moment
+/// `RealmId` is removed from the key.
 #[test]
 fn gate33_two_realms_same_codeid_template_objects_differ() {
     // Shared engine state across both realms (the template cache lives here).
@@ -928,29 +929,27 @@ fn gate33_two_realms_same_codeid_template_objects_differ() {
     let realm_b = shared.borrow_mut().allocate_realm_id().expect("realm B id");
     assert_ne!(realm_a, realm_b, "two realms must get distinct ids");
 
-    // Compile + register ONCE → one CodeId shared by both realms. The script's
+    // Compile + register ONCE → one CodeId shared by both realms. From here on
+    // the registered id is the ONLY bytecode identity anyone holds: each realm
+    // runs it via `run_registered_code`, which resolves the module from the
+    // shared store (no `module` argument to disagree with the id). The script's
     // completion value IS the template object (the tag returns its template
     // arg), so no globalThis plumbing is needed.
     let src = "(function (s) { return s; })`x`";
     let module = Rc::new(
         js_bytecode::compile_program(&js_parser::parse(src).expect("parse")).expect("compile"),
     );
-    let code_id = shared
-        .borrow_mut()
-        .register_code(module.clone())
-        .expect("register");
+    let code_id = shared.borrow_mut().register_code(module).expect("register");
+    // `module` is now moved into the shared store; from here the registered id
+    // is the ONLY bytecode identity anyone holds.
 
     // Realm A.
     let mut interp_a = Interpreter::new(RealmContext::fresh(realm_a), shared.clone());
-    let template_a = interp_a
-        .run_module_with_code_id(module.clone(), code_id)
-        .expect("run realm A");
+    let template_a = interp_a.run_registered_code(code_id).expect("run realm A");
 
     // Realm B — same CodeId, same site; only RealmId differs.
     let mut interp_b = Interpreter::new(RealmContext::fresh(realm_b), shared.clone());
-    let template_b = interp_b
-        .run_module_with_code_id(module.clone(), code_id)
-        .expect("run realm B");
+    let template_b = interp_b.run_registered_code(code_id).expect("run realm B");
 
     // The two template objects MUST be distinct frozen objects (one per realm).
     // Compare by object-handle pointer identity: without `RealmId` in the key,
