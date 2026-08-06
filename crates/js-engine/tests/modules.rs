@@ -335,8 +335,11 @@ assert.sameValue(await thenable, 42);
 #[test]
 fn suspended_async_dependency_does_not_block_a_sibling_module() {
     let mut loader = MemoryModuleLoader::new();
-    loader.insert("async.js", "check = false; await 0; check = true;");
-    loader.insert("sync.js", "export const observed = check;");
+    loader.insert(
+        "async.js",
+        "globalThis.check = false; await 0; globalThis.check = true;",
+    );
+    loader.insert("sync.js", "export const observed = globalThis.check;");
     loader.insert(
         "main.js",
         "import './async.js'; import { observed } from './sync.js'; observed;",
@@ -350,12 +353,18 @@ fn suspended_async_dependency_does_not_block_a_sibling_module() {
 #[test]
 fn async_parent_modules_resume_in_depth_first_evaluation_order() {
     let mut loader = MemoryModuleLoader::new();
-    loader.insert("async.js", "await 0; order = 'async';");
-    loader.insert("direct-1.js", "import './async.js'; order += ':direct-1';");
-    loader.insert("direct-2.js", "import './async.js'; order += ':direct-2';");
+    loader.insert("async.js", "await 0; globalThis.order = 'async';");
+    loader.insert(
+        "direct-1.js",
+        "import './async.js'; globalThis.order += ':direct-1';",
+    );
+    loader.insert(
+        "direct-2.js",
+        "import './async.js'; globalThis.order += ':direct-2';",
+    );
     loader.insert(
         "indirect.js",
-        "import './direct-1.js'; order += ':indirect';",
+        "import './direct-1.js'; globalThis.order += ':indirect';",
     );
     loader.insert(
         "main.js",
@@ -363,7 +372,7 @@ fn async_parent_modules_resume_in_depth_first_evaluation_order() {
 import './direct-1.js';
 import './direct-2.js';
 import './indirect.js';
-order;
+globalThis.order;
 "#,
     );
 
@@ -405,16 +414,16 @@ fn import_defer_does_not_evaluate_until_namespace_is_observed() {
     let mut loader = MemoryModuleLoader::new();
     loader.insert(
         "dep.js",
-        "evaluations = evaluations + 1; export const value = 42;",
+        "globalThis.evaluations = globalThis.evaluations + 1; export const value = 42;",
     );
     loader.insert(
         "main.js",
         r#"
-evaluations = 0;
+globalThis.evaluations = 0;
 import defer * as ns from './dep.js';
-let before = evaluations;
+let before = globalThis.evaluations;
 let answer = ns.value;
-before * 100 + answer + evaluations - 1;
+before * 100 + answer + globalThis.evaluations - 1;
 "#,
     );
 
@@ -426,10 +435,13 @@ before * 100 + answer + evaluations - 1;
 #[test]
 fn unused_import_defer_never_evaluates_dependency() {
     let mut loader = MemoryModuleLoader::new();
-    loader.insert("dep.js", "evaluations = 1; export const value = 42;");
+    loader.insert(
+        "dep.js",
+        "globalThis.evaluations = 1; export const value = 42;",
+    );
     loader.insert(
         "main.js",
-        "evaluations = 0; import defer * as ns from './dep.js'; evaluations;",
+        "globalThis.evaluations = 0; import defer * as ns from './dep.js'; globalThis.evaluations;",
     );
 
     let mut engine = Engine::default_interpreter();
@@ -442,7 +454,7 @@ fn deferred_evaluation_runs_ordinary_dependencies_once() {
     let mut loader = MemoryModuleLoader::new();
     loader.insert(
         "leaf.js",
-        "evaluations = evaluations + 1; export const base = 40;",
+        "globalThis.evaluations = globalThis.evaluations + 1; export const base = 40;",
     );
     loader.insert(
         "dep.js",
@@ -451,9 +463,9 @@ fn deferred_evaluation_runs_ordinary_dependencies_once() {
     loader.insert(
         "main.js",
         r#"
-evaluations = 0;
+globalThis.evaluations = 0;
 import defer * as ns from './dep.js';
-ns.answer + ns.answer + evaluations;
+ns.answer + ns.answer + globalThis.evaluations;
 "#,
     );
 
@@ -1043,4 +1055,87 @@ fn same_engine_keeps_prototype_identity_and_builtin_modifications_across_runs() 
         "run 2 lost prototype identity or a builtin modification: {:?}",
         second.value
     );
+}
+
+// == Round 7A: computed property names from top-level await =================
+//
+// `let o = { [await 9]: 9 }` / `class C { [await 9]() {...} }` in a module.
+// The `await` suspends the module mid-computed-key evaluation; on resume the
+// object/class construction must see the awaited key with the operand stack
+// intact. Root cause fixed: `try` blocks did not set `in_block`, so a
+// `let`/`class` declared inside them re-initialized the module's already-set
+// hoisted cell ("assignment to immutable binding").
+
+#[test]
+fn computed_property_name_from_top_level_await_object() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "main.js",
+        r#"
+let o = { [await 9]: 9 };
+o[await 9] + o[String(await 9)];
+"#,
+    );
+
+    let mut engine = Engine::default_interpreter();
+    let result = engine.run_module("main.js", &loader).unwrap();
+    assert_eq!(integer(&result.value), 18);
+}
+
+#[test]
+fn computed_property_name_from_top_level_await_class() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "main.js",
+        r#"
+class C {
+  [await 9]() { return 9; }
+  static [await 9]() { return 9; }
+}
+let c = new C();
+c[await 9]() + C[await 9]() + c[String(await 9)]();
+"#,
+    );
+
+    let mut engine = Engine::default_interpreter();
+    let result = engine.run_module("main.js", &loader).unwrap();
+    assert_eq!(integer(&result.value), 27);
+}
+
+#[test]
+fn let_inside_try_block_in_module_initializes_once() {
+    // A `let` declared inside a `try` body is a block binding: it must
+    // initialize a fresh cell (RenewLocal), not re-initialize the module's
+    // hoisted cell. This was the Round 7A root cause.
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "main.js",
+        r#"
+let result;
+try { let x = 1; result = x; } catch (e) { result = -1; }
+try { const y = 2; result = result + y; } catch (e) { result = result - 1; }
+result;
+"#,
+    );
+
+    let mut engine = Engine::default_interpreter();
+    let result = engine.run_module("main.js", &loader).unwrap();
+    assert_eq!(integer(&result.value), 3);
+}
+
+#[test]
+fn class_declared_inside_try_block_in_module_initializes_once() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "main.js",
+        r#"
+let C;
+try { class D { static x() { return 5; } } C = D; } catch (e) { C = null; }
+new C().constructor.x();
+"#,
+    );
+
+    let mut engine = Engine::default_interpreter();
+    let result = engine.run_module("main.js", &loader).unwrap();
+    assert_eq!(integer(&result.value), 5);
 }

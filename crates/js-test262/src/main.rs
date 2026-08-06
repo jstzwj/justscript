@@ -217,7 +217,7 @@ fn run_execute_mode(args: &[String], root: &std::path::Path) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let (results, stats) = run_runtime(&scan_root);
+    let (results, stats) = run_runtime(&scan_root, &root);
 
     println!(
         "files: {} | variants: {} | executed: {} | pass: {} | fail: {} | incomplete: {} | skip: {}",
@@ -381,7 +381,30 @@ fn run_execute_one(args: &[String]) -> ExitCode {
     let async_test = fm
         .as_ref()
         .is_some_and(|metadata| metadata.flags.iter().any(|flag| flag == "async"));
-    let outcome = js_test262::execute_test_file(&path, &src, &expect, variant, async_test);
+    // Harness helpers (`asyncHelpers.js`) are pure JS and must run BEFORE the
+    // entry as independent Scripts in the same realm, in frontmatter order
+    // (Test262 INTERPRETING.md). `execute_test_file` runs them for both Script
+    // and Module variants, so the entry source stays verbatim — no preamble is
+    // concatenated into `src`. A harness include that cannot be read is a hard
+    // INCOMPLETE (never silently dropped): the test cannot be judged if its
+    // helpers are missing.
+    let mut includes: Vec<String> = Vec::new();
+    if let Some(inc_names) = fm.as_ref().map(|metadata| &metadata.includes) {
+        for inc in inc_names {
+            if js_test262::is_preamble_include(inc) {
+                let helper_path = root.join("harness").join(inc);
+                match std::fs::read_to_string(&helper_path) {
+                    Ok(helpers) => includes.push(helpers),
+                    Err(e) => {
+                        println!("INCOMPLETE\tharness include unreadable: {inc} ({e})");
+                        return ExitCode::SUCCESS;
+                    }
+                }
+            }
+        }
+    }
+    let outcome =
+        js_test262::execute_test_file(&path, &src, &includes, &expect, variant, async_test);
     match outcome {
         js_test262::RuntimeOutcome::Pass => println!("PASS"),
         js_test262::RuntimeOutcome::Fail(r) => println!("FAIL\t{}", one_line(&r)),

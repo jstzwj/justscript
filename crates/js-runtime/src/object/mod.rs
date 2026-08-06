@@ -26,7 +26,13 @@ pub type JsObject = Rc<RefCell<ObjectData>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConstructorIdentity {
+    /// Index of the defining bytecode module in the active runtime graph — a
+    /// runtime-instance concern, NOT bytecode identity. Kept distinct from
+    /// `code`; will be split into an explicit `ModuleInstanceId`.
     pub module_index: u32,
+    /// Stable, store-scoped identity of the defining bytecode. Identifies
+    /// bytecode ONLY, never a module instance / realm / graph slot.
+    pub code: crate::code::CodeId,
     pub function_id: u32,
     pub native_id: Option<u16>,
 }
@@ -69,6 +75,56 @@ pub struct ProxyData {
     pub handler: Value,
 }
 
+/// `Arguments Exotic Object` internal slots (ECMA-262 §10.4.4).
+///
+/// When `mapped` is true (sloppy mode + simple parameter list) the numeric
+/// indices `[0, parameter_cells.len())` share their `Cell` with the matching
+/// formal-parameter local binding, so mutating `arguments[i]` also mutates the
+/// named parameter and vice versa. Unmapped arguments (strict mode or
+/// non-simple parameters) store values as ordinary own data properties.
+///
+/// `callee` is the invoked function in sloppy mapped mode (a real writable
+/// data property holding the function); in strict or non-simple (unmapped) mode
+/// the `callee` / `caller` own properties are `%ThrowTypeError%` accessor
+/// functions — reading or writing either throws `TypeError` (§10.4.4.6 /
+/// OrdinaryCallBindArguments step 7). `thrower` holds that shared function
+/// object, installed as the getter AND setter of both own accessors.
+///
+/// `deleted` tracks, per formal-parameter index in `[0, parameter_cells.len())`,
+/// whether `delete arguments[i]` has broken that index's mapping (ECMA-262
+/// §10.4.4-args-exotic). After a delete, reads/writes of that index no longer
+/// touch the shared parameter cell — the index becomes an ordinary own
+/// property (and reads return `undefined` if no value was reinstalled). Only
+/// populated for mapped arguments; unmapped arguments leave it empty.
+#[derive(Clone, Debug)]
+pub struct ArgumentsData {
+    /// Per-index shared `Cell` for mapped arguments, `None` when that index is
+    /// NOT mapped. An index is unmapped when: it lies at/after `min(argCount,
+    /// formalsCount)`, it is a duplicate parameter name (only the last
+    /// occurrence maps — ECMA-262 CreateMappedArgumentsObject skips names
+    /// already in `mappedNames`), or its formal is a non-identifier pattern.
+    /// Empty for unmapped arguments.
+    pub parameter_cells: Vec<Option<crate::value::Cell>>,
+    /// The number of arguments actually passed (the value of the `length`
+    /// data property). Distinct from `parameter_cells.len()` (the formal
+    /// parameter count) when fewer/more args were supplied than declared.
+    pub length: usize,
+    pub mapped: bool,
+    pub callee: Value,
+    pub strict: bool,
+    /// The shared `%ThrowTypeError%` accessor function used as the getter and
+    /// setter of the unmapped `callee` / `caller` own accessors. `None` for
+    /// sloppy mapped arguments (which expose `callee` as a writable data prop
+    /// and have no own `caller`).
+    pub thrower: Option<crate::value::Value>,
+    /// Per-formal-parameter "mapping broken" flags for mapped arguments. Length
+    /// equals `parameter_cells.len()`; `deleted[i] == true` means a subsequent
+    /// read/write of index `i` skips the parameter cell (the mapping was broken
+    /// by `delete arguments[i]` or a `defineProperty` to an accessor /
+    /// `writable:false`).
+    pub deleted: Vec<bool>,
+}
+
 /// The concrete object payload.
 #[derive(Debug, Default)]
 pub struct ObjectData {
@@ -79,6 +135,16 @@ pub struct ObjectData {
     /// Slow-path / dictionary-mode properties, used when an object transitions
     /// to "dictionary mode" or stores accessors / non-standard attributes.
     pub properties: HashMap<String, PropertyDescriptor>,
+    /// Insertion order of string property names, mirroring the spec's
+    /// `[[OwnPropertyKeys]]` ordering for ordinary objects (array indices first
+    /// in numeric order, then string keys in creation order, then symbols in
+    /// creation order). Populated on every `insert_string_property` call; for
+    /// legacy callers that mutate `properties` directly, readers fall back to a
+    /// best-effort deterministic ordering.
+    pub property_order: Vec<String>,
+    /// Insertion order of symbol ids, mirroring the spec's symbol-key ordering
+    /// (creation order). Mirrors `property_order` for symbol keys.
+    pub symbol_order: Vec<u64>,
     pub symbol_properties: HashMap<u64, PropertyDescriptor>,
     /// Private fields/methods/accessors, intentionally outside ordinary own
     /// property storage so reflection and string/symbol property operations
@@ -111,6 +177,8 @@ pub struct ObjectData {
     pub promise: Option<PromiseData>,
     /// Proxy exotic-object internal slots.
     pub proxy: Option<ProxyData>,
+    /// `Some` only for Arguments exotic objects.
+    pub arguments: Option<Rc<ArgumentsData>>,
     /// VM-internal Iterator Record. The wrapper object is never exposed by a
     /// language operation; it lets bytecode locals retain the record fields.
     pub iterator_record: Option<crate::value::IteratorRecord>,
@@ -165,6 +233,158 @@ impl ObjectData {
         });
         Rc::new(RefCell::new(object))
     }
+
+    /// Insert (or replace) a string-keyed property while keeping
+    /// `property_order` consistent with the spec's `[[OwnPropertyKeys]]`
+    /// ordering for ordinary objects:
+    ///
+    /// - a new key is appended at the end of the non-index tail;
+    /// - a replacement of an existing key preserves its position;
+    /// - canonical array-index strings (`"0"`, `"1"`, …) are sorted in front
+    ///   of the non-index tail by numeric value, matching
+    ///   `OrdinaryOwnPropertyKeys`.
+    ///
+    /// Callers that mutate `properties` directly (legacy bootstrap paths) leave
+    /// `property_order` empty; readers detect this and rebuild the order from
+    /// the map on demand, so behavior is always deterministic.
+    pub fn insert_string_property(&mut self, name: String, descriptor: PropertyDescriptor) {
+        if !self.property_order.contains(&name) {
+            self.property_order.push(name.clone());
+        }
+        self.properties.insert(name, descriptor);
+        self.normalize_property_order();
+    }
+
+    /// Remove a string-keyed property, also dropping it from the order vector.
+    /// Returns the previous descriptor, if any.
+    pub fn remove_string_property(&mut self, name: &str) -> Option<PropertyDescriptor> {
+        let previous = self.properties.remove(name);
+        if previous.is_some() {
+            self.property_order.retain(|candidate| candidate != name);
+        }
+        previous
+    }
+
+    /// Insert (or replace) a symbol-keyed property while keeping
+    /// `symbol_order` consistent with the creation order required by
+    /// `OrdinaryOwnPropertyKeys`.
+    pub fn insert_symbol_property(&mut self, id: u64, descriptor: PropertyDescriptor) {
+        if !self.symbol_order.contains(&id) {
+            self.symbol_order.push(id);
+        }
+        self.symbol_properties.insert(id, descriptor);
+    }
+
+    /// Re-sort `property_order` so that canonical array-index strings appear
+    /// first in ascending numeric order, followed by the remaining keys in
+    /// insertion order. This is the deterministic order mandated by
+    /// `OrdinaryOwnPropertyKeys` for ordinary objects.
+    fn normalize_property_order(&mut self) {
+        if self.property_order.len() <= 1 {
+            return;
+        }
+        // Partition: indices first (numeric ascending), then the rest in
+        // insertion order. We preserve the relative creation order of the
+        // non-index tail by walking the vector once.
+        let mut indices: Vec<(usize, String)> = Vec::new();
+        let mut tail: Vec<String> = Vec::new();
+        for (pos, name) in self.property_order.drain(..).enumerate() {
+            if is_array_index_string(&name) {
+                indices.push((pos, name));
+            } else {
+                tail.push(name);
+            }
+        }
+        indices.sort_by_key(|(pos, name)| {
+            // numeric value first; ties (impossible for canonical indices)
+            // keep their earlier position.
+            let n: usize = name.parse().unwrap_or(usize::MAX);
+            (n, *pos)
+        });
+        self.property_order
+            .extend(indices.into_iter().map(|(_, name)| name));
+        self.property_order.extend(tail);
+    }
+
+    /// Returns the ordered list of own property keys (strings then symbols)
+    /// following `OrdinaryOwnPropertyKeys`: array indices ascending, then
+    /// non-index strings in creation order, then symbols in creation order.
+    ///
+    /// When `property_order` was not maintained (legacy direct mutation of
+    /// `properties`), it is rebuilt deterministically from the current map so
+    /// the result is always stable.
+    pub fn own_property_keys_ordered(&mut self) -> Vec<PropertyKey> {
+        if self.property_order.len() != self.properties.len() {
+            self.rebuild_property_order();
+        } else {
+            self.normalize_property_order();
+        }
+        if self.symbol_order.len() != self.symbol_properties.len() {
+            self.rebuild_symbol_order();
+        }
+        let mut keys: Vec<PropertyKey> = self
+            .property_order
+            .iter()
+            .map(|name| PropertyKey::String(name.clone()))
+            .collect();
+        for id in &self.symbol_order {
+            keys.push(PropertyKey::Symbol(crate::value::JsSymbol {
+                id: *id,
+                description: None,
+            }));
+        }
+        keys
+    }
+
+    fn rebuild_property_order(&mut self) {
+        let names: Vec<String> = self.properties.keys().cloned().collect();
+        self.property_order.clear();
+        // First the canonical array indices ascending.
+        let mut indices: Vec<String> = names
+            .iter()
+            .filter(|n| is_array_index_string(n))
+            .cloned()
+            .collect();
+        indices.sort_by_key(|n| n.parse::<usize>().unwrap_or(usize::MAX));
+        let tail: Vec<String> = names
+            .into_iter()
+            .filter(|n| !is_array_index_string(n))
+            .collect();
+        self.property_order.extend(indices);
+        // The non-index tail cannot recover original insertion order from a
+        // plain HashMap; we degrade to lexicographic order so behavior is at
+        // least deterministic across runs. New objects created through the
+        // runtime always carry a faithful `property_order`.
+        let mut sorted_tail: Vec<String> = tail;
+        sorted_tail.sort();
+        self.property_order.extend(sorted_tail);
+    }
+
+    fn rebuild_symbol_order(&mut self) {
+        let mut ids: Vec<u64> = self.symbol_properties.keys().copied().collect();
+        ids.sort();
+        self.symbol_order = ids;
+    }
+}
+
+/// A canonical array-index string per ECMA-262: `String(n)` where `n` is a
+/// non-negative integer less than 2^32 − 1 (no leading zeros, no sign).
+pub fn is_array_index_string(name: &str) -> bool {
+    if name.is_empty() || name == "0" {
+        return name == "0";
+    }
+    let bytes = name.as_bytes();
+    if bytes[0] == b'0' {
+        return false;
+    }
+    if bytes.iter().all(|b| b.is_ascii_digit()) {
+        // 2^32 - 1 is the canonical upper bound for an array index.
+        match name.parse::<u32>() {
+            Ok(n) => return n != u32::MAX,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// A user-facing object reference, with the common ergonomic constructors.

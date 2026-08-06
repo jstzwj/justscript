@@ -51,11 +51,39 @@ pub struct BytecodeFunction {
     /// True for async functions. Calls return a Promise and `await` performs a
     /// job-queue checkpoint in the interpreter.
     pub is_async: bool,
+    /// True when this function executes in strict mode (a `"use strict"`
+    /// directive prologue, a class context, or an inheriting strict context).
+    /// The runtime uses it to apply strict reference semantics: an unresolved
+    /// PutValue on a bare identifier throws `ReferenceError` instead of
+    /// creating a fresh global property.
+    pub is_strict: bool,
+    /// True when every parameter is a simple identifier (no destructuring,
+    /// defaults or rest). Non-simple parameters force the function body into
+    /// strict-only `arguments` mapping semantics, and matter for the
+    /// generator parameter prologue.
+    pub is_simple_params: bool,
     /// Exception-handler specs, indexed by `TryBegin`'s operand.
     pub handlers: Vec<HandlerSpec>,
     /// Parsed template sites used by tagged-template evaluation. Each source
     /// site has a stable index within its function.
     pub template_sites: Vec<TemplateSite>,
+    /// For `function*` / `async function*` with non-simple parameters
+    /// (destructuring / defaults / rest): the pc immediately *after* the
+    /// parameter prologue. A generator *call* runs `[0, prologue_end)`
+    /// synchronously so a parameter-initialization abrupt completion throws at
+    /// the call site (not deferred to the first `.next()`); the body stays lazy
+    /// from `prologue_end`. `0` means simple parameters (no prologue).
+    pub prologue_end: u32,
+    /// The local slot holding the implicit Arguments exotic object, `None` when
+    /// the function must NOT create one. A non-arrow function gets an implicit
+    /// `arguments` binding unless the name is shadowed by a parameter or a
+    /// body-level binding of the same name — in that case the identifier
+    /// resolves to the parameter/local and no exotic object is built. The VM
+    /// writes the object into THIS slot (never re-resolving `"arguments"` by
+    /// name, which would clobber a parameter literally named `arguments`).
+    /// Arrows and arrows capturing an outer `arguments` upvalue also leave it
+    /// `None`.
+    pub arguments_object_slot: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,8 +116,12 @@ impl BytecodeFunction {
             is_arrow: false,
             is_generator: false,
             is_async: false,
+            is_strict: false,
+            is_simple_params: false,
             handlers: Vec::new(),
             template_sites: Vec::new(),
+            prologue_end: 0,
+            arguments_object_slot: None,
         }
     }
 
@@ -134,6 +166,29 @@ impl BytecodeFunction {
     }
 }
 
+/// Top-level declarations of a classic Script's `<main>`, gathered so the
+/// runtime can run GlobalDeclarationInstantiation (ECMA-262 §19.2) before the
+/// body executes. Module bodies and direct-eval bodies do NOT populate this:
+/// their top-level bindings are local/module-scoped (a module never leaks to
+/// the global object, and a direct eval's declarations enter the CALLER's
+/// environment, not the global one).
+#[derive(Debug, Default, Clone)]
+pub struct GlobalDeclarations {
+    /// `var` binding names plus hoisted function-declaration names (a function
+    /// is, mechanically, a hoisted global var binding that GDI then overwrites
+    /// with the instantiated function value). Created as configurable, writable,
+    /// enumerable global-object properties at GDI when absent (value undefined).
+    pub var_names: Vec<String>,
+    /// Top-level function declarations: (binding name, function-table id).
+    /// Pre-instantiated at GDI and installed as global-object properties so a
+    /// forward reference resolves to the function value (function hoisting).
+    pub functions: Vec<(String, u32)>,
+    /// Top-level `let`/`const`/`class` bindings: (name, flavor). Registered as
+    /// TDZ cells in `realm.global_lexical` at GDI; finalized by
+    /// `InitGlobalLexical` when each declaration's initializer runs.
+    pub lexical: Vec<(String, crate::local::BindingKind)>,
+}
+
 /// A compiled module: top-level function + nested functions + shared constants.
 #[derive(Debug, Default)]
 pub struct BytecodeModule {
@@ -155,7 +210,23 @@ pub struct BytecodeModule {
     /// correct typed module record (e.g. JSON vs JavaScript) for the same
     /// specifier. Attributes are sorted; source order is not identity.
     pub dynamic_import_requests: Vec<DynamicModuleRequest>,
+    /// Top-level var/function/lexical declarations for GlobalDeclaration-
+    /// Instantiation. Empty for module and direct-eval bodies.
+    pub global_declarations: GlobalDeclarations,
     pub is_module: bool,
+    /// Whether this module's `<main>` frame runs in the realm's
+    /// GlobalEnvironmentRecord — i.e. its top-level var/function declarations
+    /// enter the global object (a classic Script body, a sloppy INDIRECT eval,
+    /// or a sloppy DIRECT eval whose caller IS the global environment). This is
+    /// `ctx.is_global_body` from the compiler, and it is carried into each
+    /// `CallFrame` as `runs_in_global_scope`. That field lets a direct eval
+    /// decide if its caller is the global environment by reading a real frame
+    /// attribute, instead of the `func_index == 0 && outer_bindings.is_empty()`
+    /// heuristic — which cannot tell a Script `<main>` from a Module `<main>`
+    /// (both func_index 0, both empty outer bindings) or from a no-locals
+    /// ordinary function. Module bodies and strict/function-scoped eval bodies
+    /// are `false`.
+    pub is_global_body: bool,
 }
 
 /// A literal dynamic-import request: specifier + phase + sorted attributes.
@@ -181,7 +252,9 @@ impl BytecodeModule {
             functions: Vec::new(),
             module_function_initializers: Vec::new(),
             dynamic_import_requests: Vec::new(),
+            global_declarations: GlobalDeclarations::default(),
             is_module: false,
+            is_global_body: false,
         }
     }
 }

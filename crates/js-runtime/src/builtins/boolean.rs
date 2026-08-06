@@ -5,6 +5,10 @@
 use crate::realm::Realm;
 
 /// Install the boolean built-ins into `realm`.
-pub fn install(_realm: &mut Realm) {
-    // TODO: prototype + constructor + prototype methods.
-}
+///
+/// See `number::install` for why the `%BooleanPrototype%` methods and the
+/// `Boolean.prototype` constructor wiring live in
+/// `js_vm::builtins::install_wrapper_prototype_methods` rather than here
+/// (js-vm → js-runtime dependency is one-way; the method natives are js-vm
+/// ids).
+pub fn install(_realm: &mut Realm) {}

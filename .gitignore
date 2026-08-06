@@ -2,3 +2,4 @@
 /test262/
 **/*.rs.bk
 .vscode/
+.claude/

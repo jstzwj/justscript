@@ -6,15 +6,16 @@
 //! operand stack — so the whole call tree runs inside one flat loop, no Rust
 //! recursion.
 
-use crate::frame::{new_cell, CallFrame};
+use crate::frame::CallFrame;
 use crate::{EngineFault, JsException, RuntimeError, RuntimeFrame};
+use js_bytecode::local::BindingKind;
 use js_bytecode::{BytecodeFunction, BytecodeModule, Opcode};
 use js_diagnostics::DiagResult;
 use js_runtime::context::RealmContext;
 use js_runtime::object::PropertyDescriptor;
 use js_runtime::value::{
-    GeneratorResumeKind, GeneratorState, GeneratorTryState, IteratorRecord, JsFunction, Value,
-    ValueData,
+    Completion, DisposeContinuation, GeneratorResumeKind, GeneratorState, GeneratorTryState,
+    IteratorRecord, JsFunction, Value, ValueData,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -73,6 +74,40 @@ struct SuspendedModule {
 
 struct AsyncContinuation {
     frame: CallFrame,
+    /// Whether the settled await value is pushed onto the frame's stack on
+    /// resume. `true` for `Opcode::Await` (which pops it), `false` for an
+    /// async disposer (`DisposeResources` does not consume a result — it just
+    /// continues from the resumption point).
+    push_result: bool,
+    /// In-flight disposal state, present when the continuation resumed a
+    /// suspended `DisposeResources` sequence. The frame's pc replays the
+    /// `DisposeResources` instruction; on resume the interpreter checks this
+    /// field FIRST, continues disposing `dispose.remaining` (never re-entering
+    /// the opcode's own entry, which would clobber the aggregation), and only
+    /// falls through to normal re-entry when the sequence is drained.
+    dispose: Option<DisposeContinuation>,
+}
+
+/// A continuation suspended on a pending Promise inside an async generator.
+/// Only the generator is retained — the await-site lives in
+/// `GeneratorState::async_state.await_site` and the request promise is owned by
+/// `async_state.active_request`, so the continuation needs nothing else.
+struct AsyncGeneratorAwaitContinuation {
+    generator: Rc<RefCell<GeneratorState>>,
+}
+
+/// What a `yield`/`yield*` suspension must do with the yielded value.
+enum SuspendYield {
+    /// Sync generator: push `{value, done:false}` onto the caller's stack.
+    Sync,
+    /// Async generator forwarding a value VERBATIM (yield* innerResult value):
+    /// resolve the active request with `{value, done:false}` and suspend — the
+    /// value is never awaited (`yield-star-promise-not-unwrapped`).
+    AsyncForward,
+    /// Async generator awaiting the value (AsyncGeneratorYield): register a
+    /// reaction on the awaited promise and suspend, leaving the active request
+    /// pending until the reaction completes it.
+    AsyncAwait(js_runtime::value::AsyncGeneratorAwaitSite),
 }
 
 pub(crate) enum PromiseJob {
@@ -117,6 +152,10 @@ struct GenNext;
 struct GenReturn;
 struct GenThrow;
 
+/// Begin a consumer request on an async generator. Returns `true` when the
+/// caller must start the generator immediately (it was idle), `false` when the
+/// request was queued behind the active one (the queue drains when the active
+/// request settles — AsyncGeneratorResumeNext).
 fn begin_async_generator_request(
     generator: &Rc<RefCell<GeneratorState>>,
     kind: GeneratorResumeKind,
@@ -124,17 +163,33 @@ fn begin_async_generator_request(
     promise: js_runtime::object::JsObject,
 ) -> bool {
     let mut state = generator.borrow_mut();
-    if state.async_executing {
-        state
-            .async_queue
-            .push_back(js_runtime::value::AsyncGeneratorRequest {
+    if let Some(async_state) = &mut state.async_state {
+        if async_state.active_request.is_some() {
+            async_state
+                .queue
+                .push_back(js_runtime::value::AsyncGeneratorRequest {
+                    kind,
+                    value,
+                    promise,
+                });
+            return false;
+        }
+        async_state.active_request = Some(js_runtime::value::AsyncGeneratorRequest {
+            kind,
+            value,
+            promise,
+        });
+        true
+    } else {
+        state.async_state = Some(js_runtime::value::AsyncGeneratorState {
+            active_request: Some(js_runtime::value::AsyncGeneratorRequest {
                 kind,
                 value,
                 promise,
-            });
-        false
-    } else {
-        state.async_executing = true;
+            }),
+            queue: VecDeque::new(),
+            await_site: None,
+        });
         true
     }
 }
@@ -320,9 +375,6 @@ pub struct Interpreter {
     frames: Vec<CallFrame>,
     /// Registered native (Rust) builtins, indexed by `JsFunction.native`.
     natives: Vec<Box<dyn NativeFn>>,
-    /// A native-call error surfaced to the dispatch loop (which checks it and
-    /// unwinds). `None` while no error is pending.
-    pending_err: Option<InterpError>,
     /// Instructions executed so far. Bounded by [`MAX_STEPS`] so a runaway loop
     /// (a VM bug or an infinite-loop test) terminates as `Internal` instead of
     /// hanging the conformance runner.
@@ -337,14 +389,16 @@ pub struct Interpreter {
     dynamic_imports: Option<Vec<Vec<Result<usize, String>>>>,
     dynamic_import_requests: VecDeque<DynamicImportRequest>,
     deferred_modules: Option<DeferredModuleGraph>,
-    /// Runtime-compiled eval modules. Box allocation keeps bytecode addresses
-    /// stable while the table grows and closures outlive the eval call.
-    eval_modules: Vec<(usize, Box<BytecodeModule>)>,
     next_private_brand: u64,
     suspended_async: HashMap<u64, AsyncContinuation>,
+    suspended_async_generators: HashMap<u64, AsyncGeneratorAwaitContinuation>,
     next_async_continuation: u64,
-    template_objects: HashMap<(usize, usize, u16), Value>,
     import_meta_objects: HashMap<usize, Value>,
+    /// Engine-owned, execution-spanning state (the code store, plus identity-
+    /// bearing caches that migrate here in later steps). Shared via
+    /// `Rc<RefCell<...>>` with the engine so bytecode registered in one
+    /// execution stays resolvable in the next — the foundation of `CodeId`.
+    persistent: Rc<RefCell<crate::persistent::PersistentVmState>>,
 }
 
 /// Hard cap on instructions per program. Generous enough for legitimate
@@ -357,12 +411,14 @@ const MAX_STEPS: u64 = 5_000_000;
 const MAX_FRAMES: usize = 2000;
 
 impl Interpreter {
-    pub fn new(ctx: RealmContext) -> Interpreter {
+    pub fn new(
+        ctx: RealmContext,
+        persistent: Rc<RefCell<crate::persistent::PersistentVmState>>,
+    ) -> Interpreter {
         let interp = Interpreter {
             ctx,
             frames: Vec::new(),
             natives: default_natives(),
-            pending_err: None,
             steps: 0,
             error_trace: Vec::new(),
             jobs: VecDeque::new(),
@@ -370,12 +426,12 @@ impl Interpreter {
             dynamic_imports: None,
             dynamic_import_requests: VecDeque::new(),
             deferred_modules: None,
-            eval_modules: Vec::new(),
             next_private_brand: 1,
             suspended_async: HashMap::new(),
+            suspended_async_generators: HashMap::new(),
             next_async_continuation: 1,
-            template_objects: HashMap::new(),
             import_meta_objects: HashMap::new(),
+            persistent,
         };
         // Install the VM intrinsics (global builtins, `globalThis`, the
         // per-realm intrinsic prototypes, and the `Array.prototype` wiring)
@@ -390,8 +446,47 @@ impl Interpreter {
             let mut realm = interp.ctx.realm.borrow_mut();
             if !realm.intrinsics_initialized {
                 crate::builtins::install_globals(&mut realm.globals);
+                // `%ThrowTypeError%` is minted exactly once per realm and shared
+                // by every unmapped arguments object's `callee` accessor
+                // (§10.4.4.6). `interp.ctx.realm` is the same Rc shared by all
+                // interpreters on this realm, so the singleton survives across
+                // executes.
+                realm.throw_type_error = Some(crate::builtins::make_throw_type_error());
+                // install_test262_harness surfaces `assert`/`Test262Error`/`$DONE`
+                // and the host `$262` object (with `.AbstractModuleSource`), so
+                // Engine.run paths (not just the test262 runner) can exercise
+                // `instanceof $262.AbstractModuleSource`.
+                crate::builtins::install_test262_harness(&mut realm);
                 let global_this = Value::object(realm.global_object.clone());
                 realm.globals.insert("globalThis".into(), global_this);
+                // ECMA-262 18.1.1: NaN/Infinity/undefined are own properties of
+                // the global object with {writable:false, enumerable:false,
+                // configurable:false} — read-only, non-enumerable, non-
+                // configurable. They live in `realm.globals` for fast GetGlobal
+                // but MUST also be real global_object properties so
+                // CanDeclareGlobalFunction sees a non-configurable, non-writable,
+                // non-enumerable data descriptor (rejecting `function NaN(){}`)
+                // and so sloppy `NaN = 1` silently no-ops while strict assignment
+                // throws TypeError (PutValue on a non-writable data property).
+                let global_obj = realm.global_object.clone();
+                for (name, value) in [
+                    ("NaN", Value::number(f64::NAN)),
+                    ("Infinity", Value::number(f64::INFINITY)),
+                    ("undefined", Value::undefined()),
+                ] {
+                    define_own_property(
+                        &global_obj,
+                        &Value::string(name),
+                        PropertyDescriptor::Data {
+                            value,
+                            attr: js_runtime::object::Attribute {
+                                writable: false,
+                                enumerable: false,
+                                configurable: false,
+                            },
+                        },
+                    );
+                }
                 // `%ObjectPrototype%` is the property the installer left on the
                 // Object constructor namespace.
                 let object_proto_value = realm
@@ -405,8 +500,28 @@ impl Interpreter {
                 // `Object.getPrototypeOf(Array.prototype) === Object.prototype`.
                 let object_proto = realm.object_proto.clone();
                 let array_proto = js_runtime::object::ObjectData::new_handle();
-                array_proto.borrow_mut().proto = object_proto.map(Value::object);
+                array_proto.borrow_mut().proto = object_proto.clone().map(Value::object);
                 realm.array_proto = Some(array_proto.clone());
+                // `%StringPrototype%`: a fresh ordinary object whose
+                // `[[Prototype]]` is `%ObjectPrototype%` (mirroring
+                // `%ArrayPrototype%`). Primitive-string wrappers link here so
+                // they resolve `@@iterator` through the proper prototype chain
+                // instead of via the `%ObjectPrototype%` fallback.
+                let string_proto = js_runtime::object::ObjectData::new_handle();
+                string_proto.borrow_mut().proto = object_proto.map(Value::object);
+                realm.string_proto = Some(string_proto.clone());
+                // Install `@@iterator` on the *real* `%ArrayPrototype%` and
+                // `%StringPrototype%` — never on `%ObjectPrototype%`, so
+                // ordinary objects remain non-iterable and a non-iterable
+                // receiver's TypeError is raised in VM code (entering the
+                // current frame's handler) rather than escaping a native call.
+                let array_iterator_fn =
+                    crate::builtins::install_iterator_builtins(&array_proto, &string_proto);
+                // `%Array.prototype.values%` doubles as the arguments object's
+                // stable `@@iterator` (§10.4.4.7/8). Cache it on the realm so
+                // `install_arguments_object` uses the intrinsic, never a later
+                // user overwrite of `Array.prototype[Symbol.iterator]`.
+                realm.array_iterator_fn = Some(array_iterator_fn);
                 // Wire `Array.prototype` to this realm's `%ArrayPrototype%` as a
                 // real property on the Array constructor (mirroring
                 // `Object.prototype`), so it resolves through the ordinary
@@ -425,6 +540,68 @@ impl Interpreter {
                         },
                     );
                 }
+                // `%NumberPrototype%` / `%BooleanPrototype%` / `%SymbolPrototype%`
+                // / `%BigIntPrototype%`: fresh ordinary objects whose
+                // `[[Prototype]]` is `%ObjectPrototype%` (mirroring
+                // `%StringPrototype%`). Per-type methods and the constructor
+                // `.prototype` wiring are populated separately; for now the
+                // handles exist so primitive wrappers resolve `instanceof`
+                // through the real prototype chain instead of the VM's
+                // `%ObjectPrototype%` fallback.
+                let object_proto = realm.object_proto.clone();
+                let make_proto = || {
+                    let proto = js_runtime::object::ObjectData::new_handle();
+                    proto.borrow_mut().proto = object_proto.clone().map(Value::object);
+                    proto
+                };
+                realm.number_proto = Some(make_proto());
+                realm.boolean_proto = Some(make_proto());
+                realm.symbol_proto = Some(make_proto());
+                realm.bigint_proto = Some(make_proto());
+                // Install valueOf/toString/constructor on the four primitive
+                // prototypes and wire each constructor's `prototype` property
+                // to its proto. Runs once per realm, after the proto handles
+                // exist and after install_globals has registered the
+                // Number/Boolean/Symbol constructors.
+                crate::builtins::install_wrapper_prototype_methods(&mut realm);
+                // `%AbstractModuleSourcePrototype%`: a real prototype for every
+                // host-created ModuleSource object, so
+                // `moduleSource instanceof $262.AbstractModuleSource` resolves
+                // through the prototype chain (not the legacy constructor_chain
+                // identity table). `$262.AbstractModuleSource.prototype` points
+                // at this handle by identity, so OrdinaryHasInstance matches.
+                let module_source_proto = js_runtime::object::ObjectData::new_handle();
+                module_source_proto.borrow_mut().proto =
+                    realm.object_proto.clone().map(Value::object);
+                realm.abstract_module_source_proto = Some(module_source_proto.clone());
+                if let Some(dollar_262) = realm
+                    .globals
+                    .get("$262")
+                    .and_then(|v| obj_as_object(v).cloned())
+                {
+                    if let Some(js_runtime::object::PropertyDescriptor::Data {
+                        value: ams, ..
+                    }) = dollar_262
+                        .borrow()
+                        .properties
+                        .get("AbstractModuleSource")
+                        .cloned()
+                    {
+                        if let Some(ams_fn) = obj_as_object(&ams).cloned() {
+                            ams_fn.borrow_mut().properties.insert(
+                                "prototype".to_string(),
+                                js_runtime::object::PropertyDescriptor::Data {
+                                    value: Value::object(module_source_proto),
+                                    attr: js_runtime::object::Attribute {
+                                        writable: false,
+                                        enumerable: false,
+                                        configurable: false,
+                                    },
+                                },
+                            );
+                        }
+                    }
+                }
                 realm.intrinsics_initialized = true;
             }
         }
@@ -433,7 +610,10 @@ impl Interpreter {
 
     /// Construct an interpreter with a fresh realm.
     pub fn fresh() -> Interpreter {
-        Interpreter::new(RealmContext::fresh())
+        Interpreter::new(
+            RealmContext::fresh(),
+            Rc::new(RefCell::new(crate::persistent::PersistentVmState::default())),
+        )
     }
 
     fn module_ptr(
@@ -444,23 +624,34 @@ impl Interpreter {
         modules
             .get(module_index)
             .map(|module| *module as *const BytecodeModule)
-            .or_else(|| {
-                self.eval_modules
-                    .iter()
-                    .find(|(index, _)| *index == module_index)
-                    .map(|(_, module)| module.as_ref() as *const BytecodeModule)
-            })
     }
 
-    fn module_ref<'a>(
-        &'a self,
-        modules: &BytecodeGraph<'_>,
-        module_index: usize,
+    /// Resolve a frame's bytecode, preferring the retained Stored handle
+    /// (Script/eval frames) over the graph lookup by `module_index` (module-
+    /// graph frames). An associated function (no `&self`): callers hold
+    /// `&self.frames` and resolve a frame's bytecode without borrowing `self`.
+    /// Using the wrong module here indexes out of bounds. `stored_module`
+    /// borrows the frame safely — no `unsafe` `Rc::as_ptr`; the Stored variant
+    /// owns the `Rc`.
+    fn frame_module_ref<'a>(
+        modules: &BytecodeGraph<'a>,
+        frame: &'a CallFrame,
     ) -> Option<&'a BytecodeModule> {
-        let pointer = self.module_ptr(modules, module_index)?;
-        // Bytecode modules in the external graph live for the dispatch call;
-        // eval modules are boxed and never removed from this interpreter.
-        Some(unsafe { &*pointer })
+        frame
+            .stored_module()
+            .or_else(|| modules.get(frame.module_index).copied())
+    }
+
+    /// Resolve a non-null `CodeId` to its bytecode. The store never forgets a
+    /// registered id, so a miss is an engine-internal bug — reported as an
+    /// `InterpError::Internal`, never a silent graph fallback.
+    fn resolve_frame_code(
+        &self,
+        code: js_runtime::code::CodeId,
+    ) -> Result<Rc<BytecodeModule>, InterpError> {
+        self.persistent.borrow().resolve_code(code).ok_or_else(|| {
+            InterpError::Internal(format!("CodeId {code:?} not registered in code store"))
+        })
     }
 
     /// Register the instantiated module graph used by deferred namespace
@@ -508,12 +699,48 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    /// The current realm's `%StringPrototype%`. Primitive-string wrappers link
+    /// here so they resolve `@@iterator` (and other inherited methods) through
+    /// the proper prototype chain. Returns `None` only before realm
+    /// bootstrapping sets the field.
+    pub fn string_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .string_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
     /// The current realm's `%ObjectPrototype%`, for ordinary object allocation.
     pub fn object_prototype(&self) -> Option<Value> {
         self.ctx
             .realm
             .borrow()
             .object_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    /// ToObject within the current realm: boxes primitives with the realm's
+    /// matching wrapper prototype (`%NumberPrototype%` / `%BooleanPrototype%` /
+    /// `%SymbolPrototype%` / `%BigIntPrototype%` / `%StringPrototype%`) so the
+    /// wrapper's `[[Prototype]]` resolves through the real prototype chain.
+    /// Mirrors the free [`builtins::to_object`] but supplies the realm
+    /// automatically (the free helper takes `&Realm`).
+    pub fn to_object(&self, value: &Value) -> Result<Value, InterpError> {
+        let realm = self.ctx.realm.borrow();
+        crate::builtins::to_object(value, &realm)
+    }
+
+    /// The current realm's `%AbstractModuleSourcePrototype%`, the
+    /// `[[Prototype]]` of every host-created ModuleSource object. `None`
+    /// before the interpreter intrinsics block bootstraps it.
+    pub fn abstract_module_source_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .abstract_module_source_proto
             .as_ref()
             .map(|handle| Value::object(handle.clone()))
     }
@@ -558,6 +785,7 @@ impl Interpreter {
         module_index: usize,
         function_id: u32,
         locals: &[js_runtime::value::Cell],
+        code_id: js_runtime::code::CodeId,
     ) -> Result<Value, String> {
         let function = func_ref(module, function_id as usize);
         let mut upvalues = Vec::with_capacity(function.upvalues.len());
@@ -578,9 +806,230 @@ impl Interpreter {
         }
         let mut value = JsFunction::new(function.name.clone(), function_id, function.param_count);
         value.module_index = module_index as u32;
+        value.code = code_id;
         value.upvalues = upvalues;
         value.is_generator = function.is_generator;
         Ok(Value::function(value))
+    }
+
+    /// ECMA-262 GlobalDeclarationInstantiation for a classic Script: install
+    /// the Script's top-level declarations into the realm's
+    /// GlobalEnvironmentRecord before the body runs. Module and direct-eval
+    /// bodies never call this — their top-level bindings are local-scoped.
+    ///
+    /// Object sub-record (global object): `var` names → configurable/writable/
+    /// enumerable `undefined` properties when absent; function declarations →
+    /// pre-instantiated and defined (overwriting any var placeholder), so a
+    /// forward reference resolves to the function value (hoisting). Declarative
+    /// sub-record (`global_lexical`): each `let`/`const`/`class` → a TDZ cell
+    /// (mutable for `let`/`class`, immutable for `const`/`using`), finalized by
+    /// `InitGlobalLexical` at the declaration site.
+    ///
+    /// Conflict checks surface `SyntaxError`: a lexical name redeclares an
+    /// existing lexical; a var/function name collides with an existing lexical;
+    /// a function name collides with a non-configurable global property.
+    pub fn global_declaration_instantiation(
+        &mut self,
+        module: &BytecodeModule,
+        code_id: js_runtime::code::CodeId,
+        deletable: bool,
+    ) -> Result<(), InterpError> {
+        let decls = &module.global_declarations;
+        if decls.var_names.is_empty() && decls.functions.is_empty() && decls.lexical.is_empty() {
+            return Ok(());
+        }
+        let syntax_error = |message: String| {
+            InterpError::Throw(crate::builtins::error_ctor(
+                &Value::undefined(),
+                &[Value::string(message)],
+                "SyntaxError",
+            ))
+        };
+
+        // 1. var/function/lexical vs the existing Declarative sub-record.
+        {
+            let realm = self.ctx.realm.borrow();
+            let lex = realm.global_lexical.borrow();
+            for (name, _) in &decls.lexical {
+                if lex.contains(name) {
+                    return Err(syntax_error(format!(
+                        "Identifier '{name}' has already been declared"
+                    )));
+                }
+            }
+            for name in &decls.var_names {
+                if lex.contains(name) {
+                    return Err(syntax_error(format!(
+                        "Identifier '{name}' has already been declared"
+                    )));
+                }
+            }
+            for (name, _) in &decls.functions {
+                if lex.contains(name) {
+                    return Err(syntax_error(format!(
+                        "Identifier '{name}' has already been declared"
+                    )));
+                }
+            }
+        }
+
+        // 2. CanDeclareGlobalFunction (ECMA-262 19.2.1.2): a function
+        //    declaration may take a name only if no existing own property
+        //    blocks it. An existing property blocks it UNLESS it is
+        //    configurable, OR a writable+enumerable data property. NaN/
+        //    Infinity/undefined are non-configurable AND non-enumerable → block
+        //    (`function NaN(){}` throws TypeError), reported as TypeError.
+        let global_handle = self.ctx.realm.borrow().global_object.clone();
+        for (name, _) in &decls.functions {
+            let can_declare = {
+                let data = global_handle.borrow();
+                match data.properties.get(name) {
+                    None => true,
+                    Some(PropertyDescriptor::Data { attr, .. }) => {
+                        attr.configurable || (attr.writable && attr.enumerable)
+                    }
+                    Some(PropertyDescriptor::Accessor { attr, .. }) => attr.configurable,
+                }
+            };
+            if !can_declare {
+                return Err(InterpError::Throw(crate::builtins::error_ctor(
+                    &Value::undefined(),
+                    &[Value::string(format!(
+                        "Identifier '{name}' has already been declared"
+                    ))],
+                    "TypeError",
+                )));
+            }
+        }
+
+        // 3. Install Declarative sub-record TDZ cells.
+        {
+            let realm = self.ctx.realm.borrow();
+            let mut lex = realm.global_lexical.borrow_mut();
+            for (name, kind) in &decls.lexical {
+                let mutable = matches!(*kind, js_bytecode::local::BindingKind::Let);
+                lex.insert(
+                    name.clone(),
+                    js_runtime::value::Cell::uninitialized(mutable),
+                );
+            }
+        }
+
+        // 4. Pre-instantiate top-level functions and define them on the global
+        //    object (CreateGlobalFunctionBinding: configurable+writable+
+        //    enumerable; overwrites any var placeholder from step 5/earlier).
+        let locals = build_locals(&module.main, &[]);
+        let object_proto = self.ctx.realm.borrow().object_proto.clone();
+        for (name, fid) in &decls.functions {
+            let value = Self::instantiate_module_function(module, 0, *fid, &locals, code_id)
+                .map_err(|message| {
+                    InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(message)],
+                        "Error",
+                    ))
+                })?;
+            // A function declaration's prototype must mirror a function
+            // expression's: `prototype.proto = %ObjectPrototype%` and
+            // `prototype.constructor = the function` (so `F.prototype.constructor
+            // === F`). `instantiate_module_function` only does `JsFunction::new`
+            // (constructor unset, prototype.proto null), so finish it here.
+            if let Some(f_obj) = obj_as_object(&value).cloned() {
+                let prototype_obj =
+                    f_obj
+                        .borrow()
+                        .properties
+                        .get("prototype")
+                        .and_then(|d| match d {
+                            PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
+                            _ => None,
+                        });
+                if let Some(prototype_obj) = prototype_obj {
+                    if let Some(op) = &object_proto {
+                        prototype_obj.borrow_mut().proto = Some(Value::object(op.clone()));
+                    }
+                    prototype_obj.borrow_mut().properties.insert(
+                        "constructor".into(),
+                        PropertyDescriptor::Data {
+                            value: value.clone(),
+                            attr: js_runtime::object::Attribute {
+                                writable: true,
+                                enumerable: false,
+                                configurable: true,
+                            },
+                        },
+                    );
+                }
+            }
+            // CreateGlobalFunctionBinding (ECMA-262 9.1.1.2): if the existing
+            // own property is absent OR configurable, define with the full
+            // descriptor whose `configurable` is `D` (= `deletable`). Otherwise
+            // the existing property is non-configurable — CanDeclareGlobalFunction
+            // (step 2 above) already guaranteed it is a writable+enumerable data
+            // property — so the spec's descriptor OMITS [[Configurable]], leaving
+            // the existing `configurable:false` in place. Forcing
+            // `configurable:deletable` here would, for a global eval
+            // (`deletable=true`), trip `define_own_property`'s
+            // non-configurable→configurable rejection and silently drop the
+            // function binding.
+            let existing_configurable =
+                global_handle
+                    .borrow()
+                    .properties
+                    .get(name)
+                    .map(|d| match d {
+                        PropertyDescriptor::Data { attr, .. }
+                        | PropertyDescriptor::Accessor { attr, .. } => attr.configurable,
+                    });
+            let preserve_non_configurable = matches!(existing_configurable, Some(false));
+            define_own_property(
+                &global_handle,
+                &Value::string(name.as_str()),
+                PropertyDescriptor::Data {
+                    value,
+                    // `configurable` is the `D` (deletable) argument — `false`
+                    // for a Script declaration (non-deletable global function,
+                    // `delete f` → false), `true` for a global-eval declaration
+                    // (deletable). Preserved as `false` when an existing
+                    // non-configurable writable+enumerable property is being
+                    // rebound (see above). writable+enumerable are always true.
+                    attr: js_runtime::object::Attribute {
+                        writable: true,
+                        enumerable: true,
+                        configurable: if preserve_non_configurable {
+                            false
+                        } else {
+                            deletable
+                        },
+                    },
+                },
+            );
+        }
+
+        // 5. CreateGlobalVarBinding: a `var` name becomes an undefined
+        //    configurable+writable+enumerable property ONLY when no own data
+        //    property exists yet (never overwrites an existing binding).
+        for name in &decls.var_names {
+            let exists = global_handle.borrow().properties.contains_key(name);
+            if !exists {
+                define_own_property(
+                    &global_handle,
+                    &Value::string(name.as_str()),
+                    PropertyDescriptor::Data {
+                        value: Value::undefined(),
+                        // CreateGlobalVarBinding: `configurable` is the `D`
+                        // (deletable) argument — false for Script (non-deletable
+                        // `var`), true for global eval.
+                        attr: js_runtime::object::Attribute {
+                            writable: true,
+                            enumerable: true,
+                            configurable: deletable,
+                        },
+                    },
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Record Test262's `$DONE` signal. When `error` is `Some`, `$DONE` was
@@ -596,12 +1045,21 @@ impl Interpreter {
     }
 
     /// Execute a compiled module's top-level function.
-    pub fn run_module(&mut self, module: &BytecodeModule) -> Result<Value, InterpError> {
-        let modules = [module];
-        let locals = (0..module.main.locals.slot_count())
-            .map(|_| new_cell(Value::undefined()))
-            .collect();
-        self.run_module_in_graph(&modules, 0, locals)
+    pub fn run_module(&mut self, module: Rc<BytecodeModule>) -> Result<Value, InterpError> {
+        let code_id = self
+            .persistent
+            .borrow_mut()
+            .register_code(module.clone())
+            .map_err(|_| InterpError::Internal("code store id space exhausted".into()))?;
+        // GlobalDeclarationInstantiation for a classic Script: install var/
+        // function/lexical declarations before the body runs. Module bodies
+        // keep their top-level bindings module-scoped and skip this.
+        if !module.is_module {
+            self.global_declaration_instantiation(&module, code_id, false)?;
+        }
+        let modules = [&*module];
+        let locals = build_locals(&module.main, &[]);
+        self.run_module_in_graph(&modules, 0, locals, code_id)
     }
 
     /// Execute one top-level module using pre-instantiated environment cells.
@@ -612,6 +1070,7 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         module_index: usize,
         locals: Vec<js_runtime::value::Cell>,
+        code_id: js_runtime::code::CodeId,
     ) -> Result<Value, InterpError> {
         let Some(module) = modules.get(module_index).copied() else {
             return Err(InterpError::Internal(format!(
@@ -634,10 +1093,22 @@ impl Interpreter {
                 .join("; ");
             return Err(InterpError::Internal(format!("invalid bytecode: {detail}")));
         }
-        let mut outcome = self.start_module_in_graph(modules, module_index, locals)?;
+        let mut outcome = self.start_module_in_graph(modules, module_index, locals, code_id)?;
         loop {
             match outcome {
-                ModuleExecution::Completed(value) => return Ok(value),
+                ModuleExecution::Completed(value) => {
+                    // Drive any promise jobs (including async-generator
+                    // `yield*` continuations suspended on pending promises) to
+                    // completion. A top-level script that starts an async chain
+                    // must not leave it stranded: run jobs until none remain. A
+                    // suspended continuation whose promise never settles (no
+                    // host event loop to resolve it) has no job queued, so the
+                    // loop exits instead of spinning.
+                    while self.has_promise_jobs() {
+                        self.drain_jobs(modules)?;
+                    }
+                    return Ok(value);
+                }
                 ModuleExecution::Suspended => {
                     self.drain_jobs(modules)?;
                     outcome = self.resume_module_in_graph(modules, module_index)?;
@@ -651,6 +1122,7 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         module_index: usize,
         locals: Vec<js_runtime::value::Cell>,
+        code_id: js_runtime::code::CodeId,
     ) -> Result<ModuleExecution, InterpError> {
         let module = modules.get(module_index).copied().ok_or_else(|| {
             InterpError::Internal(format!(
@@ -673,6 +1145,21 @@ impl Interpreter {
         self.steps = 0;
         self.frames.clear();
         let mut frame = CallFrame::with_locals(module_index, 0, locals, module.main.span);
+        if !code_id.is_null() {
+            // Script/eval frame: attach the registered bytecode so dispatch
+            // resolves it without a per-instruction store lookup. A non-null id
+            // MUST resolve (the store never forgets), else InternalError —
+            // never a silent graph fallback.
+            frame.set_stored_code(code_id, self.resolve_frame_code(code_id)?);
+        }
+        // The top-level frame's VariableEnvironment IS the global record iff
+        // this bytecode's `<main>` runs in the global scope (compiler's
+        // `is_global_body`): a classic Script, or a sloppy indirect/direct-
+        // global eval. A direct eval reads its CALLER frame's value here to
+        // decide if its own sloppy var/function leak to the global object —
+        // replacing the `func_index == 0 && outer_bindings.is_empty()`
+        // heuristic. Module top-level and ordinary-function frames stay false.
+        frame.runs_in_global_scope = module.is_global_body;
         if !module.is_module {
             let global_this = Value::object(self.ctx.realm.borrow().global_object.clone());
             frame.this = global_this.clone();
@@ -687,8 +1174,9 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         module_index: usize,
         locals: Vec<js_runtime::value::Cell>,
+        code_id: js_runtime::code::CodeId,
     ) -> Result<ModuleExecution, RuntimeError> {
-        self.start_module_in_graph(modules, module_index, locals)
+        self.start_module_in_graph(modules, module_index, locals, code_id)
             .map_err(|error| self.runtime_error(modules, module_index, error))
     }
 
@@ -703,6 +1191,10 @@ impl Interpreter {
             .ok_or_else(|| {
                 InterpError::Internal(format!("module {module_index} is not suspended"))
             })?;
+        let disposing = suspended
+            .frames
+            .last()
+            .is_some_and(|frame| frame.dispose_continuation.is_some());
         match crate::builtins::promise_result(&suspended.awaited) {
             Some(crate::builtins::AwaitedPromise::Pending) => {
                 self.suspended_modules.insert(module_index, suspended);
@@ -710,11 +1202,25 @@ impl Interpreter {
             }
             Some(crate::builtins::AwaitedPromise::Fulfilled(value)) => {
                 self.frames = suspended.frames;
-                self.top().stack.push(value);
+                // A module-level async disposer's fulfilled result is observed
+                // for abruptness only; the replayed `DisposeResources` does not
+                // consume a value. Pushing it would corrupt the operand stack.
+                if !disposing {
+                    self.top().stack.push(value);
+                }
             }
             Some(crate::builtins::AwaitedPromise::Rejected(value)) => {
                 self.frames = suspended.frames;
-                self.handle_exception(modules, InterpError::Throw(value), 0)?;
+                if disposing {
+                    // An async disposer rejected: record its reason as the
+                    // pending throw so the replayed `DisposeResources` continues
+                    // disposing the remaining resources and aggregates the error
+                    // (into `%SuppressedError%` when one is already pending),
+                    // rather than unwinding past the disposal sequence.
+                    self.top().completion = Some(js_runtime::value::Completion::Throw(value));
+                } else {
+                    self.handle_exception(modules, InterpError::Throw(value), 0)?;
+                }
             }
             None => unreachable!("await continuation must hold a Promise"),
         }
@@ -799,12 +1305,28 @@ impl Interpreter {
 
     /// Execute a module and retain source identity, throw location and the
     /// JavaScript call stack when execution does not complete normally.
-    pub fn run_module_report(&mut self, module: &BytecodeModule) -> Result<Value, RuntimeError> {
-        let modules = [module];
-        let locals = (0..module.main.locals.slot_count())
-            .map(|_| new_cell(Value::undefined()))
-            .collect();
-        self.run_module_in_graph_report(&modules, 0, locals)
+    pub fn run_module_report(&mut self, module: Rc<BytecodeModule>) -> Result<Value, RuntimeError> {
+        let code_id = self
+            .persistent
+            .borrow_mut()
+            .register_code(module.clone())
+            .map_err(|_| {
+                RuntimeError::Fault(EngineFault::new(
+                    "code store id space exhausted",
+                    module.source.clone(),
+                    Vec::new(),
+                ))
+            })?;
+        let modules = [&*module];
+        // GlobalDeclarationInstantiation for a classic Script (var/function →
+        // global object; let/const/class → global_lexical). Module bodies keep
+        // their top-level bindings module-scoped and skip this.
+        if !module.is_module {
+            self.global_declaration_instantiation(&module, code_id, false)
+                .map_err(|error| self.runtime_error(&modules, 0, error))?;
+        }
+        let locals = build_locals(&module.main, &[]);
+        self.run_module_in_graph_report(&modules, 0, locals, code_id)
     }
 
     pub fn run_module_in_graph_report(
@@ -812,11 +1334,12 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         module_index: usize,
         locals: Vec<js_runtime::value::Cell>,
+        code_id: js_runtime::code::CodeId,
     ) -> Result<Value, RuntimeError> {
         let source = modules
             .get(module_index)
             .and_then(|module| module.source.clone());
-        match self.run_module_in_graph(modules, module_index, locals) {
+        match self.run_module_in_graph(modules, module_index, locals, code_id) {
             Ok(value) => Ok(value),
             Err(InterpError::Throw(value)) => {
                 let stack = std::mem::take(&mut self.error_trace);
@@ -880,7 +1403,7 @@ impl Interpreter {
                         .iter()
                         .rev()
                         .filter_map(|frame| {
-                            self.module_ref(modules, frame.module_index)
+                            Self::frame_module_ref(modules, frame)
                                 .map(|module| runtime_frame(module, frame))
                         })
                         .collect();
@@ -900,23 +1423,21 @@ impl Interpreter {
                         self.error_trace.clear();
                         frame.pc = catch_pc as usize;
                         frame.stack.push(thrown);
-                        frame.pending_throw = None; // caught
+                        frame.completion = None; // caught → normal
                     } else if let Some(finally_pc) = h.finally_pc {
                         frame.pc = finally_pc as usize;
-                        frame.pending_throw = Some(thrown); // re-raise after finally
+                        frame.completion = Some(Completion::Throw(thrown)); // re-raise after finally
                     }
                     return Ok(());
                 }
                 None => {
                     let frame = self.frames.last().unwrap();
-                    let module = self
-                        .module_ref(modules, frame.module_index)
-                        .ok_or_else(|| {
-                            InterpError::Internal(format!(
-                                "frame refers to missing bytecode module {}",
-                                frame.module_index
-                            ))
-                        })?;
+                    let module = Self::frame_module_ref(modules, frame).ok_or_else(|| {
+                        InterpError::Internal(format!(
+                            "frame refers to missing bytecode module {}",
+                            frame.module_index
+                        ))
+                    })?;
                     if let Some(generator) = frame.generator.clone() {
                         {
                             let mut state = generator.borrow_mut();
@@ -927,6 +1448,7 @@ impl Interpreter {
                         if let Some(promise) = active_promise {
                             crate::builtins::reject_promise(self, promise.clone(), thrown);
                             self.frames.pop();
+                            self.take_active_request(&generator);
                             self.finish_async_generator_request(generator);
                             if let Some(caller) = self.frames.last_mut() {
                                 caller.stack.push(Value::object(promise));
@@ -962,10 +1484,6 @@ impl Interpreter {
                 "step budget exceeded (possible infinite loop)".into(),
             ));
         }
-        // A native call may have surfaced an error to unwind the loop.
-        if let Some(err) = self.pending_err.take() {
-            return Err(err);
-        }
         // A plain `yield` resumes at the following instruction. Apply its
         // completion before fetching that instruction; delegated yields replay
         // `YieldStar`, which consumes the completion itself.
@@ -982,15 +1500,56 @@ impl Interpreter {
             match kind {
                 GeneratorResumeKind::Next => self.top().stack.push(value),
                 GeneratorResumeKind::Throw => return Err(InterpError::Throw(value)),
-                GeneratorResumeKind::Return => return self.complete_generator_request(value),
+                GeneratorResumeKind::Return => {
+                    // Generator `.return(v)`: if the body is suspended inside a
+                    // try/finally (or an array-pattern IteratorClose handler,
+                    // which is compiled as a finally), the finally must run
+                    // first. Pop the handler, install a Return completion and
+                    // jump to its pc; `FinallyEnd` finishes the return (or
+                    // visits any outer finally) once nothing intercepts it.
+                    // Only when no finally protects the resume point do we
+                    // complete immediately.
+                    let finally_pc = self
+                        .frames
+                        .last()
+                        .and_then(|f| f.try_stack.last())
+                        .and_then(|h| h.finally_pc);
+                    if let Some(finally_pc) = finally_pc {
+                        let frame = self.frames.last_mut().unwrap();
+                        frame.try_stack.pop();
+                        frame.completion = Some(Completion::Return(value));
+                        frame.pc = finally_pc as usize;
+                    } else {
+                        return self.complete_generator_request(value);
+                    }
+                }
             }
         }
-        let module_index = self.frames.last().unwrap().module_index;
-        let module_ptr = self.module_ptr(modules, module_index).ok_or_else(|| {
-            InterpError::Internal(format!(
-                "frame refers to missing bytecode module {module_index}"
-            ))
-        })?;
+        // Script/eval frames carry their bytecode in `retained_module` (stable
+        // across executions); module-graph frames resolve via `module_index`
+        // against the active graph. The raw pointer does not borrow the frame,
+        // so the subsequent `last_mut` is sound.
+        let (module_index, module_ptr): (usize, *const BytecodeModule) = {
+            let frame = self.frames.last().unwrap();
+            let module_index = frame.module_index;
+            let ptr = match frame.stored_module() {
+                // SAFETY: the Stored `Rc` lives in `frame.code_source`, which
+                // lives in `self.frames`; it outlives this borrow while the
+                // frame stays on the stack. The raw pointer does not borrow the
+                // frame, so the subsequent `last_mut` is sound.
+                Some(module) => module as *const BytecodeModule,
+                None => match self.module_ptr(modules, module_index) {
+                    Some(p) => p,
+                    None => {
+                        return Err(InterpError::Internal(format!(
+                            "frame refers to missing bytecode module {}",
+                            module_index
+                        )))
+                    }
+                },
+            };
+            (module_index, ptr)
+        };
         let module = unsafe { &*module_ptr };
         // Fetch + advance the PC without holding a long-lived borrow.
         let ins = {
@@ -1013,6 +1572,33 @@ impl Interpreter {
 
         match ins.op {
             Opcode::Nop => {}
+            Opcode::EnterDisposableScope => {
+                self.top()
+                    .disposable_scopes
+                    .push(js_runtime::value::DisposableScope::default());
+            }
+            Opcode::AddDisposableResource => {
+                let kind = if ins.operand == 0 {
+                    js_runtime::value::DisposeKind::Sync
+                } else {
+                    js_runtime::value::DisposeKind::Async
+                };
+                let resource = self.top().stack.peek().clone();
+                if let Some(record) = self.add_disposable_resource(modules, &resource, kind)? {
+                    self.top()
+                        .disposable_scopes
+                        .last_mut()
+                        .expect("AddDisposableResource outside a DisposableScope")
+                        .resources
+                        .push(record);
+                }
+            }
+            Opcode::DisposeResources => {
+                // Disposal may suspend (async resources) or resume a pending
+                // control-flow (`return`/`throw`/`break`/`continue`) after the
+                // disposers run.
+                return self.dispose_scope(modules);
+            }
             Opcode::ArrayPush => {
                 let v = self.top().stack.pop();
                 let arr = self.top().stack.peek().clone();
@@ -1067,63 +1653,170 @@ impl Interpreter {
                 self.top().stack.push(iterator_record_value(record));
             }
             Opcode::IterNext => {
+                // Legacy single-shot step: pushes the raw `{value, done}` result
+                // object. Routed through the shared `iterator_call_next` /
+                // `iterator_complete` helpers so `[[Done]]` stays authoritative
+                // (the record is marked done the moment a result reports it,
+                // and `next` is never re-issued afterwards).
                 let record_value = self.top().stack.pop();
-                let record_object = obj_as_object(&record_value).cloned().ok_or_else(|| {
-                    InterpError::Internal("iterator local is not an object".into())
-                })?;
-                let record = record_object
-                    .borrow()
-                    .iterator_record
-                    .clone()
-                    .ok_or_else(|| {
-                        InterpError::Internal("iterator local has no Iterator Record".into())
-                    })?;
-                let result = if record.done {
-                    iter_result(Value::undefined(), true)
-                } else if record.intrinsic_next {
-                    step_array_iterator(&record.iterator)
-                } else {
-                    self.call_value(
-                        modules,
-                        record.next_method.clone(),
-                        Vec::new(),
-                        record.iterator.clone(),
-                    )?
-                };
-                if !result.is_object() {
-                    record_object
-                        .borrow_mut()
-                        .iterator_record
-                        .as_mut()
-                        .unwrap()
-                        .done = true;
-                    return Err(InterpError::Throw(type_error(
-                        "iterator result is not an object",
-                    )));
+                let result = self.iterator_call_next(modules, &record_value)?;
+                let done_val = self.iterator_complete(modules, &result)?;
+                if is_truthy(&done_val) {
+                    self.mark_iter_done(&record_value);
                 }
                 self.top().stack.push(result);
+            }
+            // --- destructuring iterator opcodes (Phase 0 frozen contracts) ---
+            // ECMA-262 §7.4: IteratorStep / IteratorValue / IteratorToList /
+            // IteratorClose, operating on the opaque iterRecord Value pushed by
+            // `GetIterator`. `done` is authoritative: once true, no further
+            // `next` is issued and `IterClose` becomes a no-op.
+            Opcode::IterStep => {
+                // `[iterRecord] -> [result | false]`
+                let record = self.top().stack.pop();
+                match self.iterator_step(modules, &record)? {
+                    Some(result) => self.top().stack.push(result),
+                    None => self.top().stack.push(Value::boolean(false)),
+                }
+            }
+            Opcode::IterValue => {
+                // Frozen contract: `[iterRecord, result] -> [value]`.
+                // ECMA-262 IteratorValue: read `result.value` via an observable
+                // Get. The iterator record is carried on the stack *only* so
+                // that an abrupt completion from the `value` getter can mark
+                // `[[Done]]` true before propagating — this prevents a later
+                // `IterClose`/`IterCollect` from invoking `return()` in
+                // violation of the completion-record rules (an abrupt get is
+                // not an iterator-produced completion that should drive close).
+                let result = self.top().stack.pop();
+                let record = self.top().stack.pop();
+                let value = match self.iterator_value(modules, &result) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        // value getter abrupt → set [[Done]] so subsequent close
+                        // is a no-op (matching the close-skip completion rule).
+                        self.mark_iter_done(&record);
+                        return Err(error);
+                    }
+                };
+                self.top().stack.push(value);
+            }
+            Opcode::IterCollect => {
+                // `[iterRecord] -> [array]` — IteratorToList. The opcode owns
+                // the record for its duration: because it pops the record on
+                // entry, no caller-side handler can close it on an abrupt
+                // exit. Abrupt completions from `next` or `value` follow the
+                // engine's unified "close-skip" posture (matching IterValue and
+                // `iterator_call_next`): `[[Done]]` is set true before the error
+                // propagates, so `iterator_close_on_abrupt` becomes a no-op and
+                // `return()` is NOT invoked — the original throw wins unchanged.
+                let record = self.top().stack.pop();
+                let mut collected = Vec::new();
+                let collect_result: Result<(), InterpError> = (|| {
+                    loop {
+                        match self.iterator_step(modules, &record)? {
+                            Some(result) => {
+                                let value = match self.iterator_value(modules, &result) {
+                                    Ok(v) => v,
+                                    Err(error) => {
+                                        // value getter abrupt → mark done so the
+                                        // close below is a no-op (close-skip).
+                                        self.mark_iter_done(&record);
+                                        return Err(error);
+                                    }
+                                };
+                                collected.push(value);
+                            }
+                            None => break,
+                        }
+                    }
+                    Ok(())
+                })();
+                match collect_result {
+                    Ok(()) => {
+                        self.mark_iter_done(&record);
+                        let proto = self.array_prototype();
+                        self.top().stack.push(make_array(collected, proto));
+                    }
+                    Err(error) => {
+                        // IfAbruptCloseIterator with the original throw
+                        // preserved. `iterator_close_on_abrupt` suppresses any
+                        // error raised by `return()` so the original completion
+                        // propagates unchanged; with done=true it is a no-op.
+                        self.iterator_close_on_abrupt(modules, &record);
+                        return Err(error);
+                    }
+                }
+            }
+            Opcode::IterClose => {
+                // `[iterRecord] -> []` — IteratorClose, completion-aware.
+                let record = self.top().stack.pop();
+                self.iterator_close(modules, &record, false, Value::undefined())?;
+            }
+            Opcode::RequireObjectCoercible => {
+                // `[value] -> [value]`; throw TypeError on null/undefined.
+                let v = self.top().stack.peek().clone();
+                if v.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "cannot destructure null or undefined",
+                    )));
+                }
             }
             Opcode::ObjectKeys => {
                 let v = self.top().stack.pop();
                 self.ensure_deferred_namespace(modules, &v)?;
                 let keys: Vec<String> = match v.data() {
                     ValueData::Object(o) => {
-                        let b = o.borrow();
+                        let is_array = o.borrow().is_exotic_array;
+                        let has_namespace = o.borrow().module_namespace.is_some();
                         // For arrays, expose numeric indices (skip "length").
-                        if let Some(namespace) = &b.module_namespace {
-                            if namespace.values().any(|binding| !binding.is_initialized()) {
-                                return Err(InterpError::Throw(type_error_named(
-                                    "ReferenceError",
-                                    "cannot access binding before initialization",
-                                )));
+                        if has_namespace {
+                            let b = o.borrow();
+                            if let Some(namespace) = &b.module_namespace {
+                                if namespace.values().any(|binding| !binding.is_initialized()) {
+                                    return Err(InterpError::Throw(type_error_named(
+                                        "ReferenceError",
+                                        "cannot access binding before initialization",
+                                    )));
+                                }
+                                namespace.keys().cloned().collect()
+                            } else {
+                                Vec::new()
                             }
-                            namespace.keys().cloned().collect()
-                        } else if b.is_exotic_array {
-                            (0..b.properties.len().saturating_sub(1))
+                        } else if is_array {
+                            (0..o.borrow().properties.len().saturating_sub(1))
                                 .map(|i| i.to_string())
                                 .collect()
                         } else {
-                            b.properties.keys().cloned().collect()
+                            // `for-in` enumerates only ENUMERABLE own string keys,
+                            // in OrdinaryOwnPropertyKeys order (indices ascending,
+                            // then strings in insertion order) — ECMA-262 13.7.5.15
+                            // + the [[Enumerable]] filter. Arguments objects store
+                            // `length`/`callee` as non-enumerable own props and must
+                            // NOT appear here. Reuse `own_property_keys_ordered`
+                            // (which rebuilds the order vector when callers mutated
+                            // `properties` directly, e.g. `DefineDataProperty`).
+                            let ordered = o.borrow_mut().own_property_keys_ordered();
+                            let b = o.borrow();
+                            let mut keys = Vec::new();
+                            for key in ordered {
+                                let js_runtime::object::PropertyKey::String(name) = key else {
+                                    continue;
+                                };
+                                let enumerable = matches!(
+                                    b.properties.get(&name),
+                                    Some(js_runtime::object::PropertyDescriptor::Data { attr, .. })
+                                        if attr.enumerable
+                                ) || matches!(
+                                    b.properties.get(&name),
+                                    Some(js_runtime::object::PropertyDescriptor::Accessor { attr, .. })
+                                        if attr.enumerable
+                                );
+                                if enumerable {
+                                    keys.push(name);
+                                }
+                            }
+                            keys
                         }
                     }
                     ValueData::String(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
@@ -1202,7 +1895,13 @@ impl Interpreter {
             Opcode::StaUpvalue => {
                 let v = self.top().stack.pop();
                 self.top().upvalues[ins.operand as usize]
-                    .set(v)
+                    .set_mutable(v)
+                    .map_err(binding_error_value)?;
+            }
+            Opcode::InitUpvalue => {
+                let v = self.top().stack.pop();
+                self.top().upvalues[ins.operand as usize]
+                    .initialize(v)
                     .map_err(binding_error_value)?;
             }
             Opcode::LdaLocal => {
@@ -1214,8 +1913,47 @@ impl Interpreter {
             Opcode::StaLocal => {
                 let v = self.top().stack.pop();
                 self.top().locals[ins.operand as usize]
-                    .set(v)
+                    .set_mutable(v)
                     .map_err(binding_error_value)?;
+            }
+            Opcode::InitLocal => {
+                let v = self.top().stack.pop();
+                self.top().locals[ins.operand as usize]
+                    .initialize(v)
+                    .map_err(binding_error_value)?;
+            }
+            Opcode::RenewLocal => {
+                // Mint a fresh binding cell for this slot, replacing the one
+                // currently occupying it. The slot index is stable across loop
+                // iterations and sibling blocks; only the cell is swapped, so
+                // any closure that already captured the previous cell keeps
+                // holding it (a Cell is a shared Rc) — exactly the per-iteration
+                // fresh-binding semantics for `let` in `for`/`for-in`/`for-of`,
+                // and the per-block re-declaration semantics for `let`/`const`.
+                let (slot, kind) = js_bytecode::decode_renew_local(ins.operand);
+                let frame = self.top();
+                let idx = slot as usize;
+                if idx >= frame.locals.len() {
+                    return Err(InterpError::Throw(type_error(
+                        &format!("RenewLocal slot {slot} out of range").as_str(),
+                    )));
+                }
+                let fresh = match kind {
+                    js_bytecode::local::BindingKind::Let => {
+                        js_runtime::value::Cell::uninitialized(true)
+                    }
+                    js_bytecode::local::BindingKind::Const => {
+                        js_runtime::value::Cell::uninitialized(false)
+                    }
+                    // Var/Parameter: an already-initialized mutable cell. The
+                    // compiler does not currently emit RenewLocal for these,
+                    // but the opcode honors the kind if it ever does.
+                    js_bytecode::local::BindingKind::Var
+                    | js_bytecode::local::BindingKind::Parameter => {
+                        js_runtime::value::Cell::mutable(Value::undefined())
+                    }
+                };
+                frame.locals[idx] = fresh;
             }
             Opcode::Pop => {
                 self.top().stack.pop();
@@ -1238,7 +1976,7 @@ impl Interpreter {
                         "class extends value is not a constructor or null",
                     )));
                 }
-                if let (Some(class_object), Some(super_object)) =
+                if let (Some(class_object), Some(_super_object)) =
                     (obj_as_object(&class), obj_as_object(&superclass))
                 {
                     class_object.borrow_mut().proto = Some(superclass.clone());
@@ -1251,15 +1989,18 @@ impl Interpreter {
                             PropertyDescriptor::Accessor { .. } => None,
                         })
                         .cloned();
-                    let super_prototype = super_object
-                        .borrow()
-                        .properties
-                        .get("prototype")
-                        .and_then(|descriptor| match descriptor {
-                            PropertyDescriptor::Data { value, .. } => Some(value),
-                            PropertyDescriptor::Accessor { .. } => None,
-                        })
-                        .cloned();
+                    // Resolve the superclass's `prototype` through the full
+                    // property pipeline (`get_property`), not the raw own-
+                    // property map: a native constructor like Promise exposes
+                    // `prototype` via `native_static_value` rather than a real
+                    // own data property, so the raw lookup fetched the wrong
+                    // object and broke `SubPromise instanceof Promise`.
+                    let super_proto_value = get_property(&superclass, &Value::string("prototype"));
+                    let super_prototype = if super_proto_value.is_object() {
+                        Some(super_proto_value)
+                    } else {
+                        None
+                    };
                     if let (Some(class_prototype), Some(super_prototype)) =
                         (class_prototype, super_prototype)
                     {
@@ -1376,6 +2117,19 @@ impl Interpreter {
             Opcode::Instanceof => {
                 let b = self.top().stack.pop();
                 let a = self.top().stack.pop();
+                // `instanceof` requires a callable right-hand side whose
+                // `.prototype` is an object; otherwise raise TypeError.
+                if b.as_function().is_none() {
+                    return Err(InterpError::Throw(type_error(
+                        "right-hand side of 'instanceof' is not callable",
+                    )));
+                }
+                let c_proto = get_property(&b, &Value::string("prototype"));
+                if obj_as_object(&c_proto).is_none() {
+                    return Err(InterpError::Throw(type_error(
+                        "Function has non-object prototype 'undefined' in instanceof check",
+                    )));
+                }
                 self.top()
                     .stack
                     .push(Value::boolean(crate::builtins::instanceof_check(&a, &b)));
@@ -1414,26 +2168,40 @@ impl Interpreter {
                     ValueData::String(s) => s.as_str().to_string(),
                     _ => String::new(),
                 };
-                let (binding, global_object) = {
+                // GlobalEnvironmentRecord.HasBinding: the Declarative sub-record
+                // (`global_lexical`, top-level let/const/class) shadows the
+                // Object sub-record (global object properties) and the intrinsics
+                // cache. A TDZ cell here surfaces ReferenceError via `Cell::get`.
+                let (lexical_cell, binding, global_object) = {
                     let realm = self.ctx.realm.borrow();
-                    (
-                        realm.globals.get(&name).cloned(),
-                        realm.global_object.clone(),
-                    )
+                    let lexical_cell = realm.global_lexical.borrow().get(&name).cloned();
+                    let binding = realm.globals.get(&name).cloned();
+                    let global_object = realm.global_object.clone();
+                    (lexical_cell, binding, global_object)
                 };
-                let global = Value::object(global_object);
-                let v = binding
-                    .or_else(|| {
-                        has_property(&global, &Value::string(name.as_str()))
-                            .then(|| get_property(&global, &Value::string(name.as_str())))
-                    })
-                    .ok_or_else(|| {
-                        InterpError::Throw(crate::builtins::error_ctor(
-                            &Value::undefined(),
-                            &[Value::string(format!("{name} is not defined"))],
-                            "ReferenceError",
-                        ))
-                    })?;
+                let v = if let Some(cell) = lexical_cell {
+                    cell.get().map_err(binding_error_value)?
+                } else {
+                    // A user assignment (`globalThis.eval = 5`, or a sloppy
+                    // implicit global) writes an OWN property on the global
+                    // object; that MUST shadow the intrinsics cache, otherwise
+                    // `eval = 5` is silently ignored (GetGlobal returns the
+                    // native function from `realm.globals`). So consult the
+                    // global object FIRST, falling back to intrinsics only when
+                    // no own/inherited property exists.
+                    let global = Value::object(global_object);
+                    if has_property(&global, &Value::string(name.as_str())) {
+                        get_property(&global, &Value::string(name.as_str()))
+                    } else {
+                        binding.ok_or_else(|| {
+                            InterpError::Throw(crate::builtins::error_ctor(
+                                &Value::undefined(),
+                                &[Value::string(format!("{name} is not defined"))],
+                                "ReferenceError",
+                            ))
+                        })?
+                    }
+                };
                 self.top().stack.push(v);
             }
             Opcode::TypeofGlobal => {
@@ -1441,18 +2209,30 @@ impl Interpreter {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
-                let (value, global_object) = {
+                // GlobalEnvironmentRecord.HasBinding: the Declarative sub-record
+                // (`global_lexical`, a cross-Script top-level `let`/`const`/
+                // `class`) shadows the intrinsics cache and the global object.
+                // `typeof` of a TDZ lexical binding STILL throws ReferenceError
+                // (GetValue on a resolved-but-uninitialized reference throws —
+                // `typeof` suppresses ReferenceError only for an UNRESOLVABLE
+                // reference, not a TDZ one). Only a name absent from BOTH
+                // sub-records yields "undefined".
+                let (lexical_cell, intrinsic, global_object) = {
                     let realm = self.ctx.realm.borrow();
-                    (
-                        realm.globals.get(name).cloned(),
-                        realm.global_object.clone(),
-                    )
+                    let lexical_cell = realm.global_lexical.borrow().get(name).cloned();
+                    let intrinsic = realm.globals.get(name).cloned();
+                    let global_object = realm.global_object.clone();
+                    (lexical_cell, intrinsic, global_object)
                 };
-                let value = value.or_else(|| {
-                    let global = Value::object(global_object);
-                    has_property(&global, &Value::string(name))
-                        .then(|| get_property(&global, &Value::string(name)))
-                });
+                let value = if let Some(cell) = lexical_cell {
+                    Some(cell.get().map_err(binding_error_value)?)
+                } else {
+                    intrinsic.or_else(|| {
+                        let global = Value::object(global_object);
+                        has_property(&global, &Value::string(name))
+                            .then(|| get_property(&global, &Value::string(name)))
+                    })
+                };
                 self.top().stack.push(match value {
                     Some(value) => typeof_(value),
                     None => Value::string("undefined"),
@@ -1464,13 +2244,122 @@ impl Interpreter {
                     ValueData::String(s) => s.as_str().to_string(),
                     _ => String::new(),
                 };
-                self.ctx
+                // A top-level lexical binding (`global_lexical`) takes the
+                // assignment through its cell: `let` accepts, `const` rejects
+                // (TypeError), TDZ rejects (ReferenceError). This covers a
+                // global-lexical reference that resolved to `Global` at compile
+                // time — e.g. inside an eval body or a nested function referring
+                // to a Script-top-level `let`/`const`. Only when the name is NOT
+                // a global lexical does the assignment target the global object
+                // property (a `var`, or a sloppy implicit global).
+                let lexical_cell = self
+                    .ctx
                     .realm
-                    .borrow_mut()
-                    .globals
-                    .insert(name.clone(), v.clone());
-                let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-                set_property(&global, &Value::string(name), v);
+                    .borrow()
+                    .global_lexical
+                    .borrow()
+                    .get(&name)
+                    .cloned();
+                if let Some(cell) = lexical_cell {
+                    cell.set_mutable(v).map_err(binding_error_value)?;
+                } else {
+                    // PutValue on a global object property: [[Set]] respects the
+                    // property's attributes. A non-writable data property (the
+                    // restricted globals NaN/Infinity/undefined, or any frozen/
+                    // non-writable property) rejects the write —
+                    // `set_property_checked` returns false. ECMA-262 6.2.6.2
+                    // PutValue: in strict mode the rejection throws TypeError;
+                    // in sloppy mode it silently no-ops (so `NaN = 1` leaves NaN
+                    // as NaN). A previously-absent name creates a new sloppy
+                    // implicit global property (returns true). NOTE: a strict
+                    // unresolvable name still slips through here as an implicit
+                    // global — that is the separate identifier-Reference timing
+                    // fix (step 2), not the restricted-global descriptor.
+                    let global = Value::object(self.ctx.realm.borrow().global_object.clone());
+                    let strict = {
+                        let frame = self.top();
+                        let f = func_ref(module, frame.func_index);
+                        f.is_strict
+                    } || module.is_module;
+                    let wrote = set_property_checked(&global, &Value::string(name.as_str()), v);
+                    if !wrote && strict {
+                        let message = format!("Cannot assign to read only property '{name}'");
+                        return Err(InterpError::Throw(type_error(&message)));
+                    }
+                }
+            }
+            Opcode::GetGlobalLexical => {
+                let name = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => s.as_str().to_string(),
+                    _ => String::new(),
+                };
+                let cell = self
+                    .ctx
+                    .realm
+                    .borrow()
+                    .global_lexical
+                    .borrow()
+                    .get(&name)
+                    .cloned();
+                let cell = cell.ok_or_else(|| {
+                    InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(format!("{name} is not defined"))],
+                        "ReferenceError",
+                    ))
+                })?;
+                let v = cell.get().map_err(binding_error_value)?;
+                self.top().stack.push(v);
+            }
+            Opcode::SetGlobalLexical => {
+                let value = self.top().stack.pop();
+                let name = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => s.as_str().to_string(),
+                    _ => String::new(),
+                };
+                let cell = self
+                    .ctx
+                    .realm
+                    .borrow()
+                    .global_lexical
+                    .borrow()
+                    .get(&name)
+                    .cloned();
+                let cell = cell.ok_or_else(|| {
+                    InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(format!("{name} is not defined"))],
+                        "ReferenceError",
+                    ))
+                })?;
+                // SetMutableBinding: `let` accepts, `const`/TDZ reject through
+                // the cell's own rules.
+                cell.set_mutable(value).map_err(binding_error_value)?;
+            }
+            Opcode::InitGlobalLexical => {
+                let value = self.top().stack.pop();
+                let name = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => s.as_str().to_string(),
+                    _ => String::new(),
+                };
+                let cell = self
+                    .ctx
+                    .realm
+                    .borrow()
+                    .global_lexical
+                    .borrow()
+                    .get(&name)
+                    .cloned();
+                let cell = cell.ok_or_else(|| {
+                    InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(format!("{name} is not defined"))],
+                        "ReferenceError",
+                    ))
+                })?;
+                // InitializeBinding: the one-shot write that finalizes a
+                // `let`/`const`/`class` initializer. `const` accepts exactly one.
+                cell.initialize(value).map_err(binding_error_value)?;
             }
             Opcode::EnterWith => {
                 let object = self.top().stack.pop();
@@ -1526,6 +2415,101 @@ impl Interpreter {
                     self.set_static_name(module, &name, value)?;
                 }
             }
+            Opcode::ResolveGlobalRef => {
+                let name = constant_string(module, ins.operand);
+                // The compiler emits this only for a strict `VarRef::Global`
+                // (not local/upvalue/global_lexical), so resolvability is
+                // exactly "is the name bound in the Global Environment Record".
+                // That record spans TWO sub-records: the Declarative sub-record
+                // (`global_lexical` — a cross-Script top-level `let`/`const`/
+                // `class` that THIS Script cannot see at compile time, hence
+                // resolved to `Global`) and the Object sub-record (global
+                // object properties: a declared `var`/`function`, or a prior
+                // sloppy implicit global). Runs BEFORE the RHS, so the RHS
+                // cannot retroactively resolve the reference.
+                let (lexical_hit, global_object) = {
+                    let realm = self.ctx.realm.borrow();
+                    let lexical_hit = realm.global_lexical.borrow().get(name.as_str()).is_some();
+                    let global_object = realm.global_object.clone();
+                    (lexical_hit, global_object)
+                };
+                let resolved = lexical_hit || {
+                    let global = Value::object(global_object);
+                    has_property(&global, &Value::string(name.as_str()))
+                };
+                self.top().stack.push(Value::boolean(resolved));
+            }
+            Opcode::PutGlobalRef => {
+                // Stack: [resolved_bool, value] → [value] (assignment result).
+                let value = self.top().stack.pop();
+                let name = constant_string(module, ins.operand);
+                let resolved = matches!(self.top().stack.pop().data(), ValueData::Boolean(true));
+                let strict = {
+                    let frame = self.top();
+                    let f = func_ref(module, frame.func_index);
+                    f.is_strict
+                } || module.is_module;
+                // SetMutableBinding on the Global Environment Record: the
+                // Declarative sub-record (`global_lexical`) takes precedence
+                // over the Object sub-record (global object property). A cross-
+                // Script top-level `let`/`const`/`class` that THIS Script cannot
+                // see at compile time resolves to `Global` and binds here —
+                // `let` accepts, `const`/TDZ reject through the cell's own
+                // rules. Only when the name is NOT a global lexical does the
+                // assignment target the global object property (a `var`, or a
+                // sloppy implicit global).
+                let lexical_cell = self
+                    .ctx
+                    .realm
+                    .borrow()
+                    .global_lexical
+                    .borrow()
+                    .get(name.as_str())
+                    .cloned();
+                if let Some(cell) = lexical_cell {
+                    cell.set_mutable(value.clone())
+                        .map_err(binding_error_value)?;
+                } else if resolved {
+                    // Resolvable Object-sub-record reference (resolved BEFORE
+                    // the RHS). PutValue re-checks HasProperty NOW — the rval
+                    // may have deleted the binding (`x = (delete global.x, 2)`
+                    // in strict mode must throw ReferenceError once the delete
+                    // ran). Absent + strict → ReferenceError; absent + sloppy →
+                    // create a legacy implicit global; present → [[Set]] (a
+                    // non-writable data property rejects, strict → TypeError).
+                    let global = Value::object(self.ctx.realm.borrow().global_object.clone());
+                    let key = Value::string(name.as_str());
+                    if has_property(&global, &key) {
+                        let wrote = set_property_checked(&global, &key, value.clone());
+                        if !wrote && strict {
+                            let message = format!("Cannot assign to read only property '{name}'");
+                            return Err(InterpError::Throw(type_error(&message)));
+                        }
+                    } else if strict {
+                        return Err(InterpError::Throw(crate::builtins::error_ctor(
+                            &Value::undefined(),
+                            &[Value::string(format!("{name} is not defined"))],
+                            "ReferenceError",
+                        )));
+                    } else {
+                        set_property(&global, &key, value.clone());
+                    }
+                } else if strict {
+                    // Unresolvable reference (was unresolvable BEFORE the RHS):
+                    // strict PutValue throws ReferenceError even if the RHS
+                    // later created the name (e.g. `undeclared = (this.undeclared = 5)`).
+                    return Err(InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(format!("{name} is not defined"))],
+                        "ReferenceError",
+                    )));
+                } else {
+                    // Sloppy unresolvable: create a legacy implicit global.
+                    let global = Value::object(self.ctx.realm.borrow().global_object.clone());
+                    set_property(&global, &Value::string(name.as_str()), value.clone());
+                }
+                self.top().stack.push(value);
+            }
             Opcode::DeleteName => {
                 let name = constant_string(module, ins.operand);
                 let deleted = if let Some(object) = self.with_binding_object(modules, &name)? {
@@ -1569,56 +2553,29 @@ impl Interpreter {
                 }
             }
             Opcode::Return => {
-                let (ret, was_construct, this_obj, gen, async_generator_promise, async_promise) = {
-                    let f = self.frames.last_mut().unwrap();
-                    (
-                        f.stack.pop(),
-                        f.is_construct,
-                        f.this.clone(),
-                        f.generator.clone(),
-                        f.async_generator_promise.clone(),
-                        f.async_promise.clone(),
-                    )
-                };
-                // A generator body completing: mark done, return {value, done:true}.
-                if let Some(g) = gen {
-                    g.borrow_mut().done = true;
-                    self.frames.pop();
-                    if let Some(promise) = async_generator_promise {
-                        crate::builtins::fulfill_promise(
-                            self,
-                            promise.clone(),
-                            iter_result(ret, true),
-                        );
-                        self.finish_async_generator_request(g);
-                        if self.frames.is_empty() {
-                            return Ok(Step::Done(Value::object(promise)));
-                        }
-                        self.top().stack.push(Value::object(promise));
-                        return Ok(Step::More);
-                    }
-                    if self.frames.is_empty() {
-                        return Ok(Step::Done(Value::undefined()));
-                    }
-                    self.top().stack.push(iter_result(ret, true));
-                    return Ok(Step::More);
-                }
-                if self.frames.len() == 1 {
-                    self.drain_jobs(modules)?;
-                }
-                self.frames.pop();
-                let ret = if was_construct && !ret.is_object() {
-                    this_obj
-                } else if let Some(promise) = async_promise {
-                    crate::builtins::resolve_promise(self, modules, promise.clone(), ret)?;
-                    Value::object(promise)
+                let ret = self.frames.last_mut().unwrap().stack.pop();
+                // If this return crosses an active `finally`, defer completion:
+                // pop the handler (its obligation is now satisfied), install a
+                // Return completion and jump to the finally block. The finally's
+                // `FinallyEnd` re-runs this logic for any remaining (outer)
+                // finally. A `return` inside a `catch` clause is already past
+                // the matching `TryEnd`, so only finally handlers still on the
+                // stack intercept it (ECMA-262 §14.1.1). Popping the handler
+                // here is what lets nested finallies unwind one per block
+                // instead of looping on the same one.
+                let finally_pc = self
+                    .frames
+                    .last()
+                    .and_then(|f| f.try_stack.last())
+                    .and_then(|h| h.finally_pc);
+                if let Some(finally_pc) = finally_pc {
+                    let frame = self.frames.last_mut().unwrap();
+                    frame.try_stack.pop();
+                    frame.completion = Some(Completion::Return(ret));
+                    frame.pc = finally_pc as usize;
                 } else {
-                    ret
-                };
-                if self.frames.is_empty() {
-                    return Ok(Step::Done(ret));
+                    return self.complete_return(modules, ret);
                 }
-                self.top().stack.push(ret);
             }
             Opcode::Throw => {
                 let v = self.top().stack.pop();
@@ -1636,15 +2593,53 @@ impl Interpreter {
                 self.top().try_stack.pop();
             }
             Opcode::FinallyEnd => {
-                // Re-raise the pending exception (try/finally with no catch),
-                // else continue normally.
-                if let Some(v) = self.top().pending_throw.take() {
-                    return Err(InterpError::Throw(v));
+                // Consume the pending completion. An abrupt `throw` (or uncaught
+                // exception that crossed the finally) re-raises; an abrupt
+                // `return` completes the return, visiting any remaining outer
+                // finally first (popping its handler as we enter, exactly as
+                // `Opcode::Return` does). With no pending completion the block
+                // fell through normally.
+                match self.top().completion.take() {
+                    Some(Completion::Throw(v)) => return Err(InterpError::Throw(v)),
+                    Some(Completion::Return(v)) => {
+                        let finally_pc = self
+                            .frames
+                            .last()
+                            .and_then(|f| f.try_stack.last())
+                            .and_then(|h| h.finally_pc);
+                        if let Some(finally_pc) = finally_pc {
+                            let frame = self.frames.last_mut().unwrap();
+                            frame.try_stack.pop();
+                            frame.completion = Some(Completion::Return(v));
+                            frame.pc = finally_pc as usize;
+                        } else {
+                            return self.complete_return(modules, v);
+                        }
+                    }
+                    None => {}
                 }
             }
             Opcode::Yield => {
                 let yielded = self.frames.last_mut().unwrap().stack.pop();
-                return self.suspend_generator(modules, yielded, false);
+                let is_async = self
+                    .frames
+                    .last()
+                    .and_then(|f| f.generator.clone())
+                    .is_some_and(|g| g.borrow().is_async);
+                if is_async {
+                    // AsyncGeneratorYield: await the value. The reaction
+                    // completes the active request on fulfillment; the body
+                    // stays suspended at the yield until the next request.
+                    return self.suspend_generator(
+                        modules,
+                        yielded,
+                        false,
+                        SuspendYield::AsyncAwait(
+                            js_runtime::value::AsyncGeneratorAwaitSite::YieldValue,
+                        ),
+                    );
+                }
+                return self.suspend_generator(modules, yielded, false, SuspendYield::Sync);
             }
             Opcode::YieldStar => return self.step_yield_star(modules),
             Opcode::Await => {
@@ -1663,8 +2658,14 @@ impl Interpreter {
                     .ok_or_else(|| {
                         InterpError::Internal("await executed outside an async function".into())
                     })?;
-                self.suspended_async
-                    .insert(await_id, AsyncContinuation { frame });
+                self.suspended_async.insert(
+                    await_id,
+                    AsyncContinuation {
+                        frame,
+                        push_result: true,
+                        dispose: None,
+                    },
+                );
                 crate::builtins::register_await_reaction(self, &awaited, await_id)?;
                 if let Some(caller) = self.frames.last_mut() {
                     caller.stack.push(Value::object(result_promise));
@@ -1674,7 +2675,7 @@ impl Interpreter {
             // ---- calls ----
             Opcode::Call => {
                 let (callee, args) = pop_args(self, ins.operand);
-                self.invoke(modules, callee, args, Value::undefined(), false);
+                self.invoke(modules, callee, args, Value::undefined(), false)?;
             }
             Opcode::CallWithArgumentList | Opcode::CallDirectEvalWithArgumentList => {
                 let arguments = self.top().stack.pop();
@@ -1689,7 +2690,7 @@ impl Interpreter {
                     let value = self.eval_value(modules, input, true)?;
                     self.top().stack.push(value);
                 } else {
-                    self.invoke(modules, callee, args, Value::undefined(), false);
+                    self.invoke(modules, callee, args, Value::undefined(), false)?;
                 }
             }
             Opcode::CallDirectEval => {
@@ -1702,7 +2703,7 @@ impl Interpreter {
                     let value = self.eval_value(modules, input, true)?;
                     self.top().stack.push(value);
                 } else {
-                    self.invoke(modules, callee, args, Value::undefined(), false);
+                    self.invoke(modules, callee, args, Value::undefined(), false)?;
                 }
             }
             Opcode::CallMethod => {
@@ -1728,7 +2729,7 @@ impl Interpreter {
                     }
                     (a, this, callee)
                 };
-                self.invoke(modules, callee, args, this, false);
+                self.invoke(modules, callee, args, this, false)?;
             }
             Opcode::CallMethodWithArgumentList => {
                 let arguments = self.top().stack.pop();
@@ -1736,7 +2737,7 @@ impl Interpreter {
                 let mut callee = self.top().stack.pop();
                 let this = self.top().stack.pop();
                 inherit_method_context(&this, &mut callee);
-                self.invoke(modules, callee, args, this, false);
+                self.invoke(modules, callee, args, this, false)?;
             }
             Opcode::CallSuper | Opcode::CallSuperWithArgumentList => {
                 let args = if ins.op == Opcode::CallSuperWithArgumentList {
@@ -1770,19 +2771,26 @@ impl Interpreter {
                     self.initialize_instance_elements(modules, &superclass, &base)?;
                 }
                 let result = self.call_value_mode(modules, superclass, args, base.clone(), true)?;
-                if let Some(constructor) = derived_constructor {
-                    self.initialize_instance_elements(modules, &constructor, &result)?;
-                }
-                let frame = self.frames.last_mut().unwrap();
-                frame.super_base = Some(super_base);
-                frame.this = if result.is_object() {
+                // [[Construct]] for `super()`: when the superclass constructor
+                // returns a non-object, the derived instance is the `base`
+                // object prepared by `new` (not the return value). Run the
+                // derived instance-element initializer against that effective
+                // this, not the (possibly non-object) return value, or
+                // `initialize_instance_elements` rejects it.
+                let effective_this = if result.is_object() {
                     result.clone()
                 } else {
                     base
                 };
+                if let Some(constructor) = derived_constructor {
+                    self.initialize_instance_elements(modules, &constructor, &effective_this)?;
+                }
+                let frame = self.frames.last_mut().unwrap();
+                frame.super_base = Some(super_base);
+                frame.this = effective_this;
                 frame
                     .this_binding
-                    .set(frame.this.clone())
+                    .initialize(frame.this.clone())
                     .map_err(binding_error_value)?;
                 frame.stack.push(result);
             }
@@ -1862,21 +2870,50 @@ impl Interpreter {
                     }
                     obj.properties.insert(
                         "length".to_string(),
-                        js_runtime::object::PropertyDescriptor::data(Value::integer(n as i32)),
+                        js_runtime::object::PropertyDescriptor::data_with(
+                            Value::integer(n as i32),
+                            // Array `length` is non-enumerable, non-configurable.
+                            js_runtime::object::Attribute {
+                                writable: true,
+                                enumerable: false,
+                                configurable: false,
+                            },
+                        ),
                     );
                 }
                 self.top().stack.push(Value::object(o));
             }
             Opcode::GetTemplateObject => {
-                let key = (module_index, self.top().func_index, ins.operand);
-                let value = if let Some(value) = self.template_objects.get(&key) {
-                    value.clone()
-                } else {
-                    let site = &func_ref(module, self.top().func_index).template_sites
-                        [ins.operand as usize];
-                    let value = create_template_object(site);
-                    self.template_objects.insert(key, value.clone());
-                    value
+                // The template cache lives in the engine-wide
+                // `PersistentVmState`, keyed by `(CodeId, function_id, site)`:
+                // the same ParseNode executed repeatedly (a Script run twice, a
+                // function called twice) MUST return the same frozen template
+                // object (ECMA-262 13.2.8.5 — a per-realm, per-site cache). Two
+                // `eval` compilations get distinct `CodeId`s, so their templates
+                // never collide. `CodeId::NULL` (module-graph frames) is fine:
+                // those frames are not reused across executions, and
+                // `function_id` + `site` disambiguate within one graph run.
+                let (code_id, func_index) = {
+                    let frame = self.top();
+                    (frame.code_id(), frame.func_index)
+                };
+                let key = (code_id, func_index as u16, ins.operand);
+                // Bind the cache lookup to a local so the persistent `Ref` is
+                // dropped at the end of this statement — otherwise NLL keeps it
+                // alive across the `else`/`None` branch and the subsequent
+                // `borrow_mut` trips "RefCell already borrowed".
+                let cached = self.persistent.borrow().get_template(key);
+                let value = match cached {
+                    Some(value) => value,
+                    None => {
+                        let site =
+                            &func_ref(module, func_index).template_sites[ins.operand as usize];
+                        let value = create_template_object(site);
+                        self.persistent
+                            .borrow_mut()
+                            .insert_template(key, value.clone());
+                        value
+                    }
                 };
                 self.top().stack.push(value);
             }
@@ -1907,7 +2944,15 @@ impl Interpreter {
                 let obj = self.top().stack.pop();
                 let value = self.top().stack.pop();
                 self.ensure_deferred_namespace(modules, &obj)?;
-                if !self.set_property_value(modules, &obj, &key, value, &obj)? {
+                // A failed property write throws TypeError ONLY in strict mode;
+                // sloppy assignment silently no-ops (ECMA-262 6.2.4.5 PutValue:
+                // strict → [[Set]] false throws, sloppy → returns false).
+                let strict = {
+                    let frame = self.top();
+                    let f = func_ref(module, frame.func_index);
+                    f.is_strict
+                } || module.is_module;
+                if !self.set_property_value(modules, &obj, &key, value, &obj)? && strict {
                     return Err(InterpError::Throw(type_error("property assignment failed")));
                 }
             }
@@ -2075,21 +3120,42 @@ impl Interpreter {
                 self.top().stack.push(Value::boolean(present));
             }
             Opcode::CopyDataProperties => {
+                // Frozen contract: `[target, source, excluded] -> [target]`.
+                // `excluded` is an Array of already-selected Property Keys
+                // (object-rest) or an empty Array (object spread). The
+                // implementation lives on the Interpreter itself so it can route
+                // Get/[[GetOwnProperty]]/[[OwnPropertyKeys]] through the
+                // observable property pipeline (accessor getters + Proxy traps).
+                let excluded_array = self.top().stack.pop();
                 let source = self.top().stack.pop();
                 let target = self.top().stack.pop();
-                copy_data_properties(&target, &source);
+                let excluded = argument_list_values(&excluded_array).map_err(|mut e| {
+                    // argument_list_values surfaces an Internal error; keep the
+                    // shape but the caller is responsible for producing a real
+                    // Array, so downgrade only the message clarity.
+                    if matches!(e, InterpError::Internal(_)) {
+                        e = InterpError::Internal(
+                            "CopyDataProperties exclusion operand is not an Array".into(),
+                        );
+                    }
+                    e
+                })?;
+                self.copy_data_properties(modules, &target, &source, &excluded)?;
                 self.top().stack.push(target);
             }
             Opcode::DeleteProp => {
                 let key = self.top().stack.pop();
                 let object = self.top().stack.pop();
                 self.ensure_deferred_namespace(modules, &object)?;
-                let deleted = delete_property(&object, &key);
-                if !deleted && module.is_module {
-                    return Err(InterpError::Throw(type_error(
-                        "cannot delete a non-configurable property",
-                    )));
-                }
+                // Strict delete semantics are driven by the CURRENT function's
+                // strictness (a `"use strict"` directive may appear in a sloppy
+                // module's function body), not by the module's strictness alone.
+                let strict = {
+                    let frame = self.top();
+                    let f = func_ref(module, frame.func_index);
+                    f.is_strict
+                } || module.is_module;
+                let deleted = delete_property_strict(&object, &key, strict)?;
                 self.top().stack.push(Value::boolean(deleted));
             }
             Opcode::DeleteSuperProp => {
@@ -2110,9 +3176,13 @@ impl Interpreter {
                 } else {
                     pop_args(self, ins.operand)
                 };
-                if let Some(value) =
-                    crate::builtins::construct_builtin(&callee, &args, self.array_prototype())
-                {
+                let realm = self.ctx.realm.clone();
+                if let Some(value) = crate::builtins::construct_builtin(
+                    &callee,
+                    &args,
+                    self.array_prototype(),
+                    &realm.borrow(),
+                ) {
                     set_constructor_chain(&value, &callee);
                     self.top().stack.push(value);
                     return Ok(Step::More);
@@ -2139,7 +3209,7 @@ impl Interpreter {
                     self.initialize_instance_elements(modules, &callee, &this)?;
                 }
                 set_constructor_chain(&this, &callee);
-                self.invoke(modules, callee, args, this, true);
+                self.invoke(modules, callee, args, this, true)?;
             }
             Opcode::DynamicImport => {
                 // The source expression was evaluated for side effects; its
@@ -2186,6 +3256,454 @@ impl Interpreter {
         self.frames.last_mut().unwrap()
     }
 
+    /// ECMA-262 9.1.4.3 AddDisposableResource. Records the value on top of the
+    /// stack as a disposable resource in the innermost
+    /// [`DisposableScope`](js_runtime::value::DisposableScope), reading its
+    /// dispose method via GetDisposeMethod.
+    ///
+    /// - `using x = null/undefined` (sync): records nothing — the binding is a
+    ///   no-op, no dispose method is read (`using-allows-null-initializer`).
+    /// - `await using x = null/undefined` (async): STILL records a resource
+    ///   with `method: None` so scope exit performs `Await(undefined)`
+    ///   (`await-using-implies-await-if-evaluated`).
+    /// - Otherwise: read `@@asyncDispose` (async) with fallback `@@dispose`
+    ///   (async when `@@asyncDispose` is null/undefined), or `@@dispose`
+    ///   (sync); a non-callable method throws TypeError.
+    ///
+    /// Returns `None` for a no-op sync null/undefined; otherwise the record
+    /// (with `method: None` for the async-null case).
+    fn add_disposable_resource(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        resource: &Value,
+        kind: js_runtime::value::DisposeKind,
+    ) -> Result<Option<js_runtime::value::DisposableResourceRecord>, InterpError> {
+        if resource.is_nullish() && matches!(kind, js_runtime::value::DisposeKind::Sync) {
+            return Ok(None);
+        }
+        let is_async_null = resource.is_nullish();
+        if is_async_null {
+            // `await using x = null/undefined`: record an async resource with no
+            // method and NO property read — scope exit still performs
+            // `Await(undefined)`. Reading `null`'s @@asyncDispose would throw.
+            return Ok(Some(js_runtime::value::DisposableResourceRecord {
+                resource: Value::undefined(),
+                method: None,
+                kind,
+            }));
+        }
+        let dispose = Value::symbol(js_runtime::value::JsSymbol::dispose());
+        let async_dispose = Value::symbol(js_runtime::value::JsSymbol::async_dispose());
+        let mut method = Value::undefined();
+        // An async `await using` that found only a SYNCHRONOUS `@@dispose` (no
+        // `@@asyncDispose`). Per GetDisposeMethod such a disposer is called but
+        // its return value is NOT awaited; a synchronous throw still rejects the
+        // async disposal state machine. The method is wrapped in an internal
+        // native (`SYNC_DISPOSE_FALLBACK`) so `dispose_scope` can distinguish
+        // it from a genuine `@@asyncDispose` and apply the no-await semantics.
+        let mut sync_fallback = false;
+        if matches!(kind, js_runtime::value::DisposeKind::Async) {
+            // `await using` reads @@asyncDispose first, then falls back to
+            // @@dispose when it is absent or null.
+            method = self.get_property_value(modules, resource, &async_dispose, resource)?;
+        }
+        if method.is_nullish() {
+            method = self.get_property_value(modules, resource, &dispose, resource)?;
+            if !method.is_nullish() && matches!(kind, js_runtime::value::DisposeKind::Async) {
+                sync_fallback = true;
+            }
+        }
+        // CreateDisposableResource: a non-null resource whose dispose method
+        // resolves to `undefined` throws TypeError (`throws-if-initializer-
+        // missing-Symbol.dispose`). The ONLY record allowed a missing method is
+        // the async null/undefined case (`await using x = null` still performs
+        // `Await(undefined)` at scope exit).
+        let method = if method.is_nullish() {
+            if is_async_null {
+                None
+            } else {
+                return Err(InterpError::Throw(type_error(
+                    "object lacks a disposable capability (Symbol.dispose / Symbol.asyncDispose)",
+                )));
+            }
+        } else {
+            if method.as_function().is_none() {
+                return Err(InterpError::Throw(type_error(
+                    "dispose method is not callable",
+                )));
+            }
+            if sync_fallback {
+                // Wrap the sync disposer so disposal calls it without awaiting
+                // its return value (see SYNC_DISPOSE_FALLBACK). The disposer is
+                // carried as the wrapper's single bound argument.
+                let mut wrapper =
+                    js_runtime::value::JsFunction::new("<sync-dispose-fallback>", 0, 0);
+                wrapper.native = Some(crate::builtins::id::SYNC_DISPOSE_FALLBACK);
+                wrapper.bound_args = vec![method];
+                Some(Value::function(wrapper))
+            } else {
+                Some(method)
+            }
+        };
+        Ok(Some(js_runtime::value::DisposableResourceRecord {
+            resource: if is_async_null {
+                Value::undefined()
+            } else {
+                resource.clone()
+            },
+            method,
+            kind,
+        }))
+    }
+
+    /// ECMA-262 9.1.4.2 DisposeResources (scope exit). Pops and releases the
+    /// innermost disposable scope in LIFO order. A `kind: Async` resource
+    /// performs `Await(result)` before the next disposer (suspending the frame
+    /// if the result is pending — handled via the shared async continuation
+    /// machinery). Any pending completion (`return`/`throw`/`break`/`continue`)
+    /// recorded in [`CallFrame::pending_control`] is applied after the
+    /// disposers run; a disposer error while one is pending aggregates into
+    /// `%SuppressedError%` (7B-5).
+    fn dispose_scope(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
+        // 7B.1 frozen entry contract: a normal fall-through (no pending abrupt
+        // completion) is a `fallthrough` disposal; `return`/`throw`/`break`/
+        // `continue` arrive with `pending_control` set by the compiler. The
+        // pending completion is captured ONCE here so a suspended async
+        // disposer can carry it across the continuation.
+        let mut pending_fallthrough = self.top().pending_control.take().is_none();
+        // A resumed disposal carries its in-flight state (remaining records,
+        // aggregation chain, pending completion) on the frame — consume it
+        // instead of starting fresh, so no resource is lost across an async
+        // disposer suspension.
+        let mut accumulated: Option<Value>;
+        let mut resources: Vec<js_runtime::value::DisposableResourceRecord>;
+        if let Some(cont) = self.top().dispose_continuation.take() {
+            accumulated = cont.accumulated;
+            resources = cont.remaining;
+            // The continuation captured the true pending completion and
+            // fallthrough at suspension time. Restore them so a SECOND async
+            // disposer suspension re-captures the same pending state (the
+            // replayed entry above saw `pending_control == None` because the
+            // first suspension consumed it).
+            pending_fallthrough = cont.fallthrough;
+            if let Some(pending) = cont.pending {
+                self.top().pending_control = Some(pending);
+            }
+            // A rejected async disposer left its reason in `completion` (set by
+            // `resume_async_continuation`). Seed the aggregation chain with it
+            // if no prior error is accumulated yet, so the sequence "throws"
+            // exactly once even when earlier disposers all succeeded. A pending
+            // `return` completion is left in place for `FinallyEnd` to complete
+            // once the disposers finish (Round 7B.1.1: explicit `return` must
+            // survive a disposable scope, including across an async-disposer
+            // suspension).
+            match self.top().completion.take() {
+                Some(js_runtime::value::Completion::Throw(v)) => {
+                    accumulated = match accumulated {
+                        Some(prev) => Some(crate::builtins::make_suppressed_error(v, prev)),
+                        None => Some(v),
+                    };
+                }
+                Some(ret @ js_runtime::value::Completion::Return(_)) => {
+                    self.top().completion = Some(ret);
+                }
+                None => {}
+            }
+        } else {
+            let scope = self
+                .top()
+                .disposable_scopes
+                .pop()
+                .expect("DisposeResources outside a DisposableScope");
+            if scope.resources.is_empty() {
+                // No resources to dispose. A pending `throw` (e.g. a rejected
+                // async disposer that left its reason in `completion`) surfaces
+                // immediately; a pending `return` MUST be preserved on the
+                // frame so the trailing `FinallyEnd` completes it — taking the
+                // completion and only matching `Throw` would silently swallow
+                // `using x = null; return v;` (Round 7B.1.2). Neither pending
+                // control nor disposer error is set, so `resume_after_disposal`
+                // just continues.
+                match self.top().completion.take() {
+                    Some(js_runtime::value::Completion::Throw(v)) => {
+                        return Err(InterpError::Throw(v));
+                    }
+                    Some(ret @ js_runtime::value::Completion::Return(_)) => {
+                        self.top().completion = Some(ret);
+                    }
+                    None => {}
+                }
+                return self.resume_after_disposal(modules, None);
+            }
+            resources = scope.resources;
+            // A pending `throw` crossing this scope (from the finally mechanism)
+            // seeds the aggregation chain — the newest disposer error wraps it.
+            // A pending `return` is preserved on the frame so `FinallyEnd`
+            // completes it after the disposers run; consuming it here would
+            // silently swallow an explicit `return` inside a `using` scope.
+            accumulated = match self.top().completion.take() {
+                Some(js_runtime::value::Completion::Throw(prev)) => Some(prev),
+                Some(ret @ js_runtime::value::Completion::Return(_)) => {
+                    self.top().completion = Some(ret);
+                    None
+                }
+                None => None,
+            };
+        }
+        while let Some(record) = resources.pop() {
+            // An async resource must `Await` its disposer result BEFORE the
+            // next resource disposes. A `kind: Async` resource with no method
+            // (async `using x = null`) still awaits `undefined`.
+            if matches!(record.kind, js_runtime::value::DisposeKind::Async) {
+                // A disposer that throws SYNCHRONOUSLY must not abort the
+                // remaining resources (ECMA-262 DisposeResources): the error is
+                // aggregated into the chain and the next resource still
+                // disposes. Mirror the sync branch — catch the throw, seed
+                // `accumulated`, and CONTINUE the loop (the `?` would have
+                // dropped the not-yet-released remainder).
+                let value = match &record.method {
+                    Some(method) => {
+                        let result = self.call_value(
+                            modules,
+                            method.clone(),
+                            Vec::new(),
+                            record.resource.clone(),
+                        );
+                        match result {
+                            Ok(value) => value,
+                            Err(InterpError::Throw(v)) => {
+                                accumulated = Some(match accumulated.take() {
+                                    Some(prev) => crate::builtins::make_suppressed_error(v, prev),
+                                    None => v,
+                                });
+                                continue;
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    None => Value::undefined(),
+                };
+                // Await the disposer's result before the next resource. The
+                // not-yet-released remainder is carried in the continuation
+                // (`DisposeContinuation::remaining`); the resumed `dispose_scope`
+                // consumes it directly.
+                let awaited = crate::builtins::promise_resolved(self, modules, value)?;
+                if self.frames.len() == 1 && self.top().func_index == 0 {
+                    // Top-level await (module body): suspend the whole module.
+                    // Carry the in-flight disposal state on the frame and rewind
+                    // the pc so the resumed `DisposeResources` continues the
+                    // sequence (aggregating rejections into `%SuppressedError%`)
+                    // rather than skipping the remaining resources. The frame
+                    // survives module suspension intact, so `dispose_continuation`
+                    // is preserved until the replayed entry consumes it.
+                    self.top().pc = self.top().pc.saturating_sub(1);
+                    self.top().dispose_continuation = Some(DisposeContinuation {
+                        remaining: std::mem::take(&mut resources),
+                        accumulated,
+                        pending: self.top().pending_control.take(),
+                        fallthrough: pending_fallthrough,
+                        awaiting: true,
+                    });
+                    return Ok(Step::Suspend(awaited));
+                }
+                // Await inside an async function: register a reaction and let
+                // the shared continuation resume the frame when the promise
+                // settles. The caller must observe the async function's promise
+                // (exactly like `Opcode::Await`), so it can `.then` it.
+                let result_promise = self
+                    .top()
+                    .async_generator_promise
+                    .clone()
+                    .or_else(|| self.top().async_promise.clone())
+                    .ok_or_else(|| {
+                        InterpError::Internal("await using outside an async function".into())
+                    })?;
+                let await_id = self.next_async_continuation;
+                self.next_async_continuation += 1;
+                // Replay the `DisposeResources` instruction on resume (the step
+                // loop already advanced the pc past it), so the pushed-back
+                // remainder scope is disposed.
+                self.top().pc = self.top().pc.saturating_sub(1);
+                let mut frame = self.frames.pop().expect("async disposer frame");
+                let pending = frame.pending_control.take();
+                self.suspended_async.insert(
+                    await_id,
+                    AsyncContinuation {
+                        frame,
+                        push_result: false,
+                        dispose: Some(DisposeContinuation {
+                            remaining: std::mem::take(&mut resources),
+                            accumulated,
+                            pending,
+                            fallthrough: pending_fallthrough,
+                            awaiting: true,
+                        }),
+                    },
+                );
+                crate::builtins::register_await_reaction(self, &awaited, await_id)?;
+                if let Some(caller) = self.frames.last_mut() {
+                    caller.stack.push(Value::object(result_promise));
+                }
+                return Ok(Step::More);
+            }
+            let Some(method) = record.method else {
+                continue;
+            };
+            // A disposer throwing does NOT stop the loop (ECMA-262
+            // DisposeResources): the remaining resources are still disposed and
+            // each new error is aggregated over the current one as
+            // `%SuppressedError% { error: new, suppressed: current }`.
+            let result = self.call_value(modules, method, Vec::new(), record.resource.clone());
+            let Err(e) = result else {
+                continue;
+            };
+            let v = match e {
+                InterpError::Throw(v) => v,
+                other => return Err(other),
+            };
+            // This disposer threw: wrap the accumulated error (the pending throw
+            // or an earlier disposer error) as `suppressed`.
+            accumulated = Some(match accumulated.take() {
+                Some(prev) => crate::builtins::make_suppressed_error(v, prev),
+                None => v,
+            });
+        }
+        self.resume_after_disposal(modules, accumulated)
+    }
+
+    /// Apply any pending control-flow after a scope's disposers ran (or after
+    /// an async disposer error), then continue dispatch. A disposer error
+    /// becomes the thrown value (or, when a pending completion already exists,
+    /// the base of a `%SuppressedError%` — aggregated in 7B-5).
+    fn resume_after_disposal(
+        &mut self,
+        _modules: &BytecodeGraph<'_>,
+        disposer_error: Option<Value>,
+    ) -> Result<Step, InterpError> {
+        let pending = self.top().pending_control.take();
+        // An abrupt completion crossing MORE than one scope must keep disposing
+        // the outer scopes before finally completing/escaping.
+        if pending.is_some() && !self.top().disposable_scopes.is_empty() {
+            self.top().pending_control = pending;
+            return self.dispose_scope(_modules);
+        }
+        match (pending, disposer_error) {
+            // Normal flow, no error: keep running.
+            (None, None) => Ok(Step::More),
+            (None, Some(v)) => {
+                // A disposer threw with no `pending_control`, but a throw
+                // crossing the scope may be pending in the finally mechanism
+                // (`frame.completion`). Aggregate it into `%SuppressedError%`
+                // so the original throw is preserved as `suppressed`.
+                if let Some(js_runtime::value::Completion::Throw(prev)) =
+                    self.top().completion.take()
+                {
+                    let suppressed = crate::builtins::make_suppressed_error(v, prev);
+                    Err(InterpError::Throw(suppressed))
+                } else {
+                    Err(InterpError::Throw(v))
+                }
+            }
+            (Some(pending), None) => match pending {
+                js_runtime::value::PendingControl::Return(v) => self.complete_return(_modules, v),
+                js_runtime::value::PendingControl::Throw(v) => Err(InterpError::Throw(v)),
+                js_runtime::value::PendingControl::Jump { target_pc } => {
+                    self.top().pc = target_pc;
+                    Ok(Step::More)
+                }
+            },
+            (Some(pending), Some(v)) => {
+                // A disposer threw while a completion was pending: aggregate
+                // into `%SuppressedError%` (ECMA-262 DisposeResources step 1.b.i).
+                // The new disposer error is `error`; the pending completion is
+                // `suppressed` (itself possibly a SuppressedError, chaining).
+                match pending {
+                    js_runtime::value::PendingControl::Throw(prev) => {
+                        let suppressed = crate::builtins::make_suppressed_error(v, prev);
+                        Err(InterpError::Throw(suppressed))
+                    }
+                    // A pending return/break is superseded by the disposer error.
+                    _ => Err(InterpError::Throw(v)),
+                }
+            }
+        }
+    }
+
+    /// Finish a `return ret;` whose value is already off the stack: pop the
+    /// frame and route the result back to the caller. Handles every flavour of
+    /// frame — generator body (wrap in `{value, done:true}`), async function
+    /// (resolve its promise), `new` (substitute `this` for non-object results),
+    /// and plain script/function (push to caller or top-level Done).
+    ///
+    /// This is shared by `Opcode::Return` and the `Return` arm of `FinallyEnd`
+    /// so an abrupt return that crosses a `finally` produces the same effects
+    /// as a direct return.
+    fn complete_return(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        ret: Value,
+    ) -> Result<Step, InterpError> {
+        let (was_construct, this_obj, gen, async_generator_promise, async_promise) = {
+            let f = self.frames.last().expect("frame returning");
+            (
+                f.is_construct,
+                f.this.clone(),
+                f.generator.clone(),
+                f.async_generator_promise.clone(),
+                f.async_promise.clone(),
+            )
+        };
+        // A generator body completing: mark done, return {value, done:true}.
+        if let Some(g) = gen {
+            g.borrow_mut().done = true;
+            self.frames.pop();
+            if let Some(promise) = async_generator_promise {
+                crate::builtins::fulfill_promise(self, promise.clone(), iter_result(ret, true));
+                self.take_active_request(&g);
+                self.finish_async_generator_request(g);
+                if self.frames.is_empty() {
+                    return Ok(Step::Done(Value::object(promise)));
+                }
+                self.top().stack.push(Value::object(promise));
+                return Ok(Step::More);
+            }
+            if self.frames.is_empty() {
+                return Ok(Step::Done(Value::undefined()));
+            }
+            self.top().stack.push(iter_result(ret, true));
+            return Ok(Step::More);
+        }
+        if self.frames.len() == 1 {
+            self.drain_jobs(modules)?;
+        }
+        self.frames.pop();
+        let ret = if was_construct && !ret.is_object() {
+            this_obj
+        } else if let Some(promise) = async_promise {
+            crate::builtins::resolve_promise(self, modules, promise.clone(), ret)?;
+            Value::object(promise)
+        } else {
+            ret
+        };
+        if self.frames.is_empty() {
+            return Ok(Step::Done(ret));
+        }
+        self.top().stack.push(ret);
+        Ok(Step::More)
+    }
+
+    /// Clear the active request (draining its promise from `active_request`)
+    /// and, if another request is queued, start it. Returns the drained
+    /// promise (the one that is being settled by the caller).
+    fn take_active_request(
+        &mut self,
+        generator: &Rc<RefCell<GeneratorState>>,
+    ) -> Option<js_runtime::object::JsObject> {
+        let mut state = generator.borrow_mut();
+        let async_state = state.async_state.as_mut().expect("async generator state");
+        async_state.active_request.take().map(|r| r.promise)
+    }
+
     fn complete_generator_request(&mut self, value: Value) -> Result<Step, InterpError> {
         let (generator, promise) = {
             let frame = self.frames.last().expect("generator frame");
@@ -2202,6 +3720,7 @@ impl Interpreter {
         self.frames.pop();
         if let Some(promise) = promise {
             crate::builtins::fulfill_promise(self, promise.clone(), iter_result(value, true));
+            self.take_active_request(&generator);
             self.finish_async_generator_request(generator);
             let result = Value::object(promise);
             if self.frames.is_empty() {
@@ -2218,11 +3737,38 @@ impl Interpreter {
         }
     }
 
+    /// Checkin a frame that just finished a generator's parameter prologue
+    /// back into a suspended-start state: copy the initialized locals / `this`
+    /// / upvalues into `gen`, set `pc` to `prologue_end` (the body entry), and
+    /// pop the frame. Unlike [`Self::suspend_generator`] this does NOT await
+    /// (there is no yield value) and leaves `started` false so the first
+    /// `.next()` runs the body from `prologue_end`.
+    fn checkin_generator_start(&mut self, gen: Rc<RefCell<GeneratorState>>, prologue_end: usize) {
+        let frame = self.frames.pop().expect("generator prologue frame");
+        let mut state = gen.borrow_mut();
+        state.pc = prologue_end;
+        state.locals = frame.locals;
+        state.stack = Vec::new();
+        state.upvalues = frame.upvalues;
+        state.with_environments = frame.with_environments;
+        state.private_brands = frame.private_brands;
+        state.private_environment_stack = frame.private_environment_stack;
+        state.this = frame.this;
+        state.captured_this = frame.captured_this;
+        state.home_object = frame.home_object;
+        state.reject_eval_arguments = frame.reject_eval_arguments;
+        state.try_stack = Vec::new();
+        state.pending_completion = None;
+        state.done = false;
+        state.started = false;
+    }
+
     fn suspend_generator(
         &mut self,
         modules: &BytecodeGraph<'_>,
         yielded: Value,
         repeat_current_instruction: bool,
+        suspend: SuspendYield,
     ) -> Result<Step, InterpError> {
         let (
             generator,
@@ -2237,7 +3783,9 @@ impl Interpreter {
             this,
             captured_this,
             try_stack,
-            pending_throw,
+            pending_completion,
+            disposable_scopes,
+            pending_control,
         ) = {
             let frame = self.frames.last_mut().expect("generator frame");
             let generator = frame.generator.clone().expect("generator frame owner");
@@ -2260,7 +3808,9 @@ impl Interpreter {
                 frame.this.clone(),
                 frame.captured_this.take(),
                 std::mem::take(&mut frame.try_stack),
-                frame.pending_throw.take(),
+                frame.completion.take(),
+                std::mem::take(&mut frame.disposable_scopes),
+                frame.pending_control.take(),
             )
         };
         {
@@ -2281,60 +3831,86 @@ impl Interpreter {
                     finally_pc: handler.finally_pc,
                 })
                 .collect();
-            state.pending_throw = pending_throw;
+            state.pending_completion = pending_completion;
+            state.disposable_scopes = disposable_scopes;
+            state.pending_control = pending_control;
             state.done = false;
         }
         self.frames.pop();
-        if let Some(promise) = promise {
-            match self.await_value_now(modules, yielded) {
-                Ok(value) => crate::builtins::fulfill_promise(
+        match suspend {
+            SuspendYield::Sync => {
+                if self.frames.is_empty() {
+                    return Ok(Step::Done(Value::undefined()));
+                }
+                self.top().stack.push(iter_result(yielded, false));
+                Ok(Step::More)
+            }
+            SuspendYield::AsyncForward => {
+                // Async `yield*` value forward: resolve the active request with
+                // `{value, done:false}` VERBATIM (never awaited). The request
+                // promise is owned by `active_request`; drain it, settle, and
+                // finish.
+                let promise = promise.expect("async generator forward without request promise");
+                crate::builtins::fulfill_promise(
                     self,
                     promise.clone(),
-                    iter_result(value, false),
-                ),
-                Err(InterpError::Throw(reason)) => {
-                    let mut state = generator.borrow_mut();
-                    state.done = true;
-                    state.delegate = None;
-                    drop(state);
-                    crate::builtins::reject_promise(self, promise.clone(), reason);
+                    iter_result(yielded, false),
+                );
+                self.take_active_request(&generator);
+                self.finish_async_generator_request(generator);
+                if let Some(caller) = self.frames.last_mut() {
+                    caller.stack.push(Value::object(promise));
+                    return Ok(Step::More);
                 }
-                Err(error) => return Err(error),
+                Ok(Step::Done(Value::object(promise)))
             }
-            self.finish_async_generator_request(generator);
-            if let Some(caller) = self.frames.last_mut() {
-                caller.stack.push(Value::object(promise));
-                return Ok(Step::More);
+            SuspendYield::AsyncAwait(site) => {
+                let promise = promise.expect("async generator await without request promise");
+                // Wrap the awaited value in a Promise (AsyncGeneratorYield step
+                // 8 Await) and register a reaction. `promise_resolved` settles a
+                // non-promise value synchronously, in which case the reaction is
+                // enqueued and will fire through the microtask queue — ALL
+                // awaits go through a Promise job, never a synchronous fallback.
+                let awaited = crate::builtins::promise_resolved(self, modules, yielded)?;
+                let await_id = self.next_async_continuation;
+                self.next_async_continuation += 1;
+                {
+                    let mut state = generator.borrow_mut();
+                    let async_state = state
+                        .async_state
+                        .as_mut()
+                        .expect("async generator suspend without state");
+                    debug_assert!(
+                        async_state.active_request.is_some(),
+                        "async generator suspends with no active request"
+                    );
+                    debug_assert!(
+                        async_state.await_site.is_none(),
+                        "async generator suspended twice without resuming"
+                    );
+                    async_state.await_site = Some(site);
+                }
+                self.suspended_async_generators.insert(
+                    await_id,
+                    AsyncGeneratorAwaitContinuation {
+                        generator: generator.clone(),
+                    },
+                );
+                crate::builtins::register_await_reaction(self, &awaited, await_id)?;
+                // Leave the active request promise pending — the reaction
+                // completes it. Push the request promise to the caller.
+                if let Some(caller) = self.frames.last_mut() {
+                    caller.stack.push(Value::object(promise));
+                }
+                Ok(Step::More)
             }
-            return Ok(Step::Done(Value::undefined()));
-        } else {
-            if self.frames.is_empty() {
-                return Ok(Step::Done(Value::undefined()));
-            }
-            self.top().stack.push(iter_result(yielded, false));
         }
-        Ok(Step::More)
     }
 
-    fn await_value_now(
-        &mut self,
-        modules: &BytecodeGraph<'_>,
-        value: Value,
-    ) -> Result<Value, InterpError> {
-        let promise = crate::builtins::promise_resolved(self, modules, value)?;
-        self.drain_jobs(modules)?;
-        match crate::builtins::promise_result(&promise) {
-            Some(crate::builtins::AwaitedPromise::Fulfilled(value)) => Ok(value),
-            Some(crate::builtins::AwaitedPromise::Rejected(reason)) => {
-                Err(InterpError::Throw(reason))
-            }
-            Some(crate::builtins::AwaitedPromise::Pending) => Err(InterpError::Internal(
-                "yield* awaited a pending Promise without a host continuation".into(),
-            )),
-            None => unreachable!("PromiseResolve always returns a Promise"),
-        }
-    }
-
+    /// Enter (or re-enter) the `yield*` state machine. For an async generator,
+    /// delegate `next()` results and async-from-sync `.value`s are AWAITED:
+    /// when the promise is pending the generator suspends at the await-site and
+    /// the reaction resumes it (no re-calling the delegate method).
     fn step_yield_star(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
         let generator = self
             .frames
@@ -2349,14 +3925,23 @@ impl Interpreter {
             generator.borrow_mut().delegate = Some(delegate);
         }
 
-        let (kind, mut received) = self
+        // Re-entry after a suspended async await: `await_site` records where we
+        // stopped, and the settled value/reason was injected by the reaction
+        // (for a `DelegateResult`/`DelegateValue` it is in `yield_star_value`).
+        if let Some(site) = self.take_yield_star_site(&generator) {
+            return self.resume_yield_star_site(modules, generator, site);
+        }
+
+        let (kind, received) = self
             .top()
             .generator_resume
             .take()
             .unwrap_or((GeneratorResumeKind::Next, Value::undefined()));
-        if is_async && kind == GeneratorResumeKind::Return {
-            received = self.await_value_now(modules, received)?;
-        }
+        // NOTE: do not `await received` here. For an async generator the
+        // `.return(v)` / `.throw(v)` argument is already awaited by
+        // GeneratorStart before this resume reaches the body; awaiting it again
+        // yields a pending Promise with no host continuation (test262 marks
+        // those INCOMPLETE).
 
         let delegate = generator
             .borrow()
@@ -2388,11 +3973,22 @@ impl Interpreter {
                             Vec::new(),
                             delegate.iterator.clone(),
                         )?;
-                        let close_result = if is_async {
-                            self.await_value_now(modules, close_result)?
-                        } else {
-                            close_result
-                        };
+                        // ECMA-262 yield* step 13: await the close result
+                        // (it may be a Promise for an async iterator). ALL
+                        // awaits go through a Promise job — even an
+                        // already-settled result is resumed by a reaction, never
+                        // read synchronously in the current call stack. The
+                        // CloseResult site makes the resume validate the result
+                        // and continue the no-throw-method error path.
+                        if is_async {
+                            return self.suspend_yield_star_await(
+                                modules,
+                                close_result,
+                                js_runtime::value::AsyncGeneratorAwaitSite::CloseResult {
+                                    resume_kind: kind,
+                                },
+                            );
+                        }
                         if !close_result.is_object() {
                             return Err(InterpError::Throw(type_error(
                                 "iterator return result is not an object",
@@ -2409,6 +4005,18 @@ impl Interpreter {
                 let method =
                     self.get_optional_method(modules, &delegate.iterator, Value::string("return"))?;
                 let Some(method) = method else {
+                    // ECMA-262 yield* step 7.c.iii: with no `return` method, an
+                    // async generator first AWAITS the received value, then
+                    // completes with it (yield-star-return-missing-value-is-awaited).
+                    // The await goes through a Promise job unconditionally; the
+                    // ReturnValue site makes the resume complete the generator.
+                    if is_async {
+                        return self.suspend_yield_star_await(
+                            modules,
+                            received,
+                            js_runtime::value::AsyncGeneratorAwaitSite::ReturnValue,
+                        );
+                    }
                     generator.borrow_mut().delegate = None;
                     return self.complete_generator_request(received);
                 };
@@ -2416,11 +4024,20 @@ impl Interpreter {
             }
         };
 
-        let result = if is_async && !delegate.async_from_sync {
-            self.await_value_now(modules, result)?
-        } else {
-            result
-        };
+        // Await the delegate's `next()`/`throw()`/`return()` result for an
+        // async (non-async-from-sync) delegate (ECMA-262 yield* step 6.a.ii).
+        // The await ALWAYS goes through a Promise job — even an already-settled
+        // result is resumed by a reaction, so the `done`/`value` getters fire
+        // in a microtask, never synchronously in the current call stack. The
+        // `DelegateResult` site makes the resume re-read the result WITHOUT
+        // re-calling the delegate method.
+        if is_async && !delegate.async_from_sync {
+            return self.suspend_yield_star_await(
+                modules,
+                result,
+                js_runtime::value::AsyncGeneratorAwaitSite::DelegateResult { resume_kind: kind },
+            );
+        }
         if !result.is_object() {
             return Err(InterpError::Throw(type_error(
                 "iterator result is not an object",
@@ -2428,10 +4045,21 @@ impl Interpreter {
         }
         let done = self.get_property_value(modules, &result, &Value::string("done"), &result)?;
         let done = is_truthy(&done);
-        let mut value =
-            self.get_property_value(modules, &result, &Value::string("value"), &result)?;
+        let value = self.get_property_value(modules, &result, &Value::string("value"), &result)?;
         if is_async && delegate.async_from_sync {
-            value = self.await_value_now(modules, value)?;
+            // ECMA-262 yield* step 6.a.iv.2.b (done) / the received-completion
+            // path (not done): the async-from-sync VALUE is awaited — ALWAYS
+            // through a Promise job, even when it is a plain value or an
+            // already-settled promise. The `DelegateValue` site carries `done`
+            // so the resume knows whether to complete (done) or forward.
+            return self.suspend_yield_star_await(
+                modules,
+                value,
+                js_runtime::value::AsyncGeneratorAwaitSite::DelegateValue {
+                    done,
+                    resume_kind: kind,
+                },
+            );
         }
 
         if done {
@@ -2443,7 +4071,165 @@ impl Interpreter {
                 Ok(Step::More)
             }
         } else {
-            self.suspend_generator(modules, value, true)
+            // `yield*` forwards the inner result's value VERBATIM (no await):
+            // sync generators push it to the caller; async generators resolve
+            // the active request with it.
+            if is_async {
+                return self.suspend_generator(modules, value, true, SuspendYield::AsyncForward);
+            }
+            self.suspend_generator(modules, value, true, SuspendYield::Sync)
+        }
+    }
+
+    /// Take the suspended yield* await-site off the generator, along with the
+    /// settled value the reaction injected.
+    /// Take the suspended yield* await-site off the generator, if it is a
+    /// delegate/close site (a plain `yield` await-site, `YieldValue`, never
+    /// reaches `step_yield_star` — the consumer resumes past the `Yield`
+    /// opcode). Non-delegate sites are restored untouched.
+    fn take_yield_star_site(
+        &mut self,
+        generator: &Rc<RefCell<GeneratorState>>,
+    ) -> Option<js_runtime::value::AsyncGeneratorAwaitSite> {
+        let mut state = generator.borrow_mut();
+        let async_state = state.async_state.as_mut()?;
+        let site = async_state.await_site.take()?;
+        match &site {
+            js_runtime::value::AsyncGeneratorAwaitSite::DelegateResult { .. }
+            | js_runtime::value::AsyncGeneratorAwaitSite::DelegateValue { .. }
+            | js_runtime::value::AsyncGeneratorAwaitSite::CloseResult { .. } => Some(site),
+            _ => {
+                async_state.await_site = Some(site);
+                None
+            }
+        }
+    }
+
+    /// Suspend an async generator `yield*` at an await-site. `value` is the
+    /// await target (NOT yet a promise — `suspend_generator`'s `AsyncAwait`
+    /// wraps it via `PromiseResolve`, which is exactly ECMA-262 Await on a
+    /// value: a plain value resolves to an already-fulfilled promise whose
+    /// reaction is enqueued). `site` records where the body stopped.
+    /// `repeat = true` rewinds pc to the `YieldStar` instruction so the
+    /// reaction resume re-enters `step_yield_star`, which consumes the site
+    /// (the delegate method is NOT re-called). The active request promise stays
+    /// pending — the reaction completes it.
+    fn suspend_yield_star_await(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: Value,
+        site: js_runtime::value::AsyncGeneratorAwaitSite,
+    ) -> Result<Step, InterpError> {
+        self.suspend_generator(modules, value, true, SuspendYield::AsyncAwait(site))
+    }
+
+    /// Resume a `yield*` after a delegate-await reaction. The await-site tells
+    /// us where the body stopped; the settled value was pushed onto the frame
+    /// stack by the reaction resume. No re-await happens here — the value is
+    /// ALREADY settled (that is why the reaction fired). The delegate method is
+    /// never re-called.
+    fn resume_yield_star_site(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        generator: Rc<RefCell<GeneratorState>>,
+        site: js_runtime::value::AsyncGeneratorAwaitSite,
+    ) -> Result<Step, InterpError> {
+        let kind = match &site {
+            js_runtime::value::AsyncGeneratorAwaitSite::DelegateResult { resume_kind }
+            | js_runtime::value::AsyncGeneratorAwaitSite::DelegateValue { resume_kind, .. }
+            | js_runtime::value::AsyncGeneratorAwaitSite::CloseResult { resume_kind } => {
+                *resume_kind
+            }
+            _ => {
+                return Err(InterpError::Internal(
+                    "unexpected yield* resume site".into(),
+                ))
+            }
+        };
+        let value = self.top().stack.pop();
+        let is_async = generator.borrow().is_async;
+        match site {
+            js_runtime::value::AsyncGeneratorAwaitSite::DelegateResult { .. } => {
+                // The awaited delegate `next()` result. Read `done`/`value`
+                // now (this IS the microtask — the getters fire here, not in
+                // the caller's call stack).
+                if !value.is_object() {
+                    return Err(InterpError::Throw(type_error(
+                        "iterator result is not an object",
+                    )));
+                }
+                let done =
+                    self.get_property_value(modules, &value, &Value::string("done"), &value)?;
+                let done = is_truthy(&done);
+                let val =
+                    self.get_property_value(modules, &value, &Value::string("value"), &value)?;
+                if done {
+                    generator.borrow_mut().delegate = None;
+                    if kind == GeneratorResumeKind::Return {
+                        return self.complete_generator_request(val);
+                    }
+                    self.top().stack.push(val);
+                    Ok(Step::More)
+                } else {
+                    // Forward the value verbatim (no await).
+                    if is_async {
+                        return self.suspend_generator(
+                            modules,
+                            val,
+                            true,
+                            SuspendYield::AsyncForward,
+                        );
+                    }
+                    self.suspend_generator(modules, val, true, SuspendYield::Sync)
+                }
+            }
+            js_runtime::value::AsyncGeneratorAwaitSite::DelegateValue { done, .. } => {
+                // The awaited async-from-sync value is already settled. `done`
+                // (carried from the sync result) tells us whether the delegate
+                // is exhausted — it is the AUTHORITATIVE completion signal,
+                // independent of the resume kind:
+                //   - `done`: the `yield*` expression produces this value and
+                //     the BODY resumes after it. For a `Return` resume the
+                //     generator completes with the value; for a normal `Next`
+                //     the value is pushed onto the frame stack so the body
+                //     continues.
+                //   - not done: the value is yielded verbatim (even for a
+                //     `.return(v)` whose return-result reports done:false — the
+                //     yield* loop keeps running) and the loop continues on the
+                //     next request; the delegate is KEPT so the next request's
+                //     `step_yield_star` calls `next` again.
+                if done {
+                    generator.borrow_mut().delegate = None;
+                    if kind == GeneratorResumeKind::Return {
+                        return self.complete_generator_request(value);
+                    }
+                    self.top().stack.push(value);
+                    return Ok(Step::More);
+                }
+                if is_async {
+                    return self.suspend_generator(
+                        modules,
+                        value,
+                        true,
+                        SuspendYield::AsyncForward,
+                    );
+                }
+                self.suspend_generator(modules, value, true, SuspendYield::Sync)
+            }
+            js_runtime::value::AsyncGeneratorAwaitSite::CloseResult { .. } => {
+                // Awaited the close (return()) result during a `.throw()` with
+                // no throw method. Validate it is an object, then continue the
+                // original "iterator does not provide a throw method" error.
+                if !value.is_object() {
+                    return Err(InterpError::Throw(type_error(
+                        "iterator return result is not an object",
+                    )));
+                }
+                Err(InterpError::Throw(type_error(
+                    "iterator does not provide a throw method",
+                )))
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -2453,20 +4239,14 @@ impl Interpreter {
         iterable: Value,
         is_async: bool,
     ) -> Result<IteratorRecord, InterpError> {
-        let indexable = matches!(
-            iterable.data(),
-            ValueData::Object(object) if object.borrow().is_exotic_array
-        ) || matches!(iterable.data(), ValueData::String(_));
-        if indexable {
-            return Ok(IteratorRecord {
-                iterator: make_iterator(&iterable),
-                next_method: Value::undefined(),
-                done: false,
-                async_from_sync: is_async,
-                intrinsic_next: true,
-            });
-        }
-
+        // ECMA-262 GetIterator / GetIteratorFromMethod. The `Symbol.iterator`
+        // (or `Symbol.asyncIterator`) lookup is fully observable: there is no
+        // intrinsic fast path keyed on the value being an Array or String. A
+        // user override on the value or its prototype chain is honoured; an
+        // absent or non-callable method yields a TypeError ("not iterable").
+        // Agent C installs `%ArrayPrototype%[@@iterator]` /
+        // `%StringPrototype%[@@iterator]` so ordinary arrays and strings remain
+        // iterable; deleting that builtin makes them correctly non-iterable.
         if let ValueData::Generator(inner) = iterable.data() {
             let inner_is_async = inner.borrow().is_async;
             if !is_async && inner_is_async {
@@ -2474,6 +4254,9 @@ impl Interpreter {
                     "value is not synchronously iterable",
                 )));
             }
+            // A generator object is its own iterator (its `next`/`return`/
+            // `throw` are exposed as bound native methods), so we do not call
+            // `Symbol.iterator` on it.
             let iterator = iterable.clone();
             let next_method =
                 self.get_property_value(modules, &iterator, &Value::string("next"), &iterator)?;
@@ -2485,6 +4268,28 @@ impl Interpreter {
                 intrinsic_next: false,
             });
         }
+
+        // null/undefined are not iterable: raise the spec-shaped TypeError.
+        // A primitive STRING is boxed via ToObject and its wrapper is then
+        // linked to the realm's `%StringPrototype%`, so `Symbol.iterator`
+        // resolves through the proper prototype chain (the @@iterator builtin
+        // lives on `%StringPrototype%`, not `%ObjectPrototype%`) and the string
+        // iterates by code unit. Other primitives (number/boolean/symbol/
+        // bigint) are left unboxed: they have no `@@iterator`, so the method
+        // lookup raises "not iterable" directly (a catchable TypeError, matching
+        // `assert.throws(TypeError, () => [,] = true)`).
+        if matches!(iterable.data(), ValueData::Null | ValueData::Undefined) {
+            return Err(InterpError::Throw(type_error("value is not iterable")));
+        }
+        let iterable = match iterable.data() {
+            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => iterable,
+            ValueData::String(_) => {
+                // `to_object` boxes the string and links it to
+                // `%StringPrototype%` (its wrapper `[[Prototype]]`).
+                crate::builtins::to_object(&iterable, &self.ctx.realm.borrow())?
+            }
+            _ => iterable,
+        };
 
         let (method, async_from_sync) = if is_async {
             match self.get_optional_method(
@@ -2527,6 +4332,243 @@ impl Interpreter {
             async_from_sync,
             intrinsic_next: false,
         })
+    }
+
+    // ---- IteratorRecord primitives (ECMA-262 §7.4) --------------------------
+    //
+    // The bytecode iterator opcodes (`IterStep`, `IterValue`, `IterCollect`,
+    // `IterClose`) and the legacy `IterNext` share these helpers. They operate
+    // on an *opaque* `IteratorRecord` Value: an object whose
+    // `data.iterator_record` slot holds the canonical record. Mutations to the
+    // record's `done` flag are visible to every holder of the same Value,
+    // because the underlying `JsObject` is a shared `Rc<RefCell<ObjectData>>`.
+    //
+    // The record object is created by [`iterator_record_value`] and pushed by
+    // `GetIterator`; it is never copied across opcodes.
+
+    /// Read a snapshot of the `IteratorRecord` stored inside an opaque
+    /// iterRecord Value. The record is `Clone` (plain `Value`s plus flags), so
+    /// cloning is cheap and avoids holding a `RefCell` borrow across further
+    /// interpreter calls (which may mutate the same object).
+    fn iter_record_snapshot(
+        &self,
+        record_value: &Value,
+    ) -> Result<js_runtime::value::IteratorRecord, InterpError> {
+        let handle = obj_as_object(record_value)
+            .ok_or_else(|| InterpError::Internal("iterRecord value is not an object".into()))?;
+        let b = handle
+            .try_borrow()
+            .map_err(|_| InterpError::Internal("iterRecord borrowed recursively".into()))?;
+        b.iterator_record.clone().ok_or_else(|| {
+            InterpError::Internal("iterRecord value has no Iterator Record slot".into())
+        })
+    }
+
+    /// IteratorComplete: observe `result.done` via an ordinary Get. Spec does
+    /// not require ToBoolean here — the caller does.
+    fn iterator_complete(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        result: &Value,
+    ) -> Result<Value, InterpError> {
+        self.get_property_value(modules, result, &Value::string("done"), result)
+    }
+
+    /// IteratorValue: observe `result.value` via an ordinary Get.
+    fn iterator_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        result: &Value,
+    ) -> Result<Value, InterpError> {
+        self.get_property_value(modules, result, &Value::string("value"), result)
+    }
+
+    /// Drive `record.nextMethod(record.iterator)` and validate the result is an
+    /// object (IteratorNext). On a non-object result the record is marked done
+    /// (so no further `next` is issued) and a TypeError is raised, matching the
+    /// spec's IfAbruptCloseIterator-ish handling baked into IteratorStep.
+    fn iterator_call_next(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        record_value: &Value,
+    ) -> Result<Value, InterpError> {
+        let (iterator, next_method, done, intrinsic) = {
+            let record = self.iter_record_snapshot(record_value)?;
+            (
+                record.iterator.clone(),
+                record.next_method.clone(),
+                record.done,
+                record.intrinsic_next,
+            )
+        };
+        if done {
+            // Spec: once [[Done]] is true no further next is issued. Return a
+            // synthesized done result for callers that still want an object.
+            return Ok(iter_result(Value::undefined(), true));
+        }
+        if intrinsic {
+            // Legacy indexing-iterator fast path. The `indexable` fallback in
+            // `get_iterator_record` that set `intrinsic_next` was removed so
+            // `Symbol.iterator` is observed unconditionally; this branch is
+            // retained for any future re-introduction of an engine intrinsic.
+            return Ok(step_array_iterator(&iterator));
+        }
+        if !next_method.is_function() {
+            // Mark done so we stop calling next, then raise.
+            self.mark_iter_done(record_value);
+            return Err(InterpError::Throw(type_error(
+                "iterator.next is not callable",
+            )));
+        }
+        let result = match self.call_value(modules, next_method, Vec::new(), iterator) {
+            Ok(r) => r,
+            // An abrupt completion from `next()` marks the iterator [[Done]]
+            // before propagating. The enclosing destructuring / for-of cleanup
+            // (`IteratorClose`) is then a no-op, so `return` is NOT invoked —
+            // matching the pinned Test262 "close-skip" semantics where an abrupt
+            // iteration completion does not call `return`.
+            Err(e) => {
+                self.mark_iter_done(record_value);
+                return Err(e);
+            }
+        };
+        if !result.is_object() {
+            self.mark_iter_done(record_value);
+            return Err(InterpError::Throw(type_error(
+                "iterator result is not an object",
+            )));
+        }
+        Ok(result)
+    }
+
+    /// Mark the iterRecord's `[[Done]]` flag true. Used on exhaustion and on
+    /// the abrupt paths where the spec forbids any further `next` call.
+    fn mark_iter_done(&self, record_value: &Value) {
+        if let Some(handle) = obj_as_object(record_value) {
+            if let Some(record) = handle.borrow_mut().iterator_record.as_mut() {
+                record.done = true;
+            }
+        }
+    }
+
+    /// IteratorStep (the opcode body). Returns `Some(result)` for a live result
+    /// object, or `None` when the iterator is exhausted (push `false`).
+    fn iterator_step(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        record_value: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        // Fast path: [[Done]] already true → do not call next.
+        if self.iter_record_snapshot(record_value)?.done {
+            return Ok(None);
+        }
+        let result = self.iterator_call_next(modules, record_value)?;
+        // iterator_call_next may have synthesized a done result for a record
+        // already marked done; treat it as exhausted.
+        let done_val = self.iterator_complete(modules, &result)?;
+        if is_truthy(&done_val) {
+            self.mark_iter_done(record_value);
+            Ok(None)
+        } else {
+            Ok(Some(result))
+        }
+    }
+
+    /// IteratorClose (ECMA-262 §7.4.6), with completion precedence.
+    ///
+    /// * `completion` — when `Some(Throw(_))`, the frame is already unwinding
+    ///   from an abrupt `throw` completion. If `return()` itself raises, the
+    ///   *original* throw wins and the new error is suppressed (per spec). A
+    ///   `Return` or `None` (normal) completion does NOT suppress: the spec
+    ///   still calls `return()` for a return completion, but lets any error
+    ///   from it propagate, and a normal close reports the not-an-object error.
+    ///
+    /// * `from_normal` — hints whether this close is on the normal-completion
+    ///   path; the spec calls `return` with the normal value. We currently pass
+    ///   the value to `return()` only on the explicit-return path (used by
+    ///   `yield*` Return completion); plain `IterClose` passes no argument.
+    ///
+    /// When `[[Done]]` is already true this is a no-op. When the iterator has
+    /// no `return` method (absent, null, or undefined), nothing is called.
+    fn iterator_close(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        record_value: &Value,
+        pass_value: bool,
+        close_value: Value,
+    ) -> Result<(), InterpError> {
+        let snapshot = self.iter_record_snapshot(record_value)?;
+        if snapshot.done {
+            return Ok(());
+        }
+        // Mark done unconditionally: IteratorClose forbids any further `next`.
+        self.mark_iter_done(record_value);
+        let iterator = snapshot.iterator;
+        // When the frame is already unwinding (an abrupt `throw` completion is
+        // pending), the *original* completion always wins: any error raised by
+        // retrieving or calling `return` is suppressed (IteratorClose §6: "If
+        // completion.[[Type]] is throw, return Completion(completion)").
+        let unwinding = matches!(
+            self.top_opt().and_then(|f| f.completion.as_ref()),
+            Some(Completion::Throw(_))
+        );
+        let return_method =
+            match self.get_optional_method(modules, &iterator, Value::string("return")) {
+                Ok(m) => m,
+                Err(_) if unwinding => return Ok(()),
+                Err(e) => return Err(e),
+            };
+        let Some(return_method) = return_method else {
+            // No usable return method → close is a no-op for the iterator.
+            return Ok(());
+        };
+        let result = match if pass_value {
+            self.call_value(modules, return_method, vec![close_value], iterator.clone())
+        } else {
+            self.call_value(modules, return_method, Vec::new(), iterator.clone())
+        } {
+            Ok(r) => r,
+            Err(_) if unwinding => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if unwinding {
+            return Ok(());
+        }
+        if !result.is_object() {
+            return Err(InterpError::Throw(type_error(
+                "iterator return result is not an object",
+            )));
+        }
+        Ok(())
+    }
+
+    /// IfAbruptCloseIterator for opcodes that own their record across an
+    /// internal loop (`IterCollect`). Closes the iterator unconditionally and
+    /// *suppresses* any error raised by `return()`: the caller is about to
+    /// re-raise the original abrupt completion, which always wins.
+    fn iterator_close_on_abrupt(&mut self, modules: &BytecodeGraph<'_>, record_value: &Value) {
+        let snapshot = match self.iter_record_snapshot(record_value) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if snapshot.done {
+            return;
+        }
+        self.mark_iter_done(record_value);
+        let iterator = snapshot.iterator;
+        let return_method =
+            match self.get_optional_method(modules, &iterator, Value::string("return")) {
+                Ok(Some(m)) => m,
+                _ => return,
+            };
+        // Call return(); ignore its result entirely (the original throw wins).
+        let _ = self.call_value(modules, return_method, Vec::new(), iterator);
+    }
+
+    /// Reference to the topmost frame, if any (the dispatcher may have popped
+    /// the frame during exception unwinding — used defensively by close).
+    fn top_opt(&self) -> Option<&CallFrame> {
+        self.frames.last()
     }
 
     fn get_required_method(
@@ -2607,7 +4649,45 @@ impl Interpreter {
                 return Ok(value);
             }
         }
+        // Arguments Exotic Object: a live mapped numeric index must be answered
+        // from the shared parameter cell (two-way binding with the formal), so
+        // delegate to `get_property_checked` (which performs exactly that
+        // forwarding). Everything else — `length`, `callee`/`caller` (real own
+        // data / thrower accessor properties installed at call entry), and
+        // indices that are not live-mapped (deleted, a duplicate param's earlier
+        // occurrence, a missing arg, or one redefined to an accessor) — falls
+        // through to the ordinary own/proto walk below, which invokes accessor
+        // getters (e.g. `%ThrowTypeError%`) with the receiver.
+        if obj_as_object(object).is_some_and(|h| {
+            let d = h.borrow();
+            d.arguments.as_ref().is_some_and(|args| {
+                let index = match key.data() {
+                    ValueData::String(name) => crate::interp::array_index(&name.0),
+                    ValueData::Integer(i) => Some(*i as usize),
+                    ValueData::Number(n) if n.fract() == 0.0 && *n >= 0.0 => Some(*n as usize),
+                    _ => None,
+                };
+                index.is_some_and(|i| {
+                    args.mapped
+                        && i < args.parameter_cells.len()
+                        && args.parameter_cells[i].is_some()
+                        && !args.deleted.get(i).copied().unwrap_or(true)
+                })
+            })
+        }) {
+            return get_property_checked(object, key).map_err(binding_error_value);
+        }
         let Some(handle) = obj_as_object(object) else {
+            // ECMA-262 GetV / GetPropertyValue: property access on null or
+            // undefined throws a TypeError (ToObject step). Primitive strings
+            // are handled below; other primitives (number/boolean/symbol/
+            // bigint) currently fall through to `get_property_checked`, which
+            // reads properties off the boxed primitive view.
+            if object.is_nullish() {
+                return Err(InterpError::Throw(type_error(
+                    "Cannot read properties of null or undefined (reading property)",
+                )));
+            }
             return get_property_checked(object, key).map_err(binding_error_value);
         };
         let mut current = Some(handle.clone());
@@ -2659,7 +4739,373 @@ impl Interpreter {
             }
             current = prototype.as_ref().and_then(obj_as_object).cloned();
         }
+        // The prototype chain terminates at the realm's `%ObjectPrototype%`.
+        // Objects whose `[[Prototype]]` is None — notably primitive wrappers
+        // produced by `ToObject`, which carry no explicit proto — still resolve
+        // inherited properties (the `Symbol.iterator` builtin lives here) by
+        // consulting Object.prototype as the chain root.
+        if let Some(op) = self
+            .object_prototype()
+            .as_ref()
+            .and_then(obj_as_object)
+            .cloned()
+        {
+            let desc = if let ValueData::Symbol(sym) = key.data() {
+                op.borrow().symbol_properties.get(&sym.id).cloned()
+            } else {
+                op.borrow().properties.get(&prop_name(key)).cloned()
+            };
+            if let Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) = desc {
+                return Ok(value);
+            }
+        }
         get_property_checked(object, key).map_err(binding_error_value)
+    }
+
+    /// Convert a `Value` into a `PropertyKey` using ToPropertyKey semantics.
+    /// Strings and integers map to `PropertyKey::String`; symbols map to
+    /// `PropertyKey::Symbol`; other primitives are stringified. Returns `None`
+    /// for values that cannot be a property key (objects whose `toString` does
+    /// not yield a primitive in the milestone subset — these are dropped by the
+    /// caller, matching the silent-drop behaviour of CopyDataProperties' trap
+    /// result handling).
+    fn value_to_property_key(&self, value: &Value) -> Option<js_runtime::object::PropertyKey> {
+        match value.data() {
+            ValueData::String(s) => Some(js_runtime::object::PropertyKey::String(
+                s.as_str().to_string(),
+            )),
+            ValueData::Integer(i) => Some(js_runtime::object::PropertyKey::String(i.to_string())),
+            ValueData::Number(_) | ValueData::Boolean(_) | ValueData::BigInt(_) => {
+                Some(js_runtime::object::PropertyKey::String(prop_name(value)))
+            }
+            ValueData::Symbol(symbol) => {
+                Some(js_runtime::object::PropertyKey::Symbol(symbol.clone()))
+            }
+            // null/undefined/objects: not a valid property key in the contexts
+            // this helper serves (CopyDataProperties trap results, exclusion
+            // lists). Drop silently rather than throw.
+            _ => None,
+        }
+    }
+
+    /// `[[OwnPropertyKeys]]` — observable. For a Proxy exotic object the
+    /// `ownKeys` trap is invoked when present; otherwise the call delegates to
+    /// the ordinary `OwnPropertyKeys` algorithm (`own_property_keys_ordered`).
+    ///
+    /// Returns the keys in spec order: array indices ascending, then string
+    /// keys in creation order, then symbols. For a Proxy trap result we apply
+    /// the spec's de-duplication and re-ordering (integers ascending, then new
+    /// strings, then symbols) so downstream consumers see a canonical order
+    /// regardless of what the trap returned.
+    fn own_property_keys(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        source: &Value,
+    ) -> Result<Vec<js_runtime::object::PropertyKey>, InterpError> {
+        // Proxy exotic object: route through the `ownKeys` trap.
+        if let Some(proxy) = obj_as_object(source).and_then(|object| object.borrow().proxy.clone())
+        {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("ownKeys"),
+                &proxy.handler,
+            )?;
+            if trap.is_undefined() {
+                return self.own_property_keys(modules, &proxy.target);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy ownKeys trap is not callable",
+                )));
+            }
+            let trap_result = self.call_value(modules, trap, vec![proxy.target], proxy.handler)?;
+            // The trap must return an object (Array exotic). Iterate via the
+            // observed `length` and integer indices.
+            let length = self.get_property_value(
+                modules,
+                &trap_result,
+                &Value::string("length"),
+                &trap_result,
+            )?;
+            let n = match length.data() {
+                ValueData::Integer(i) => *i as usize,
+                ValueData::Number(n) => *n as usize,
+                _ => 0,
+            };
+            let mut keys: Vec<js_runtime::object::PropertyKey> = Vec::with_capacity(n);
+            for i in 0..n {
+                let element = self.get_property_value(
+                    modules,
+                    &trap_result,
+                    &Value::string(i.to_string()),
+                    &trap_result,
+                )?;
+                if let Some(key) = self.value_to_property_key(&element) {
+                    keys.push(key);
+                }
+            }
+            // Canonicalise the order per `[[OwnPropertyKeys]]` for proxy exotic
+            // objects: integer-index strings ascending, then non-index strings
+            // in trap order, then symbols in trap order; drop exact-duplicate
+            // keys (SameValue property-key comparison).
+            Ok(canonicalise_own_property_keys(keys))
+        } else {
+            // Ordinary object (or primitive wrapper once ToObject lands).
+            let handle = obj_as_object(source)
+                .ok_or_else(|| InterpError::Throw(type_error("OwnPropertyKeys on a non-object")))?
+                .clone();
+            let keys = {
+                let mut borrowed = handle.borrow_mut();
+                borrowed.own_property_keys_ordered()
+            };
+            Ok(keys)
+        }
+    }
+
+    /// `[[GetOwnProperty]]` — observable. For a Proxy exotic object the
+    /// `getOwnPropertyDescriptor` trap is invoked when present; otherwise the
+    /// ordinary lookup is used on the source's own property storage (string +
+    /// symbol maps). Returns a cloned descriptor or `None` when the key is
+    /// absent.
+    fn get_own_property(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        source: &Value,
+        key: &js_runtime::object::PropertyKey,
+    ) -> Result<Option<PropertyDescriptor>, InterpError> {
+        if let Some(proxy) = obj_as_object(source).and_then(|object| object.borrow().proxy.clone())
+        {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("getOwnPropertyDescriptor"),
+                &proxy.handler,
+            )?;
+            if trap.is_undefined() {
+                return self.get_own_property(modules, &proxy.target, key);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy getOwnPropertyDescriptor trap is not callable",
+                )));
+            }
+            let key_value = key.to_value();
+            let descriptor_obj =
+                self.call_value(modules, trap, vec![proxy.target, key_value], proxy.handler)?;
+            if descriptor_obj.is_nullish() {
+                return Ok(None);
+            }
+            // Materialise a PropertyDescriptor from the trap's descriptor
+            // object, reading `value`/`get`/`set`/`writable`/`enumerable`/
+            // `configurable`. Only the enumerable flag is load-bearing for
+            // CopyDataProperties; we still populate the rest so a future caller
+            // can apply `validate_and_apply_property_descriptor` faithfully.
+            Ok(self.descriptor_from_object(modules, &descriptor_obj)?)
+        } else {
+            let handle = obj_as_object(source)
+                .ok_or_else(|| InterpError::Throw(type_error("GetOwnProperty on a non-object")))?
+                .clone();
+            let borrowed = handle.borrow();
+            Ok(match key {
+                js_runtime::object::PropertyKey::String(name) => {
+                    borrowed.properties.get(name).cloned()
+                }
+                js_runtime::object::PropertyKey::Symbol(symbol) => {
+                    borrowed.symbol_properties.get(&symbol.id).cloned()
+                }
+            })
+        }
+    }
+
+    /// Build a `PropertyDescriptor` from a descriptor object returned by a
+    /// Proxy `getOwnPropertyDescriptor` trap (or by `Object.getOwnPropertyDescriptor`).
+    /// Reads the enumerable/writable/configurable flags and either `value` or
+    /// `get`/`set`. Missing flags default to absent (no-attribute).
+    fn descriptor_from_object(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        desc: &Value,
+    ) -> Result<Option<PropertyDescriptor>, InterpError> {
+        if desc.is_nullish() {
+            return Ok(None);
+        }
+        let has_flag = |self_: &mut Self, name: &str| -> Result<bool, InterpError> {
+            let present = self_.has_property_value(modules, desc, &Value::string(name))?;
+            if !present {
+                return Ok(false);
+            }
+            let v = self_.get_property_value(modules, desc, &Value::string(name), desc)?;
+            Ok(is_truthy(&v))
+        };
+        let enumerable = has_flag(self, "enumerable")?;
+        let writable = has_flag(self, "writable")?;
+        let configurable = has_flag(self, "configurable")?;
+        let has_get = self.has_property_value(modules, desc, &Value::string("get"))?;
+        let has_set = self.has_property_value(modules, desc, &Value::string("set"))?;
+        let attr = js_runtime::object::Attribute {
+            writable,
+            enumerable,
+            configurable,
+        };
+        if has_get || has_set {
+            let get = if has_get {
+                self.get_property_value(modules, desc, &Value::string("get"), desc)?
+            } else {
+                Value::undefined()
+            };
+            let set = if has_set {
+                self.get_property_value(modules, desc, &Value::string("set"), desc)?
+            } else {
+                Value::undefined()
+            };
+            Ok(Some(PropertyDescriptor::Accessor {
+                get: if get.is_function() {
+                    Some(get)
+                } else if get.is_nullish() {
+                    None
+                } else {
+                    Some(get)
+                },
+                set: if set.is_function() {
+                    Some(set)
+                } else if set.is_nullish() {
+                    None
+                } else {
+                    Some(set)
+                },
+                attr,
+            }))
+        } else {
+            let value = self.get_property_value(modules, desc, &Value::string("value"), desc)?;
+            Ok(Some(PropertyDescriptor::Data { value, attr }))
+        }
+    }
+
+    /// `CreateDataPropertyOrThrow(target, key, value)` — installs a fresh
+    /// writable/enumerable/configurable data property. Routes through
+    /// `validate_and_apply_property_descriptor` so the target's
+    /// `[[DefineOwnProperty]]` invariants are enforced (extensibility,
+    /// non-configurable preservation, etc.). The target is assumed to be an
+    /// ordinary object created by the caller.
+    fn create_data_property(
+        &mut self,
+        _modules: &BytecodeGraph<'_>,
+        target: &Value,
+        key: &js_runtime::object::PropertyKey,
+        value: Value,
+    ) -> Result<(), InterpError> {
+        let handle = obj_as_object(target)
+            .ok_or_else(|| {
+                InterpError::Internal("CreateDataProperty target is not an object".into())
+            })?
+            .clone();
+        let extensible = !handle.borrow().non_extensible;
+        let descriptor = PropertyDescriptor::Data {
+            value,
+            attr: js_runtime::object::Attribute::writable(),
+        };
+        crate::builtins::validate_and_apply_property_descriptor(
+            &handle,
+            key.clone(),
+            descriptor,
+            crate::builtins::Presence {
+                value: true,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+                get: false,
+                set: false,
+            },
+            extensible,
+        )?;
+        Ok(())
+    }
+
+    /// ECMA-262 `CopyDataProperties ( target, source, excludedItems )`.
+    ///
+    /// Full observable implementation routed through the Interpreter's own
+    /// property primitives:
+    ///   - `ToObject(source)`; null/undefined → return Ok(()) immediately;
+    ///   - `source.[[OwnPropertyKeys]]()` (Proxy `ownKeys` trap honoured);
+    ///   - for each key not in `excluded` (SameValue property-key compare),
+    ///     `source.[[GetOwnProperty]](key)` (Proxy `getOwnPropertyDescriptor`
+    ///     trap honoured); skip if absent or non-enumerable;
+    ///   - `Get(source, key)` — invokes accessor getters and the Proxy `get`
+    ///     trap via `get_property_value`;
+    ///   - `CreateDataProperty(target, key, value)` —
+    ///     `validate_and_apply_property_descriptor`.
+    ///
+    /// `target` is a fresh current-realm ordinary object created by the caller.
+    /// `excluded` is a slice of already-evaluated property keys (strings or
+    /// symbols). Returns `Ok(())` on normal completion; any abrupt completion
+    /// raised by an observed getter/trap propagates as `Err(Throw(...))`.
+    pub(crate) fn copy_data_properties(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        target: &Value,
+        source: &Value,
+        excluded: &[Value],
+    ) -> Result<(), InterpError> {
+        // 1. If source is null or undefined, return normal.
+        if matches!(source.data(), ValueData::Null | ValueData::Undefined) {
+            return Ok(());
+        }
+
+        // 2. ToObject(source). Agent C provides boxing for primitives; for the
+        //    milestone subset null/undefined are already rejected above and
+        //    non-object primitives are boxed by `to_object` (Numbers/Strings/
+        //    Booleans/Symbols) or rejected with TypeError.
+        let source_obj = crate::builtins::to_object(source, &self.ctx.realm.borrow())?;
+
+        // 3. Build the exclusion set as PropertyKey values once, comparing with
+        //    SameValue-on-property-key semantics (string equality or symbol
+        //    identity by `id`). Repeated/computed keys collapse by identity.
+        let excluded_keys: Vec<js_runtime::object::PropertyKey> = excluded
+            .iter()
+            .filter_map(|v| self.value_to_property_key(v))
+            .collect();
+
+        // 4. source.[[OwnPropertyKeys]]() in spec order (Proxy ownKeys trap
+        //    honoured; the helper canonicalises the order).
+        let keys = self.own_property_keys(modules, &source_obj)?;
+
+        // 5. For each nextKey, in order:
+        //    a. skip if excluded (SameValue property-key comparison);
+        //    b. [[GetOwnProperty]] (Proxy getOwnPropertyDescriptor trap); skip
+        //       if absent or non-enumerable;
+        //    c. Get(source, nextKey) — observes accessor getters and the Proxy
+        //       get trap;
+        //    d. CreateDataProperty(target, nextKey, propValue).
+        for key in keys {
+            // 5a. Exclusion test.
+            if excluded_keys.iter().any(|e| e.same_key(&key)) {
+                continue;
+            }
+
+            // 5b. GetOwnProperty + enumerability.
+            let Some(descriptor) = self.get_own_property(modules, &source_obj, &key)? else {
+                continue;
+            };
+            let enumerable = match &descriptor {
+                PropertyDescriptor::Data { attr, .. } => attr.enumerable,
+                PropertyDescriptor::Accessor { attr, .. } => attr.enumerable,
+            };
+            if !enumerable {
+                continue;
+            }
+
+            // 5c. Get(source, key). `get_property_value` invokes accessor
+            //     getters (call_value) and the Proxy `get` trap.
+            let key_value = key.to_value();
+            let prop_value =
+                self.get_property_value(modules, &source_obj, &key_value, &source_obj)?;
+
+            // 5d. CreateDataPropertyOrThrow on the target.
+            self.create_data_property(modules, target, &key, prop_value)?;
+        }
+
+        Ok(())
     }
 
     fn has_property_value(
@@ -2738,6 +5184,19 @@ impl Interpreter {
         {
             return frame.upvalues[index].get().map_err(binding_error_value);
         }
+        // GlobalEnvironmentRecord.HasBinding: a top-level `let`/`const`/`class`
+        // (global_lexical) shadows the intrinsics cache and the global object.
+        let lexical_cell = self
+            .ctx
+            .realm
+            .borrow()
+            .global_lexical
+            .borrow()
+            .get(name)
+            .cloned();
+        if let Some(cell) = lexical_cell {
+            return cell.get().map_err(binding_error_value);
+        }
         let global_binding = self.ctx.realm.borrow().globals.get(name).cloned();
         let global_binding = global_binding.or_else(|| {
             let global = Value::object(self.ctx.realm.borrow().global_object.clone());
@@ -2759,7 +5218,7 @@ impl Interpreter {
         name: &str,
         value: Value,
     ) -> Result<(), InterpError> {
-        let (local, upvalue) = {
+        let (local, upvalue, is_strict) = {
             let frame = self.frames.last().expect("active frame");
             let function = func_ref(module, frame.func_index);
             (
@@ -2768,25 +5227,66 @@ impl Interpreter {
                     .upvalue_names
                     .iter()
                     .position(|candidate| candidate == name),
+                function.is_strict,
             )
         };
         if let Some(slot) = local {
             return self.top().locals[slot as usize]
-                .set(value)
+                .set_mutable(value)
                 .map_err(binding_error_value);
         }
         if let Some(index) = upvalue {
             return self.top().upvalues[index]
-                .set(value)
+                .set_mutable(value)
                 .map_err(binding_error_value);
         }
-        self.ctx
+        // A top-level lexical binding (`global_lexical`) takes the assignment
+        // through its cell: `let` accepts, `const` rejects (TypeError), TDZ
+        // rejects (ReferenceError) — all via the cell's own rules. This is the
+        // SetMutableBinding path for a global lexical reached through a dynamic
+        // (`with`) name.
+        let lexical_cell = self
+            .ctx
             .realm
-            .borrow_mut()
-            .globals
-            .insert(name.to_string(), value.clone());
+            .borrow()
+            .global_lexical
+            .borrow()
+            .get(name)
+            .cloned();
+        if let Some(cell) = lexical_cell {
+            return cell.set_mutable(value).map_err(binding_error_value);
+        }
+        // A `var`/`function` global binding lives on the global object. A
+        // dynamic (`with`-reached or compile-time-unresolved) name that matches
+        // an existing global property assigns there in BOTH strict and sloppy
+        // mode; only a truly undeclared name is a strict ReferenceError (sloppy
+        // mode creates it as a legacy implicit global).
         let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-        set_property(&global, &Value::string(name), value);
+        let key = Value::string(name);
+        if has_property(&global, &key) {
+            // PutValue on an existing global property: [[Set]] respects the
+            // property's attributes. A non-writable data property (the
+            // restricted globals NaN/Infinity/undefined, or any frozen/non-
+            // writable property) and an accessor with no setter reject the
+            // write — strict mode throws TypeError, sloppy mode silently
+            // no-ops (ECMA-262 6.2.6.2 PutValue).
+            let wrote = set_property_checked(&global, &key, value);
+            if !wrote && is_strict {
+                let message = format!("Cannot assign to read only property '{name}'");
+                return Err(InterpError::Throw(type_error(&message)));
+            }
+            return Ok(());
+        }
+        if is_strict {
+            return Err(InterpError::Throw(crate::builtins::error_ctor(
+                &Value::undefined(),
+                &[Value::string(format!("{name} is not defined"))],
+                "ReferenceError",
+            )));
+        }
+        // Sloppy implicit-global creation: write the global OBJECT property
+        // only (the intrinsics `globals` cache is reserved for realm built-ins).
+        set_property(&global, &key, value);
         Ok(())
     }
 
@@ -2798,6 +5298,18 @@ impl Interpreter {
                 .upvalue_names
                 .iter()
                 .any(|candidate| candidate == name)
+        {
+            return false;
+        }
+        // A top-level `let`/`const`/`class` binding is non-configurable and
+        // cannot be deleted.
+        if self
+            .ctx
+            .realm
+            .borrow()
+            .global_lexical
+            .borrow()
+            .contains(name)
         {
             return false;
         }
@@ -2842,13 +5354,26 @@ impl Interpreter {
         let Some(handle) = obj_as_object(object).cloned() else {
             return Ok(set_property_checked(receiver, key, value));
         };
+        // Symbol-keyed properties live in `symbol_properties`; string keys
+        // (incl. numeric indices) in `properties`. `set_property_value` must
+        // consult the right table so a symbol-keyed accessor's setter is
+        // invoked (e.g. `obj[symbol] = v` on an object with a `set [sym](){}`).
+        let symbol_key = match key.data() {
+            ValueData::Symbol(symbol) => Some(symbol.id),
+            _ => None,
+        };
         let name = prop_name(key);
         let mut current = Some(handle);
         while let Some(candidate) = current {
             let (descriptor, prototype, namespace) = {
                 let data = candidate.borrow();
+                let descriptor = if let Some(id) = symbol_key {
+                    data.symbol_properties.get(&id).cloned()
+                } else {
+                    data.properties.get(&name).cloned()
+                };
                 (
-                    data.properties.get(&name).cloned(),
+                    descriptor,
                     data.proto.clone(),
                     data.module_namespace.is_some(),
                 )
@@ -2920,21 +5445,59 @@ impl Interpreter {
     ) -> Result<Value, InterpError> {
         let host_frame = self.frames.is_empty();
         if host_frame {
-            let module_index = callee
-                .as_function()
-                .map(|function| function.module_index as usize)
-                .unwrap_or(0);
-            let module_ptr = self.module_ptr(modules, module_index).ok_or_else(|| {
-                InterpError::Internal(format!(
-                    "PromiseJob callback refers to missing module {module_index}"
-                ))
-            })?;
-            let module = unsafe { &*module_ptr };
-            self.frames
-                .push(CallFrame::for_module(module_index, 0, 0, module.main.span));
+            // A PromiseJob callback may be a Script/eval function (code !=
+            // NULL) whose bytecode lives in the code store, or a module-graph
+            // function resolved via `module_index`. The host frame is
+            // transient — `invoke` re-resolves the callee — but it must carry
+            // the retained handle so any step it runs finds valid bytecode.
+            let (module_index, code, retained, span) = match callee.as_function() {
+                Some(f) if !f.code.is_null() => {
+                    let rc = self
+                        .persistent
+                        .borrow()
+                        .resolve_code(f.code)
+                        .ok_or_else(|| {
+                            InterpError::Internal("host callback CodeId not registered".into())
+                        })?;
+                    let span = rc.main.span;
+                    (0usize, f.code, Some(rc), span)
+                }
+                Some(f) => {
+                    let module_index = f.module_index as usize;
+                    let module_ptr = self.module_ptr(modules, module_index).ok_or_else(|| {
+                        InterpError::Internal(format!(
+                            "PromiseJob callback refers to missing module {module_index}"
+                        ))
+                    })?;
+                    let span = unsafe { &*module_ptr }.main.span;
+                    (module_index, js_runtime::code::CodeId::NULL, None, span)
+                }
+                None => (
+                    0usize,
+                    js_runtime::code::CodeId::NULL,
+                    None,
+                    js_syntax::Span::DUMMY,
+                ),
+            };
+            let mut frame = CallFrame::for_module(module_index, 0, 0, span);
+            if let Some(module) = retained {
+                frame.set_stored_code(code, module);
+            }
+            self.frames.push(frame);
         }
         let target = self.frames.len();
-        self.invoke(modules, callee, args, this, is_construct);
+        // `invoke` returns `Err` directly for a native throw, a non-callable
+        // callee, the call-depth limit, or a missing module. Route it through
+        // the same handler path as a step-time throw so an enclosing try/catch
+        // catches it exactly once (no pending-error side channel).
+        if let Err(e) = self.invoke(modules, callee, args, this, is_construct) {
+            if let Err(e) = self.handle_exception(modules, e, target) {
+                if host_frame {
+                    self.frames.clear();
+                }
+                return Err(e);
+            }
+        }
         // `invoke` may have pushed a frame (bytecode callee) or already pushed
         // a result (native/done-generator). Step until the frame unwinds.
         while self.frames.len() > target {
@@ -3025,17 +5588,22 @@ impl Interpreter {
         self.jobs.push_back(job);
     }
 
+    /// Settle the current request (its promise has been fulfilled/rejected)
+    /// and, if another request is queued, start it via the microtask queue
+    /// (AsyncGeneratorResumeNext). `active_request` must be `None` here — the
+    /// settled request's promise is owned by whoever settled it and was already
+    /// drained from `active_request`.
     fn finish_async_generator_request(&mut self, generator: Rc<RefCell<GeneratorState>>) {
-        let request = {
+        let next = {
             let mut state = generator.borrow_mut();
-            state.async_executing = false;
-            let request = state.async_queue.pop_front();
-            if request.is_some() {
-                state.async_executing = true;
-            }
-            request
+            let async_state = state.async_state.as_mut().expect("async generator state");
+            debug_assert!(
+                async_state.active_request.is_none(),
+                "finish_async_generator_request with an active request"
+            );
+            async_state.queue.pop_front()
         };
-        if let Some(request) = request {
+        if let Some(request) = next {
             self.jobs
                 .push_back(PromiseJob::AsyncGeneratorRequest { generator, request });
         }
@@ -3100,6 +5668,19 @@ impl Interpreter {
                     }
                 }
                 PromiseJob::AsyncGeneratorRequest { generator, request } => {
+                    // This is a QUEUED request now starting. It is not active
+                    // yet; install it as the active request before running the
+                    // body so a nested `.next()` during the request queues.
+                    {
+                        let mut state = generator.borrow_mut();
+                        let async_state =
+                            state.async_state.as_mut().expect("async generator state");
+                        debug_assert!(
+                            async_state.active_request.is_none(),
+                            "starting queued request while one is active"
+                        );
+                        async_state.active_request = Some(request.clone());
+                    }
                     if generator.borrow().done {
                         match request.kind {
                             GeneratorResumeKind::Throw => crate::builtins::reject_promise(
@@ -3118,12 +5699,16 @@ impl Interpreter {
                                 iter_result(Value::undefined(), true),
                             ),
                         }
+                        {
+                            let mut state = generator.borrow_mut();
+                            state.async_state.as_mut().unwrap().active_request = None;
+                        }
                         self.finish_async_generator_request(generator);
                         continue;
                     }
                     let target_depth = self.frames.len();
                     let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
-                    self.checkout_generator(generator.clone(), request.kind, request.value);
+                    self.checkout_generator(generator.clone(), request.kind, request.value)?;
                     self.top().async_generator_promise = Some(request.promise);
                     while self.frames.len() > target_depth {
                         match self.step(modules) {
@@ -3157,18 +5742,44 @@ impl Interpreter {
         argument: Value,
         rejected: bool,
     ) -> Result<(), InterpError> {
+        // An async-generator await reaction: dispatch on the recorded await-site.
+        if let Some(continuation) = self.suspended_async_generators.remove(&await_id) {
+            return self.resume_async_generator_await(
+                modules,
+                continuation.generator,
+                argument,
+                rejected,
+            );
+        }
+
         let continuation = self.suspended_async.remove(&await_id).ok_or_else(|| {
             InterpError::Internal(format!("missing async continuation {await_id}"))
         })?;
         let target_depth = self.frames.len();
         let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
         let mut frame = continuation.frame;
-        if !rejected {
+        if !rejected && continuation.push_result {
             frame.stack.push(argument.clone());
         }
+        // A resumed `DisposeResources` suspension carries its in-flight disposal
+        // (remaining records + aggregation chain + pending completion). The pc
+        // replays the `DisposeResources` instruction; stash the continuation on
+        // the frame so `dispose_scope` resumes it rather than starting fresh
+        // (which would lose the already-disposed records).
+        frame.dispose_continuation = continuation.dispose;
         self.frames.push(frame);
         if rejected {
-            self.handle_exception(modules, InterpError::Throw(argument), target_depth)?;
+            if continuation.push_result {
+                // An ordinary `await` rejection: inject a throw at the await
+                // point, catchable by the enclosing try/catch.
+                self.handle_exception(modules, InterpError::Throw(argument), target_depth)?;
+            } else {
+                // An async disposer rejected: record it as the pending throw
+                // completion so the resumed `DisposeResources` aggregates it
+                // (the disposer "threw"). No handler to route through — the
+                // dispose sequence turns it into `%SuppressedError%`/throw.
+                self.top().completion = Some(js_runtime::value::Completion::Throw(argument));
+            }
         }
         while self.frames.len() > target_depth {
             match self.step(modules) {
@@ -3186,6 +5797,269 @@ impl Interpreter {
             while caller.stack.depth() > depth {
                 caller.stack.pop();
             }
+        }
+        Ok(())
+    }
+
+    /// Resume an async generator whose await reaction fired. The await-site
+    /// (recorded in `async_state.await_site`) determines the behavior:
+    ///
+    /// - `YieldValue` FULFILLED: ONLY the active request's IteratorResult is
+    ///   completed (`{value, done:false}`); the body stays suspended at the
+    ///   `yield`. The next consumer request resumes the body.
+    /// - `YieldValue` REJECTED: the rejection is injected as a Throw completion
+    ///   at the `yield` expression (so a `try/catch` can catch it); if it
+    ///   escapes the body, the active request promise rejects.
+    /// - `DelegateResult` / `DelegateValue` / `CloseResult` / `ReturnValue`
+    ///   FULFILLED: the settled value is pushed onto the frame stack and the
+    ///   body is resumed at the `yield*` instruction (which consumes the site).
+    ///   A REJECTION at a yield* await is injected as a Throw at the `yield*`.
+    ///
+    /// The active request promise is never resolved here for the fulfilled
+    /// cases that resume the body — it stays owned by `active_request`.
+    fn resume_async_generator_await(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        generator: Rc<RefCell<GeneratorState>>,
+        argument: Value,
+        rejected: bool,
+    ) -> Result<(), InterpError> {
+        let site = {
+            let state = generator.borrow();
+            state
+                .async_state
+                .as_ref()
+                .expect("resumed async generator has no state")
+                .await_site
+                .clone()
+        };
+        let Some(site) = site else {
+            return Err(InterpError::Internal(
+                "async generator await reaction without an await-site".into(),
+            ));
+        };
+        let request_promise = {
+            let state = generator.borrow();
+            state
+                .async_state
+                .as_ref()
+                .and_then(|s| s.active_request.as_ref())
+                .map(|r| r.promise.clone())
+        };
+
+        // ---- Fulfilled plain `yield v`: complete the active request ONLY ----
+        if !rejected && matches!(site, js_runtime::value::AsyncGeneratorAwaitSite::YieldValue) {
+            {
+                let mut state = generator.borrow_mut();
+                state.async_state.as_mut().unwrap().await_site = None;
+            }
+            if let Some(promise) = request_promise {
+                crate::builtins::fulfill_promise(self, promise, iter_result(argument, false));
+            }
+            self.take_active_request(&generator);
+            self.finish_async_generator_request(generator);
+            return Ok(());
+        }
+
+        // ---- `yield* .return(v)` with no delegate return(): complete ----
+        if !rejected
+            && matches!(
+                site,
+                js_runtime::value::AsyncGeneratorAwaitSite::ReturnValue
+            )
+        {
+            {
+                let mut state = generator.borrow_mut();
+                state.async_state.as_mut().unwrap().await_site = None;
+            }
+            let mut frame = self.checkout_generator_frame(generator.clone())?;
+            frame.async_generator_promise = request_promise;
+            self.frames.push(frame);
+            let _ = self.complete_generator_request(argument)?;
+            return Ok(());
+        }
+
+        // ---- Rejected await: inject a Throw at the yield/yield* expression ----
+        if rejected {
+            {
+                let mut state = generator.borrow_mut();
+                state.async_state.as_mut().unwrap().await_site = None;
+            }
+            let target_depth = self.frames.len();
+            let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
+            let mut frame = self.checkout_generator_frame(generator.clone())?;
+            frame.async_generator_promise = request_promise;
+            frame.stack.push(argument.clone());
+            self.frames.push(frame);
+            // The body's try/catch (if any) catches it. If it escapes, the
+            // generator frame's `async_generator_promise` makes
+            // `handle_exception` reject the active request and finish.
+            match self.handle_exception(modules, InterpError::Throw(argument.clone()), target_depth)
+            {
+                Ok(()) => {}
+                Err(InterpError::Throw(_)) => {
+                    self.reject_generator_promise(generator, InterpError::Throw(argument))?;
+                    return Ok(());
+                }
+                Err(other) => return Err(other),
+            }
+            while self.frames.len() > target_depth {
+                match self.step(modules) {
+                    Ok(Step::More) => {}
+                    Ok(Step::Done(_)) => break,
+                    Ok(Step::Suspend(_)) => {
+                        return Err(InterpError::Internal(
+                            "async generator rejection continuation entered module suspension"
+                                .into(),
+                        ))
+                    }
+                    Err(error) => {
+                        self.handle_exception(modules, error, target_depth)?;
+                    }
+                }
+            }
+            if let (Some(depth), Some(caller)) = (caller_stack_depth, self.frames.last_mut()) {
+                while caller.stack.depth() > depth {
+                    caller.stack.pop();
+                }
+            }
+            return Ok(());
+        }
+
+        // ---- Fulfilled yield* await: resume the body; `step_yield_star`
+        // consumes the await-site (the value is pushed and the pc is at the
+        // `YieldStar` instruction). The active request promise stays pending.
+        let target_depth = self.frames.len();
+        let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
+        let mut frame = self.checkout_generator_frame(generator.clone())?;
+        frame.async_generator_promise = request_promise;
+        frame.stack.push(argument.clone());
+        self.frames.push(frame);
+        while self.frames.len() > target_depth {
+            match self.step(modules) {
+                Ok(Step::More) => {}
+                Ok(Step::Done(_)) => break,
+                Ok(Step::Suspend(_)) => {
+                    return Err(InterpError::Internal(
+                        "async generator continuation entered module suspension".into(),
+                    ))
+                }
+                Err(error) => self.handle_exception(modules, error, target_depth)?,
+            }
+        }
+        if let (Some(depth), Some(caller)) = (caller_stack_depth, self.frames.last_mut()) {
+            while caller.stack.depth() > depth {
+                caller.stack.pop();
+            }
+        }
+        Ok(())
+    }
+
+    /// Check out a suspended generator's frame WITHOUT applying a resume
+    /// completion (the await continuation drives the resume itself). The frame
+    /// resumes at the saved PC; the `yield*` instruction consumes the
+    /// await-site on re-entry, and a plain `yield` re-await-checks the value.
+    fn checkout_generator_frame(
+        &mut self,
+        gen: Rc<RefCell<GeneratorState>>,
+    ) -> Result<CallFrame, InterpError> {
+        let (
+            module_index,
+            code,
+            func_index,
+            pc,
+            locals,
+            stack,
+            upvalues,
+            with_environments,
+            private_brands,
+            private_environment_stack,
+            this,
+            captured_this,
+            home_object,
+            reject_eval_arguments,
+            try_stack,
+            pending_completion,
+        ) = {
+            let mut s = gen.borrow_mut();
+            (
+                s.module_index,
+                s.code,
+                s.func_index,
+                s.pc,
+                std::mem::take(&mut s.locals),
+                std::mem::take(&mut s.stack),
+                std::mem::take(&mut s.upvalues),
+                std::mem::take(&mut s.with_environments),
+                std::mem::take(&mut s.private_brands),
+                std::mem::take(&mut s.private_environment_stack),
+                s.this.clone(),
+                s.captured_this.take(),
+                s.home_object.take(),
+                s.reject_eval_arguments,
+                std::mem::take(&mut s.try_stack),
+                s.pending_completion.take(),
+            )
+        };
+        let mut frame = CallFrame::for_module(
+            module_index as usize,
+            func_index as usize,
+            0,
+            js_syntax::Span::DUMMY,
+        );
+        if !code.is_null() {
+            frame.set_stored_code(code, self.resolve_frame_code(code)?);
+        }
+        frame.pc = pc;
+        frame.locals = locals;
+        frame.upvalues = upvalues;
+        frame.with_environments = with_environments;
+        frame.private_brands = private_brands;
+        frame.private_environment_stack = private_environment_stack;
+        frame.this = this.clone();
+        frame.this_binding = js_runtime::value::Cell::mutable(this);
+        frame.captured_this = captured_this;
+        frame.home_object = home_object;
+        frame.reject_eval_arguments = reject_eval_arguments;
+        frame.generator = Some(gen);
+        frame.try_stack = try_stack
+            .into_iter()
+            .map(|state| crate::frame::ActiveTry {
+                catch_pc: state.catch_pc,
+                finally_pc: state.finally_pc,
+            })
+            .collect();
+        frame.completion = pending_completion;
+        for v in stack {
+            frame.stack.push(v);
+        }
+        Ok(frame)
+    }
+
+    /// Reject an async generator's ACTIVE request promise when its body throws
+    /// with no catch (used when a resumed continuation throws). The active
+    /// request is completed (never popped from the queue — the active request
+    /// is the one running, so it is exactly the one to reject); a queued
+    /// request is NOT touched.
+    fn reject_generator_promise(
+        &mut self,
+        generator: Rc<RefCell<GeneratorState>>,
+        error: InterpError,
+    ) -> Result<(), InterpError> {
+        let InterpError::Throw(reason) = error else {
+            return Err(error);
+        };
+        let promise = {
+            let mut state = generator.borrow_mut();
+            state.done = true;
+            state.delegate = None;
+            let async_state = state.async_state.as_mut().expect("async generator state");
+            async_state.await_site = None;
+            async_state.active_request.take().map(|r| r.promise)
+        };
+        if let Some(promise) = promise {
+            crate::builtins::reject_promise(self, promise.clone(), reason);
+            self.finish_async_generator_request(generator);
         }
         Ok(())
     }
@@ -3367,6 +6241,11 @@ impl Interpreter {
             );
         }
         f.module_index = module_index as u32;
+        f.code = self
+            .frames
+            .last()
+            .map(|frame| frame.code_id())
+            .unwrap_or(js_runtime::code::CodeId::NULL);
         f.upvalues = upvalues;
         f.with_environments = self
             .frames
@@ -3504,7 +6383,11 @@ impl Interpreter {
         let mut superclass = None;
         let mut function_name = "<main>".to_string();
         let mut outer_bindings: HashMap<String, js_runtime::value::Cell> = HashMap::new();
-        let mut global_var_cells = Vec::new();
+        // Direct eval inherits the caller's strictness for early-error
+        // classification: a `"use strict"` directive in the calling function
+        // makes the eval'ed code strict too (ECMA-262 18.2.1.3 PerformEval /
+        // the eval ParseText step consults the calling context's strict flag).
+        let mut caller_strict = false;
         if direct {
             let frame = self.frames.last().ok_or_else(|| {
                 InterpError::Internal("direct eval has no active execution context".into())
@@ -3512,9 +6395,9 @@ impl Interpreter {
             inherited_brands = frame.private_brands.clone();
             this_value = self.current_this()?;
             superclass = frame.superclass.clone();
-            if let Some(module_ptr) = self.module_ptr(modules, frame.module_index) {
-                let module = unsafe { &*module_ptr };
+            if let Some(module) = Self::frame_module_ref(modules, frame) {
                 let function = func_ref(module, frame.func_index);
+                caller_strict = function.is_strict;
                 function_name = function.name.clone();
                 for (name, slot) in function.locals.entries() {
                     if let Some(cell) = frame.locals.get(slot as usize) {
@@ -3541,38 +6424,20 @@ impl Interpreter {
                     }
                 }
             }
-        } else {
-            // Script `var` bindings belong to the Global Environment Record.
-            // The baseline VM stores them in the entry frame for slot speed;
-            // expose those same cells to indirect eval's global environment.
-            for frame in &self.frames {
-                let Some(module_ptr) = self.module_ptr(modules, frame.module_index) else {
-                    continue;
-                };
-                let module = unsafe { &*module_ptr };
-                if frame.func_index != 0 || module.is_module {
-                    continue;
-                }
-                for (name, slot) in module.main.locals.entries() {
-                    if let Some(cell) = frame.locals.get(slot as usize) {
-                        if let Ok(value) = cell.get() {
-                            self.ctx
-                                .realm
-                                .borrow_mut()
-                                .globals
-                                .insert(name.to_string(), value);
-                            global_var_cells.push((name.to_string(), cell.clone()));
-                        }
-                    }
-                }
-                break;
-            }
         }
 
         let inside_initializer = function_name == "<class-instance-initializer>"
             || function_name == "<class-static-initializer>";
+        // A direct eval's code runs strict iff the caller runs strict (the
+        // calling function's `is_strict`, which already folds in `"use strict"`
+        // directives, class contexts and inheriting strict contexts). Indirect
+        // eval runs strict only inside a strict global context — here the
+        // enclosing `module.is_module` carries that flag via the calling
+        // function too. `private_names` alone previously forced strict, which
+        // wrongly let non-strict callers slip through (e.g. `arguments = 10`
+        // in a strict function's eval was accepted).
         let parse_context = js_parser::early_errors::EvalContext {
-            strict: direct && !private_names.is_empty(),
+            strict: caller_strict || (direct && !private_names.is_empty()),
             private_names: private_names.keys().cloned().collect(),
             allow_super_property: direct && superclass.is_some(),
             allow_super_call: false,
@@ -3610,71 +6475,103 @@ impl Interpreter {
                     .join("; ");
                 InterpError::Throw(type_error_named("SyntaxError", &message))
             })?;
-        let bytecode =
-            js_bytecode::compile_eval_program_with_source(&program, source, private_names, {
+        // A sloppy direct eval whose caller IS the global environment leaks
+        // var/function to the global object. Read the caller frame's explicit
+        // `runs_in_global_scope` attribute (set from the bytecode's
+        // `is_global_body` when the top-level frame was pushed) rather than
+        // guessing from `func_index`/`outer_bindings`, which cannot tell a
+        // Script `<main>` from a Module `<main>` (both func_index 0, both empty
+        // outer bindings) or from a no-locals ordinary function. Indirect eval
+        // ignores the caller (`direct` is false) — its own `is_global_body`
+        // decides whether it runs in the global scope.
+        let caller_is_global = direct && self.frames.last().is_some_and(|f| f.runs_in_global_scope);
+        let bytecode = js_bytecode::compile_eval_program_with_source(
+            &program,
+            source,
+            private_names,
+            {
                 let mut names: Vec<_> = outer_bindings.keys().cloned().collect();
                 names.sort();
                 names
-            })
-            .map_err(|errors| {
-                let message = errors
-                    .iter()
-                    .map(|diagnostic| diagnostic.message.clone())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                InterpError::Throw(type_error_named("SyntaxError", &message))
-            })?;
+            },
+            direct,
+            caller_is_global,
+            caller_strict,
+        )
+        .map_err(|errors| {
+            let message = errors
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            InterpError::Throw(type_error_named("SyntaxError", &message))
+        })?;
+
+        // GlobalDeclarationInstantiation for an eval body that runs in the
+        // global scope (an indirect eval, or a direct eval whose caller IS the
+        // global environment): its top-level var/function/lexical declarations
+        // enter the realm's GlobalEnvironmentRecord. A direct eval inside a
+        // function (outer_bindings non-empty) compiles to the slot model with
+        // empty global_declarations, so this is a no-op for it and the eval's
+        // declarations stay in the caller's environment — never mistaken for a
+        // Script global declaration.
+        let eval_bytecode = Rc::new(bytecode);
+        let eval_code_id = self
+            .persistent
+            .borrow_mut()
+            .register_code(eval_bytecode.clone())
+            .map_err(|_| InterpError::Internal("code store id space exhausted".into()))?;
+        self.global_declaration_instantiation(&eval_bytecode, eval_code_id, true)?;
 
         let mut ordered_bindings: Vec<_> = outer_bindings.into_iter().collect();
         ordered_bindings.sort_by(|left, right| left.0.cmp(&right.0));
         let outer_cells = ordered_bindings.into_iter().map(|(_, cell)| cell).collect();
-        let eval_module_index = modules.len() + self.eval_modules.len();
-        self.eval_modules
-            .push((eval_module_index, Box::new(bytecode)));
-        let result = self.run_eval_bytecode(
+        self.run_eval_bytecode(
             modules,
-            eval_module_index,
+            eval_code_id,
+            eval_bytecode,
             this_value,
             inherited_brands,
             superclass,
             outer_cells,
-        );
-        for (name, cell) in global_var_cells {
-            if let Some(value) = self.ctx.realm.borrow().globals.get(&name).cloned() {
-                let _ = cell.set(value);
-            }
-        }
-        result
+        )
     }
 
     fn run_eval_bytecode(
         &mut self,
         enclosing_modules: &BytecodeGraph<'_>,
-        eval_module_index: usize,
+        eval_code_id: js_runtime::code::CodeId,
+        eval_bytecode: Rc<BytecodeModule>,
         this_value: Value,
         private_brands: HashMap<u32, u64>,
         superclass: Option<Value>,
         outer_cells: Vec<js_runtime::value::Cell>,
     ) -> Result<Value, InterpError> {
-        let module_ptr = self
-            .module_ptr(enclosing_modules, eval_module_index)
-            .ok_or_else(|| InterpError::Internal("eval bytecode was not retained".into()))?;
-        let module = unsafe { &*module_ptr };
-        js_bytecode::verify_module(module).map_err(|errors| {
+        js_bytecode::verify_module(&eval_bytecode).map_err(|errors| {
             InterpError::Internal(format!("invalid eval bytecode: {}", errors[0]))
         })?;
         let caller_depth = self.frames.len();
         let mut frame = CallFrame::for_module(
-            eval_module_index,
             0,
-            module.main.locals.slot_count(),
-            module.main.span,
+            0,
+            eval_bytecode.main.locals.slot_count(),
+            eval_bytecode.main.span,
         );
+        frame.set_stored_code(eval_code_id, eval_bytecode.clone());
+        // An eval body runs in the global scope only when its declarations
+        // leak to the global object (compiler's `is_global_body`): a sloppy
+        // INDIRECT eval, or a sloppy DIRECT eval whose caller IS the global
+        // environment. A nested direct eval whose caller is a function, and
+        // any strict eval, keep their declarations in the eval's own frame.
+        frame.runs_in_global_scope = eval_bytecode.is_global_body;
+        // Apply per-slot BindingKind so a `let`/`const` declared inside the
+        // eval starts in the TDZ, matching direct eval's lexical behavior.
+        frame.locals = build_locals(&eval_bytecode.main, &[]);
         frame.this = this_value.clone();
         frame.this_binding = js_runtime::value::Cell::mutable(this_value);
         frame.private_brands = private_brands;
         frame.superclass = superclass;
-        frame.upvalues = module
+        frame.upvalues = eval_bytecode
             .main
             .upvalues
             .iter()
@@ -3759,16 +6656,15 @@ impl Interpreter {
         args: Vec<Value>,
         this: Value,
         is_construct: bool,
-    ) {
+    ) -> Result<(), InterpError> {
         let f = match callee.as_function() {
             Some(f) => f.clone(),
             None => {
-                self.pending_err = Some(InterpError::Throw(type_error(if is_construct {
+                return Err(InterpError::Throw(type_error(if is_construct {
                     "value is not a constructor"
                 } else {
                     "value is not callable"
                 })));
-                return;
             }
         };
         let mut args = args;
@@ -3786,8 +6682,7 @@ impl Interpreter {
         // `step → invoke → call_value → step`, so this prevents a native
         // stack-overflow abort on deep or runaway recursion.
         if self.frames.len() >= MAX_FRAMES {
-            self.pending_err = Some(InterpError::Internal("maximum call depth exceeded".into()));
-            return;
+            return Err(InterpError::Internal("maximum call depth exceeded".into()));
         }
         // Native (builtin) function: run it and handle the result.
         if let Some(nid) = f.native {
@@ -3808,41 +6703,113 @@ impl Interpreter {
                 }
                 Ok(NativeResult::ResumeGenerator(gen, kind, arg)) => {
                     self.error_trace = prior_trace;
-                    self.checkout_generator(gen, kind, arg);
+                    self.checkout_generator(gen, kind, arg)?;
                 }
                 Ok(NativeResult::ResumeAsyncGenerator(gen, kind, arg, promise)) => {
                     self.error_trace = prior_trace;
-                    self.checkout_generator(gen, kind, arg);
+                    self.checkout_generator(gen, kind, arg)?;
                     self.top().async_generator_promise = Some(promise);
                 }
-                Err(e) => self.pending_err = Some(e),
+                Err(e) => return Err(e),
             }
-            return;
+            return Ok(());
         }
         let module_index = f.module_index as usize;
-        let Some(module_ptr) = self.module_ptr(modules, module_index) else {
-            self.pending_err = Some(InterpError::Internal(format!(
-                "function refers to missing bytecode module {module_index}"
-            )));
-            return;
+        // Script/eval functions resolve their bytecode by `CodeId` from the
+        // engine code store (so a helper declared in one execution stays
+        // callable in the next); module-graph functions (code == NULL) resolve
+        // via `module_index` against the active graph. The retained `Rc` keeps
+        // the bytecode alive for the callee frame's lifetime; borrowing it
+        // here (no `Rc::as_ptr`) is sound because `callee_retained` outlives
+        // every use of `module` below.
+        let mut callee_retained: Option<Rc<BytecodeModule>> = None;
+        if !f.code.is_null() {
+            callee_retained = Some(self.resolve_frame_code(f.code)?);
+        }
+        let module: &BytecodeModule = match &callee_retained {
+            Some(rc) => &**rc,
+            None => {
+                let Some(module_ptr) = self.module_ptr(modules, module_index) else {
+                    return Err(InterpError::Internal(format!(
+                        "function refers to missing bytecode module {module_index}"
+                    )));
+                };
+                // SAFETY: graph modules outlive this dispatch call.
+                unsafe { &*module_ptr }
+            }
         };
-        let module = unsafe { &*module_ptr };
         let id = f.id as usize;
         let func = func_ref(module, id);
         // Calling a `function*` creates a generator object (it does not run).
         if func.is_generator && !is_construct {
-            let state = self.make_generator_state(module, module_index, id, &f, args, this);
-            self.top()
-                .stack
-                .push(Value::generator(Rc::new(RefCell::new(state))));
-            return;
+            let prologue_end = func.prologue_end;
+            if prologue_end == 0 {
+                // Simple parameters: nothing to run before the first `.next()`.
+                let state = self.make_generator_state(
+                    module,
+                    module_index,
+                    id,
+                    &f,
+                    callee.clone(),
+                    args,
+                    this,
+                );
+                self.top()
+                    .stack
+                    .push(Value::generator(Rc::new(RefCell::new(state))));
+                return Ok(());
+            }
+            // Non-simple parameters (destructuring / defaults / rest): run the
+            // parameter prologue synchronously so a parameter-initialization
+            // abrupt completion (e.g. `f(null)` where `f` destructures an
+            // array) throws at the call site rather than being deferred to the
+            // first `.next()`. The body itself stays lazy from `prologue_end`.
+            let state =
+                self.make_generator_state(module, module_index, id, &f, callee.clone(), args, this);
+            let gen = Rc::new(RefCell::new(state));
+            self.checkout_generator(gen.clone(), GeneratorResumeKind::Next, Value::undefined())?;
+            let target = self.frames.len();
+            let end = prologue_end as usize;
+            while self.frames.len() >= target {
+                if self.frames.last().is_some_and(|fr| fr.pc >= end) {
+                    break;
+                }
+                match self.step(modules) {
+                    Ok(Step::More) => {}
+                    Ok(Step::Done(_) | Step::Suspend(_)) => break,
+                    Err(e) => {
+                        // The prologue threw. The frame carries the generator
+                        // owner, so handle_exception runs any prologue finally
+                        // (e.g. array-pattern IterClose), marks the generator
+                        // done, and unwinds past it to the caller
+                        // (stop_depth = target - 1), propagating the abrupt
+                        // completion to the call site. It returns Err once the
+                        // generator frame is gone.
+                        if let Err(e) = self.handle_exception(modules, e, target - 1) {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            // Prologue completed normally: checkin the frame as a suspended-
+            // start state with `pc = prologue_end` (body entry).
+            if self.frames.len() >= target {
+                self.checkin_generator_start(gen.clone(), end);
+                self.top().stack.push(Value::generator(gen));
+            }
+            return Ok(());
         }
-        let (slot_count, param_count, span) = func_meta(module, id);
+        let (slot_count, _param_count, span) = func_meta(module, id);
         let mut nf = CallFrame::for_module(module_index, id, slot_count, span);
-        nf.arguments = args.clone();
-        for i in 0..(param_count as usize).min(args.len()) {
-            nf.locals[i] = new_cell(args[i].clone());
+        if let Some(rc) = &callee_retained {
+            nf.set_stored_code(f.code, rc.clone());
         }
+        nf.arguments = args.clone();
+        // Instantiate locals honoring per-slot BindingKind (TDZ for let/const,
+        // argument for parameters, undefined for var/scratch). This is what
+        // gives a `let`/`const` binding its Temporal Dead Zone before the
+        // declarator's `InitLocal` runs.
+        nf.locals = build_locals(func, &args);
         nf.upvalues = f.upvalues.clone();
         nf.with_environments = f.with_environments.clone();
         if func.is_async {
@@ -3869,7 +6836,202 @@ impl Interpreter {
             );
         nf.private_brands = f.private_brands;
         nf.class_field_keys = f.class_field_keys;
+        // Non-arrow functions get an Arguments exotic object bound to the
+        // `arguments` local slot. Arrows resolve `arguments` lexically.
+        if !func.is_arrow {
+            self.install_arguments_object(func, &callee, &args, &mut nf.locals);
+        }
         self.frames.push(nf);
+        Ok(())
+    }
+
+    /// Build the Arguments exotic object for a non-arrow function call and
+    /// install it into the `arguments` local slot (declared by the bytecode
+    /// compiler for every non-arrow function). Returns without doing anything
+    /// when the function has no `arguments` local (e.g. it is captured as an
+    /// upvalue, or the function is an arrow — arrows never reach here).
+    ///
+    /// Mapped (`!is_strict && is_simple_params`): the numeric indices
+    /// `[0, param_count)` share their `Cell` with the corresponding formal
+    /// parameter local, so writes to `arguments[i]` and the parameter stay in
+    /// sync. Unmapped: arguments are copied as ordinary own data properties.
+    fn install_arguments_object(
+        &self,
+        func: &BytecodeFunction,
+        callee: &Value,
+        args: &[Value],
+        locals: &mut [js_runtime::value::Cell],
+    ) {
+        // Use the compiler-recorded slot for the implicit Arguments object
+        // rather than re-resolving `"arguments"` by name: a function whose
+        // PARAMETER is literally named `arguments` has `arguments_object_slot
+        // == None` (the identifier binds to the parameter, ES5 S13_A15), and
+        // resolving by name would clobber that parameter with the exotic
+        // object.
+        let Some(slot) = func.arguments_object_slot else {
+            return;
+        };
+        let slot = slot as usize;
+        if slot >= locals.len() {
+            return;
+        }
+        let mapped = !func.is_strict && func.is_simple_params;
+        // ECMA-262 §10.4.4: arguments exotic objects inherit from
+        // `%ObjectPrototype%`, NOT `%ArrayPrototype%`. `@@iterator` is installed
+        // as an own symbol property on BOTH mapped and unmapped arguments,
+        // valued at `%Array.prototype.values%` (§10.4.4.7/§10.4.4.8 step 7).
+        let proto = self
+            .ctx
+            .realm
+            .borrow()
+            .object_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()));
+        let object = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut data = object.borrow_mut();
+            data.proto = proto;
+            data.class = "Arguments";
+            let param_count = func.locals.param_count as usize;
+            // Which parameter indices are mapped. CreateMappedArgumentsObject
+            // walks the formals backwards and skips a name already mapped, so a
+            // duplicate parameter name maps only its last occurrence; indices
+            // are mapped only while `i < argCount` (fewer args than formals →
+            // the trailing formal indices are NOT mapped) and only for
+            // identifier params.
+            let mapped_cells = if mapped {
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                let mut cells: Vec<Option<js_runtime::value::Cell>> =
+                    vec![None; param_count.min(args.len())];
+                for i in (0..param_count.min(args.len())).rev() {
+                    let name = func
+                        .locals
+                        .param_names
+                        .get(i)
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    if name.is_empty() || !seen.insert(name) {
+                        continue;
+                    }
+                    cells[i] = Some(locals[i].clone());
+                }
+                cells
+            } else {
+                Vec::new()
+            };
+            // Install every argument as a real data property so enumeration
+            // (Object.keys / spread / for-in) sees them. For mapped indices the
+            // get/set exotic path still consults the shared cell first, keeping
+            // the live parameter binding authoritative.
+            let indexed_attr = js_runtime::object::Attribute {
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            };
+            for (i, value) in args.iter().enumerate() {
+                data.insert_string_property(
+                    i.to_string(),
+                    js_runtime::object::PropertyDescriptor::Data {
+                        value: value.clone(),
+                        attr: indexed_attr,
+                    },
+                );
+            }
+            // `length` is `{ writable:true, enumerable:false, configurable:true }`
+            // for both mapped and unmapped arguments (§10.4.4.6 / §10.4.4.7).
+            data.insert_string_property(
+                "length".to_string(),
+                js_runtime::object::PropertyDescriptor::Data {
+                    value: Value::integer(args.len() as i32),
+                    attr: js_runtime::object::Attribute {
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+            // Both mapped and unmapped arguments install `@@iterator` =
+            // `%Array.prototype.values%` (§10.4.4.7 step 7 / §10.4.4.8 step 7).
+            // Use the STABLE intrinsic captured at realm bootstrap, so a user
+            // overwrite of `Array.prototype[Symbol.iterator]` does not change
+            // what freshly-created arguments objects expose.
+            let realm = self.ctx.realm.borrow();
+            if let Some(iter_fn) = realm.array_iterator_fn.clone() {
+                let sym = js_runtime::value::JsSymbol::iterator();
+                data.insert_symbol_property(
+                    sym.id,
+                    js_runtime::object::PropertyDescriptor::Data {
+                        value: iter_fn,
+                        attr: js_runtime::object::Attribute {
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    },
+                );
+            }
+            // The shared `%ThrowTypeError%` accessor function, present only for
+            // unmapped arguments (installed as the getter AND setter of the
+            // own `callee` / `caller` accessors).
+            let thrower = if mapped {
+                // Sloppy mapped arguments: `callee` is a real data property
+                // holding the invoked function, `{writable:true,
+                // enumerable:FALSE, configurable:true}` (§10.4.4.7 step 18).
+                data.insert_string_property(
+                    "callee".to_string(),
+                    js_runtime::object::PropertyDescriptor::Data {
+                        value: callee.clone(),
+                        attr: js_runtime::object::Attribute {
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    },
+                );
+                None
+            } else {
+                // `%ThrowTypeError%` is the realm singleton (minted once at
+                // bootstrap), so every unmapped arguments object shares the
+                // SAME getter/setter function.
+                let thrower = realm
+                    .throw_type_error
+                    .clone()
+                    .expect("realm %ThrowTypeError% not initialized");
+                // Unmapped arguments (strict OR non-simple params): `callee` is
+                // an own accessor property whose getter AND setter are the
+                // shared `%ThrowTypeError%` function — any read or write throws
+                // TypeError (§10.4.4.6 / OrdinaryCallBindArguments step 7).
+                // `%ThrowTypeError%` is a non-constructable function; the
+                // descriptor is { [[Get]]: thrower, [[Set]]: thrower,
+                //   [[Enumerable]]: false, [[Configurable]]: false }. `caller`
+                // is NOT an own property (§10.4.4.6 defines only `callee`).
+                let thrower_attr = js_runtime::object::Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                };
+                let thrower_accessor = js_runtime::object::PropertyDescriptor::Accessor {
+                    get: Some(thrower.clone()),
+                    set: Some(thrower.clone()),
+                    attr: thrower_attr,
+                };
+                data.insert_string_property("callee".to_string(), thrower_accessor);
+                Some(thrower)
+            };
+            data.arguments = Some(Rc::new(js_runtime::object::ArgumentsData {
+                parameter_cells: mapped_cells,
+                length: args.len(),
+                mapped,
+                callee: callee.clone(),
+                strict: func.is_strict,
+                thrower,
+                deleted: vec![false; if mapped { param_count } else { 0 }],
+            }));
+        }
+        // The slot is a `Var` initialised to undefined by build_locals; use
+        // set_mutable (InitializeBinding-or-assign for an already-initialised
+        // mutable binding) to publish the arguments object.
+        let _ = locals[slot].set_mutable(Value::object(object));
     }
 
     /// Build the suspended state for a freshly-called generator function.
@@ -3879,23 +7041,30 @@ impl Interpreter {
         module_index: usize,
         id: usize,
         f: &JsFunction,
+        callee: Value,
         args: Vec<Value>,
         this: Value,
     ) -> GeneratorState {
         let func = func_ref(module, id);
         let slot_count = func.locals.slot_count();
-        let mut locals: Vec<_> = (0..slot_count)
-            .map(|_| new_cell(Value::undefined()))
-            .collect();
-        for i in 0..(func.param_count as usize).min(args.len()) {
-            locals[i] = new_cell(args[i].clone());
+        // Same BindingKind-aware instantiation as `invoke`: let/const begin in
+        // the TDZ so a generator body reading them before the declarator runs
+        // raises ReferenceError, and parameter slots receive their argument.
+        let mut locals = build_locals(func, &args);
+        let _ = slot_count;
+        // Non-arrow generators get an Arguments exotic object too (arrow
+        // generators resolve `arguments` lexically and never reach here).
+        if !func.is_arrow {
+            self.install_arguments_object(func, &callee, &args, &mut locals);
         }
         GeneratorState {
             module_index: module_index as u32,
+            code: f.code,
             func_index: id as u32,
             pc: 0,
             locals,
             stack: Vec::new(),
+            arguments: args.clone(),
             upvalues: f.upvalues.clone(),
             with_environments: f.with_environments.clone(),
             private_brands: f.private_brands.clone(),
@@ -3911,9 +7080,10 @@ impl Interpreter {
             is_async: func.is_async,
             delegate: None,
             try_stack: Vec::new(),
-            pending_throw: None,
-            async_executing: false,
-            async_queue: VecDeque::new(),
+            pending_completion: None,
+            disposable_scopes: Vec::new(),
+            pending_control: None,
+            async_state: None,
             done: false,
             started: false,
         }
@@ -3927,11 +7097,12 @@ impl Interpreter {
         gen: Rc<RefCell<GeneratorState>>,
         kind: GeneratorResumeKind,
         arg: Value,
-    ) {
+    ) -> Result<(), InterpError> {
         let (
             done,
             started,
             module_index,
+            code,
             func_index,
             pc,
             locals,
@@ -3945,14 +7116,16 @@ impl Interpreter {
             home_object,
             reject_eval_arguments,
             try_stack,
-            pending_throw,
+            pending_completion,
+            disposable_scopes,
+            pending_control,
         ) = {
             let mut s = gen.borrow_mut();
             if s.done {
                 // Already finished: return {undefined, true}.
                 drop(s);
                 self.top().stack.push(iter_result(Value::undefined(), true));
-                return;
+                return Ok(());
             }
             let started = s.started;
             s.started = true;
@@ -3960,6 +7133,7 @@ impl Interpreter {
                 false,
                 started,
                 s.module_index,
+                s.code,
                 s.func_index,
                 s.pc,
                 std::mem::take(&mut s.locals),
@@ -3973,7 +7147,9 @@ impl Interpreter {
                 s.home_object.take(),
                 s.reject_eval_arguments,
                 std::mem::take(&mut s.try_stack),
-                s.pending_throw.take(),
+                s.pending_completion.take(),
+                std::mem::take(&mut s.disposable_scopes),
+                s.pending_control.take(),
             )
         };
         let _ = done;
@@ -3983,6 +7159,9 @@ impl Interpreter {
             0,
             js_syntax::Span::DUMMY,
         );
+        if !code.is_null() {
+            frame.set_stored_code(code, self.resolve_frame_code(code)?);
+        }
         frame.pc = pc;
         frame.locals = locals;
         frame.upvalues = upvalues;
@@ -4002,7 +7181,9 @@ impl Interpreter {
                 finally_pc: state.finally_pc,
             })
             .collect();
-        frame.pending_throw = pending_throw;
+        frame.completion = pending_completion;
+        frame.disposable_scopes = disposable_scopes;
+        frame.pending_control = pending_control;
         for v in stack {
             frame.stack.push(v);
         }
@@ -4010,6 +7191,7 @@ impl Interpreter {
             frame.generator_resume = Some((kind, arg));
         }
         self.frames.push(frame);
+        Ok(())
     }
 }
 
@@ -4097,6 +7279,43 @@ fn runtime_frame(module: &BytecodeModule, frame: &CallFrame) -> RuntimeFrame {
 fn func_meta(module: &BytecodeModule, id: usize) -> (u16, u16, js_syntax::Span) {
     let f = func_ref(module, id);
     (f.locals.slot_count(), f.param_count, f.span)
+}
+
+/// Build a fresh local-cell vector for `func`, honoring per-slot
+/// [`BindingKind`]:
+///
+/// - `Var`/synthesized slots → `Cell::mutable(undefined)` (hoisted, may be
+///   read before their declarator runs).
+/// - `Parameter` → `Cell::mutable(arg)`, or `mutable(undefined)` when fewer
+///   arguments were supplied than the slot position.
+/// - `Let` → `Cell::uninitialized(true)` (TDZ until `InitLocal`).
+/// - `Const` → `Cell::uninitialized(false)` (TDZ, then immutable).
+///
+/// The top-level `<main>` function has no `kinds` metadata (its slots come
+/// from the generic `CallFrame::for_module` path), so callers that need the
+/// legacy all-mutable behavior pass an empty kinds slice.
+fn build_locals(func: &BytecodeFunction, args: &[Value]) -> Vec<js_runtime::value::Cell> {
+    use js_runtime::value::Cell;
+    let kinds = func.locals.kinds();
+    let mut locals: Vec<Cell> = (0..func.locals.slot_count())
+        .map(|_| Cell::mutable(Value::undefined()))
+        .collect();
+    for (slot, kind) in kinds.iter().enumerate() {
+        if slot >= locals.len() {
+            break;
+        }
+        let cell = match kind {
+            BindingKind::Var => Cell::mutable(Value::undefined()),
+            BindingKind::Parameter => {
+                let arg = args.get(slot).cloned().unwrap_or_else(Value::undefined);
+                Cell::mutable(arg)
+            }
+            BindingKind::Let => Cell::uninitialized(true),
+            BindingKind::Const => Cell::uninitialized(false),
+        };
+        locals[slot] = cell;
+    }
+    locals
 }
 
 // ---- value semantics (milestone subset) ----------------------------------
@@ -4262,6 +7481,7 @@ pub(crate) fn eq_strict(a: Value, b: Value) -> bool {
         (Null, Null) | (Undefined, Undefined) => true,
         (Object(x), Object(y)) => Rc::ptr_eq(x, y),
         (Function(x), Function(y)) => Rc::ptr_eq(&x.object, &y.object),
+        (Generator(x), Generator(y)) => Rc::ptr_eq(x, y),
         (Symbol(x), Symbol(y)) => x.id == y.id,
         (BigInt(x), BigInt(y)) => x == y,
         (Symbol(_), _) | (_, Symbol(_)) => false,
@@ -4437,6 +7657,21 @@ pub(crate) fn prop_name(key: &Value) -> String {
     }
 }
 
+/// Parse `name` as an ECMA-262 array index (6.1.7.1 / 9.4.2): a string that is
+/// the canonical `ToString(ToUint32(P))` form AND not `2^32-1`. "00", "01",
+/// "1.0", "+1", "-1", "1e0" and friends all fail (their canonical form differs),
+/// so `arguments["00"]` is an ordinary property, never a mapped index.
+pub(crate) fn array_index(name: &str) -> Option<usize> {
+    let index = name.parse::<u32>().ok()?;
+    if index == u32::MAX {
+        return None;
+    }
+    if index.to_string() != name {
+        return None;
+    }
+    Some(index as usize)
+}
+
 /// `obj[key]` / `obj.key`. Walks the prototype chain; returns `undefined` for
 /// missing properties (no throw in the milestone subset). Strings expose
 /// `.length` and integer indexing.
@@ -4513,6 +7748,23 @@ fn get_property_checked(
     let Some(handle) = obj_as_object(obj) else {
         return Ok(Value::undefined());
     };
+    // Arguments Exotic Object: a live mapped numeric index delegates to the
+    // shared parameter cell (two-way binding with the formal parameter). Only
+    // canonical array indices map; "00"/"01"/"1.0" are ordinary properties.
+    // `length`/`callee`/`caller` are REAL own properties installed at call
+    // entry, so they fall through to the ordinary walk below.
+    if let Some(args) = handle.borrow().arguments.clone() {
+        if let Some(index) = array_index(&name) {
+            if args.mapped
+                && index < args.parameter_cells.len()
+                && !args.deleted.get(index).copied().unwrap_or(true)
+            {
+                if let Some(cell) = &args.parameter_cells[index] {
+                    return Ok(cell.get().unwrap_or_else(|_| Value::undefined()));
+                }
+            }
+        }
+    }
     let mut cur = Some(handle.clone());
     while let Some(h) = cur {
         let b = h.borrow();
@@ -4568,6 +7820,11 @@ pub(crate) fn has_property(obj: &Value, key: &Value) -> bool {
     let Some(handle) = obj_as_object(obj) else {
         return false;
     };
+    // Arguments Exotic Object: an index exists only when an argument was
+    // supplied — an arbitrary numeric index must NOT be reported present
+    // (ECMA-262 HasProperty → [[GetOwnProperty]] → the installed data-property
+    // snapshot). `length`/`callee`/`caller` are real own properties and resolve
+    // through the ordinary own/proto walk below.
     let mut current = Some(handle.clone());
     while let Some(object) = current {
         let data = object.borrow();
@@ -4584,10 +7841,22 @@ pub(crate) fn has_property(obj: &Value, key: &Value) -> bool {
     false
 }
 
-/// Delete an own property, respecting its `[[Configurable]]` attribute.
-pub(crate) fn delete_property(obj: &Value, key: &Value) -> bool {
+/// Delete an own property, respecting its `[[Configurable]]` attribute, with
+/// strict-mode semantics: a non-configurable own property in strict mode throws
+/// `TypeError` instead of returning `false` (ECMA-262 [[Delete]] for
+/// ordinary objects — the arguments-object `[[Delete]]` delegates to it).
+///
+/// `strict` selects the caller's reference semantics. The sloppy `Ok(false)`
+/// return is what `Reflect.deleteProperty` observes (it never throws on a
+/// failed delete); the strict `Err(Throw(TypeError))` is what a `delete`
+/// expression compiled under strict mode raises.
+pub(crate) fn delete_property_strict(
+    obj: &Value,
+    key: &Value,
+    strict: bool,
+) -> Result<bool, InterpError> {
     let Some(handle) = obj_as_object(obj) else {
-        return true;
+        return Ok(true);
     };
     if let ValueData::Symbol(symbol) = key.data() {
         let configurable = match handle.borrow().symbol_properties.get(&symbol.id) {
@@ -4595,34 +7864,88 @@ pub(crate) fn delete_property(obj: &Value, key: &Value) -> bool {
             | Some(js_runtime::object::PropertyDescriptor::Accessor { attr, .. }) => {
                 attr.configurable
             }
-            None => return true,
+            None => return Ok(true),
         };
         if configurable {
             handle.borrow_mut().symbol_properties.remove(&symbol.id);
-            return true;
+            return Ok(true);
         }
-        return false;
+        if strict {
+            return Err(InterpError::Throw(type_error(
+                "Cannot delete property: property is non-configurable",
+            )));
+        }
+        return Ok(false);
     }
     let name = prop_name(key);
+    // Arguments Exotic Object: `delete arguments[i]` on a mapped index breaks
+    // the parameter-cell mapping (the property is configurable, so the delete
+    // succeeds) — subsequent reads/writes no longer touch the formal parameter
+    // (ECMA-262 §10.4.4 arguments [[Delete]]). The mapping is only broken on a
+    // SUCCESSFUL delete: a non-configurable mapped index (from a prior
+    // `defineProperty(arguments, i, {configurable:false})`) returns false (or
+    // throws in strict mode) and keeps the mapping live.
+    let breaks_mapping = if let Some(index) = crate::interp::array_index(&name) {
+        handle.borrow().arguments.as_ref().is_some_and(|args| {
+            args.mapped
+                && index < args.parameter_cells.len()
+                && !args.deleted.get(index).copied().unwrap_or(true)
+        })
+    } else {
+        false
+    };
     let configurable = {
         let data = handle.borrow();
         if let Some(namespace) = &data.module_namespace {
-            return !namespace.contains_key(&name);
+            // Module namespace exotic [[Delete]]: deleting an exported binding
+            // returns false (strict mode: throws TypeError — module code is
+            // always strict). A non-exported key deletes successfully.
+            let exported = namespace.contains_key(&name);
+            if exported && strict {
+                return Err(InterpError::Throw(type_error(
+                    "Cannot delete property: module namespace export is non-configurable",
+                )));
+            }
+            return Ok(!exported);
         }
         match data.properties.get(&name) {
             Some(js_runtime::object::PropertyDescriptor::Data { attr, .. })
             | Some(js_runtime::object::PropertyDescriptor::Accessor { attr, .. }) => {
                 attr.configurable
             }
-            None => return true,
+            None => return Ok(true),
         }
     };
-    if configurable {
-        handle.borrow_mut().properties.remove(&name);
-        true
-    } else {
-        false
+    if !configurable {
+        if strict {
+            return Err(InterpError::Throw(type_error(
+                "Cannot delete property: property is non-configurable",
+            )));
+        }
+        return Ok(false);
     }
+    handle.borrow_mut().properties.remove(&name);
+    // Break the mapping only now that the delete actually succeeded (it must be
+    // configurable, which we just verified). Mark the index broken via a
+    // copy-on-write `Rc::make_mut` of the ArgumentsData (cheap: only this one
+    // object holds the Rc).
+    if breaks_mapping {
+        let mut data = handle.borrow_mut();
+        if let Some(args_rc) = data.arguments.as_mut() {
+            let args_mut = std::rc::Rc::make_mut(args_rc);
+            if let Some(index) = crate::interp::array_index(&name) {
+                if index < args_mut.deleted.len() {
+                    args_mut.deleted[index] = true;
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Sloppy-mode delete: never throws, returns whether the property was removed.
+pub(crate) fn delete_property(obj: &Value, key: &Value) -> bool {
+    delete_property_strict(obj, key, false).unwrap_or(false)
 }
 
 fn type_error(message: &str) -> Value {
@@ -4717,25 +8040,39 @@ fn define_accessor(object: &Value, key: &Value, function: Value, getter: bool) {
     let Some(handle) = obj_as_object(object) else {
         return;
     };
-    let name = prop_name(key);
     let mut data = handle.borrow_mut();
-    let (mut get, mut set) = match data.properties.remove(&name) {
-        Some(js_runtime::object::PropertyDescriptor::Accessor { get, set, .. }) => (get, set),
-        _ => (None, None),
+    let (mut get, mut set) = if let ValueData::Symbol(symbol) = key.data() {
+        // Symbol-keyed accessors live in `symbol_properties`; a string key
+        // (incl. a numeric index) lives in `properties`. Coalescing a getter
+        // and setter for the same symbol/name requires consulting the right
+        // table.
+        let (get, set) = match data.symbol_properties.remove(&symbol.id) {
+            Some(js_runtime::object::PropertyDescriptor::Accessor { get, set, .. }) => (get, set),
+            _ => (None, None),
+        };
+        (get, set)
+    } else {
+        let name = prop_name(key);
+        match data.properties.remove(&name) {
+            Some(js_runtime::object::PropertyDescriptor::Accessor { get, set, .. }) => (get, set),
+            _ => (None, None),
+        }
     };
     if getter {
         get = Some(function);
     } else {
         set = Some(function);
     }
-    data.properties.insert(
-        name,
-        js_runtime::object::PropertyDescriptor::Accessor {
-            get,
-            set,
-            attr: js_runtime::object::Attribute::writable(),
-        },
-    );
+    let descriptor = js_runtime::object::PropertyDescriptor::Accessor {
+        get,
+        set,
+        attr: js_runtime::object::Attribute::writable(),
+    };
+    if let ValueData::Symbol(symbol) = key.data() {
+        data.insert_symbol_property(symbol.id, descriptor);
+    } else {
+        data.insert_string_property(prop_name(key), descriptor);
+    }
 }
 
 fn define_private_element(
@@ -4860,6 +8197,7 @@ fn set_constructor_chain(object: &Value, constructor: &Value) {
         };
         let identity = js_runtime::object::ConstructorIdentity {
             module_index: function.module_index,
+            code: function.code,
             function_id: function.id,
             native_id: function.native,
         };
@@ -4875,29 +8213,6 @@ fn set_constructor_chain(object: &Value, constructor: &Value) {
         return;
     };
     collect(constructor, &mut object.borrow_mut().constructor_chain);
-}
-
-fn copy_data_properties(target: &Value, source: &Value) {
-    let (Some(target), Some(source)) = (obj_as_object(target), obj_as_object(source)) else {
-        return;
-    };
-    let properties: Vec<_> = source
-        .borrow()
-        .properties
-        .iter()
-        .filter_map(|(name, descriptor)| match descriptor {
-            js_runtime::object::PropertyDescriptor::Data { value, attr } if attr.enumerable => {
-                Some((name.clone(), value.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-    let mut target = target.borrow_mut();
-    for (name, value) in properties {
-        target
-            .properties
-            .insert(name, js_runtime::object::PropertyDescriptor::data(value));
-    }
 }
 
 pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bool {
@@ -4929,6 +8244,26 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
             js_runtime::object::PropertyDescriptor::data(value),
         );
         return true;
+    }
+    // Arguments Exotic Object: writing a mapped numeric index forwards to
+    // the shared parameter cell (two-way binding with the formal parameter)
+    // — but only while the mapping is live (not deleted). A `None` cell means
+    // that index is not mapped (missing arg / duplicate name / non-identifier
+    // formal) and the write falls through to an ordinary own-property
+    // assignment. Once deleted, the write is an ordinary own-property
+    // assignment too.
+    if let Some(args) = handle.borrow().arguments.clone() {
+        if let Some(index) = crate::interp::array_index(&name) {
+            if args.mapped
+                && index < args.parameter_cells.len()
+                && !args.deleted.get(index).copied().unwrap_or(true)
+            {
+                if let Some(cell) = &args.parameter_cells[index] {
+                    let _ = cell.set_mutable(value);
+                    return true;
+                }
+            }
+        }
     }
     let is_array = handle.borrow().is_exotic_array;
     let new_len = if is_array {
@@ -5096,12 +8431,20 @@ fn binding_error_value(error: js_runtime::value::BindingError) -> InterpError {
             "ReferenceError",
         ),
         js_runtime::value::BindingError::Immutable => type_error("assignment to immutable binding"),
+        js_runtime::value::BindingError::Throw(value) => value,
     };
     InterpError::Throw(value)
 }
 
 /// Build an iterator value for an iterable. Generators are their own iterator;
 /// arrays and strings get an index-cursor object.
+///
+/// Currently unreferenced after the `indexable` fallback was removed from
+/// `get_iterator_record` (so `Symbol.iterator` is observed unconditionally).
+/// Retained as a primitive any future engine-intrinsic `%ArrayPrototype%
+/// [@@iterator]` may build on; the indexing ArrayIterator shape it produces is
+/// what `step_array_iterator` consumes.
+#[allow(dead_code)]
 fn make_iterator(iterable: &Value) -> Value {
     if iterable.is_generator() {
         return iterable.clone();
@@ -5138,6 +8481,48 @@ fn iterator_record_value(record: IteratorRecord) -> Value {
         data.iterator_record = Some(record);
     }
     Value::object(object)
+}
+
+/// Canonicalise the order of property keys returned by a Proxy `ownKeys` trap
+/// to match `[[OwnPropertyKeys]]` for proxy exotic objects: array-index strings
+/// ascending, then non-index strings in trap order, then symbols in trap order.
+/// Exact-duplicate keys (SameValue property-key comparison) are dropped, keeping
+/// the first occurrence.
+fn canonicalise_own_property_keys(
+    keys: Vec<js_runtime::object::PropertyKey>,
+) -> Vec<js_runtime::object::PropertyKey> {
+    use js_runtime::object::PropertyKey;
+    let mut seen: Vec<PropertyKey> = Vec::new();
+    let mut indices: Vec<PropertyKey> = Vec::new();
+    let mut strings: Vec<PropertyKey> = Vec::new();
+    let mut symbols: Vec<PropertyKey> = Vec::new();
+    for key in keys {
+        if seen.iter().any(|s| s.same_key(&key)) {
+            continue;
+        }
+        seen.push(key.clone());
+        match &key {
+            PropertyKey::String(name) => {
+                if js_runtime::object::is_array_index_string(name) {
+                    indices.push(key);
+                } else {
+                    strings.push(key);
+                }
+            }
+            PropertyKey::Symbol(_) => symbols.push(key),
+        }
+    }
+    indices.sort_by(|a, b| match (a, b) {
+        (PropertyKey::String(x), PropertyKey::String(y)) => {
+            let xi: u64 = x.parse().unwrap_or(u64::MAX);
+            let yi: u64 = y.parse().unwrap_or(u64::MAX);
+            xi.cmp(&yi)
+        }
+        _ => std::cmp::Ordering::Equal,
+    });
+    indices.extend(strings);
+    indices.extend(symbols);
+    indices
 }
 
 /// Step an array-iterator object once: read `__it_src`/`__it_idx`, produce the
@@ -5187,7 +8572,15 @@ pub(crate) fn make_array(vals: Vec<Value>, array_proto: Option<Value>) -> Value 
         }
         b.properties.insert(
             "length".to_string(),
-            js_runtime::object::PropertyDescriptor::data(Value::integer(vals.len() as i32)),
+            js_runtime::object::PropertyDescriptor::data_with(
+                Value::integer(vals.len() as i32),
+                // Array `length` is non-enumerable, non-configurable (spec).
+                js_runtime::object::Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                },
+            ),
         );
     }
     Value::object(o)
@@ -5272,8 +8665,13 @@ fn same_value_runtime(left: &Value, right: &Value) -> bool {
 /// Run a module end-to-end, lifting structured runtime failures into the
 /// legacy `DiagResult` shape. New host integrations should prefer
 /// [`Interpreter::run_module_report`] so JavaScript exceptions remain distinct.
-pub fn run(module: &BytecodeModule, ctx: RealmContext) -> DiagResult<Value> {
-    match Interpreter::new(ctx).run_module_report(module) {
+pub fn run(module: Rc<BytecodeModule>, ctx: RealmContext) -> DiagResult<Value> {
+    match Interpreter::new(
+        ctx,
+        Rc::new(RefCell::new(crate::persistent::PersistentVmState::default())),
+    )
+    .run_module_report(module)
+    {
         Ok(v) => Ok(v),
         Err(RuntimeError::Fault(error)) => {
             let mut diagnostic = js_diagnostics::Diagnostic::new(
@@ -5317,7 +8715,407 @@ mod tests {
             vec![],
         ))
         .expect("compile");
-        let v = Interpreter::fresh().run_module(&module).expect("run");
+        let v = Interpreter::fresh()
+            .run_module(Rc::new(module))
+            .expect("run");
         assert!(v.is_undefined());
+    }
+
+    // ---- IteratorRecord / iterator-opcode semantics -----------------------
+    //
+    // The shared iterator primitives (`iterator_call_next` /
+    // `iterator_complete` / `iterator_value` / `iterator_close`) are exercised
+    // here through the bytecode paths that already exist: array spread
+    // (GetIterator + IterNext + GetProp), `yield*` (step_yield_star), and the
+    // throwing accessor paths. `for-of` lowers to the frozen `IterStep` opcode,
+    // which Agent B's compiler consumes with `JumpIfFalse`; the spread path is
+    // used where possible because it does not depend on that branching shape.
+    //
+    // The tests assert the *runtime* behaviour the ECMA-262 algorithms require:
+    // observable `@@iterator`, done stickiness, result validation, error
+    // propagation, iterator-to-array, and realm Array prototype.
+
+    fn run(src: &str) -> Result<Value, String> {
+        let prog = js_parser::parse(src).map_err(|e| format!("parse: {:?}", e))?;
+        let module =
+            js_bytecode::compile_program(&prog).map_err(|e| format!("compile: {:?}", e))?;
+        Interpreter::fresh()
+            .run_module(Rc::new(module))
+            .map_err(|e| format!("run: {:?}", e))
+    }
+
+    fn run_ok(src: &str) -> Value {
+        run(src).unwrap_or_else(|e| panic!("{}", e))
+    }
+
+    /// Run a script that must throw; return the thrown Value (for property
+    /// inspection). Panics if the script completed normally.
+    fn run_throw(src: &str) -> Value {
+        let prog = js_parser::parse(src).expect("parse");
+        let module = js_bytecode::compile_program(&prog).expect("compile");
+        match Interpreter::fresh().run_module(Rc::new(module)) {
+            Err(InterpError::Throw(v)) => v,
+            other => panic!("expected throw, got {:?}", other),
+        }
+    }
+
+    /// The thrown value's `name` property (e.g. "TypeError"), or empty.
+    fn thrown_name(v: &Value) -> String {
+        to_string(&get_property(v, &Value::string("name")))
+    }
+
+    /// The thrown value's `message` property, or empty.
+    fn thrown_message(v: &Value) -> String {
+        to_string(&get_property(v, &Value::string("message")))
+    }
+
+    fn as_number(v: &Value) -> f64 {
+        match v.data() {
+            ValueData::Integer(i) => *i as f64,
+            ValueData::Number(n) => *n,
+            other => panic!("expected number, got {:?}", other),
+        }
+    }
+
+    fn as_string(v: &Value) -> String {
+        to_string(v)
+    }
+
+    /// Custom iterator's `next` is invoked exactly as many times as values are
+    /// produced; once `done` is true no further `next` call occurs (done
+    /// stickiness). Driven via spread, which calls IterNext once per element.
+    #[test]
+    fn custom_iterator_next_call_count_and_done_stickiness() {
+        let src = "var calls = 0; \
+                   var it = {}; \
+                   it[Symbol.iterator] = function() { \
+                     return { next: function() { \
+                       calls = calls + 1; \
+                       if (calls <= 2) { return { value: calls, done: false }; } \
+                       return { value: undefined, done: true }; \
+                     } }; \
+                   }; \
+                   var arr = [...it]; arr.join(',') + ':' + calls";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "1,2:3");
+    }
+
+    /// A non-object iterator result is a TypeError and the iterator is marked
+    /// done (no further `next`).
+    #[test]
+    fn non_object_iterator_result_is_type_error() {
+        let src = "var it = { [Symbol.iterator]() { return { next() { return 42 } } } }; \
+                   [...it]";
+        let thrown = run_throw(src);
+        assert_eq!(thrown_name(&thrown), "TypeError");
+        assert!(
+            thrown_message(&thrown).contains("iterator result is not an object"),
+            "message: {}",
+            thrown_message(&thrown)
+        );
+    }
+
+    /// A throwing `done` getter propagates (observable Get runs the accessor).
+    #[test]
+    fn throwing_done_getter_propagates() {
+        let src = "var it = { [Symbol.iterator]() { return { next() { return { \
+                   get done() { throw 'done-throw' }, value: 1 } } } } }; \
+                   [...it]";
+        let err = run(src).expect_err("must throw");
+        assert!(format!("{:?}", err).contains("done-throw"));
+    }
+
+    /// A throwing `value` getter propagates through the observable Get on the
+    /// result object (spread path reads `.value` via GetProp).
+    #[test]
+    fn throwing_value_getter_propagates() {
+        let src = "var it = { [Symbol.iterator]() { return { next() { return { \
+                   done: false, get value() { throw 'value-throw' } } } } } }; \
+                   [...it]";
+        let err = run(src).expect_err("must throw");
+        assert!(format!("{:?}", err).contains("value-throw"));
+    }
+
+    /// An overridden `Array.prototype[Symbol.iterator]` is observed: spread
+    /// resolves the user-installed method rather than silently indexing.
+    #[test]
+    fn overridden_array_iterator_is_observed() {
+        let src = "var hits = 0; \
+                   Array.prototype[Symbol.iterator] = function() { \
+                     hits++; var i = 0, self = this, len = self.length; \
+                     return { next() { \
+                       if (i < len) { i++; return { value: self[i-1] * 100, done: false }; } \
+                       return { value: undefined, done: true }; \
+                     } }; }; \
+                   var arr = [...[1,2,3]]; arr.join(',') + '#' + hits";
+        let v = run_ok(src);
+        // Override produced 100,200,300 (not 1,2,3), proving the lookup
+        // resolved to the user-installed method, not the indexing fast path.
+        assert_eq!(as_string(&v), "100,200,300#1");
+    }
+
+    /// A non-callable `Symbol.iterator` is a TypeError ("not iterable").
+    #[test]
+    fn non_callable_symbol_iterator_is_type_error() {
+        let src = "var a = [1,2]; a[Symbol.iterator] = 5; [...a]";
+        let thrown = run_throw(src);
+        assert_eq!(thrown_name(&thrown), "TypeError");
+        let msg = thrown_message(&thrown);
+        assert!(
+            msg.contains("not iterable") || msg.contains("not callable"),
+            "unexpected message: {}",
+            msg
+        );
+    }
+
+    /// Iterator-to-array (via spread) preserves values in order.
+    #[test]
+    fn spread_collects_remaining_values_in_order() {
+        let src = "var it = { [Symbol.iterator]() { var i = 0; return { next() { \
+                   i++; return i <= 3 ? { value: i*10, done: false } \
+                                     : { value: undefined, done: true } } } } }; \
+                   var arr = [...it]; arr.join(',') + '#' + arr.length";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "10,20,30#3");
+    }
+
+    /// Realm Array prototype: a spread result links to the realm's
+    /// `%ArrayPrototype%` (Object.getPrototypeOf equals Array.prototype).
+    #[test]
+    fn spread_result_uses_realm_array_prototype() {
+        let src = "var arr = [...[1,2,3]]; \
+                   Object.getPrototypeOf(arr) === Array.prototype ? 'yes' : 'no'";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "yes");
+    }
+
+    /// `yield*` over an array delegates its values (1 then 2). The argument
+    /// passed to the second `.next(99)` is forwarded to the delegate's `next`,
+    /// which an indexing array iterator ignores — so the second yielded value
+    /// is 2, not 99. This pins the actual `yield*` semantics.
+    #[test]
+    fn yield_star_over_array_delegates_values() {
+        let src = "function* g(){ var result = yield *[1,2]; return result } \
+                   var it = g(); it.next().value + ',' + it.next(99).value";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "1,2");
+    }
+
+    /// `yield*` over a custom iterator forwards a `throw` to its `throw` method.
+    #[test]
+    fn yield_star_forwards_throw_to_delegate() {
+        let src = "var iterator = { \
+                 next: function(){ return { value: 1, done: false } }, \
+                 throw: function(v){ return { value: v + 1, done: true } }, \
+                 [Symbol.iterator]: function(){ return this } \
+               }; \
+               function* outer(){ return yield* iterator } \
+               var g = outer(); g.next(); g.throw(8).value";
+        let v = run_ok(src);
+        assert_eq!(as_number(&v), 9.0);
+    }
+
+    /// `yield*` over a custom iterator forwards a `return` and observes the
+    /// `return()` result value.
+    #[test]
+    fn yield_star_forwards_return_to_delegate() {
+        let src = "var iterator = { \
+                 next: function(){ return { value: 1, done: false } }, \
+                 return: function(v){ return { value: v + 2, done: true } }, \
+                 [Symbol.iterator]: function(){ return this } \
+               }; \
+               function* outer(){ return yield* iterator } \
+               var g = outer(); g.next(); g.return(8).value";
+        let v = run_ok(src);
+        assert_eq!(as_number(&v), 10.0);
+    }
+
+    /// A throwing `next` method propagates through spread.
+    #[test]
+    fn throwing_next_method_propagates() {
+        let src = "var it = { [Symbol.iterator]() { return { next() { throw 'next-throw' } } } }; \
+                   [...it]";
+        let err = run(src).expect_err("must throw");
+        assert!(format!("{:?}", err).contains("next-throw"));
+    }
+
+    /// Iterating a string via spread resolves `Symbol.iterator` on
+    /// `%StringPrototype%` (installed by Agent C). The lookup is observable,
+    /// so deleting that builtin must make strings non-iterable.
+    #[test]
+    fn spreading_a_string_works() {
+        let src = "[...'abc'].join('')";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "abc");
+    }
+
+    /// Spreading an array resolves `Symbol.iterator` on `%ArrayPrototype%`
+    /// (installed by Agent C) and preserves all values (done stickiness
+    /// terminates the loop). The engine's indexing fast path was removed so
+    /// user overrides and deletions are honoured.
+    #[test]
+    fn spreading_an_array_preserves_values() {
+        let src = "var arr = [10,20,30]; var spread = [...arr]; \
+                   spread.join(',') + '#' + spread.length";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "10,20,30#3");
+    }
+
+    /// A `null`/`undefined` iterable is a TypeError ("not iterable").
+    #[test]
+    fn null_and_undefined_are_not_iterable() {
+        for src in ["[...null]", "[...undefined]"] {
+            let thrown = run_throw(src);
+            assert_eq!(thrown_name(&thrown), "TypeError", "for `{}`", src);
+            let msg = thrown_message(&thrown);
+            assert!(
+                msg.contains("not iterable") || msg.contains("is not a function"),
+                "for `{}` unexpected message: {}",
+                src,
+                msg
+            );
+        }
+    }
+
+    /// A generator retains its iterator across `yield` suspension: stepping the
+    /// generator does not lose for-of state. (Spread over a generator drives
+    /// IterNext across yield suspension points.)
+    #[test]
+    fn generator_retains_iteration_state_across_yield() {
+        let src = "function* g() { yield 1; yield 2; yield 3 } \
+                   var arr = [...g()]; arr.join(',')";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "1,2,3");
+    }
+
+    // ---- Agent A round-2: CopyDataProperties observable semantics -----------
+    //
+    // These tests exercise the `Interpreter::copy_data_properties` path
+    // (object spread / object rest lower to the CopyDataProperties opcode).
+    // They assert that Get invokes accessor getters, non-enumerable and
+    // inherited properties are excluded, Symbol keys are copied, and the
+    // exclusion list (object rest) suppresses already-selected keys.
+
+    /// Object spread copies enumerable own properties (string keys).
+    #[test]
+    fn object_spread_copies_enumerable_own() {
+        let src = "var o = { a: 1, b: 2 }; var c = { ...o }; \
+                   c.a + ',' + c.b + ',' + (c === o ? 'same' : 'fresh')";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "1,2,fresh");
+    }
+
+    /// Object spread invokes an accessor getter via observable Get.
+    #[test]
+    fn object_spread_invokes_accessor_getter() {
+        let src = "var calls = 0; \
+                   var o = {}; \
+                   Object.defineProperty(o, 'g', { get: function(){ calls++; return 42 }, enumerable: true }); \
+                   var c = { ...o }; \
+                   c.g + '#' + calls";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "42#1");
+    }
+
+    /// Non-enumerable own properties are not copied by spread.
+    #[test]
+    fn object_spread_skips_non_enumerable() {
+        let src = "var o = {}; \
+                   Object.defineProperty(o, 'hidden', { value: 7, enumerable: false, configurable: true }); \
+                   var c = { ...o }; \
+                   'hidden' in c ? 'present' : 'absent'";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "absent");
+    }
+
+    /// Symbol-keyed enumerable own properties are copied by spread.
+    #[test]
+    fn object_spread_copies_symbol_keys() {
+        let src = "var s = Symbol('k'); var o = {}; o[s] = 'sym'; \
+                   var c = { ...o }; c[s]";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "sym");
+    }
+
+    /// Object rest excludes already-selected keys and copies the remainder.
+    /// (Only the rest object is asserted here — the `a` binding's value is a
+    /// separate concern owned by the compiler's object-pattern leaf.)
+    #[test]
+    fn object_rest_excludes_selected_keys() {
+        let src = "var o = { a: 1, b: 2, c: 3 }; var { a, ...rest } = o; \
+                   rest.b + ',' + rest.c + ',' + ('a' in rest ? 'hasA' : 'noA')";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "2,3,noA");
+    }
+
+    /// CopyDataProperties of a null/undefined source yields an empty object.
+    #[test]
+    fn object_spread_of_null_is_empty() {
+        let src = "var c = { ...null, ...undefined }; \
+                   Object.keys(c).length";
+        let v = run_ok(src);
+        assert_eq!(as_number(&v), 0.0);
+    }
+
+    /// IterValue value-abrupt sets `[[Done]]`: when the `value` getter throws
+    /// inside an array-pattern rest, the iterator's `return` is NOT invoked
+    /// (close-skip completion-record rule). The throw propagates.
+    #[test]
+    fn iter_value_abrupt_skips_return() {
+        let src = "var returns = 0; \
+                   var it = { [Symbol.iterator]() { var i = 0; return { \
+                     next() { i++; return i <= 2 ? { get value() { throw 'v-throws' }, done: false } : { value: undefined, done: true } }, \
+                     return() { returns++; return {} } \
+                   } } }; \
+                   try { var [...rest] = it; } catch (e) {} \
+                   returns";
+        let v = run_ok(src);
+        assert_eq!(as_number(&v), 0.0);
+    }
+
+    #[test]
+    fn gen_return_runs_dstr_iterator_close() {
+        // `iter.return(v)` on a generator suspended inside an array-pattern's
+        // element loop must run IteratorClose (calling `iterator.return()`)
+        // before completing — the core Return-through-finally fix.
+        let src = "var nextCount = 0; var returnCount = 0; var thisValue = null; \
+                   var iterator = { next() { nextCount++; return {done: false, value: undefined} }, return() { thisValue = this; returnCount++; return {} } }; \
+                   var iterable = {}; iterable[Symbol.iterator] = function() { return iterator; }; \
+                   function* g() { var result; var vals = iterable; result = [ {} = yield ] = vals; } \
+                   var iter = g(); iter.next(); \
+                   var r = iter.return(777); \
+                   returnCount + ',' + nextCount + ',' + r.value + ',' + r.done + ',' + (thisValue === iterator)";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "1,1,777,true,true");
+    }
+
+    #[test]
+    fn dstr_no_gen_in_try() {
+        // Plain destructuring (no generator) that throws via iterator.return,
+        // wrapped in try/catch — isolates whether dstr handlers interfere
+        // with the caller's try/catch.
+        let src = "var iterator = { next() { return {done:false, value:undefined} }, return() { throw 'ret-throws' } }; \
+                   var iterable = {}; iterable[Symbol.iterator] = function() { return iterator; }; \
+                   var thrown = null; \
+                   try { var [a] = iterable; } catch (e) { thrown = e; } \
+                   'caught:' + thrown";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "caught:ret-throws");
+    }
+
+    #[test]
+    fn gen_return_dstr_return_throws_propagates() {
+        // generator .return() where the dstr IteratorClose's iterator.return()
+        // throws: the throw must propagate to the caller's try/catch (Return
+        // completion does NOT suppress the inner throw — IteratorClose §8).
+        let src = "var iterator = { next() { return {done:false, value:undefined} }, return() { throw 'ret-throws' } }; \
+                   var iterable = {}; iterable[Symbol.iterator] = function() { return iterator; }; \
+                   function* g() { var result; result = [ {} = yield ] = iterable; } \
+                   var iter = g(); iter.next(); \
+                   var thrown = null; \
+                   try { iter.return(777); } catch (e) { thrown = e; } \
+                   'caught:' + thrown";
+        let v = run_ok(src);
+        assert_eq!(as_string(&v), "caught:ret-throws");
     }
 }

@@ -3,6 +3,7 @@
 //! individual front-end crates.
 
 use js_engine::{Engine, EngineConfig, ExecutionMode};
+use std::rc::Rc;
 
 #[test]
 fn empty_script_runs_through_engine() {
@@ -25,7 +26,7 @@ fn bytecode_and_vm_link() {
     let prog = js_parser::parse("").expect("parse");
     let module = js_bytecode::compile_program(&prog).expect("compile");
     let v = js_vm::Interpreter::fresh()
-        .run_module(&module)
+        .run_module(Rc::new(module))
         .expect("run");
     assert!(v.is_undefined());
 }

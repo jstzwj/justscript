@@ -9,6 +9,7 @@
 //! - [`realm`] / [`context`] — the global object and per-execution state.
 
 pub mod builtins;
+pub mod code;
 pub mod context;
 pub mod gc;
 pub mod object;

@@ -19,7 +19,7 @@ use std::sync::Arc;
 pub struct CompiledModule {
     pub source: Arc<SourceFile>,
     pub program: Program,
-    pub bytecode: BytecodeModule,
+    pub bytecode: Rc<BytecodeModule>,
     #[cfg(feature = "jit")]
     pub native: Option<crate::pipeline::NativeArtifact>,
 }
@@ -33,7 +33,7 @@ impl CompiledModule {
         CompiledModule {
             source,
             program,
-            bytecode,
+            bytecode: Rc::new(bytecode),
             #[cfg(feature = "jit")]
             native: None,
         }
@@ -698,12 +698,35 @@ pub(crate) fn fresh_module_environment(
     bytecode: &BytecodeModule,
     metadata: &ModuleMetadata,
 ) -> ModuleEnvironment {
-    let bindings = (0..bytecode.main.locals.slot_count())
+    // Build each slot's cell from the compiler's per-slot binding kinds, exactly
+    // as the script-frame path (`build_locals`) does. This is correct under the
+    // block-aware slot model: a block-scoped `let`/`const`/`using`/`await using`
+    // gets its OWN slot, distinct from any same-name binding in an enclosing
+    // scope, and the compiler tags that slot with the declaration flavor — so
+    // `kinds()` already distinguishes a TDZ-uninitialized lexical slot from a
+    // plain `var`/scratch slot. The legacy `uninitialized_slots`/`immutable_slots`
+    // metadata sets were name-keyed and could not disambiguate two same-name
+    // slots in different scopes (they resolved to the LAST mapping, mis-tagging
+    // the outer binding's slot). `metadata` is still consulted elsewhere (import
+    // bindings, `*default*`, exports) so it is kept as a parameter.
+    let _ = metadata;
+    use js_bytecode::local::BindingKind;
+    let kinds = bytecode.main.locals.kinds();
+    let slot_count = bytecode.main.locals.slot_count();
+    let bindings = (0..slot_count)
         .map(|slot| {
-            if metadata.uninitialized_slots.contains(&usize::from(slot)) {
-                Cell::uninitialized(!metadata.immutable_slots.contains(&usize::from(slot)))
-            } else {
-                Cell::mutable(Value::undefined())
+            let kind = kinds
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(BindingKind::Var);
+            match kind {
+                BindingKind::Var => Cell::mutable(Value::undefined()),
+                // Module top-level has no parameters (the entry is `<main>` with
+                // no formal parameters); a Parameter kind should not appear, but
+                // honor it defensively as a mutable cell.
+                BindingKind::Parameter => Cell::mutable(Value::undefined()),
+                BindingKind::Let => Cell::uninitialized(true),
+                BindingKind::Const => Cell::uninitialized(false),
             }
         })
         .collect();

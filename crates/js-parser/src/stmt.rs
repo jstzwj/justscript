@@ -329,6 +329,18 @@ pub fn parse_program_item(tokens: &mut ParserTokenStream) -> Result<ProgramItem,
         let c = crate::class::parse_class_decl(tokens, span, decorators)?;
         return Ok(ProgramItem::Decl(Decl::Class(Box::new(c))));
     }
+    // `using`/`await using` at the top level of a module (or nested inside a
+    // block within the program) introduce lexical bindings, so they must be
+    // ProgramItem::Decl like `let`/`const`/`class` — otherwise the module
+    // binder (`analyze_module`) never sees the binding, pre-initializes the
+    // slot as an already-set `undefined`, and the later `InitLocal` fails with
+    // "assignment to immutable binding". `using` is a contextual keyword
+    // (lexed as an identifier), so this must be checked before the keyword
+    // dispatch above.
+    if let Some(kind) = using_decl_kind(tokens) {
+        let decl = parse_using_decl(tokens, span, kind)?;
+        return Ok(ProgramItem::Decl(decl));
+    }
     // Hoisted declarations become ProgramItem::Decl; everything else is a Stmt.
     if let TokenKind::Keyword(kw) = tokens.peek_kind().clone() {
         match kw {
@@ -1215,7 +1227,34 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
             Some(VarKind::Let)
         }
         TokenKind::Keyword(Keyword::Const) => Some(VarKind::Const),
-        _ => using_decl_kind(tokens),
+        _ => {
+            let kind = using_decl_kind(tokens);
+            // ForIn/Of head disambiguation (Explicit Resource Management, PR
+            // #166): `for (using of X)` is the legacy for-of form whose loop
+            // variable is an identifier named `using` — the `of` terminal may
+            // not double as a `using` declaration's binding (`[lookahead ≠ of]`).
+            // Two refinements keep the rest of the grammar intact:
+            //   * `await using of …` stays a declaration — `await using` is an
+            //     unambiguous keyword pair, so `of` is its binding name.
+            //   * `for (using of = … ;)`, `for (using of, …;;)` and
+            //     `for (using of;;)` are C-style declarations of a binding named
+            //     `of` (the token after `of` is `=`/`,`/`;`), NOT for-of.
+            // So only a bare `using` immediately followed by `of` followed by
+            // an expression start is parsed as the identifier for-of.
+            let is_using_of_for_of = matches!(kind, Some(VarKind::Using))
+                && matches!(tokens.peek_at(1).kind, TokenKind::Keyword(Keyword::Of))
+                && !matches!(
+                    tokens.peek_at(2).kind,
+                    TokenKind::Punctuator(
+                        Punctuator::Assign | Punctuator::Comma | Punctuator::Semicolon
+                    )
+                );
+            if is_using_of_for_of {
+                None
+            } else {
+                kind
+            }
+        }
     };
 
     if let Some(kind) = init_decl_kind {

@@ -7,15 +7,55 @@
 //! visible. Operand-stack values remain plain `Value`s.
 
 use crate::stack::OperandStack;
-use js_runtime::value::{Cell, GeneratorResumeKind, Value};
+use js_bytecode::BytecodeModule;
+use js_runtime::code::CodeId;
+use js_runtime::value::{
+    Cell, Completion, DisposableScope, DisposeContinuation, GeneratorResumeKind, PendingControl,
+    Value,
+};
 use js_syntax::Span;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Where a [`CallFrame`]'s bytecode comes from — see the enum variants.
+///
+/// A frame holds exactly one of:
+/// - [`FrameCodeSource::Stored`]: bytecode resolved from the engine `CodeStore`
+///   by `CodeId` (Script/eval frames). The `Rc` keeps the bytecode alive for
+///   the frame's lifetime, so dispatch reads it without a per-instruction store
+///   lookup or a `RefCell` borrow crossing into dispatch.
+/// - [`FrameCodeSource::ModuleGraph`]: bytecode resolved by `module_index`
+///   against the active module graph (module-graph frames).
+///
+/// Encoding both as a single enum (instead of separate `code_id` +
+/// `retained_module` fields) makes the *non-null `CodeId` with no bytecode*
+/// state unrepresentable: a non-null id that fails to resolve is an
+/// `InterpError::Internal` at construction time, never a silent fallback to the
+/// graph (which would index the wrong module for a Script/eval frame).
+pub enum FrameCodeSource {
+    /// Bytecode resolved from the engine `CodeStore`.
+    Stored {
+        /// The `CodeId` under which the bytecode is registered.
+        code: CodeId,
+        /// The retained bytecode handle, kept alive for the frame's lifetime.
+        module: Rc<BytecodeModule>,
+    },
+    /// Bytecode resolved by `module_index` against the active module graph.
+    ModuleGraph,
+}
+
 pub struct CallFrame {
     /// Index of the defining bytecode module in the active module graph.
     pub module_index: usize,
+    /// Where this frame's bytecode comes from — [`FrameCodeSource::Stored`] for
+    /// Script/eval frames (bytecode retained by the engine code store),
+    /// [`FrameCodeSource::ModuleGraph`] for module-graph frames (resolved via
+    /// `module_index`). One enum (not separate `code_id` + `retained_module`
+    /// fields) so the illegal *non-null `CodeId` with no bytecode* state cannot
+    /// exist: a non-null id that fails to resolve is an `InterpError::Internal`
+    /// at construction, never a silent graph fallback.
+    pub code_source: FrameCodeSource,
     /// Index of the executing function within the module's function table
     /// (0 = top-level `<main>`).
     pub func_index: usize,
@@ -56,8 +96,10 @@ pub struct CallFrame {
     pub generator_resume: Option<(GeneratorResumeKind, Value)>,
     /// Active exception handlers (innermost last), pushed by `TryBegin`.
     pub try_stack: Vec<ActiveTry>,
-    /// An exception awaiting re-raise after a `finally` block completes.
-    pub pending_throw: Option<Value>,
+    /// Pending completion crossing a `finally`: set when an abrupt `return` or
+    /// `throw` (including generator `.return()` / `.throw()`) hits an active
+    /// finally handler. `FinallyEnd` consumes it. `None` = normal completion.
+    pub completion: Option<Completion>,
     /// Runtime class heritage for derived constructors/methods.
     pub superclass: Option<Value>,
     /// Active method [[HomeObject]]. Arrow functions inherit this slot.
@@ -72,6 +114,32 @@ pub struct CallFrame {
     pub class_field_keys: Rc<RefCell<Vec<Value>>>,
     /// Base object initialized by the most recent `super()` call.
     pub super_base: Option<Value>,
+    /// Disposable-resource scopes (explicit resource management). One entry per
+    /// `using`/`await using` scope currently entered by this frame, outermost
+    /// first. `DisposeResources` pops the innermost. Serialized into a
+    /// generator's saved frame on suspension.
+    pub disposable_scopes: Vec<DisposableScope>,
+    /// A pending completion crossing a `DisposeResources` boundary
+    /// (`return`/`throw`/`break`/`continue`). `None` = normal flow.
+    pub pending_control: Option<PendingControl>,
+    /// In-flight disposal state resumed from a suspended async disposer
+    /// continuation. Set only while a `DisposeResources` sequence is suspended
+    /// across an async await; `dispose_scope` consumes it instead of starting a
+    /// fresh disposal. `None` on a fresh scope entry.
+    pub dispose_continuation: Option<DisposeContinuation>,
+    /// Whether this frame's VariableEnvironment IS the realm's
+    /// GlobalEnvironmentRecord. True ONLY for a top-level frame running classic
+    /// Script code or a sloppy eval body whose declarations leak to the global
+    /// object (the bytecode's `is_global_body`). Module top-level frames,
+    /// ordinary-function bodies, and strict/function-scoped eval bodies are
+    /// `false`. A direct eval reads the CALLER frame's value here to decide if
+    /// its own sloppy var/function leak to the global object — replacing the
+    /// old `func_index == 0 && outer_bindings.is_empty()` heuristic, which
+    /// could not distinguish a Script `<main>` from a Module `<main>` or from a
+    /// no-locals function. Function/callee frames always start `false`; only
+    /// the top-level entry points (`run_module*`, `run_eval_bytecode`) set it
+    /// from the bytecode.
+    pub runs_in_global_scope: bool,
 }
 
 /// A live `try` handler: where to go on a caught exception, and the `finally`
@@ -87,6 +155,10 @@ impl CallFrame {
         Self::for_module(0, func_index, slot_count, span)
     }
 
+    /// Construct a module-graph frame: bytecode is later resolved via
+    /// `module_index` against the active graph. Script/eval frames start here
+    /// and then call [`CallFrame::set_stored_code`] to attach engine-store
+    /// bytecode.
     pub fn for_module(
         module_index: usize,
         func_index: usize,
@@ -95,6 +167,7 @@ impl CallFrame {
     ) -> CallFrame {
         CallFrame {
             module_index,
+            code_source: FrameCodeSource::ModuleGraph,
             func_index,
             pc: 0,
             locals: (0..slot_count)
@@ -115,7 +188,7 @@ impl CallFrame {
             async_promise: None,
             generator_resume: None,
             try_stack: Vec::new(),
-            pending_throw: None,
+            completion: None,
             superclass: None,
             home_object: None,
             private_brands: HashMap::new(),
@@ -123,6 +196,10 @@ impl CallFrame {
             reject_eval_arguments: false,
             class_field_keys: Rc::new(RefCell::new(Vec::new())),
             super_base: None,
+            disposable_scopes: Vec::new(),
+            pending_control: None,
+            dispose_continuation: None,
+            runs_in_global_scope: false,
         }
     }
 
@@ -135,6 +212,33 @@ impl CallFrame {
         let mut frame = Self::for_module(module_index, func_index, 0, span);
         frame.locals = locals;
         frame
+    }
+
+    /// The `CodeId` under which this frame's bytecode is registered, or
+    /// `CodeId::NULL` for module-graph frames.
+    pub fn code_id(&self) -> CodeId {
+        match self.code_source {
+            FrameCodeSource::Stored { code, .. } => code,
+            FrameCodeSource::ModuleGraph => CodeId::NULL,
+        }
+    }
+
+    /// Borrow this frame's bytecode if it is [`FrameCodeSource::Stored`], else
+    /// `None` (the caller then resolves via `module_index` against the graph).
+    pub fn stored_module(&self) -> Option<&BytecodeModule> {
+        match &self.code_source {
+            FrameCodeSource::Stored { module, .. } => Some(&**module),
+            FrameCodeSource::ModuleGraph => None,
+        }
+    }
+
+    /// Attach engine-store bytecode, making this a Script/eval frame. The
+    /// caller must have already resolved `code` to `module` from the engine
+    /// `CodeStore` (a non-null id with no registered bytecode is reported as an
+    /// `InterpError::Internal` at the resolve site, so an unresolved Stored
+    /// frame can never be constructed).
+    pub fn set_stored_code(&mut self, code: CodeId, module: Rc<BytecodeModule>) {
+        self.code_source = FrameCodeSource::Stored { code, module };
     }
 }
 

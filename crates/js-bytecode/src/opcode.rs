@@ -69,6 +69,32 @@ pub enum Opcode {
     LdaUpvalue,
     /// Pop and store into captured upvalue slot `operand`.
     StaUpvalue,
+    /// InitializeBinding for a local slot: pop a value and write it into a
+    /// not-yet-initialized (TDZ) binding. The only path that finalizes a
+    /// `let`/`const` initializer or a fresh lexical declaration. Rejects an
+    /// already-initialized binding (re-initialization is a compile error).
+    InitLocal,
+    /// InitializeBinding for a captured upvalue slot. Same semantics as
+    /// [`InitLocal`] but resolved through the closure's upvalue table.
+    InitUpvalue,
+    /// Mint a fresh binding cell for local slot `operand` (low 14 bits),
+    /// replacing whatever cell the slot currently holds. The high two bits of
+    /// `operand` carry the [`BindingKind`](crate::local::BindingKind) u8 so the
+    /// runtime knows whether to start the new cell in the TDZ (`Let`/`Const`)
+    /// or already initialized to `undefined` (`Var`/`Parameter` — currently
+    /// unused by the compiler but honored if emitted).
+    ///
+    /// This realizes per-block and per-iteration *fresh binding* without
+    /// changing the compile-time slot model: the slot index is a stable
+    /// position, but the cell occupying it at runtime is swapped. Any closure
+    /// that already captured the previous cell keeps holding it (a `Cell` is a
+    /// shared `Rc`), which is exactly the ECMAScript "fresh binding per
+    /// iteration" semantics for `for`/`for-in`/`for-of` with `let`.
+    /// A `let`/`const` declarator emits `RenewLocal` immediately before its
+    /// `InitLocal`/`InitUpvalue` so the second declaration of the same name in
+    /// a sibling block (or a later loop iteration) initializes a brand-new
+    /// cell instead of colliding with the frozen one-shot `Cell::initialize`.
+    RenewLocal,
     /// Pop an object and push an object Environment Record for `with`.
     EnterWith,
     /// Pop the innermost object Environment Record.
@@ -139,7 +165,8 @@ pub enum Opcode {
     TryBegin,
     /// Pop the innermost exception handler (normal exit of a protected region).
     TryEnd,
-    /// End of a `finally` block: re-raise `pending_throw` if set, else continue.
+    /// End of a `finally` block: consume the pending completion — re-raise a
+    /// `Throw`, finish a `Return`, or continue normally when none is set.
     FinallyEnd,
     /// Pop an iterable; push an iterator over it (generator→itself;
     /// array/string→an array-iterator object).
@@ -148,6 +175,36 @@ pub enum Opcode {
     /// on the stack. For generators this drives a `.next()` (the result lands
     /// when the generator yields/returns).
     IterNext,
+    /// IteratorStep. Pop an iterator record; if `[[Done]]` is already true push
+    /// `false` without calling `next`. Otherwise call the next method, validate
+    /// the result is an object, observe `result.done` (Get), set `[[Done]]` when
+    /// true, and push the result object — or `false` when done. The compiler
+    /// branches on this value (`JumpIfFalse`): `false` is exhausted, an object
+    /// is a live iterator result.
+    IterStep,
+    /// IteratorValue. Stack `[iterRecord, result]` -> `[value]`. Reads
+    /// `result.value` via an observable Get. Carries the iterator record so an
+    /// abrupt completion from the `value` getter can mark `[[Done]]` true,
+    /// preventing a later close from invoking `return()` spuriously (the
+    /// destructuring completion-record rules). Used only after `IterStep`
+    /// returned a live result (never for elisions, which step but do not read
+    /// value).
+    IterValue,
+    /// IteratorToList. Pop an iterator record and push a fresh current-realm
+    /// Array containing every remaining value (steps to completion). Used by
+    /// array-pattern rest (`[...rest]`).
+    IterCollect,
+    /// IteratorClose. Pop an iterator record and close it per the spec: when
+    /// `[[Done]]` is false and a `return` method exists, call it (validating the
+    /// return result is an object where required). Completion-aware — if the
+    /// frame is already unwinding (an abrupt completion is pending), an error
+    /// raised by `return` does not replace the original exception.
+    IterClose,
+    /// RequireObjectCoercible. `[value] -> [value]`; throws a TypeError when the
+    /// value is `null` or `undefined`. Used at the entry of every object
+    /// destructuring pattern (and its nested patterns) so that destructuring a
+    /// nullish source raises rather than silently reading through prototypes.
+    RequireObjectCoercible,
     /// Push the cached frozen template object for function-local site operand.
     GetTemplateObject,
     /// Push the active Module Record's cached import.meta object.
@@ -205,7 +262,10 @@ pub enum Opcode {
     DefinePrivateGetterTemplate,
     DefinePrivateSetterTemplate,
     PrivateIn,
-    /// Stack `[target, source]` -> `[target]`, copying enumerable own properties.
+    /// Stack `[target, source, excluded]` -> `[target]`, copying enumerable own
+    /// properties not in `excluded` (an Array of already-selected Property Keys,
+    /// compared by SameValue). Object spread passes an empty exclusion array;
+    /// object rest passes the keys destructured so far, in source order.
     CopyDataProperties,
     /// Delete an own property. Stack input is `[object, key]`; pushes a bool.
     DeleteProp,
@@ -224,10 +284,40 @@ pub enum Opcode {
     TypeofGlobal,
     /// Set the named global `operand`.
     SetGlobal,
+    /// Push a top-level lexical (`let`/`const`/`class`) binding named by the
+    /// string constant `operand` from the GlobalEnvironmentRecord's Declarative
+    /// sub-record (`realm.global_lexical`). Unlike `GetGlobal`, this NEVER
+    /// consults the global object or the intrinsics cache — a top-level
+    /// lexical is not a `globalThis` property. A TDZ cell surfaces
+    /// `ReferenceError` through the cell's `get`.
+    GetGlobalLexical,
+    /// SetMutableBinding on a top-level lexical binding: `let` accepts the
+    /// write, `const` rejects with `TypeError`, a TDZ cell rejects with
+    /// `ReferenceError`.
+    SetGlobalLexical,
+    /// InitializeBinding (one-shot) on a top-level lexical binding — finalizes
+    /// a `let`/`const`/`class` initializer. Routes through `Cell::initialize` so
+    /// `const` accepts exactly one write at the declaration site (and a second
+    /// initializer, which would indicate a slot-reuse bug, is rejected).
+    InitGlobalLexical,
     /// Resolve a name through active object Environment Records, then through
     /// the statically known local/upvalue/global fallback.
     GetName,
     SetName,
+    /// Resolve a strict global/unresolved identifier reference to a boolean
+    /// pushed on the stack: `true` if the name is an existing global object
+    /// property (a declared `var`/`function` global, or a prior sloppy implicit
+    /// global), `false` if it is unresolvable. Emitted BEFORE the RHS of a
+    /// strict simple assignment so a side-effecting RHS cannot retroactively
+    /// make an unresolvable reference resolvable. Paired with `PutGlobalRef`.
+    ResolveGlobalRef,
+    /// PutValue on a strict global/unresolved identifier reference whose
+    /// resolvability was fixed by the preceding `ResolveGlobalRef`. Stack:
+    /// `[resolved_bool, value]` → `[]`. If `resolved` is false the reference is
+    /// unresolvable — strict mode throws `ReferenceError`, sloppy mode creates a
+    /// legacy implicit global property. If `resolved` is true, `[[Set]]` applies
+    /// (a non-writable data property rejects; strict throws `TypeError`).
+    PutGlobalRef,
     TypeofName,
     DeleteName,
     /// Pop a module specifier and push the host's dynamic-import Promise.
@@ -243,6 +333,30 @@ pub enum Opcode {
     ArrayPush,
     /// Stack `[arr, src]` → `[arr]`: append every element of `src` to `arr`.
     ArrayExtend,
+
+    // --- explicit resource management (using / await using) ------------
+    /// Push a fresh empty [`DisposableScope`] onto the frame's disposable-scope
+    /// stack. Emitted at the start of any statement list that may contain a
+    /// `using`/`await using` declaration (block, function body, module body,
+    /// loop body). `DisposeResources` pops it at scope exit.
+    EnterDisposableScope,
+    /// Stack `[value]` → `[value]`: record the value on top as a disposable
+    /// resource in the innermost [`DisposableScope`], reading its dispose
+    /// method via `GetDisposeMethod` (sync: `@@dispose`; async:
+    /// `@@asyncDispose` then fallback `@@dispose`). `null`/`undefined` for a
+    /// *sync* `using` records nothing; for *async* `await using` it still
+    /// records a `kind: Async` resource with `method: undefined` so the scope
+    /// performs an `Await(undefined)` on exit (per spec). Operand:
+    /// `0` = sync (`using`), `1` = async (`await using`).
+    AddDisposableResource,
+    /// Dispose the innermost [`DisposableScope`] in LIFO order and pop it.
+    /// Each resource's dispose method is called; a `kind: Async` resource
+    /// performs `Await(result)` before the next resource (may suspend). If a
+    /// prior completion (throw/return/break/continue) is pending, it is
+    /// preserved and re-raised afterwards. Errors are aggregated into
+    /// `%SuppressedError%` when a disposal error coincides with an existing
+    /// one.
+    DisposeResources,
 }
 
 /// The meaning of [`Instruction::operand`] for an opcode.
@@ -261,6 +375,11 @@ pub enum OperandKind {
     Handler,
     ClassField,
     TemplateSite,
+    /// `RenewLocal`: low 14 bits = local slot, high 2 bits = `BindingKind` u8.
+    RenewLocal,
+    /// `AddDisposableResource`: `0` = sync (`using`), `1` = async
+    /// (`await using`).
+    DisposeKind,
 }
 
 impl Opcode {
@@ -273,9 +392,14 @@ impl Opcode {
             | Opcode::GetGlobal
             | Opcode::TypeofGlobal
             | Opcode::SetGlobal
+            | Opcode::GetGlobalLexical
+            | Opcode::SetGlobalLexical
+            | Opcode::InitGlobalLexical
             | Opcode::DeleteGlobal
             | Opcode::GetName
             | Opcode::SetName
+            | Opcode::ResolveGlobalRef
+            | Opcode::PutGlobalRef
             | Opcode::TypeofName
             | Opcode::DeleteName
             | Opcode::GetPrivate
@@ -288,8 +412,8 @@ impl Opcode {
             | Opcode::DefinePrivateGetterTemplate
             | Opcode::DefinePrivateSetterTemplate
             | Opcode::PrivateIn => Constant,
-            Opcode::LdaLocal | Opcode::StaLocal => Local,
-            Opcode::LdaUpvalue | Opcode::StaUpvalue => Upvalue,
+            Opcode::LdaLocal | Opcode::StaLocal | Opcode::InitLocal => Local,
+            Opcode::LdaUpvalue | Opcode::StaUpvalue | Opcode::InitUpvalue => Upvalue,
             Opcode::LdaFunction => Function,
             Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue | Opcode::JumpIfNullish => {
                 JumpTarget
@@ -304,6 +428,8 @@ impl Opcode {
             Opcode::TryBegin => Handler,
             Opcode::LoadClassFieldKey => ClassField,
             Opcode::GetTemplateObject => TemplateSite,
+            Opcode::RenewLocal => RenewLocal,
+            Opcode::AddDisposableResource => DisposeKind,
             _ => None,
         }
     }
@@ -353,4 +479,28 @@ impl Opcode {
             Delete => return None,
         })
     }
+}
+
+// ---- RenewLocal operand packing ---------------------------------------------
+
+use crate::local::BindingKind;
+
+/// Number of low bits of a `RenewLocal` operand reserved for the local slot
+/// index. The remaining high bits carry the [`BindingKind`] discriminant.
+pub const RENEW_LOCAL_SLOT_BITS: u32 = 14;
+const RENEW_LOCAL_SLOT_MASK: u16 = (1u16 << RENEW_LOCAL_SLOT_BITS) - 1;
+
+/// Pack a `(slot, kind)` pair into the single `u16` operand carried by
+/// [`Opcode::RenewLocal`]. The inverse of [`decode_renew_local`].
+pub const fn pack_renew_local(slot: u16, kind: BindingKind) -> u16 {
+    let slot_part = slot & RENEW_LOCAL_SLOT_MASK;
+    let kind_part = (kind.as_u8() as u16) << RENEW_LOCAL_SLOT_BITS;
+    slot_part | kind_part
+}
+
+/// Decode a `RenewLocal` operand back into `(slot, kind)`.
+pub const fn decode_renew_local(operand: u16) -> (u16, BindingKind) {
+    let slot = operand & RENEW_LOCAL_SLOT_MASK;
+    let kind = BindingKind::from_u8((operand >> RENEW_LOCAL_SLOT_BITS) as u8);
+    (slot, kind)
 }

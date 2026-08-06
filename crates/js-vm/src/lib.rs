@@ -8,9 +8,11 @@
 //! opcode semantics land incrementally.
 
 pub mod builtins;
+pub mod dispose;
 pub mod error;
 pub mod frame;
 pub mod interp;
+pub mod persistent;
 pub mod regex;
 pub mod stack;
 

@@ -78,6 +78,11 @@ pub struct Engine {
     config: EngineConfig,
     ctx: RealmContext,
     sources: RefCell<SourceMap>,
+    /// Engine-owned, execution-spanning VM state: the retained bytecode store
+    /// keyed by `CodeId`, plus identity-bearing caches. Cloned (as an
+    /// `Rc<RefCell<...>>`) into every fresh `Interpreter` so a function created
+    /// in one `run`/`execute` stays callable in the next.
+    persistent: Rc<RefCell<js_vm::persistent::PersistentVmState>>,
 }
 
 impl Engine {
@@ -86,6 +91,7 @@ impl Engine {
             config,
             ctx: RealmContext::fresh(),
             sources: RefCell::new(SourceMap::new()),
+            persistent: Rc::new(RefCell::new(js_vm::persistent::PersistentVmState::default())),
         }
     }
 
@@ -136,9 +142,10 @@ impl Engine {
             .map_err(EngineError::Compile)?;
         let value = match self.config.mode {
             ExecutionMode::Interpret | ExecutionMode::AstWalk => {
-                let mut interp = js_vm::Interpreter::new(self.ctx_realm_clone());
+                let mut interp =
+                    js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
                 interp
-                    .run_module_report(&compiled.bytecode)
+                    .run_module_report(compiled.bytecode.clone())
                     .map_err(EngineError::from)?
             }
             ExecutionMode::Jit => self.run_jit(&compiled)?,
@@ -182,7 +189,8 @@ impl Engine {
         // modules parsed at load time (JSON) can link their values to the
         // realm's own Array/Object prototypes. The interpreter is configured and
         // driven later, once the graph is linked.
-        let mut interpreter = js_vm::Interpreter::new(self.ctx_realm_clone());
+        let mut interpreter =
+            js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
         let mut graph = ModuleGraph::default();
         let entry_index = self.load_module_graph(loader, &entry_identity, &mut graph)?;
         link_module(&mut graph, entry_index).map_err(EngineError::Module)?;
@@ -204,7 +212,7 @@ impl Engine {
             .iter()
             .map(|module| module.compiled.clone())
             .collect();
-        let bytecodes: Vec<_> = owners.iter().map(|module| &module.bytecode).collect();
+        let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
         let module_locals = graph
             .modules
             .iter()
@@ -345,7 +353,14 @@ impl Engine {
             // imports resolving to the same Module Record therefore share
             // cell/value identity (C4).
             module_source_cell: js_runtime::value::Cell::initialized(
-                js_vm::builtins::new_module_source(),
+                js_vm::builtins::new_module_source(
+                    self.ctx
+                        .realm
+                        .borrow()
+                        .abstract_module_source_proto
+                        .as_ref()
+                        .map(|h| Value::object(h.clone())),
+                ),
                 false,
             ),
             deferred_namespace: None,
@@ -428,7 +443,7 @@ impl Engine {
         let mut realm = self.ctx.realm.borrow_mut();
         realm.test262_done_called = false;
         realm.test262_done_error = None;
-        js_vm::builtins::install_test262_harness(&mut realm.globals);
+        js_vm::builtins::install_test262_harness(&mut realm);
     }
 
     /// Whether `$DONE` was observed in this engine's dedicated Test262 realm.
@@ -536,6 +551,7 @@ fn instantiate_module_functions(graph: &mut ModuleGraph) -> Result<(), EngineErr
                 module_index,
                 function_id,
                 module.environment.cells(),
+                js_runtime::code::CodeId::NULL,
             )
             .map_err(|message| {
                 EngineError::Module(ModuleError::Link {
@@ -543,16 +559,36 @@ fn instantiate_module_functions(graph: &mut ModuleGraph) -> Result<(), EngineErr
                     message,
                 })
             })?;
-            module
-                .environment
-                .binding(usize::from(slot))
-                .set(value)
-                .map_err(|_| {
-                    EngineError::Module(ModuleError::Link {
-                        module: module.key.clone(),
-                        message: format!("cannot initialize function slot {slot}"),
-                    })
-                })?;
+            // Hoisted module-level NAMED function declarations are `var`-flavored
+            // slots (already-initialized mutable cells): assign via SetMutable.
+            // A `*default*` export of an anonymous function/class is a
+            // `let`-flavored slot (TDZ until this initializer runs):
+            // InitializeBinding. Route through the matching cell method so both
+            // kinds link cleanly under the block-aware slot model.
+            let binding = module.environment.binding(usize::from(slot));
+            let kind = module
+                .compiled
+                .bytecode
+                .main
+                .locals
+                .kinds()
+                .get(usize::from(slot))
+                .copied()
+                .unwrap_or(js_bytecode::local::BindingKind::Var);
+            let result = if matches!(
+                kind,
+                js_bytecode::local::BindingKind::Let | js_bytecode::local::BindingKind::Const
+            ) {
+                binding.initialize(value)
+            } else {
+                binding.set(value)
+            };
+            result.map_err(|_| {
+                EngineError::Module(ModuleError::Link {
+                    module: module.key.clone(),
+                    message: format!("cannot initialize function slot {slot}"),
+                })
+            })?;
         }
     }
     Ok(())
@@ -1076,7 +1112,12 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         let locals = self.graph.modules[index].environment.snapshot();
         match self
             .interpreter
-            .start_module_in_graph_report(self.bytecodes, index, locals)
+            .start_module_in_graph_report(
+                self.bytecodes,
+                index,
+                locals,
+                js_runtime::code::CodeId::NULL,
+            )
             .map_err(EngineError::from)?
         {
             js_vm::ModuleExecution::Completed(value) => self.complete_module(index, value),

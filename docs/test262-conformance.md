@@ -45,11 +45,237 @@ The report is kept at `target/test262-results/language-runtime/runtime.json`.
 
 | Profile | Files / variants | Executed | Pass | Fail | Incomplete | Skip |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `language-runtime` | 23,711 / 44,475 | 31,926 | 16,966 | 14,960 | 0 | 12,549 |
+| `language-runtime` | 23,711 / 44,475 | 32,149 | 26,882 | 5,265 | 2 | 12,326 |
 
-The pass rate over executed variants is 53.1%. This is not combined with the
+The pass rate over executed variants is 83.7%. This is not combined with the
 front-end, built-ins, Annex B, or ECMA-402 profiles. `INCOMPLETE` is 0 and the
 original 41 incomplete variants are all `PASS` (41 / 0 / 0).
+
+Round 7A (2026-08-04) closed the **computed-property-name-from-await** cluster
+(9/9): `{ [await 9]: 9 }` object literals and `class C { [await 9]() {...} }`
+declarations at module top level, where the `await` suspends mid-computed-key
+evaluation. Root cause: `try`/`catch`/`finally` bodies were compiled without
+the block `in_block` flag, so a `let`/`const`/`class` declared inside them did
+NOT `RenewLocal` — the module environment's already-initialized hoisted cell
+was re-initialized by `InitLocal`, raising "assignment to immutable binding".
+`compile_try` now sets `in_block` around the try/catch/finally bodies and
+`Decl::Class` renews its binding when `in_block > 0` (mirroring `store_binding_ident`).
+
+Round 7B (2026-08-04) implemented **Explicit Resource Management** (`using` /
+`await using`) — `test/language/statements/using` + `await-using`. Frozen
+bytecode contracts: `EnterDisposableScope` / `AddDisposableResource`
+(operand 0=sync, 1=async) / `DisposeResources`; frame `disposable_scopes`
+stack + `PendingControl`. A statement list containing a `using` declaration is
+compiled as a finally-protected region so `return`/`throw`/`break` all run
+disposal. `add_disposable_resource` implements GetDisposeMethod (async
+`@@asyncDispose` with fallback `@@dispose`; sync null/undefined records nothing;
+async null records a method-less record for `Await(undefined)` at scope exit).
+`dispose_scope` disposes LIFO (async resources suspend via the shared
+continuation, replayed on resume); `%SuppressedError%` aggregates a disposer
+error over a pending throw. Parser fix: top-level `using`/`await using` now
+hoist to `ProgramItem::Decl` so the module binder sees the binding. Harness:
+`asyncHelpers.js` runs as a preamble for async tests, and `$DONE`/`assert` are
+mirrored onto the global object (`globalThis.$DONE` resolves) — this unlocked
+~110 previously-skipped async tests. Net vs 7A: **+155 PASS** (26,727 → 26,882),
+**0 PASS→FAIL regression** (vs `runtime.6a1-final.json`), but FAIL 5,199 → 5,265
+and 2 INCOMPLETE appear purely from newly-executed async/using tests (known
+gaps: async-disposer rejection propagation to catch, import-defer TLA +
+asyncTest, block-scope flattening, for-of head using per-iteration dispose).
+`using` 80/9, `await-using` 96/21, async-generator 489/13, arguments 430/430
+preserved, workspace green.
+
+**Round 7B.1 (2026-08-04)** — 修正 7B 的阻塞项（`using`/`await using`）。Frozen
+persistent continuation: `DisposeContinuation { remaining, accumulated, pending,
+fallthrough, awaiting }` carried inside `AsyncContinuation::dispose` and
+`CallFrame::dispose_continuation`, so an async disposer suspension survives
+multiple awaits without losing the not-yet-released resources. (a) **async
+disposer sync-throw keeps disposing**: the async branch now aggregates a
+synchronously-thrown disposer error into the `%SuppressedError%` chain and
+`continue`s (the old `?` early-returned and dropped earlier resources). (b)
+**`await using` → sync `@@dispose` fallback no longer awaits the return value**:
+GetDisposeMethod requires the sync disposer be called but its Promise never
+awaited; a sync throw becomes a rejected Promise. Implemented as an internal
+native `SYNC_DISPOSE_FALLBACK` wrapper. (c) **`for (using/await using x of ...)`
+per-iteration scope**: each iteration enters its own finally-protected
+disposable scope, disposed on fall-through / `continue` / `break` / `return` /
+`throw`, with resource disposal **before** the outer `IteratorClose`. (d)
+**break/continue unwind disposable scopes**: `emit_dispose_unwind` emits inline
+`TryEnd` + `DisposeResources` for each scope crossed (innermost first), fixing
+nested `while { using x; break; }` stack overflow. (e) **`%SuppressedError%`
+intrinsic fixed**: `name`/`message` moved to the prototype (writable/
+non-enumerable/configurable), instance own `error`/`suppressed` are non-enumerable,
+`message` own only when a non-undefined arg is given. (f) **module harness**:
+`asyncHelpers.js` etc. are now prepended to the *entry module*'s source (not just
+script preambles) via `with_entry_prefix`, and an unreadable harness include is a
+hard INCOMPLETE. Net vs 7B (`runtime.7b.json`): **26,882 → 26,896 PASS, 5,265 →
+5,251 FAIL**; 16 FAIL→PASS (for-of iteration disposal, for-head throw disposal,
+async-disposer error propagation, suppressed-error aggregation,
+throws-error-as-is) and 2 PASS→FAIL — `syntax/await-using-outer-inner-using-bindings`
+— which is a **pre-existing C-for shadowing defect** (the function's `LocalsTable`
+interns a name to ONE slot, so `for (const x = …)` shadows `{ const x = … }` by
+`RenewLocal` clobbering the outer cell; pure `const` shadowing fails the same way
+and Round 6A1 already had 32 such `block-scope/leave/for-loop-block-let-...`
+failures). The 7B "PASS" was an asyncTest harness artefact; 7B.1's harness fix
+exposed the real (pre-existing) failure → carried to **7B.2 (real block-scope
+Environment Record)**. `await-using` 110/7, `using` 80/9, async-generator
+489/13, arguments 430/430, dstr replay 6,900/6,900, workspace green. Not
+committed (WIP).
+
+**Round 7B.1.1 (2026-08-04)** — closed the four 7B.1 acceptance blockers,
+**zero PASS→FAIL**. (1) **P0 explicit `return` no longer swallowed by
+disposal**: `dispose_scope` consumed `frame.completion` but kept only the
+`Throw` arm, silently dropping a `Completion::Return` so `function f() { {
+using x = …; return 42; } return 7; }` returned `7`. Now a `Return` completion
+crossing a disposable scope is preserved for the trailing `FinallyEnd` to
+complete (both at fresh entry and across an async-disposer suspension), so the
+return value survives — and a `return` crossing a `using` scope plus an outer
+ordinary `try/finally` runs both cleanups. (2) **P0 module top-level async
+disposal loses its continuation**: the module branch pushed the remainder back
+onto the scope and returned `Step::Suspend` without saving the aggregation
+chain/pending completion or rewinding the pc, so on resume the remaining
+resources were never disposed. The module path now stashes a
+`DisposeContinuation` on the frame and rewinds the pc exactly like the async-
+function path, and `resume_module_in_graph` routes a fulfilled async-disposer
+result as a no-push (observed for abruptness only) and a rejection as a
+pending `Throw` (aggregated into `%SuppressedError%` rather than unwinding) —
+so multiple top-level `await using` resources all dispose and two rejections
+aggregate. (3) **`using`/`await using` are immutable**: modeled as
+`BindingKind::Const` (was `Let`), so `using i = null; i = …` throws `TypeError`
+(ECMA-262: a `using` binding cannot be reassigned). (4) **`for (using of …)`
+parser disambiguation** (Explicit Resource Management PR #166): in a for-of
+head, bare `using` immediately followed by `of` (an expression start) parses
+as the legacy identifier loop variable, NOT a declaration — `await using of`
+stays a declaration, and C-style `for (using of = …; ;)`/`for (using of;;)`
+keep `of` as the binding. **Deferred**: real block-scope shadowing (the save/
+restore `alloc_fresh` attempt fixed `outer-inner`/`using.js` shadowing but
+broke forward-capturing TDZ closures — the closure grabbed the hoisting
+pre-pass slot while the declarator minted a fresh one — so it was reverted;
+the proper block-aware slot pre-pass is the 7B.2 task), and the spec-faithful
+module-harness pre-execution as Scripts (blocked on engine global-property
+semantics for script-top-level declarations). Net vs 7B.1: **10 FAIL→PASS,
+zero PASS→FAIL** (global 26,896 → 26,906 PASS, 5,251 → 5,241 FAIL). The two
+`statements/{using,await-using}` directories settle at **using 86/3/0** and
+**await-using 114/3/0** (the 6 residual fails are all block-scope shadowing —
+`outer-inner-using-bindings` ×2 each, `using.js`/`await-using.js` module ×1
+each — carried to 7B.2). Coordinator regression tests added
+(`explicit_return_*`, `disposer_throw_supersedes_pending_return`,
+`return_crossing_using_*`, `module_top_level_*`, `using_binding_is_immutable`).
+Workspace green, not committed (WIP).
+
+**Round 7B.1.2 (2026-08-05)** — one P0 follow-up caught in review: the
+**empty** disposable-scope branch of `dispose_scope` still took
+`frame.completion` and only matched `Throw`, so `function f() { { using x =
+null; return 42; } return 7; }` returned `7` (a sync `using` of `null`/
+`undefined` records no resource, so the scope is empty). 7B.1.1 had fixed the
+non-empty and resumed branches but missed this one. Now the empty-scope
+branch preserves a pending `Return` on the frame for `FinallyEnd` (and still
+surfaces a pending `Throw`), so an empty `using`/`await using` scope no longer
+swallows an explicit `return` (incl. across the `Await(undefined)` of an empty
+`await using`, and across an outer ordinary `try/finally`). Four regression
+tests added (`empty_using_scope_preserves_explicit_return`,
+`multiple_null_using_resources_preserve_return`,
+`empty_await_using_scope_preserves_return`,
+`empty_using_scope_return_crosses_outer_finally`). No test262 transition
+(no `using` test exercises the empty-scope + `return` combo), so directory
+counts unchanged: using 86/3/0, await-using 114/3/0. Workspace green, WIP.
+
+**Round 7B.2 Task A (2026-08-05)** — the **block-aware slot pre-allocation**
+that 7B.1 deferred. `CompilerCtx.scopes` is now a unified chain of FUNCTION
+frames (`is_function=true`, holding `var`/parameter/hoisted-function + the
+function's top-level lexical bindings) and BLOCK frames (`is_function=false`,
+holding a block/loop/for-head/catch's direct `let`/`const`/`using`/`await
+using`/class bindings). Two pre-passes replaced the flattened
+`collect_bindings`: `collect_hoisted` recurses through blocks/loops/try for
+`var`+function names (and into `export`/named-default declarations) while
+`collect_scope_lexical` gathers one level of lexical names. Function entry
+hoists then pre-allocates the function's lexical bindings into its frame;
+`enter_block_in_func` pre-allocates the block's lexical bindings into the new
+block frame BEFORE the body compiles, so a forward-capturing closure (textually
+before its `using`/`let` declarator) and the declarator share ONE slot — the
+TDZ-closure constraint that broke the earlier save/restore `alloc_fresh`
+attempt. `declare_lexical_with_kind` REUSES a pre-allocated slot in the current
+frame or mints a fresh `LocalTable::alloc_fresh` slot (shadowing an outer
+same-name binding, which keeps its own slot and stays visible once the block
+exits). `declare_local` (var/param/hoisted) now targets the nearest FUNCTION
+frame; `declare_pattern_names_kind` routes lexical leaves through
+`declare_lexical_with_kind` (fixing `for (using x of [x])` TDZ — the head's `x`
+is now block-scoped and in the TDZ when the iterator expression runs).
+`resolve_var`/`resolve_upvalue_in` walk the unified chain innermost-first,
+capturing block bindings cross-function as `is_local=true` (block slots are
+frame-locals of the parent function). `VarRef::Local` carries the scope index
+so `uses_dynamic_name` exempts block-frame lexical bindings from `with`-scope
+lookup (they're lexically bound and shadow `with`) — this fixed a
+`with`+try/catch regression where a catch param `e` resolved through the wrong
+slot via `function.locals.get(name)` (which returns the last same-name slot).
+The module environment (`fresh_module_environment`) now builds its cells from
+the compiler's per-slot `kinds()` (like `build_locals`) instead of the
+name-keyed `uninitialized_slots`/`immutable_slots` sets, which could not
+disambiguate two same-name slots in different scopes; the module-function
+initializer link routes through `initialize` for lexical (`*default*` anonymous
+default function/class) vs `set` for hoisted named-function slots. Net:
+**115 FAIL→PASS, 0 PASS→FAIL** (global 26,906 → 27,021 PASS, 5,241 → 5,126
+FAIL, 2 → 2 incomplete). The two `statements/{using,await-using}` directories
+settle at **using 89/0/0** and **await-using 117/0/0** (the 6 residual
+block-scope-shadowing fails eliminated: `outer-inner-using-bindings` ×2 each,
+`{using,await-using}.js` module ×1 each, `for-of/head-{using,await-using}-
+bound-names-fordecl-tdz` ×2 each). The coordinator
+`block_let_shadowing_keeps_outer_value` assertion was updated `2 → 1` (the
+nested `let` no longer clobbers the outer binding per spec). Workspace green,
+not committed (WIP).
+
+**Round 7B.2 Task A.1 (2026-08-05)** — review-caught correctness fixes to the
+Task A cell model (counts unchanged, invariant restored). (1) **Forward-closure
+stale-cell P0**: Task A emitted `RenewLocal` at DECLARATION time, so a closure
+created textually before its `let`/`using` declarator captured the slot's
+pre-renew cell while the declarator swapped in a fresh one (`f = () => x; let x
+= 2;` then `f()` threw `ReferenceError`). The cell-renew model is now
+**entry-renew + InitLocal-only declarations**: the lexical pre-scan returns
+`(name, BindingKind)`; `enter_block_in_func` mints fresh TDZ cells for ALL of
+the scope's lexical slots up front (one `RenewLocal` per slot at scope entry),
+and the declaration site emits only `InitLocal` (writes the value into the
+existing cell). Function-top-level lexical needs no renew (its `build_locals`
+cell is stable across the single function entry). `for-in`/`for-of` renew the
+head's lexical slot before each iteration's binding init; C-style `for` keeps
+its `CreatePerIterationEnvironment` copy triple at the back-edge. (2) **`switch`
+CaseBlock scope P0**: the `Stmt::Switch` arm compiled cases directly with no
+shared CaseBlock environment, so `case 0: let x = 2` collided with an outer
+`let x` (`TypeError: assignment to immutable binding`). Now the discriminant is
+evaluated in the OUTER env and stashed, then a shared CaseBlock scope is entered
+(all case clauses' direct lexical declarations pre-allocated + entry-renewed)
+before case expressions/bodies run. (3) **`with` shadows enclosing block
+bindings** (a Task A regression): `uses_dynamic_name` blanket-exempted
+block-frame lexical bindings from `with`-scope lookup, so `{ let x = 1; with
+({x:2}) { x } }` returned 1 not 2. `Scope` gained an `is_with` marker;
+`Stmt::With` pushes a `with` marker frame, and a `Local` reference is dynamic
+iff a `with` marker sits strictly between the binding's scope and the current
+top (upvalue/global references are dynamic whenever any `with` is active). The
+three repros now return 2 / 1 / 2. Net vs Task A: **12 FAIL→PASS, 0 PASS→FAIL**
+(global 27,021 → 27,033 PASS, 5,126 → 5,114 FAIL); using 89/0/0 and await-using
+117/0/0 **held**. Workspace green, not committed (WIP). (Known gap, deferred:
+strict/module block-level function declarations are still hoisted to function
+scope — an ES/Annex B semantics item, not in A.1 scope.)
+
+Round 6 raised the pass count to 26,718 / 5,208 (0 incomplete). Round 6A closed
+the **Arguments exotic object** to 430/430 (mapped + unmapped, real
+`%ThrowTypeError%` accessors on unmapped `callee`, canonical `array_index()`
+rejecting `"00"`, `arguments_object_slot` so a parameter named `arguments` does
+not suppress the implicit object). Round 6B rebuilt the **async-generator
+yield/yield\*** state machine around an explicit
+`AsyncGeneratorState { active_request, queue, await_site }`: the active request
+is never dequeued before it settles, an awaited value only completes the active
+request's IteratorResult (the body resumes on the next consumer request), a
+rejection is injected as a Throw at the original `yield` expression (catchable,
+or rejects the request if uncaught), `yield*` forwards values verbatim, and all
+awaits go through the Promise microtask queue. async-generator went 411→489
+pass. Round 6B.2 removed the last synchronous await inside the state machine:
+an already-settled delegate promise's `done`/`value` accessors fire in a
+microtask, never in the caller's call stack, and an async-from-sync value /
+`.return()` result resumes through a job. The 13 remaining failures are
+separate subsystems (default-param TDZ, `unscopables`, `for await`, the
+`%AsyncIteratorPrototype%`/generator-prototype chain, eval var scope). Zero
+regressions against the 6a1 baseline (+1171 fail→pass since then).
+
+The destructuring rework raised this from the 16,966 / 53.1% baseline by **+5,709** fail→pass transitions (Round 2) plus the Round-3 and Round-4 shared-root-cause fixes, with `INCOMPLETE` held at 0. Round 3 closed the intrinsic / exception / generator root causes (3 prior regressions recovered); Round 4 closed the remaining four: the **Arguments exotic object** (mapped + unmapped, `callee`, `length`, `@@iterator` via `%ArrayPrototype%`), **function-frame TDZ** for `let`/`const` (`Cell` split into `initialize` / `set_mutable`, per-slot `BindingKind`, `InitLocal`/`InitUpvalue` opcodes), **completion-aware control flow** (`Completion::{Normal,Return,Throw}`, `return` runs `finally`, generator `.return()` runs the active finally, `IteratorClose` suppresses only on throw), and **`OrdinaryHasInstance`** (prototype-chain walk replacing the `constructor_chain` identity table). A final evaluation-order fix in `lower_array_pattern` — the destructuring target’s Reference is prepared *before* `IteratorStep`, per ECMA-262 13.15.5.5 — closed the last 76. The dedicated `test/language/**/dstr/**` replay set is now **6,900 / 0 / 0**, meeting the acceptance target.
 
 The pass rate is lower than the previously reported 64.8% because that figure
 was inflated by a Test262 async-protocol bug: `$DONE(value)` recorded only a
@@ -151,6 +377,61 @@ arrays, while `import.meta` is cached per Module Record. Dynamic argument-list
 bytecode drives IteratorRecord for ordinary, method, super, and constructor
 calls. Async functions now suspend full frames into Promise reactions, and
 async generators serialize concurrent requests through their request queue.
+
+## Destructuring runtime
+
+Binding and assignment patterns share **one recursive compiler walker**
+(`lower_pattern` with a `PatternMode::{InitializeBinding, PutValue}` switch),
+so parameters, `var`/`let`/`const`, `catch`, assignment expressions, classic
+`for`, `for-in`/`for-of` heads, and ordinary/generator/async-generator/object/
+class methods and constructors all lower through the same recursion. Only leaf
+storage differs (binding writes the existing cell with TDZ/immutability rules;
+assignment PutValues a prepared Reference, including member / private / super
+targets evaluated once, in source order).
+
+Array patterns consume a real **Iterator Record**, never an integer index. Five
+opcodes back this: `GetIterator` (observable `Symbol.iterator` lookup, so
+overrides are honoured and the unconditional array/string fast path is gone),
+`IterStep` (IteratorStep — `[[Done]]` becomes authoritative and no `next` runs
+after exhaustion; an abrupt `next` marks `[[Done]]` so the enclosing cleanup is
+a no-op, matching the pinned Test262 "close-skip" semantics), `IterValue`
+(observable Get on the live result only — elisions step but never read value),
+`IterCollect` (IteratorToList into a fresh current-realm Array for rest), and
+`IterClose` (completion-aware IteratorClose — when the frame is unwinding, any
+error from retrieving or calling `return` is suppressed so the original
+completion wins). Object patterns emit `RequireObjectCoercible` at every
+(nested) entry, so `{a:{b}} = {a:null}` or `[{x}] = [null]` raise TypeError
+rather than silently binding `undefined`. Object rest and object spread share
+one `CopyDataProperties` runtime helper with an explicit SameValue exclusion
+list (own enumerable string **and Symbol** keys, accessor/Proxy-observable, in
+specification order; result is a fresh current-realm ordinary object).
+
+Iterator cleanup is wired through the existing `TryBegin`/`TryEnd`/`FinallyEnd`
+machinery rather than a per-frame cleanup stack: an array pattern and a for-of
+body each register a **finally** handler that closes the iterator on an abrupt
+throw (with the precedence above), while `continue`/normal completion `TryEnd`
+without closing and `break` closes via an explicit break stub that pops the
+handler first. `return` from a for-of body is a known remaining gap (it does
+not yet close the iterator).
+
+The second rework round made the property pipeline spec-shaped.
+`IterValue` now carries the iterator record — `[iterRecord, result] → [value]`
+— so a `value`-getter abrupt completion marks `[[Done]]` (preventing a spurious
+later `return()`). `CopyDataProperties` is an `Interpreter` method that routes
+through the internal method pipeline — `[[OwnPropertyKeys]]`, `[[GetOwnProperty]]`,
+`[[Get]]` and `CreateDataProperty` — so accessor getters and Proxy
+`ownKeys` / `getOwnPropertyDescriptor` / `get` traps fire, in specification key
+order. `Object.defineProperty` / `Reflect.defineProperty` run a full
+`ValidateAndApplyPropertyDescriptor` (the legacy reject-on-`current==None` bug
+that blocked `obj-ptrn-empty` and getter-abrupt cases is fixed), and `ToObject`
+boxes primitives (Number/String/Boolean/Symbol/BigInt wrappers). Array and
+String `@@iterator` builtins are installed, the unconditional array/string
+indexing fast path is gone (deleting `Array.prototype[Symbol.iterator]` makes
+arrays non-iterable), and a primitive string iterates by code unit. Arrays'
+`length` is non-enumerable / non-configurable in every array-creation path, so
+object spread of an array copies only its indexed entries. A `get_property_value`
+proto-chain fallback to `%ObjectPrototype%` lets primitive wrappers resolve
+inherited symbol-keyed properties.
 
 ### Language Runtime Module Subset
 

@@ -22,6 +22,7 @@
 use js_bytecode::{compile_program, verify_module, Instruction, Opcode};
 use js_runtime::{Value, ValueData};
 use js_vm::Interpreter;
+use std::rc::Rc;
 
 /// Parse, compile, verify, and execute a script, returning the completion value.
 fn run(src: &str) -> Value {
@@ -29,7 +30,7 @@ fn run(src: &str) -> Value {
     let module = compile_program(&prog).expect("compile");
     verify_module(&module).expect("bytecode must verify");
     Interpreter::fresh()
-        .run_module(&module)
+        .run_module(Rc::new(module))
         .unwrap_or_else(|e| panic!("run failed: {:?}", e))
 }
 

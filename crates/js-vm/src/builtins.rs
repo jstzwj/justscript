@@ -11,8 +11,10 @@ use crate::interp::{
 };
 use js_runtime::object::{
     Attribute, JsObject, PromiseData, PromiseReaction, PromiseState, PropertyDescriptor,
+    PropertyKey,
 };
 use js_runtime::value::{JsFunction, Value, ValueData};
+use std::rc::Rc;
 
 /// Builtin method ids (must follow the generator ids 0..=2 in `default_natives`).
 pub mod id {
@@ -155,8 +157,49 @@ pub mod id {
     /// in a plain realm. Objects exposed by source-phase imports carry this
     /// constructor identity so `x instanceof $262.AbstractModuleSource` holds.
     pub const ABSTRACT_MODULE_SOURCE_CTOR: u16 = 134;
+    /// `%ArrayPrototype%[Symbol.iterator]` / `%StringPrototype%[Symbol.iterator]`
+    /// — native functions returning an index iterator over `this`. The array
+    /// variant is installed on the realm's array prototype (currently via
+    /// `%ObjectPrototype%` with a dispatch native, since the engine builds
+    /// `%ArrayPrototype%` in `interp.rs` which this crate owns only loosely);
+    /// the native dispatches on `this` so non-array receivers throw.
+    pub const ARRAY_PROTO_ITERATOR: u16 = 135;
+    pub const STRING_PROTO_ITERATOR: u16 = 136;
+    /// The `.next` method of an ArrayIterator / StringIterator exotic object.
+    /// Reads `__it_src` / `__it_idx` off `this` and returns the next
+    /// `{value, done}` result, mirroring the indexing iterator protocol the
+    /// engine's intrinsic path already used.
+    pub const INDEX_ITERATOR_NEXT: u16 = 137;
+    /// `valueOf`/`toString` installed on `%NumberPrototype%` /
+    /// `%BooleanPrototype%` / `%SymbolPrototype%` / `%BigIntPrototype%`. Both
+    /// read `this.[[PrimitiveValue]]` (the slot `box_primitive` writes on every
+    /// primitive wrapper): `valueOf` returns the primitive verbatim, `toString`
+    /// coerces it to a string. They live on the prototype so
+    /// `Number.prototype.valueOf` / `.toString` are observable functions and
+    /// wrappers inherit them through the prototype chain once their
+    /// `[[Prototype]]` is wired to the matching `%XxxPrototype%`.
+    pub const WRAPPER_PROTO_VALUE_OF: u16 = 138;
+    pub const WRAPPER_PROTO_TO_STRING: u16 = 139;
+    /// `%ThrowTypeError%` — the shared accessor function used as both the getter
+    /// and setter of the unmapped arguments-object `callee` / `caller` own
+    /// accessors (§10.4.4.6 / OrdinaryCallBindArguments). Any call throws
+    /// `TypeError`.
+    pub const THROW_TYPE_ERROR: u16 = 140;
+    /// `%SuppressedError%` (Explicit Resource Management): an error that
+    /// aggregates a disposer error over an already-pending completion.
+    pub const SUPPRESSED_ERROR_CTOR: u16 = 141;
+    /// Internal wrapper for an `await using` resource that fell back to a
+    /// *synchronous* `@@dispose`. ECMA-262 GetDisposeMethod: an async `await
+    /// using` falls back to `@@dispose` and MUST NOT await the disposer's return
+    /// value, but a synchronous throw from it still rejects the async disposal
+    /// state machine. The wrapper synchronously calls the real disposer: on
+    /// success it returns the raw value (the async branch awaits it via the
+    /// usual mechanism); on a synchronous throw it returns a rejected Promise so
+    /// the throw seeds the `%SuppressedError%` aggregation chain. The bound
+    /// disposer is carried in `bound_object`.
+    pub const SYNC_DISPOSE_FALLBACK: u16 = 142;
     /// One-past-the-last id (for registering the dispatch table).
-    pub const COUNT: u16 = 135;
+    pub const COUNT: u16 = 143;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -206,6 +249,8 @@ pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
             "asyncIterator" => Some(Value::symbol(js_runtime::value::JsSymbol::async_iterator())),
             "toPrimitive" => Some(Value::symbol(js_runtime::value::JsSymbol::to_primitive())),
             "unscopables" => Some(Value::symbol(js_runtime::value::JsSymbol::unscopables())),
+            "dispose" => Some(Value::symbol(js_runtime::value::JsSymbol::dispose())),
+            "asyncDispose" => Some(Value::symbol(js_runtime::value::JsSymbol::async_dispose())),
             _ => None,
         };
     }
@@ -414,6 +459,35 @@ impl NativeFn for Builtin {
             WRAPPER_VALUE_OF => {
                 crate::interp::get_property(&this, &Value::string("[[PrimitiveValue]]"))
             }
+            WRAPPER_PROTO_VALUE_OF => {
+                // `this.[[PrimitiveValue]]` — the slot box_primitive writes on
+                // every primitive wrapper. Falls back to `this` itself when the
+                // receiver has no slot (e.g. `Number.prototype.valueOf()`), so
+                // the method never throws on a bare prototype call.
+                let slot = crate::interp::get_property(&this, &Value::string("[[PrimitiveValue]]"));
+                if matches!(slot.data(), ValueData::Undefined) {
+                    this.clone()
+                } else {
+                    slot
+                }
+            }
+            WRAPPER_PROTO_TO_STRING => {
+                let slot = crate::interp::get_property(&this, &Value::string("[[PrimitiveValue]]"));
+                let primitive = if matches!(slot.data(), ValueData::Undefined) {
+                    &this
+                } else {
+                    &slot
+                };
+                Value::string(to_string(primitive))
+            }
+            THROW_TYPE_ERROR => {
+                // `%ThrowTypeError%`: every invocation (as a function, a getter,
+                // or a setter) throws TypeError (ECMA-262 §10.4.4.6 /
+                // OrdinaryCallBindArguments).
+                return Err(InterpError::Throw(type_error_value(
+                    "'callee' and 'caller' cannot be accessed in strict or unmapped arguments",
+                )));
+            }
             SYMBOL_FN => Value::symbol(js_runtime::value::JsSymbol::new(
                 args.first().map(to_string),
             )),
@@ -443,10 +517,22 @@ impl NativeFn for Builtin {
                 // `new Object()`, set by the construct fallback; the derived
                 // class's prototype when reached via `super()`). Returning a
                 // fresh object here would override that instance and break
-                // subclassing (`class C extends Object {}`). Only the function
-                // call `Object()` mints a new ordinary object.
+                // subclassing (`class C extends Object {}`).
                 if is_construct {
                     return Ok(NativeResult::Value(this));
+                }
+                // `Object(value)` per §20.1.1: ToObject for a non-nullish value
+                // (boxes primitives, returns objects unchanged), so `Object(1)`
+                // is a Number wrapper whose [[Prototype]] is %NumberPrototype%.
+                // `Object()`, `Object(null)`, `Object(undefined)` mint an empty
+                // ordinary object.
+                let value = args.first();
+                let nullish = value
+                    .is_some_and(|v| matches!(v.data(), ValueData::Null | ValueData::Undefined));
+                if let Some(value) = value {
+                    if !nullish {
+                        return interp.to_object(value).map(NativeResult::Value);
+                    }
                 }
                 let o = js_runtime::object::ObjectData::new_handle();
                 o.borrow_mut().proto = interp.object_prototype();
@@ -484,6 +570,9 @@ impl NativeFn for Builtin {
                 matches!(args.get(0).map(|v| v.data().clone()), Some(ValueData::Object(o)) if o.borrow().is_exotic_array),
             ),
             ERROR_CTOR => return Ok(NativeResult::Value(error_ctor(&this, &args, "Error"))),
+            SUPPRESSED_ERROR_CTOR => {
+                return Ok(NativeResult::Value(suppressed_error_ctor(&this, &args)))
+            }
             TYPE_ERROR_CTOR => {
                 return Ok(NativeResult::Value(error_ctor(&this, &args, "TypeError")))
             }
@@ -547,7 +636,14 @@ impl NativeFn for Builtin {
             // Test262 `%AbstractModuleSource%` host constructor. Returns a fresh
             // ModuleSource object tagged with this constructor identity so the
             // existing `instanceof` machinery recognises it.
-            ABSTRACT_MODULE_SOURCE_CTOR => return Ok(NativeResult::Value(new_module_source())),
+            ABSTRACT_MODULE_SOURCE_CTOR => {
+                // `new $262.AbstractModuleSource()` mints a ModuleSource whose
+                // [[Prototype]] is %AbstractModuleSourcePrototype% (linked by
+                // identity to `$262.AbstractModuleSource.prototype`).
+                return Ok(NativeResult::Value(new_module_source(
+                    interp.abstract_module_source_prototype(),
+                )));
+            }
             PROMISE_THEN => return promise_then(interp, &this, args),
             PROMISE_CATCH => {
                 let on_rejected = args.into_iter().next().unwrap_or_else(Value::undefined);
@@ -565,6 +661,31 @@ impl NativeFn for Builtin {
                 }
                 return Ok(NativeResult::Value(Value::undefined()));
             }
+            ARRAY_PROTO_ITERATOR => return array_proto_iterator(&this),
+            STRING_PROTO_ITERATOR => return string_proto_iterator(&this),
+            INDEX_ITERATOR_NEXT => return index_iterator_next(&this),
+            SYNC_DISPOSE_FALLBACK => {
+                // `await using` fell back to a synchronous `@@dispose` (no
+                // `@@asyncDispose`). Per GetDisposeMethod the disposer is called
+                // but its return value is NEVER awaited — so a successful return
+                // is replaced by `undefined` (a non-Promise, so the async
+                // disposal path awaits `undefined`, not the disposer's result).
+                // A SYNCHRONOUS throw is converted into a rejected Promise so
+                // the async disposal state machine awaits it and aggregates the
+                // reason into the `%SuppressedError%` chain. The disposer is
+                // carried as the wrapper's single bound argument.
+                let disposer = _f.bound_args.first().cloned().ok_or_else(|| {
+                    InterpError::Internal("sync-dispose fallback lost its disposer".into())
+                })?;
+                let result = interp.call_value(module, disposer, Vec::new(), this);
+                return match result {
+                    Ok(_value) => Ok(NativeResult::Value(Value::undefined())),
+                    Err(InterpError::Throw(reason)) => {
+                        Ok(NativeResult::Value(promise_rejected(reason)))
+                    }
+                    Err(error) => Err(error),
+                };
+            }
             _ => Value::undefined(),
         };
         Ok(NativeResult::Value(result))
@@ -577,11 +698,20 @@ pub(crate) enum AwaitedPromise {
     Rejected(Value),
 }
 
-fn promise_object(value: &Value) -> Option<JsObject> {
+pub(crate) fn promise_object(value: &Value) -> Option<JsObject> {
     match value.data() {
         ValueData::Object(object) if object.borrow().promise.is_some() => Some(object.clone()),
         _ => None,
     }
+}
+
+/// Construct a fresh `%ThrowTypeError%` function object — a native function that
+/// throws `TypeError` on any invocation. ECMA-262 specifies a single shared
+/// intrinsic; the engine mints a fresh one per unmapped arguments object (the
+/// observable contract — read/write/call throws — is preserved, and minting
+/// keeps `ArgumentsData` self-contained).
+pub(crate) fn make_throw_type_error() -> Value {
+    native_fn("%ThrowTypeError%", id::THROW_TYPE_ERROR)
 }
 
 fn new_promise() -> JsObject {
@@ -593,6 +723,7 @@ fn new_promise() -> JsObject {
             .constructor_chain
             .push(js_runtime::object::ConstructorIdentity {
                 module_index: 0,
+                code: js_runtime::code::CodeId::NULL,
                 function_id: 0,
                 native_id: Some(id::PROMISE_CTOR),
             });
@@ -713,7 +844,21 @@ pub(crate) fn resolve_promise(
     }
 
     if value.is_object() {
-        let then = crate::interp::get_property(&value, &Value::string("then"));
+        // Read `then` through the FULL property access path (invoking an
+        // accessor getter), not the sloppy `get_property` which returns a
+        // getter function raw. A thenable with a `get then()` accessor must
+        // have that getter CALLED to obtain the function (ECMA-262 GetMethod).
+        // A throwing `then` getter REJECTS the promise (Promise Resolve
+        // Functions step 8/11) — never swallowed.
+        let then = match interp.get_property_value(modules, &value, &Value::string("then"), &value)
+        {
+            Ok(then) => then,
+            Err(InterpError::Throw(reason)) => {
+                reject_promise(interp, promise, reason);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         if then.is_function() {
             interp.enqueue_promise_job(crate::interp::PromiseJob::ResolveThenable {
                 promise,
@@ -951,6 +1096,7 @@ pub(crate) fn construct_builtin(
     callee: &Value,
     args: &[Value],
     array_proto: Option<Value>,
+    realm: &js_runtime::realm::Realm,
 ) -> Option<Value> {
     use id::*;
     let native = callee.as_function()?.native?;
@@ -972,7 +1118,14 @@ pub(crate) fn construct_builtin(
         _ => return None,
     };
     let object = js_runtime::object::ObjectData::new_handle();
-    object.borrow_mut().class = class;
+    {
+        let mut b = object.borrow_mut();
+        b.class = class;
+        // Link the wrapper to the matching intrinsic prototype so
+        // `new Number(1) instanceof Number` walks the real chain (the
+        // constructor's `.prototype` is the same handle by identity).
+        b.proto = wrapper_proto(realm, class);
+    }
     let value = Value::object(object);
     crate::interp::set_property(
         &value,
@@ -1035,7 +1188,41 @@ fn own_descriptor(target: &Value, key: &Value) -> Result<Option<PropertyDescript
                     },
                 }));
             }
-            Ok(data.properties.get(&name).cloned())
+            // Arguments Exotic [[GetOwnProperty]]: a live mapped index's value
+            // reflects the shared parameter cell (two-way binding with the
+            // formal), while the own snapshot (for enumeration) holds the value
+            // captured at call entry. The snapshot is installed with
+            // `{writable, enumerable, configurable} = true`; attribute changes
+            // from `defineProperty` land in `properties` and must be returned
+            // as-is.
+            if let Some(descriptor) = data.properties.get(&name).cloned() {
+                if let Some(args) = &data.arguments {
+                    if let Some(i) = crate::interp::array_index(&name) {
+                        if args.mapped
+                            && i < args.parameter_cells.len()
+                            && args.parameter_cells[i].is_some()
+                            && !args.deleted.get(i).copied().unwrap_or(true)
+                        {
+                            if let PropertyDescriptor::Data {
+                                value: snapshot,
+                                attr,
+                            } = &descriptor
+                            {
+                                let live = args.parameter_cells[i]
+                                    .as_ref()
+                                    .and_then(|c| c.get().ok())
+                                    .unwrap_or_else(|| snapshot.clone());
+                                return Ok(Some(PropertyDescriptor::Data {
+                                    value: live,
+                                    attr: *attr,
+                                }));
+                            }
+                        }
+                    }
+                }
+                return Ok(Some(descriptor));
+            }
+            Ok(None)
         }
     }
 }
@@ -1227,53 +1414,204 @@ fn object_get_own_descriptor(args: &[Value]) -> Result<NativeResult, InterpError
     ))
 }
 
+/// Read a field of a property-descriptor object (`value`, `writable`,
+/// `enumerable`, `configurable`, `get`, `set`) as a `Value`, returning `None`
+/// when the field is absent. Supports both data-property and accessor-property
+/// storage of the field on the descriptor object (ECMA-262 HasProperty +
+/// [[Get]]). Accessor descriptors on the *descriptor object's* fields are not
+/// part of the milestone subset; if present we surface their stored get value.
 fn requested_field(descriptor: &Value, name: &str) -> Option<Value> {
     let ValueData::Object(object) = descriptor.data() else {
         return None;
     };
-    object
-        .borrow()
-        .properties
-        .get(name)
-        .map(|property| match property {
-            PropertyDescriptor::Data { value, .. } => value.clone(),
-            PropertyDescriptor::Accessor { .. } => Value::undefined(),
+    let borrowed = object.borrow();
+    let property = borrowed.properties.get(name)?;
+    Some(match property {
+        PropertyDescriptor::Data { value, .. } => value.clone(),
+        // A descriptor-object field that is itself an accessor is exotic; we
+        // surface its [[Get]] so callers (ToPropertyDescriptor) observe the
+        // stored function rather than silently substituting undefined.
+        PropertyDescriptor::Accessor { get, .. } => get.clone().unwrap_or_else(Value::undefined),
+    })
+}
+
+/// Which fields a property-descriptor object actually carries. ECMA-262
+/// ValidateAndApplyPropertyDescriptor treats an absent field as "inherit from
+/// the current property" (step 9-12), which requires knowing presence — the
+/// materialized `PropertyDescriptor` alone cannot distinguish
+/// `defineProperty(o, "x", {configurable:false})` (inherit value/writable)
+/// from `defineProperty(o, "x", {writable:false, configurable:false})`.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Presence {
+    pub value: bool,
+    pub writable: bool,
+    pub get: bool,
+    pub set: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+/// Compute which descriptor fields are present on a descriptor object.
+fn present_fields(desc: &Value) -> Presence {
+    let has = |name: &str| -> bool { requested_field(desc, name).is_some() };
+    Presence {
+        value: has("value"),
+        writable: has("writable"),
+        get: has("get"),
+        set: has("set"),
+        enumerable: has("enumerable"),
+        configurable: has("configurable"),
+    }
+}
+
+/// ToPropertyDescriptor (ECMA-262 §7.1.6.1). Converts a descriptor object into
+/// the engine's `PropertyDescriptor`. Throws a TypeError if the descriptor is
+/// not an object or mixes data and accessor fields. Unspecified attributes
+/// default to `false`; an unspecified value defaults to `undefined`.
+fn to_property_descriptor(desc: &Value) -> Result<PropertyDescriptor, InterpError> {
+    if !desc.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Property description must be an object",
+        )));
+    }
+    let has = |name: &str| -> bool { requested_field(desc, name).is_some() };
+    let has_value = has("value");
+    let has_writable = has("writable");
+    let has_get = has("get");
+    let has_set = has("set");
+    if (has_value || has_writable) && (has_get || has_set) {
+        return Err(InterpError::Throw(type_error_value(
+            "Invalid property descriptor: cannot specify both value/writable and get/set",
+        )));
+    }
+    let enumerable = has("enumerable")
+        && is_truthy(&requested_field(desc, "enumerable").unwrap_or_else(Value::undefined));
+    let configurable = has("configurable")
+        && is_truthy(&requested_field(desc, "configurable").unwrap_or_else(Value::undefined));
+    // Attribute bits present in the descriptor; absent bits default to false
+    // (ECMA-262 ToPropertyDescriptor step 7/9/10).
+    let attr = Attribute {
+        writable: has_writable
+            && is_truthy(&requested_field(desc, "writable").unwrap_or_else(Value::undefined)),
+        enumerable,
+        configurable,
+    };
+    if has_get || has_set {
+        let get = requested_field(desc, "get");
+        let set = requested_field(desc, "set");
+        // Spec: if get/set is present it must be callable or undefined.
+        for v in get.iter().chain(set.iter()) {
+            if !v.is_undefined() && !v.is_function() {
+                return Err(InterpError::Throw(type_error_value(
+                    "Getter/setter must be callable",
+                )));
+            }
+        }
+        Ok(PropertyDescriptor::Accessor {
+            get: get.filter(|v| !v.is_undefined()),
+            set: set.filter(|v| !v.is_undefined()),
+            attr,
         })
+    } else {
+        let value = requested_field(desc, "value").unwrap_or_else(Value::undefined);
+        Ok(PropertyDescriptor::Data { value, attr })
+    }
 }
 
 fn object_define_property(args: &[Value], reflect: bool) -> Result<NativeResult, InterpError> {
     let target = args.first().cloned().unwrap_or_else(Value::undefined);
-    let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let key_value = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let requested = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let current = own_descriptor(&target, &key)?;
-    let compatible = current.as_ref().is_some_and(|current| {
-        let (value, attr) = match current {
-            PropertyDescriptor::Data { value, attr } => (value, attr),
-            PropertyDescriptor::Accessor { .. } => return false,
-        };
-        requested_field(&requested, "value").is_none_or(|new| same_value(&new, value))
-            && requested_field(&requested, "writable")
-                .is_none_or(|new| is_truthy(&new) == attr.writable)
-            && requested_field(&requested, "enumerable")
-                .is_none_or(|new| is_truthy(&new) == attr.enumerable)
-            && requested_field(&requested, "configurable")
-                .is_none_or(|new| is_truthy(&new) == attr.configurable)
-            && requested_field(&requested, "get").is_none()
-            && requested_field(&requested, "set").is_none()
-    });
-    if compatible {
-        return Ok(NativeResult::Value(if reflect {
+
+    // 1. ToObject(target); ObjectDefineProperty throws on a non-object.
+    let Some(obj) = crate::interp::obj_as_object(&target) else {
+        return Err(InterpError::Throw(type_error_value(
+            "Object.defineProperty called on non-object",
+        )));
+    };
+    let obj = obj.clone();
+    // 2. ToPropertyKey(key).
+    let key = match key_value.data() {
+        ValueData::Symbol(symbol) => PropertyKey::Symbol(symbol.clone()),
+        _ => PropertyKey::String(crate::interp::prop_name(&key_value)),
+    };
+    // Module namespace exotic [[DefineOwnProperty]]: route to a dedicated path
+    // that judges compatibility from the requested descriptor's *actual* fields
+    // (absent → no constraint). The ordinary ValidateAndApply path materializes
+    // absent fields as `false`, which would reject a no-change
+    // `defineProperty(ns, 'exported', {})` against the namespace's
+    // {writable:true, enumerable:true, configurable:false} export descriptor.
+    if obj.borrow().module_namespace.is_some() {
+        return define_property_namespace(&obj, target.clone(), &key, &requested, reflect);
+    }
+    // 3. ToPropertyDescriptor (deferred into validate_and_apply_property_descriptor
+    //    so field *presence* survives for the arguments-exotic and ordinary
+    //    partial-descriptor merge paths).
+    // 4. extensible.
+    let extensible = !obj.borrow().non_extensible;
+    // 5. ValidateAndApplyPropertyDescriptor. On failure, Object.defineProperty
+    //    throws TypeError; Reflect.defineProperty returns false.
+    match validate_and_apply_property_descriptor_requested(&obj, key, &requested, extensible) {
+        Ok(()) => Ok(NativeResult::Value(if reflect {
             Value::boolean(true)
         } else {
             target
-        }));
+        })),
+        Err(InterpError::Throw(_)) if reflect => Ok(NativeResult::Value(Value::boolean(false))),
+        Err(e) => Err(e),
     }
-    if reflect {
-        Ok(NativeResult::Value(Value::boolean(false)))
+}
+
+/// ECMA-262 Module Namespace Exotic `[[DefineOwnProperty]]`
+/// (sec-module-namespace-exotic-objects-defineownproperty-p-desc). Namespace
+/// exports and own symbols are non-configurable and immutable, so a define is
+/// accepted only when it requests no incompatible change. Compatibility is
+/// judged from the requested descriptor's *actual* fields (an absent field
+/// imposes no constraint), not from a materialized descriptor — a materialized
+/// descriptor turns absent fields into `false`, which would reject a no-change
+/// `defineProperty(ns, 'exported', {})` against the export's
+/// {writable:true, enumerable:true, configurable:false} descriptor.
+fn define_property_namespace(
+    obj: &JsObject,
+    target: Value,
+    key: &PropertyKey,
+    requested: &Value,
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
+    let reject = |reflect: bool| -> Result<NativeResult, InterpError> {
+        if reflect {
+            Ok(NativeResult::Value(Value::boolean(false)))
+        } else {
+            Err(InterpError::Throw(type_error_value(
+                "cannot define a new property on a module namespace exotic object",
+            )))
+        }
+    };
+    // A namespace is non-extensible: it admits no new own properties.
+    let Some(current) = read_own_descriptor(obj, key) else {
+        return reject(reflect);
+    };
+    let PropertyDescriptor::Data { value, attr } = &current else {
+        // This engine never installs an accessor on a namespace; reject.
+        return reject(reflect);
+    };
+    let compatible = requested_field(requested, "get").is_none()
+        && requested_field(requested, "set").is_none()
+        && requested_field(requested, "value").is_none_or(|new| same_value(&new, value))
+        && requested_field(requested, "writable")
+            .is_none_or(|new| is_truthy(&new) == attr.writable)
+        && requested_field(requested, "enumerable")
+            .is_none_or(|new| is_truthy(&new) == attr.enumerable)
+        && requested_field(requested, "configurable")
+            .is_none_or(|new| is_truthy(&new) == attr.configurable);
+    if compatible {
+        Ok(NativeResult::Value(if reflect {
+            Value::boolean(true)
+        } else {
+            target
+        }))
     } else {
-        Err(InterpError::Throw(type_error_value(
-            "property cannot be defined",
-        )))
+        reject(reflect)
     }
 }
 
@@ -1304,6 +1642,10 @@ fn object_own_keys(args: &[Value], kind: OwnKeyKind, array_proto: Option<Value>)
                 js_runtime::value::JsSymbol::async_iterator()
             } else if id == js_runtime::value::JsSymbol::to_primitive().id {
                 js_runtime::value::JsSymbol::to_primitive()
+            } else if id == js_runtime::value::JsSymbol::dispose().id {
+                js_runtime::value::JsSymbol::dispose()
+            } else if id == js_runtime::value::JsSymbol::async_dispose().id {
+                js_runtime::value::JsSymbol::async_dispose()
             } else {
                 js_runtime::value::JsSymbol {
                     id,
@@ -2348,6 +2690,12 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             native_fn("__lookupSetter__", OBJECT_LOOKUP_SETTER),
         ),
     ]);
+    // NOTE: `@@iterator` is NOT installed on `%ObjectPrototype%` here. It
+    // belongs on the realm's real `%ArrayPrototype%` / `%StringPrototype%`
+    // (created in `Interpreter::new`), so ordinary objects stay non-iterable
+    // and a non-iterable receiver's TypeError is raised in VM code rather than
+    // escaping a native call. `install_iterator_builtins` is invoked from the
+    // interpreter bootstrap once those prototypes exist.
     let object_constructor = native_function_namespace(
         "Object",
         OBJECT_CTOR,
@@ -2357,7 +2705,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("entries", native_fn("entries", OBJECT_ENTRIES)),
             ("assign", native_fn("assign", OBJECT_ASSIGN)),
             ("create", native_fn("create", OBJECT_CREATE)),
-            ("prototype", object_prototype),
+            ("prototype", object_prototype.clone()),
             (
                 "getPrototypeOf",
                 native_fn("getPrototypeOf", OBJECT_GET_PROTO),
@@ -2394,6 +2742,26 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("isFrozen", native_fn("isFrozen", OBJECT_IS_FROZEN)),
         ],
     );
+    // `%ObjectPrototype%.constructor === Object` (ECMA-262
+    // sec-object.prototype.constructor). The prototype object is built before
+    // the constructor, so back-fill the link now that `object_constructor`
+    // exists. It is a writable, non-enumerable, configurable data property.
+    match object_prototype.data() {
+        js_runtime::value::ValueData::Object(proto_handle) => {
+            proto_handle.borrow_mut().properties.insert(
+                "constructor".to_string(),
+                js_runtime::object::PropertyDescriptor::Data {
+                    value: object_constructor.clone(),
+                    attr: Attribute {
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+        _ => {}
+    }
     globals.insert("Object".to_string(), object_constructor);
     globals.insert(
         "Reflect".to_string(),
@@ -2442,24 +2810,101 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("Boolean".to_string(), native_fn("Boolean", BOOLEAN_FN));
     globals.insert("Promise".to_string(), native_fn("Promise", PROMISE_CTOR));
     globals.insert("Proxy".to_string(), native_fn("Proxy", PROXY_CTOR));
-    // Error constructors.
-    globals.insert("Error".to_string(), native_fn("Error", ERROR_CTOR));
-    globals.insert(
-        "TypeError".to_string(),
-        native_fn("TypeError", TYPE_ERROR_CTOR),
-    );
-    globals.insert(
-        "RangeError".to_string(),
-        native_fn("RangeError", RANGE_ERROR_CTOR),
-    );
-    globals.insert(
-        "SyntaxError".to_string(),
-        native_fn("SyntaxError", SYNTAX_ERROR_CTOR),
-    );
-    globals.insert(
-        "ReferenceError".to_string(),
-        native_fn("ReferenceError", REF_ERROR_CTOR),
-    );
+    // Error constructors. Each constructor gets its `prototype.constructor`
+    // back-link so `err.constructor === TypeError` resolves through the
+    // prototype chain (ECMA-262 sec-error.prototype.constructor).
+    let error_ctors = [
+        ("Error", ERROR_CTOR),
+        ("TypeError", TYPE_ERROR_CTOR),
+        ("RangeError", RANGE_ERROR_CTOR),
+        ("SyntaxError", SYNTAX_ERROR_CTOR),
+        ("ReferenceError", REF_ERROR_CTOR),
+        ("SuppressedError", SUPPRESSED_ERROR_CTOR),
+    ];
+    for (name, ctor_id) in error_ctors {
+        let ctor = native_fn(name, ctor_id);
+        if let Some(proto_value) = ctor
+            .as_function()
+            .and_then(|f| f.object.borrow().properties.get("prototype").cloned())
+        {
+            if let js_runtime::object::PropertyDescriptor::Data {
+                value: proto_obj, ..
+            } = proto_value
+            {
+                if let js_runtime::value::ValueData::Object(proto_handle) = proto_obj.data() {
+                    proto_handle.borrow_mut().properties.insert(
+                        "constructor".to_string(),
+                        js_runtime::object::PropertyDescriptor::Data {
+                            value: ctor.clone(),
+                            attr: Attribute {
+                                writable: true,
+                                enumerable: false,
+                                configurable: true,
+                            },
+                        },
+                    );
+                    // `%SuppressedError.prototype%` carries the `name`
+                    // ("SuppressedError") and default `message` (""), and its
+                    // [[Prototype]] is `%Error.prototype%` (ECMA-262 Properties
+                    // of the SuppressedError Prototype Object). The instance
+                    // therefore exposes `name`/`message` through the prototype
+                    // chain rather than as own properties.
+                    if name == "SuppressedError" {
+                        let mut proto_data = proto_handle.borrow_mut();
+                        for (key, value) in [
+                            ("name", Value::string("SuppressedError")),
+                            ("message", Value::string("")),
+                        ] {
+                            proto_data.properties.insert(
+                                key.to_string(),
+                                js_runtime::object::PropertyDescriptor::Data {
+                                    value,
+                                    attr: Attribute {
+                                        writable: true,
+                                        enumerable: false,
+                                        configurable: true,
+                                    },
+                                },
+                            );
+                        }
+                        if let Some(error_ctor) = globals.get("Error") {
+                            let error_proto = crate::interp::get_property(
+                                error_ctor,
+                                &Value::string("prototype"),
+                            );
+                            if error_proto.is_object() {
+                                proto_data.proto = Some(error_proto);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        globals.insert(name.to_string(), ctor);
+    }
+    // Rebuild the name→prototype cache used by `error_ctor` to link instances.
+    {
+        let mut cache = std::collections::HashMap::new();
+        for (name, _) in &error_ctors {
+            if let Some(ctor) = globals.get(*name) {
+                let proto = crate::interp::get_property(ctor, &Value::string("prototype"));
+                cache.insert(name.to_string(), proto);
+            }
+        }
+        ERROR_PROTOTYPES.with(|cell| {
+            *cell.borrow_mut() = cache;
+        });
+    }
+}
+
+// Thread-local `%ErrorPrototype%` / `%TypeErrorPrototype%` / … objects keyed
+// by constructor name, populated by `install_globals` so `error_ctor` can link
+// fresh error instances to their correct prototype (so
+// `err.constructor === TypeError` resolves). The realm is single-threaded for
+// its lifetime, matching the existing `PROTOTYPE` thread-local above.
+thread_local! {
+    static ERROR_PROTOTYPES: std::cell::RefCell<std::collections::HashMap<String, Value>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 fn math_min_max(args: Vec<Value>, is_min: bool) -> Value {
@@ -2515,17 +2960,37 @@ fn object_keys(args: &[Value], array_proto: Option<Value>) -> Value {
     let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
     let keys: Vec<Value> = match target.data() {
         ValueData::Object(o) => {
-            let b = o.borrow();
-            if let Some(namespace) = &b.module_namespace {
-                namespace.keys().map(|k| Value::string(k.clone())).collect()
-            } else if b.is_exotic_array {
+            let handle = o.clone();
+            if handle.borrow().module_namespace.is_some() {
+                handle
+                    .borrow()
+                    .module_namespace
+                    .as_ref()
+                    .map(|ns| ns.keys().map(|k| Value::string(k.clone())).collect())
+                    .unwrap_or_default()
+            } else if handle.borrow().is_exotic_array {
                 (0..array_len(&target))
                     .map(|i| Value::string(i.to_string()))
                     .collect()
             } else {
-                b.properties
-                    .keys()
-                    .map(|k| Value::string(k.clone()))
+                // Use the spec's [[OwnPropertyKeys]] order (indices ascending,
+                // then strings in insertion order) and keep only enumerable
+                // own string keys — matching `Object.keys` semantics.
+                let ordered = handle.borrow_mut().own_property_keys_ordered();
+                let b = handle.borrow();
+                ordered
+                    .into_iter()
+                    .filter_map(|key| match key {
+                        PropertyKey::String(name) => {
+                            let desc = b.properties.get(&name)?;
+                            if desc.enumerable() {
+                                Some(Value::string(name))
+                            } else {
+                                None
+                            }
+                        }
+                        PropertyKey::Symbol(_) => None,
+                    })
                     .collect()
             }
         }
@@ -2541,24 +3006,37 @@ fn object_values(args: &[Value], array_proto: Option<Value>) -> Value {
     let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
     let vals: Vec<Value> = match target.data() {
         ValueData::Object(o) => {
-            let b = o.borrow();
-            if let Some(namespace) = &b.module_namespace {
-                namespace
-                    .values()
-                    .filter_map(|binding| binding.get().ok())
-                    .collect()
-            } else if b.is_exotic_array {
+            let handle = o.clone();
+            if handle.borrow().module_namespace.is_some() {
+                handle
+                    .borrow()
+                    .module_namespace
+                    .as_ref()
+                    .map(|ns| ns.values().filter_map(|b| b.get().ok()).collect())
+                    .unwrap_or_default()
+            } else if handle.borrow().is_exotic_array {
                 (0..array_len(&target))
                     .map(|i| array_get(&target, i))
                     .collect()
             } else {
-                b.properties
-                    .values()
-                    .filter_map(|d| match d {
-                        js_runtime::object::PropertyDescriptor::Data { value, .. } => {
-                            Some(value.clone())
+                let ordered = handle.borrow_mut().own_property_keys_ordered();
+                let b = handle.borrow();
+                ordered
+                    .into_iter()
+                    .filter_map(|key| match key {
+                        PropertyKey::String(name) => {
+                            let desc = b.properties.get(&name)?;
+                            if !desc.enumerable() {
+                                return None;
+                            }
+                            match desc {
+                                js_runtime::object::PropertyDescriptor::Data { value, .. } => {
+                                    Some(value.clone())
+                                }
+                                _ => None,
+                            }
                         }
-                        _ => None,
+                        PropertyKey::Symbol(_) => None,
                     })
                     .collect()
             }
@@ -2570,32 +3048,48 @@ fn object_values(args: &[Value], array_proto: Option<Value>) -> Value {
 
 fn object_entries(args: &[Value], array_proto: Option<Value>) -> Value {
     let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    let keys = match object_keys(args, array_proto.clone()).data().clone() {
-        ValueData::Object(_) => object_keys(args, array_proto.clone()),
-        _ => return make_array(Vec::new(), array_proto),
-    };
-    let _ = keys;
     let mut entries: Vec<Value> = Vec::new();
     if let ValueData::Object(o) = target.data() {
-        let b = o.borrow();
-        if let Some(namespace) = &b.module_namespace {
-            for (key, binding) in namespace {
-                if let Ok(value) = binding.get() {
-                    entries.push(make_array(
-                        vec![Value::string(key.clone()), value],
-                        array_proto.clone(),
-                    ));
+        let handle = o.clone();
+        if handle.borrow().module_namespace.is_some() {
+            let b = handle.borrow();
+            if let Some(namespace) = &b.module_namespace {
+                for (key, binding) in namespace {
+                    if let Ok(value) = binding.get() {
+                        entries.push(make_array(
+                            vec![Value::string(key.clone()), value],
+                            array_proto.clone(),
+                        ));
+                    }
                 }
             }
             return make_array(entries, array_proto);
         }
-        for (k, d) in b.properties.iter() {
-            if k == "length" && b.is_exotic_array {
+        if handle.borrow().is_exotic_array {
+            let len = array_len(&target);
+            for i in 0..len {
+                entries.push(make_array(
+                    vec![Value::string(i.to_string()), array_get(&target, i)],
+                    array_proto.clone(),
+                ));
+            }
+            return make_array(entries, array_proto);
+        }
+        let ordered = handle.borrow_mut().own_property_keys_ordered();
+        let b = handle.borrow();
+        for key in ordered {
+            let PropertyKey::String(name) = key else {
+                continue;
+            };
+            let Some(desc) = b.properties.get(&name) else {
+                continue;
+            };
+            if !desc.enumerable() {
                 continue;
             }
-            if let js_runtime::object::PropertyDescriptor::Data { value, .. } = d {
+            if let js_runtime::object::PropertyDescriptor::Data { value, .. } = desc {
                 entries.push(make_array(
-                    vec![Value::string(k.clone()), value.clone()],
+                    vec![Value::string(name.clone()), value.clone()],
                     array_proto.clone(),
                 ));
             }
@@ -2608,10 +3102,34 @@ fn object_assign(args: Vec<Value>) -> Value {
     let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
     for src in args.iter().skip(1) {
         if let ValueData::Object(o) = src.data() {
-            let b = o.borrow();
-            for (k, d) in b.properties.iter() {
-                if let js_runtime::object::PropertyDescriptor::Data { value, .. } = d {
-                    crate::interp::set_property(&target, &Value::string(k.clone()), value.clone());
+            let handle = o.clone();
+            if handle.borrow().is_exotic_array {
+                // Arrays: copy enumerable integer-indexed data properties.
+                let len = array_len(src);
+                for i in 0..len {
+                    let v = array_get(src, i);
+                    crate::interp::set_property(&target, &Value::string(i.to_string()), v);
+                }
+                continue;
+            }
+            let ordered = handle.borrow_mut().own_property_keys_ordered();
+            let b = handle.borrow();
+            for key in ordered {
+                let PropertyKey::String(name) = key else {
+                    continue;
+                };
+                let Some(desc) = b.properties.get(&name) else {
+                    continue;
+                };
+                if !desc.enumerable() {
+                    continue;
+                }
+                if let js_runtime::object::PropertyDescriptor::Data { value, .. } = desc {
+                    crate::interp::set_property(
+                        &target,
+                        &Value::string(name.clone()),
+                        value.clone(),
+                    );
                 }
             }
         }
@@ -2847,6 +3365,23 @@ pub fn error_ctor(this: &Value, args: &[Value], name: &str) -> Value {
     } else {
         Value::object(js_runtime::object::ObjectData::new_handle())
     };
+    // Link the instance's [[Prototype]] to `%XxxErrorPrototype%` so
+    // `err.constructor === XxxError` and `err instanceof XxxError` resolve
+    // through the real prototype chain. Only when the instance was freshly
+    // created here (its proto is still the realm `%ObjectPrototype%` / empty):
+    // a `super()` call inside `class E extends Error {}` passes the subclass
+    // instance as `this`, whose `[[Prototype]]` must stay `Subclass.prototype`.
+    let is_fresh = matches!(this.data(), ValueData::Undefined)
+        || !matches!(this.data(), ValueData::Object(_) | ValueData::Function(_));
+    if is_fresh {
+        ERROR_PROTOTYPES.with(|cell| {
+            if let Some(proto) = cell.borrow().get(name).cloned() {
+                if let Some(handle) = obj_as_object_value(&obj) {
+                    handle.borrow_mut().proto = Some(proto);
+                }
+            }
+        });
+    }
     crate::interp::set_property(&obj, &Value::string("name"), Value::string(name));
     let msg = args
         .get(0)
@@ -2855,6 +3390,92 @@ pub fn error_ctor(this: &Value, args: &[Value], name: &str) -> Value {
         .unwrap_or_default();
     crate::interp::set_property(&obj, &Value::string("message"), Value::string(msg));
     obj
+}
+
+/// Define an own data property with the spec's "non-enumerable data property"
+/// attributes (`[[Writable]]: true`, `[[Enumerable]]: false`,
+/// `[[Configurable]]: true`), mirroring `CreateNonEnumerableDataPropertyOrThrow`.
+/// `name` is NOT an own property of a `%SuppressedError%` instance — it lives on
+/// `%SuppressedError.prototype%` (installed in `install_globals`) — so it is
+/// never written here. `message` becomes an own property only when the
+/// constructor was given a non-undefined message (ECMA-262 SuppressedError
+/// constructor step 5, `CreateMethodProperty` — same attributes).
+fn define_non_enumerable_data(obj: &Value, key: &str, value: Value) {
+    let Some(handle) = obj_as_object_value(obj) else {
+        return;
+    };
+    handle.borrow_mut().properties.insert(
+        key.to_string(),
+        js_runtime::object::PropertyDescriptor::Data {
+            value,
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+}
+
+/// ECMA-262 `%SuppressedError%` (Explicit Resource Management). Carries the
+/// disposer's error as `error` and the pre-existing completion as `suppressed`
+/// (which may itself be a `SuppressedError`, forming the aggregation chain).
+///
+/// Per spec, `error` and `suppressed` are own, non-enumerable data properties;
+/// `name`/"message" defaults come from `%SuppressedError.prototype%` (only a
+/// non-undefined `message` argument creates an own `message`).
+fn suppressed_error_ctor(this: &Value, args: &[Value]) -> Value {
+    let error = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    let suppressed = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let obj = if matches!(this.data(), ValueData::Object(_)) {
+        this.clone()
+    } else {
+        Value::object(js_runtime::object::ObjectData::new_handle())
+    };
+    // Link the instance's [[Prototype]] to `%SuppressedError.prototype%` so
+    // `e instanceof SuppressedError` and `e.name` resolve through the prototype
+    // chain. Only when the instance was freshly created here (its proto is still
+    // the realm default): a `super()` call inside `class E extends
+    // SuppressedError {}` passes the subclass instance as `this`, whose
+    // `[[Prototype]]` must stay `E.prototype`.
+    let is_fresh = matches!(this.data(), ValueData::Undefined)
+        || !matches!(this.data(), ValueData::Object(_) | ValueData::Function(_));
+    if is_fresh {
+        ERROR_PROTOTYPES.with(|cell| {
+            if let Some(proto) = cell.borrow().get("SuppressedError").cloned() {
+                if let Some(handle) = obj_as_object_value(&obj) {
+                    handle.borrow_mut().proto = Some(proto);
+                }
+            }
+        });
+    }
+    define_non_enumerable_data(&obj, "error", error);
+    define_non_enumerable_data(&obj, "suppressed", suppressed);
+    // `message` is only set when the argument is not `undefined` (ECMA-262
+    // SuppressedError constructor step 5); the empty prototype default covers
+    // the `undefined` case.
+    if let Some(msg) = args.get(2) {
+        if !msg.is_undefined() {
+            define_non_enumerable_data(&obj, "message", Value::string(to_string(msg)));
+        }
+    }
+    obj
+}
+
+/// Build a `%SuppressedError%` value wrapping `error` over `suppressed`
+/// (used by the disposal aggregation path).
+pub fn make_suppressed_error(error: Value, suppressed: Value) -> Value {
+    suppressed_error_ctor(&Value::undefined(), &[error, suppressed])
+}
+
+/// Convert a Value to its object handle, matching `crate::interp::obj_as_object`
+/// but accessible from builtins (which imports interp only loosely).
+fn obj_as_object_value(v: &Value) -> Option<&js_runtime::object::JsObject> {
+    match v.data() {
+        ValueData::Object(o) => Some(o),
+        ValueData::Function(function) => Some(&function.object),
+        _ => None,
+    }
 }
 
 // ---- test262 harness natives ----------------------------------------------
@@ -3034,8 +3655,9 @@ fn done(interp: &mut Interpreter, args: &[Value]) -> Result<NativeResult, Interp
 /// Only the `AbstractModuleSource` property is populated today (the only
 /// property the source-phase-import tests exercise); other `$262` facets remain
 /// to be added.
-pub fn install_test262_harness(globals: &mut std::collections::HashMap<String, Value>) {
+pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     use id::*;
+    let globals = &mut realm.globals;
     let mut assert = JsFunction::new("assert", 0, 1);
     assert.native = Some(ASSERT);
     for (name, value) in [
@@ -3051,12 +3673,9 @@ pub fn install_test262_harness(globals: &mut std::collections::HashMap<String, V
             js_runtime::object::PropertyDescriptor::data(value),
         );
     }
-    globals.insert("assert".to_string(), Value::function(assert));
-    globals.insert(
-        "Test262Error".to_string(),
-        native_fn("Test262Error", TEST262_ERROR_CTOR),
-    );
-    globals.insert("$DONE".to_string(), native_fn("$DONE", DONE));
+    let assert_value = Value::function(assert);
+    let test262_error_value = native_fn("Test262Error", TEST262_ERROR_CTOR);
+    let done_value = native_fn("$DONE", DONE);
 
     // `%AbstractModuleSource%`: host-only constructor surfaced as
     // `$262.AbstractModuleSource` per INTERPRETING.md. It is intentionally NOT
@@ -3067,16 +3686,49 @@ pub fn install_test262_harness(globals: &mut std::collections::HashMap<String, V
         "AbstractModuleSource".into(),
         js_runtime::object::PropertyDescriptor::data(abstract_module_source),
     );
-    globals.insert("$262".to_string(), Value::object(dollar_262));
+    let dollar_262_value = Value::object(dollar_262);
+
+    globals.insert("assert".to_string(), assert_value.clone());
+    globals.insert("Test262Error".to_string(), test262_error_value.clone());
+    globals.insert("$DONE".to_string(), done_value.clone());
+    globals.insert("$262".to_string(), dollar_262_value.clone());
+
+    // Mirror the harness bindings onto the real global object so
+    // `globalThis.assert` / `globalThis.$DONE` (used by `asyncHelpers.js`'s
+    // `asyncTest` hasOwnProperty guard and `assert.throwsAsync`) resolve.
+    // Identifier lookup uses `globals`; the async helpers check the object.
+    let global_object = realm.global_object.clone();
+    {
+        let mut obj = global_object.borrow_mut();
+        obj.properties.insert(
+            "assert".into(),
+            js_runtime::object::PropertyDescriptor::data(assert_value),
+        );
+        obj.properties.insert(
+            "Test262Error".into(),
+            js_runtime::object::PropertyDescriptor::data(test262_error_value),
+        );
+        obj.properties.insert(
+            "$DONE".into(),
+            js_runtime::object::PropertyDescriptor::data(done_value),
+        );
+        obj.properties.insert(
+            "$262".into(),
+            js_runtime::object::PropertyDescriptor::data(dollar_262_value),
+        );
+    }
 }
 
-/// The constructor identity carried by every ModuleSource object created by the
-/// host, so `instanceof $262.AbstractModuleSource` resolves via the standard
-/// `constructor_chain` check in [`instanceof_check`].
+/// The constructor identity historically carried by ModuleSource objects for
+/// the legacy `constructor_chain` `instanceof` path. The R5 rewrite links a
+/// real prototype chain instead (see [`new_module_source`]), so this is
+/// retained only as a documented fallback and is currently unused.
+#[allow(dead_code)]
 fn module_source_identity() -> js_runtime::object::ConstructorIdentity {
     use id::*;
     js_runtime::object::ConstructorIdentity {
         module_index: 0,
+        code: js_runtime::code::CodeId::NULL,
         function_id: 0,
         native_id: Some(ABSTRACT_MODULE_SOURCE_CTOR),
     }
@@ -3085,29 +3737,51 @@ fn module_source_identity() -> js_runtime::object::ConstructorIdentity {
 /// Create a fresh ModuleSource object tagged with the `%AbstractModuleSource%`
 /// constructor identity. Used by the module host to populate each runtime
 /// module's `module_source_cell`, which source-phase imports bind to.
-pub fn new_module_source() -> Value {
+pub fn new_module_source(proto: Option<Value>) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
-    object
-        .borrow_mut()
-        .constructor_chain
-        .push(module_source_identity());
+    // A real prototype chain (not the legacy `constructor_chain` identity
+    // table): the interpreter intrinsics block links this prototype to
+    // `$262.AbstractModuleSource.prototype`, so
+    // `moduleSource instanceof $262.AbstractModuleSource` resolves through
+    // OrdinaryHasInstance's prototype walk.
+    object.borrow_mut().proto = proto;
     Value::object(object)
 }
 
-/// `a instanceof B`: for Error native constructors, checks `a.name`.
-/// For bytecode functions (user classes) we don't track prototype chains → false.
-/// `a instanceof B`: for Error native constructors, checks `a.name`.
+/// `a instanceof B` — `OrdinaryHasInstance` (ECMA-262 §7.3.21).
+///
+/// Walks `O.[[Prototype]]` comparing each link to `C.prototype` by identity,
+/// rather than the legacy `constructor_chain` identity table. Throws
+/// (signalled by returning `false` from this infallible helper; the opcode
+/// performs the callable/prototype validation and raises the TypeError) when
+/// `C` is not callable or `C.prototype` is not an object.
+///
+/// Bound functions delegate naturally: a bound function is a clone of its
+/// target, so `get_property(bound, "prototype")` yields the target's
+/// prototype and the chain walk matches the original constructor.
 pub fn instanceof_check(a: &Value, b: &Value) -> bool {
     use id::*;
-    if let (ValueData::Object(object), Some(function)) = (a.data(), b.as_function()) {
-        let target = js_runtime::object::ConstructorIdentity {
-            module_index: function.module_index,
-            function_id: function.id,
-            native_id: function.native,
-        };
-        if object.borrow().constructor_chain.contains(&target) {
+    let Some(_) = b.as_function() else {
+        return false;
+    };
+    // C.prototype must be an object.
+    let c_proto = crate::interp::get_property(b, &Value::string("prototype"));
+    let Some(target_handle) = crate::interp::obj_as_object(&c_proto).cloned() else {
+        return false;
+    };
+    // Walk O.[[Prototype]] by identity.
+    let mut current = crate::interp::obj_as_object(a).cloned();
+    while let Some(object) = current {
+        if Rc::ptr_eq(&object, &target_handle) {
             return true;
         }
+        let next = object
+            .borrow()
+            .proto
+            .as_ref()
+            .and_then(crate::interp::obj_as_object)
+            .cloned();
+        current = next;
     }
     // Error objects created without the ordinary constructor path retain the
     // historical name-based check until Error prototypes are materialized.
@@ -3556,5 +4230,1307 @@ fn str_search(this: &Value, args: &[Value]) -> isize {
             }
         }
         None => -1,
+    }
+}
+
+// ============================================================================
+// CopyDataProperties — shared runtime helper for object spread and object rest
+// ============================================================================
+//
+// ECMA-262 reference: `CopyDataProperties ( target, source, excludedItems )`.
+//
+// Both object-spread (`{ ...x }`) and object-rest (`{ a, ...rest }`) lower to
+// the same opcode, which calls this helper. The handler in `interp.rs` is
+// responsible for creating a fresh ordinary object whose `[[Prototype]]` is the
+// current realm's `%ObjectPrototype%`; this function only writes the copied
+// properties onto that target.
+//
+// Stack contract consumed by the `CopyDataProperties` opcode:
+//     [target, source, excluded]  ->  [target]
+// where `excluded` is an `Array` whose elements are the already-evaluated
+// property keys (strings or symbols) to omit from the rest.
+
+/// ToObject (ECMA-262 §7.1.18).
+///
+/// - `null` / `undefined` → TypeError.
+/// - Objects (Object/Function/Generator) → returned unchanged.
+/// - Number/String/Boolean/Symbol primitives → boxed into a wrapper object
+///   carrying `[[PrimitiveValue]]` (a non-enumerable data property) and a
+///   `valueOf` native that returns it. String wrappers additionally expose
+///   indexed character data properties plus `length`, so `CopyDataProperties`
+///   and `[[OwnPropertyKeys]]` observe them exactly like a spec string exotic
+///   object.
+///
+/// Wrapper `[[Prototype]]` resolves to the matching realm intrinsic
+/// (`%NumberPrototype%` / `%BooleanPrototype%` / `%SymbolPrototype%` /
+/// `%BigIntPrototype%` / `%StringPrototype%`) via [`wrapper_proto`], so
+/// `Object(1) instanceof Number` walks the real prototype chain. The
+/// `[[PrimitiveValue]]` slot remains the load-bearing field read by `valueOf`
+/// and boxing-aware algorithms.
+pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Value, InterpError> {
+    match value.data() {
+        ValueData::Null | ValueData::Undefined => Err(InterpError::Throw(type_error_value(
+            "Cannot convert undefined or null to object",
+        ))),
+        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => {
+            Ok(value.clone())
+        }
+        ValueData::Integer(i) => Ok(box_primitive(
+            "Number",
+            Value::integer(*i),
+            Vec::new(),
+            wrapper_proto(realm, "Number"),
+        )),
+        ValueData::Number(n) => Ok(box_primitive(
+            "Number",
+            Value::number(*n),
+            Vec::new(),
+            wrapper_proto(realm, "Number"),
+        )),
+        ValueData::Boolean(b) => Ok(box_primitive(
+            "Boolean",
+            Value::boolean(*b),
+            Vec::new(),
+            wrapper_proto(realm, "Boolean"),
+        )),
+        ValueData::Symbol(symbol) => Ok(box_primitive(
+            "Symbol",
+            Value::symbol(symbol.clone()),
+            Vec::new(),
+            wrapper_proto(realm, "Symbol"),
+        )),
+        ValueData::BigInt(b) => Ok(box_primitive(
+            "BigInt",
+            Value::bigint(b.clone()),
+            Vec::new(),
+            wrapper_proto(realm, "BigInt"),
+        )),
+        ValueData::String(s) => {
+            // A String wrapper exposes `length` and indexed code-unit data
+            // properties, mirroring a string exotic object. We materialize them
+            // up front so `[[OwnPropertyKeys]]` / `CopyDataProperties` work
+            // without a boxing-aware special case in every reader.
+            let chars: Vec<char> = s.as_str().chars().collect();
+            let mut indexed: Vec<(String, Value)> = Vec::with_capacity(chars.len());
+            for (i, c) in chars.iter().enumerate() {
+                indexed.push((i.to_string(), Value::string(c.to_string())));
+            }
+            indexed.push(("length".to_string(), Value::integer(chars.len() as i32)));
+            Ok(box_primitive(
+                "String",
+                Value::string(s.clone()),
+                indexed,
+                wrapper_proto(realm, "String"),
+            ))
+        }
+    }
+}
+
+/// Build a primitive wrapper object: `class` is the [[Class]], `primitive` is
+/// stored under the non-enumerable `[[PrimitiveValue]]` slot, and a `valueOf`
+/// native (`WRAPPER_VALUE_OF`) returns it. `indexed` pairs are installed as
+/// enumerable data properties (used by the String wrapper for `length` + char
+/// indices).
+fn box_primitive(
+    class: &'static str,
+    primitive: Value,
+    indexed: Vec<(String, Value)>,
+    proto: Option<Value>,
+) -> Value {
+    let handle = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut b = handle.borrow_mut();
+        b.class = class;
+        b.proto = proto;
+        // [[PrimitiveValue]]: non-enumerable, non-writable, non-configurable —
+        // mirrors the spec's internal-slot posture (it is observed only by
+        // `valueOf` / boxing-aware internal algorithms, never by enumeration).
+        b.properties.insert(
+            "[[PrimitiveValue]]".to_string(),
+            PropertyDescriptor::Data {
+                value: primitive,
+                attr: Attribute::read_only(),
+            },
+        );
+        // `valueOf` resolves to the WRAPPER_VALUE_OF native. Installed as a
+        // non-enumerable method so enumeration (CopyDataProperties etc.) does
+        // not copy it.
+        let mut value_of = JsFunction::new("valueOf", 0, 0);
+        value_of.native = Some(id::WRAPPER_VALUE_OF);
+        b.properties.insert(
+            "valueOf".to_string(),
+            PropertyDescriptor::Data {
+                value: Value::function(value_of),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        for (name, value) in indexed {
+            b.properties.insert(name, PropertyDescriptor::data(value));
+        }
+    }
+    Value::object(handle)
+}
+
+/// Resolve the wrapper `[[Prototype]]` for a primitive class to the realm's
+/// matching intrinsic prototype (`%NumberPrototype%`, `%BooleanPrototype%`,
+/// `%SymbolPrototype%`, `%BigIntPrototype%`, `%StringPrototype%`). Returns
+/// `None` when the intrinsic is not yet bootstrapped, leaving the wrapper with
+/// no explicit prototype (the ordinary property-walk fallback).
+fn wrapper_proto(realm: &js_runtime::realm::Realm, class: &str) -> Option<Value> {
+    let proto = match class {
+        "Number" => &realm.number_proto,
+        "Boolean" => &realm.boolean_proto,
+        "Symbol" => &realm.symbol_proto,
+        "BigInt" => &realm.bigint_proto,
+        "String" => &realm.string_proto,
+        _ => return None,
+    };
+    proto.as_ref().map(|handle| Value::object(handle.clone()))
+}
+
+// ---- builtin @@iterator installation -------------------------------------
+//
+// `%ArrayPrototype%[Symbol.iterator]` and `%StringPrototype%[Symbol.iterator]`
+// are native functions returning an index iterator over `this`. Because the
+// engine constructs `%ArrayPrototype%` inside `interp.rs` (read-only to this
+// crate), the array @@iterator is installed on `%ObjectPrototype%` via
+// `install_globals` and dispatches on `this`:
+//
+//   - an exotic array (`is_exotic_array`) → an ArrayIterator;
+//   - a primitive string / String wrapper → a StringIterator;
+//   - anything else → TypeError ("not iterable"), preserving the spec rule that
+//     ordinary objects are not iterable.
+//
+// This keeps arrays iterable after Agent A removed the intrinsic indexing fast
+// path from `get_iterator_record`, and is the drop-in Agent A's
+// `get_iterator_record` expects. A coordinator/Agent-A follow-up can move the
+// array @@iterator onto a real `%ArrayPrototype%` once `interp.rs` exposes a
+// post-bootstrap hook; the dispatch native stays correct regardless of where
+// it is installed.
+//
+// Iterator objects reuse the `__it_src` / `__it_idx` slot protocol the engine's
+// (now removed) intrinsic path used, so `INDEX_ITERATOR_NEXT` works against any
+// such object and the existing yield*-delegate intrinsic path continues to
+// function.
+
+/// Iterator slot property names (mirrors the private `interp::IT_SRC` /
+/// `IT_IDX` constants; the engine has no public re-export).
+const IT_SRC: &str = "__it_src";
+const IT_IDX: &str = "__it_idx";
+
+/// The realm's single installed `@@iterator` dispatch (it lives on
+/// `%ObjectPrototype%` because a distinct `%ArrayPrototype%` / `%StringPrototype%`
+/// is not yet exposed to `builtins.rs`). It routes by receiver type: an exotic
+/// array → an ArrayIterator; a primitive string or a String wrapper (the
+/// `ToObject` of a primitive string) → a StringIterator; anything else is not
+/// iterable and raises a TypeError. Ordinary objects therefore stay
+/// non-iterable, while deleting this builtin makes arrays/strings correctly
+/// non-iterable too.
+fn array_proto_iterator(this: &Value) -> Result<NativeResult, InterpError> {
+    // `%ArrayPrototype%[Symbol.iterator]` iterates any receiver by indexed
+    // property walk over `[0, length)`. Exotic arrays, Arguments exotic
+    // objects, and any ordinary object that reaches this builtin (because its
+    // prototype chain includes `%ArrayPrototype%`) all iterate here. Primitive
+    // strings / String wrappers resolve `@@iterator` through `%StringPrototype%`
+    // and never reach this builtin; ordinary objects whose prototype is
+    // `%ObjectPrototype%` have no `@@iterator` and stay non-iterable, so they
+    // never arrive here.
+    if matches!(this.data(), ValueData::Object(_) | ValueData::Function(_)) {
+        return Ok(NativeResult::Value(make_index_iterator(this.clone())));
+    }
+    Err(InterpError::Throw(type_error_value(
+        "value is not iterable",
+    )))
+}
+
+/// `%StringPrototype[Symbol.iterator]`. Returns a fresh StringIterator bound to
+/// `this` after coercing it to a string. Installed so a String wrapper (the
+/// result of `ToObject` on a primitive string) is iterable; primitive strings
+/// still cannot resolve `Symbol.iterator` without a `String.prototype` in their
+/// prototype chain (Agent A's `get_iterator_record` is expected to route them
+/// through `ToObject` first).
+fn string_proto_iterator(this: &Value) -> Result<NativeResult, InterpError> {
+    let string_value = match this.data() {
+        ValueData::String(_) => this.clone(),
+        ValueData::Object(o) => {
+            // A String wrapper carries [[PrimitiveValue]].
+            let borrowed = o.borrow();
+            match borrowed.properties.get("[[PrimitiveValue]]") {
+                Some(PropertyDescriptor::Data { value, .. })
+                    if matches!(value.data(), ValueData::String(_)) =>
+                {
+                    value.clone()
+                }
+                _ => {
+                    drop(borrowed);
+                    return Err(InterpError::Throw(type_error_value(
+                        "String.prototype[Symbol.iterator] called on non-string",
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(InterpError::Throw(type_error_value(
+                "String.prototype[Symbol.iterator] called on non-string",
+            )))
+        }
+    };
+    Ok(NativeResult::Value(make_index_iterator(string_value)))
+}
+
+/// The `.next` method of an index iterator: read `__it_src` / `__it_idx`,
+/// produce the next `{value, done}` result, and bump the index. Works for both
+/// array and string sources because both expose indexed code units through the
+/// ordinary property walk (`get_property`).
+fn index_iterator_next(this: &Value) -> Result<NativeResult, InterpError> {
+    Ok(NativeResult::Value(step_index_iterator(this)))
+}
+
+/// Build a fresh iterator object bound to `source` at index 0, carrying a bound
+/// native `.next`. The `__it_src` / `__it_idx` slots mirror the protocol the
+/// engine's removed intrinsic path used, so yield*-delegate and any code that
+/// inspects these slots continue to work.
+fn make_index_iterator(source: Value) -> Value {
+    let handle = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut b = handle.borrow_mut();
+        b.class = "ArrayIterator";
+        b.properties
+            .insert(IT_SRC.to_string(), PropertyDescriptor::data(source));
+        b.properties.insert(
+            IT_IDX.to_string(),
+            PropertyDescriptor::data(Value::integer(0)),
+        );
+        let mut next = JsFunction::new("next", 0, 0);
+        next.native = Some(id::INDEX_ITERATOR_NEXT);
+        b.properties.insert(
+            "next".to_string(),
+            PropertyDescriptor::Data {
+                value: Value::function(next),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    Value::object(handle)
+}
+
+/// Advance an index iterator once and return the `{value, done}` result.
+/// Reads `length` from `__it_src` (ordinary property walk: arrays expose an
+/// integer `length`, primitive strings expose `length` via the string fast
+/// path, String wrappers expose the indexed `length` data property).
+fn step_index_iterator(it: &Value) -> Value {
+    let src = crate::interp::get_property(it, &Value::string(IT_SRC));
+    let idx = crate::interp::get_property(it, &Value::string(IT_IDX));
+    let len = crate::interp::get_property(&src, &Value::string("length"));
+    let i = match idx.data() {
+        ValueData::Integer(i) => *i,
+        ValueData::Number(n) => *n as i32,
+        _ => -1,
+    };
+    let l = match len.data() {
+        ValueData::Integer(i) => *i,
+        ValueData::Number(n) => *n as i32,
+        _ => 0,
+    };
+    if i < l {
+        let value = crate::interp::get_property(&src, &Value::string(i.to_string()));
+        crate::interp::set_property(it, &Value::string(IT_IDX), Value::integer(i + 1));
+        crate::interp::iter_result(value, false)
+    } else {
+        crate::interp::iter_result(Value::undefined(), true)
+    }
+}
+
+/// Install the realm's `@@iterator` builtins. Called from `install_globals`
+/// against the object constructor's `%ObjectPrototype%` so the dispatch native
+/// is reachable from every array's prototype chain. Also exposes a public entry
+/// point a future `interp.rs` bootstrap can call directly against a real
+/// `%ArrayPrototype%` / `%StringPrototype%`.
+/// Install the realm's `@@iterator` builtins on the *real* per-realm
+/// prototypes: `%ArrayPrototype%` gets the array-dispatch iterator and
+/// `%StringPrototype%` gets the string-dispatch iterator. They must NOT live
+/// on `%ObjectPrototype%` — otherwise every ordinary object inherits them and
+/// a non-iterable receiver's TypeError is raised *inside* the dispatch native,
+/// from where it escapes an enclosing `try/catch`. With them on their own
+/// prototypes, `GetMethod(Symbol.iterator)` returns `undefined` for ordinary
+/// objects, so `get_iterator_record` raises the "not iterable" TypeError in VM
+/// code, which correctly enters the current frame's handler.
+pub fn install_iterator_builtins(array_proto: &JsObject, string_proto: &JsObject) -> Value {
+    let sym = js_runtime::value::JsSymbol::iterator();
+    let mut array_iter = JsFunction::new("[Symbol.iterator]", 0, 0);
+    array_iter.native = Some(id::ARRAY_PROTO_ITERATOR);
+    let array_iter = Value::function(array_iter);
+    array_proto.borrow_mut().insert_symbol_property(
+        sym.id,
+        PropertyDescriptor::Data {
+            value: array_iter.clone(),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    let mut string_iter = JsFunction::new("[Symbol.iterator]", 0, 0);
+    string_iter.native = Some(id::STRING_PROTO_ITERATOR);
+    string_proto.borrow_mut().insert_symbol_property(
+        sym.id,
+        PropertyDescriptor::Data {
+            value: Value::function(string_iter),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    // `%Array.prototype.values%` is ALSO the `@@iterator` of arguments exotic
+    // objects (§10.4.4.7/8 step 7). Return the exact function object so the
+    // caller can store it on the realm; arguments objects then use the stable
+    // intrinsic rather than re-reading (possibly user-overwritten)
+    // `Array.prototype[Symbol.iterator]`.
+    array_iter
+}
+
+/// Install the prototype methods on `%NumberPrototype%` / `%BooleanPrototype%`
+/// / `%SymbolPrototype%` / `%BigIntPrototype%` and wire each constructor's
+/// `prototype` property to the matching proto.
+///
+/// The four primitive prototypes are created (as bare objects inheriting from
+/// `%ObjectPrototype%`) in `Interpreter::new`; this function fills in the
+/// per-family surface so wrappers resolve `valueOf` / `toString` /
+/// `constructor` through the real prototype chain. It must run after the
+/// interpreter bootstrap (which creates the proto handles and installs the
+/// Number/Boolean/Symbol globals).
+///
+/// `valueOf` and `toString` resolve to the `WRAPPER_PROTO_VALUE_OF` /
+/// `WRAPPER_PROTO_TO_STRING` natives — both read `this.[[PrimitiveValue]]`,
+/// the slot `box_primitive` writes on every wrapper. They are installed as
+/// `{writable:true, enumerable:false, configurable:true}` data properties,
+/// mirroring `%ObjectPrototype%`'s own method posture.
+///
+/// The constructor `prototype` link reuses the property `JsFunction::new`
+/// already installs on every callable (a fresh, non-configurable data
+/// property); we overwrite its `value` with the realm's proto handle so
+/// `Number.prototype === realm.number_proto` holds by identity. `BigInt` has
+/// no global constructor yet (only primitive literals exist), so its proto
+/// gets the methods but no constructor wiring.
+///
+/// This function lives in js-vm (not js-runtime) because the method natives
+/// are js-vm ids; js-runtime cannot depend on js-vm. It takes a `&mut Realm`
+/// so the caller — the interpreter bootstrap in `interp.rs` — can invoke it
+/// directly after creating the proto handles.
+pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
+    use id::*;
+    // (proto handle, class name for @@toStringTag, global constructor name to
+    // rewire, optional) for each primitive family.
+    let entries: [(Option<&JsObject>, &'static str, Option<&'static str>); 5] = [
+        (realm.number_proto.as_ref(), "Number", Some("Number")),
+        (realm.boolean_proto.as_ref(), "Boolean", Some("Boolean")),
+        (realm.symbol_proto.as_ref(), "Symbol", Some("Symbol")),
+        (realm.string_proto.as_ref(), "String", Some("String")),
+        // BigInt has no global constructor yet; methods only.
+        (realm.bigint_proto.as_ref(), "BigInt", None),
+    ];
+
+    let method_attr = Attribute {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    };
+
+    for (proto, tag, ctor_global) in entries {
+        let Some(proto) = proto.cloned() else {
+            continue;
+        };
+        // `valueOf` / `toString`: read `this.[[PrimitiveValue]]`.
+        let mut value_of = JsFunction::new("valueOf", 0, 0);
+        value_of.native = Some(WRAPPER_PROTO_VALUE_OF);
+        let mut to_string_fn = JsFunction::new("toString", 0, 0);
+        to_string_fn.native = Some(WRAPPER_PROTO_TO_STRING);
+        {
+            let mut b = proto.borrow_mut();
+            b.properties.insert(
+                "valueOf".into(),
+                PropertyDescriptor::Data {
+                    value: Value::function(value_of),
+                    attr: method_attr,
+                },
+            );
+            b.properties.insert(
+                "toString".into(),
+                PropertyDescriptor::Data {
+                    value: Value::function(to_string_fn),
+                    attr: method_attr,
+                },
+            );
+            // `@@toStringTag` — defaults to the spec names ("Number" etc.).
+            let sym = js_runtime::value::JsSymbol::to_string_tag();
+            b.insert_symbol_property(
+                sym.id,
+                PropertyDescriptor::Data {
+                    value: Value::string(tag),
+                    attr: method_attr,
+                },
+            );
+        }
+
+        // Rewire the constructor's `prototype` property to this proto handle,
+        // and install `constructor` on the proto pointing back at the ctor.
+        // `JsFunction::new` already created the prototype slot as a writable,
+        // non-configurable data property holding a fresh ordinary object; we
+        // overwrite its `value` with the realm's proto handle (the spec allows
+        // this because the slot stays writable), so
+        // `Number.prototype === realm.number_proto` holds by identity.
+        if let Some(global_name) = ctor_global {
+            if let Some(ctor_value) = realm.globals.get(global_name).cloned() {
+                if let Some(ctor_obj) = crate::interp::obj_as_object(&ctor_value).cloned() {
+                    let already_wired = ctor_obj
+                        .borrow()
+                        .properties
+                        .get("prototype")
+                        .and_then(|d| match d {
+                            PropertyDescriptor::Data { value, .. } => match value.data() {
+                                ValueData::Object(o) => Some(o.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .map(|current| std::rc::Rc::ptr_eq(&current, &proto))
+                        .unwrap_or(false);
+                    if !already_wired {
+                        ctor_obj.borrow_mut().properties.insert(
+                            "prototype".into(),
+                            PropertyDescriptor::Data {
+                                value: Value::object(proto.clone()),
+                                attr: Attribute {
+                                    writable: true,
+                                    enumerable: false,
+                                    configurable: false,
+                                },
+                            },
+                        );
+                    }
+                    proto.borrow_mut().properties.insert(
+                        "constructor".into(),
+                        PropertyDescriptor::Data {
+                            value: ctor_value,
+                            attr: method_attr,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// ValidateAndApplyPropertyDescriptor (ECMA-262 §7.3.3) — the core of
+/// `[[DefineOwnProperty]]`.
+///
+/// `descriptor` is the already-`ToPropertyDescriptor`-converted record. `key`
+/// is the property name. `extensible` is `O.[[Extensible]]`. The current own
+/// property is read from `obj` via the ordinary `[[GetOwnProperty]]`.
+///
+/// Returns `Ok(())` when the descriptor is compatible (and has been applied),
+/// or `Err(Throw(TypeError))` when it violates an invariant. The two notable
+/// behaviours the legacy `object_define_property` got wrong, both fixed here:
+///
+/// - `current == None` and `extensible` → the property is created (the legacy
+///   code returned `compatible = false` for every absent property, rejecting
+///   `Object.defineProperty({}, 'x', {value:1})`).
+/// - accessor ↔ data transitions and the non-configurable invariants are
+///   honoured.
+/// Object.defineProperty / Reflect.defineProperty entry: presence-aware
+/// ValidateAndApplyPropertyDescriptor over the raw descriptor object.
+pub fn validate_and_apply_property_descriptor_requested(
+    obj: &JsObject,
+    key: PropertyKey,
+    requested: &Value,
+    extensible: bool,
+) -> Result<(), InterpError> {
+    let presence = present_fields(requested);
+    let descriptor = to_property_descriptor(requested)?;
+    validate_and_apply_property_descriptor(obj, key, descriptor, presence, extensible)
+}
+
+/// ECMA-262 7.3.4 ValidateAndApplyPropertyDescriptor, presence-aware: a
+/// descriptor object's absent fields must inherit from the current property
+/// (step 9-12). `presence` records which fields the caller's descriptor
+/// actually specified. The descriptor-object entry (`..._requested`) computes
+/// it from the raw object; CreateDataProperty (a fully-specified descriptor)
+/// passes all-present.
+pub fn validate_and_apply_property_descriptor(
+    obj: &JsObject,
+    key: PropertyKey,
+    descriptor: PropertyDescriptor,
+    presence: Presence,
+    extensible: bool,
+) -> Result<(), InterpError> {
+    let desc_is_accessor = presence.get || presence.set;
+    let desc_is_data = (presence.value || presence.writable) && !desc_is_accessor;
+
+    // Arguments Exotic Object [[DefineOwnProperty]] (sec-arguments-exotic-
+    // objects-defineownproperty-p-desc): determine whether `P` is a mapped
+    // index BEFORE the ordinary define, and apply the post-define mapping
+    // effects after it.
+    let arg_index = match (&key, obj.borrow().arguments.as_ref()) {
+        (PropertyKey::String(name), Some(args)) => crate::interp::array_index(name).and_then(|i| {
+            if args.mapped
+                && i < args.parameter_cells.len()
+                && args.parameter_cells[i].is_some()
+                && !args.deleted.get(i).copied().unwrap_or(true)
+            {
+                Some(i)
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    };
+
+    // 1. Read O.[[GetOwnProperty]](P) as `current`.
+    let current = read_own_descriptor(obj, &key);
+
+    // 2. current == None case.
+    let Some(current) = current else {
+        if !extensible {
+            return Err(InterpError::Throw(type_error_value(
+                "Cannot define property: object is not extensible",
+            )));
+        }
+        // 7.3.3 step 3: create a fresh property from `descriptor`, filling
+        // attribute defaults (false) for any unspecified attribute.
+        write_own_descriptor(obj, &key, descriptor);
+        return Ok(());
+    };
+
+    // 3. If the descriptor carries no field, return without writing.
+    if !(presence.value
+        || presence.writable
+        || presence.get
+        || presence.set
+        || presence.enumerable
+        || presence.configurable)
+    {
+        return Ok(());
+    }
+
+    let current_configurable = current.configurable();
+
+    // 4. Non-configurable invariants.
+    if !current_configurable {
+        // 4.a. [[Configurable]] may not transition to true.
+        if presence.configurable && descriptor.configurable() {
+            return Err(InterpError::Throw(type_error_value(
+                "Cannot redefine property: non-configurable property cannot become configurable",
+            )));
+        }
+        // 4.b. [[Enumerable]] may not change.
+        if presence.enumerable && descriptor.enumerable() != current.enumerable() {
+            return Err(InterpError::Throw(type_error_value(
+                "Cannot redefine property: cannot change enumerability of a non-configurable property",
+            )));
+        }
+    }
+
+    // 5. Data ↔ accessor transitions against a non-configurable current.
+    if !current_configurable {
+        if current.is_data() && desc_is_accessor {
+            return Err(InterpError::Throw(type_error_value(
+                "Cannot redefine property: cannot convert data property to accessor",
+            )));
+        }
+        if current.is_accessor() && desc_is_data {
+            return Err(InterpError::Throw(type_error_value(
+                "Cannot redefine property: cannot convert accessor to data property",
+            )));
+        }
+    }
+
+    // 6. Same-category refinements (only present fields constrain).
+    if let PropertyDescriptor::Data {
+        value: cur_val,
+        attr: cur_attr,
+    } = &current
+    {
+        if desc_is_data && !cur_attr.configurable && !cur_attr.writable {
+            // 6.a [[Writable]] may transition true→false, not false→true.
+            if presence.writable && descriptor.writable() {
+                return Err(InterpError::Throw(type_error_value(
+                    "Cannot redefine property: non-writable property cannot become writable",
+                )));
+            }
+            // 6.b If current is non-writable, value may not change (SameValue).
+            if presence.value {
+                let new_val = match &descriptor {
+                    PropertyDescriptor::Data { value, .. } => value,
+                    _ => unreachable!("desc_is_data implies Data"),
+                };
+                if !same_value(new_val, cur_val) {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Cannot redefine property: cannot change value of a non-writable property",
+                    )));
+                }
+            }
+        }
+    }
+    if let PropertyDescriptor::Accessor {
+        get: cur_get,
+        set: cur_set,
+        ..
+    } = &current
+    {
+        if desc_is_accessor && !current_configurable {
+            let new_get = match &descriptor {
+                PropertyDescriptor::Accessor { get, .. } => get,
+                _ => unreachable!("desc_is_accessor implies Accessor"),
+            };
+            let new_set = match &descriptor {
+                PropertyDescriptor::Accessor { set, .. } => set,
+                _ => unreachable!("desc_is_accessor implies Accessor"),
+            };
+            if (presence.get && !same_value_opt(new_get, cur_get))
+                || (presence.set && !same_value_opt(new_set, cur_set))
+            {
+                return Err(InterpError::Throw(type_error_value(
+                    "Cannot redefine property: cannot change get/set of a non-configurable accessor",
+                )));
+            }
+        }
+    }
+
+    // 7. Apply — merge present fields over the current property. Extract what
+    //    the arguments post-define step needs BEFORE `descriptor` is moved.
+    let arg_forward_value = arg_index
+        .filter(|_| presence.value)
+        .and_then(|_| match &descriptor {
+            PropertyDescriptor::Data { value, .. } => Some(value.clone()),
+            _ => Some(Value::undefined()),
+        });
+    let arg_break_for_nonwritable = presence.writable && !descriptor.writable();
+    let merged = merge_descriptors(current, descriptor, presence);
+    write_own_descriptor(obj, &key, merged);
+
+    // 8. Arguments post-define mapping effects (sec-arguments-exotic-objects-
+    //    defineownproperty-p-desc):
+    //    a. `[[Value]]` present → forward the value to the shared parameter
+    //       cell FIRST (so the formal parameter sees it even when the mapping
+    //       is about to be broken — spec step "Set mappedValue to
+    //       Desc.[[Value]]" then writes it back into the map).
+    //    b. Accessor descriptor OR `[[Writable]]` present-and-false → break the
+    //       parameter mapping (the live value was already baked into the own
+    //       property via the merge above, so the property keeps it).
+    if let Some(i) = arg_index {
+        let mut data = obj.borrow_mut();
+        if let Some(args_rc) = data.arguments.as_mut() {
+            let args_mut = std::rc::Rc::make_mut(args_rc);
+            if i < args_mut.deleted.len() {
+                if let Some(v) = arg_forward_value {
+                    if let Some(cell) = &args_mut.parameter_cells[i] {
+                        let _ = cell.set_mutable(v);
+                    }
+                }
+                if desc_is_accessor || arg_break_for_nonwritable {
+                    args_mut.deleted[i] = true;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read an ordinary own property descriptor for `key` from `obj` (string or
+/// symbol storage). Returns `None` when the property is absent. Mirrors
+/// `[[GetOwnProperty]]` for ordinary objects.
+fn read_own_descriptor(obj: &JsObject, key: &PropertyKey) -> Option<PropertyDescriptor> {
+    let borrowed = obj.borrow();
+    // Module namespace exotic [[GetOwnProperty]]: an exported string key has
+    // the immutable descriptor { [[Writable]]: true, [[Enumerable]]: true,
+    // [[Configurable]]: false } (its value is the live indirect binding, which
+    // `ValidateAndApplyPropertyDescriptor` never inspects for a no-change
+    // define). A non-exported string key has no own property, so a define is
+    // rejected (the namespace is non-extensible). Symbol keys fall through to
+    // the ordinary `symbol_properties` table (e.g. `Symbol.toStringTag`).
+    if let (Some(namespace), PropertyKey::String(name)) = (&borrowed.module_namespace, key) {
+        if namespace.contains_key(name.as_str()) {
+            return Some(PropertyDescriptor::Data {
+                value: Value::undefined(),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: true,
+                    configurable: false,
+                },
+            });
+        }
+        return None;
+    }
+    match key {
+        PropertyKey::String(name) => {
+            let descriptor = borrowed.properties.get(name).cloned()?;
+            // Arguments Exotic [[GetOwnProperty]]: a live mapped index's
+            // [[Value]] is the shared parameter cell's CURRENT value, not the
+            // call-entry snapshot. ValidateAndApplyPropertyDescriptor reads
+            // `current` through this path, so a `defineProperty(arguments, i,
+            // {value: v})`-style no-change check against a non-writable property
+            // must compare against the live value.
+            if let Some(args) = &borrowed.arguments {
+                if let Some(index) = crate::interp::array_index(name) {
+                    if args.mapped
+                        && index < args.parameter_cells.len()
+                        && args.parameter_cells[index].is_some()
+                        && !args.deleted.get(index).copied().unwrap_or(true)
+                    {
+                        if let PropertyDescriptor::Data { attr, .. } = &descriptor {
+                            let live = args.parameter_cells[index]
+                                .as_ref()
+                                .and_then(|c| c.get().ok())
+                                .unwrap_or_else(|| Value::undefined());
+                            return Some(PropertyDescriptor::Data {
+                                value: live,
+                                attr: *attr,
+                            });
+                        }
+                    }
+                }
+            }
+            Some(descriptor)
+        }
+        PropertyKey::Symbol(symbol) => borrowed.symbol_properties.get(&symbol.id).cloned(),
+    }
+}
+
+/// Write (insert/replace) an own property descriptor for `key` on `obj`, keeping
+/// `property_order` / `symbol_order` consistent with `OrdinaryOwnPropertyKeys`.
+fn write_own_descriptor(obj: &JsObject, key: &PropertyKey, descriptor: PropertyDescriptor) {
+    // A module namespace exotic object's own properties are immutable: its
+    // exported bindings and `Symbol.toStringTag` never change.
+    // `validate_and_apply_property_descriptor` still validates a descriptor
+    // against the current one, but applying it here is a no-op.
+    if obj.borrow().module_namespace.is_some() {
+        let _ = (key, descriptor);
+        return;
+    }
+    let mut borrowed = obj.borrow_mut();
+    match key {
+        PropertyKey::String(name) => borrowed.insert_string_property(name.clone(), descriptor),
+        PropertyKey::Symbol(symbol) => borrowed.insert_symbol_property(symbol.id, descriptor),
+    }
+}
+
+/// Merge a requested `descriptor` over the `current` property. ECMA-262
+/// ValidateAndApplyPropertyDescriptor step 9-12: unspecified fields inherit
+/// from the current property, and a specified field replaces it. Presence is
+/// threaded from the raw descriptor object so an absent field (e.g. `writable`
+/// in `defineProperty(o, "x", {configurable:false})`) leaves the current value
+/// untouched instead of materializing to `false`.
+fn merge_descriptors(
+    current: PropertyDescriptor,
+    descriptor: PropertyDescriptor,
+    presence: Presence,
+) -> PropertyDescriptor {
+    // Spec step 9-12 field inheritance:
+    //   If Desc.[[Configurable]] is absent → keep current's.
+    //   If Desc.[[Enumerable]]  is absent → keep current's.
+    //   If Desc is a data descriptor: absent [[Value]] → current value;
+    //       absent [[Writable]] → current writable.
+    //   If Desc is an accessor descriptor: absent get/set → current get/set.
+    let current_attr = current.attr();
+    let new_attr = descriptor.attr();
+    let attr = Attribute {
+        writable: if presence.writable {
+            new_attr.writable
+        } else {
+            current_attr.writable
+        },
+        enumerable: if presence.enumerable {
+            new_attr.enumerable
+        } else {
+            current_attr.enumerable
+        },
+        configurable: if presence.configurable {
+            new_attr.configurable
+        } else {
+            current_attr.configurable
+        },
+    };
+    let desc_is_accessor = presence.get || presence.set;
+    if desc_is_accessor {
+        let (new_get, new_set) = match descriptor {
+            PropertyDescriptor::Accessor { get, set, .. } => (get, set),
+            _ => (None, None),
+        };
+        let (cur_get, cur_set) = match current {
+            PropertyDescriptor::Accessor { get, set, .. } => (get, set),
+            _ => (None, None),
+        };
+        PropertyDescriptor::Accessor {
+            get: if presence.get { new_get } else { cur_get },
+            set: if presence.set { new_set } else { cur_set },
+            attr,
+        }
+    } else {
+        let new_value = match &descriptor {
+            PropertyDescriptor::Data { value, .. } => value.clone(),
+            _ => Value::undefined(),
+        };
+        let value = if presence.value {
+            new_value
+        } else {
+            match &current {
+                PropertyDescriptor::Data { value, .. } => value.clone(),
+                _ => Value::undefined(),
+            }
+        };
+        PropertyDescriptor::Data { value, attr }
+    }
+}
+
+/// `SameValue` extended to `Option<Value>`: two `None`s are equal, a value vs
+/// `None` is not, otherwise SameValue.
+fn same_value_opt(a: &Option<Value>, b: &Option<Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => same_value(x, y),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod to_object_tests {
+    use super::*;
+
+    fn realm() -> js_runtime::realm::Realm {
+        js_runtime::realm::Realm::default()
+    }
+
+    #[test]
+    fn null_and_undefined_throw() {
+        assert!(matches!(
+            to_object(&Value::null(), &realm()),
+            Err(InterpError::Throw(_))
+        ));
+        assert!(matches!(
+            to_object(&Value::undefined(), &realm()),
+            Err(InterpError::Throw(_))
+        ));
+    }
+
+    #[test]
+    fn objects_return_unchanged() {
+        let o = Value::object(js_runtime::object::ObjectData::new_handle());
+        let boxed = to_object(&o, &realm()).unwrap();
+        assert!(boxed.is_object());
+    }
+
+    #[test]
+    fn number_primitive_boxes_with_primitive_value() {
+        let boxed = to_object(&Value::integer(42), &realm()).unwrap();
+        let handle = match boxed.data() {
+            ValueData::Object(o) => o.clone(),
+            _ => panic!("expected an object"),
+        };
+        let b = handle.borrow();
+        assert_eq!(b.class, "Number");
+        let pv = b
+            .properties
+            .get("[[PrimitiveValue]]")
+            .and_then(|d| match d {
+                PropertyDescriptor::Data { value, .. } => Some(value.clone()),
+                _ => None,
+            });
+        let pv_int = pv.map(|v| match v.data() {
+            ValueData::Integer(i) => Some(*i),
+            _ => None,
+        });
+        assert_eq!(pv_int, Some(Some(42)));
+    }
+
+    #[test]
+    fn boolean_primitive_boxes() {
+        let boxed = to_object(&Value::boolean(true), &realm()).unwrap();
+        let b = match boxed.data() {
+            ValueData::Object(o) => o.borrow().class.to_string(),
+            _ => panic!("expected an object"),
+        };
+        assert_eq!(b, "Boolean");
+    }
+
+    #[test]
+    fn string_primitive_exposes_length_and_indices() {
+        let boxed = to_object(&Value::string("hi"), &realm()).unwrap();
+        let handle = match boxed.data() {
+            ValueData::Object(o) => o.clone(),
+            _ => panic!("expected an object"),
+        };
+        let b = handle.borrow();
+        let len = b.properties.get("length").and_then(|d| match d {
+            PropertyDescriptor::Data { value, .. } => match value.data() {
+                ValueData::Integer(i) => Some(*i),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(len, Some(2));
+        let c0 = b.properties.get("0").cloned();
+        assert!(matches!(c0, Some(PropertyDescriptor::Data { .. })));
+    }
+}
+
+#[cfg(test)]
+mod validate_and_apply_tests {
+    use super::*;
+    use js_runtime::object::ObjectData;
+
+    fn fresh_obj() -> JsObject {
+        ObjectData::new_handle()
+    }
+
+    /// Tests use fully-specified data descriptors: every data/attribute field
+    /// present, no get/set (which would make `desc_is_accessor` true).
+    fn all_present() -> Presence {
+        Presence {
+            value: true,
+            writable: true,
+            get: false,
+            set: false,
+            enumerable: true,
+            configurable: true,
+        }
+    }
+
+    #[test]
+    fn define_new_data_property_succeeds() {
+        // The legacy bug: defining a brand-new property returned "incompatible".
+        let obj = fresh_obj();
+        let desc = PropertyDescriptor::Data {
+            value: Value::integer(1),
+            attr: Attribute::writable(),
+        };
+        validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("x"),
+            desc,
+            all_present(),
+            true,
+        )
+        .unwrap();
+        let b = obj.borrow();
+        let installed = b.properties.get("x").cloned();
+        assert!(matches!(installed, Some(PropertyDescriptor::Data { .. })));
+    }
+
+    #[test]
+    fn define_new_on_non_extensible_throws() {
+        let obj = fresh_obj();
+        obj.borrow_mut().non_extensible = true;
+        let desc = PropertyDescriptor::data(Value::integer(1));
+        let res = validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("x"),
+            desc,
+            all_present(),
+            false,
+        );
+        assert!(matches!(res, Err(InterpError::Throw(_))));
+    }
+
+    #[test]
+    fn redefine_non_configurable_value_with_same_value_ok() {
+        let obj = fresh_obj();
+        let initial = PropertyDescriptor::Data {
+            value: Value::integer(1),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        };
+        validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            initial,
+            all_present(),
+            true,
+        )
+        .unwrap();
+        // Same value, same attrs -> OK.
+        let same = PropertyDescriptor::Data {
+            value: Value::integer(1),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        };
+        let res = validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            same,
+            all_present(),
+            true,
+        );
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn change_non_configurable_value_throws() {
+        let obj = fresh_obj();
+        let initial = PropertyDescriptor::Data {
+            value: Value::integer(1),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        };
+        validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            initial,
+            all_present(),
+            true,
+        )
+        .unwrap();
+        let attempt = PropertyDescriptor::Data {
+            value: Value::integer(2),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        };
+        let res = validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            attempt,
+            all_present(),
+            true,
+        );
+        assert!(matches!(res, Err(InterpError::Throw(_))));
+    }
+
+    #[test]
+    fn data_to_accessor_transition_on_configurable_ok() {
+        let obj = fresh_obj();
+        let initial = PropertyDescriptor::data(Value::integer(1));
+        validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            initial,
+            all_present(),
+            true,
+        )
+        .unwrap();
+        let accessor = PropertyDescriptor::accessor(Some(Value::undefined()), None);
+        let res = validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            accessor,
+            Presence {
+                get: true,
+                set: true,
+                enumerable: true,
+                configurable: true,
+                ..Presence::default()
+            },
+            true,
+        );
+        assert!(res.is_ok());
+        assert!(obj.borrow().properties.get("k").unwrap().is_accessor());
+    }
+}
+
+#[cfg(test)]
+mod define_property_tests {
+    use super::*;
+    use js_runtime::object::ObjectData;
+
+    fn descriptor_object(build: impl FnOnce(&Value)) -> Value {
+        let o = Value::object(ObjectData::new_handle());
+        build(&o);
+        o
+    }
+
+    #[test]
+    fn object_define_property_defines_new_property() {
+        let target = Value::object(ObjectData::new_handle());
+        let desc = descriptor_object(|o| {
+            crate::interp::set_property(o, &Value::string("value"), Value::integer(7));
+            crate::interp::set_property(o, &Value::string("writable"), Value::boolean(true));
+            crate::interp::set_property(o, &Value::string("enumerable"), Value::boolean(true));
+            crate::interp::set_property(o, &Value::string("configurable"), Value::boolean(true));
+        });
+        let res =
+            object_define_property(&[target.clone(), Value::string("x"), desc], false).unwrap();
+        // Object.defineProperty returns the target.
+        assert!(matches!(res, NativeResult::Value(_)));
+        // And the property is installed.
+        let handle = match target.data() {
+            ValueData::Object(o) => o.clone(),
+            _ => panic!("target must be an object"),
+        };
+        assert!(handle.borrow().properties.contains_key("x"));
+    }
+
+    #[test]
+    fn reflect_define_property_returns_bool_on_success() {
+        let target = Value::object(ObjectData::new_handle());
+        let desc = descriptor_object(|o| {
+            crate::interp::set_property(o, &Value::string("value"), Value::integer(1));
+        });
+        let res = object_define_property(&[target, Value::string("y"), desc], true).unwrap();
+        match res {
+            NativeResult::Value(v) => assert!(matches!(v.data(), ValueData::Boolean(true))),
+            _ => panic!("expected a value"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod suppressed_error_tests {
+    use super::*;
+
+    /// A realm whose vm-level globals (incl. `%SuppressedError%` and the
+    /// name→prototype cache) are installed, matching what `Interpreter::new`
+    /// does on first use.
+    fn install_vm_globals() -> std::collections::HashMap<String, Value> {
+        let mut globals = std::collections::HashMap::new();
+        install_globals(&mut globals);
+        globals
+    }
+
+    fn obj(v: &Value) -> js_runtime::object::JsObject {
+        match v.data() {
+            ValueData::Object(o) => o.clone(),
+            _ => panic!("expected an object"),
+        }
+    }
+
+    fn own_string_keys(v: &Value) -> Vec<String> {
+        let handle = obj(v);
+        let ordered = handle.borrow_mut().own_property_keys_ordered();
+        ordered
+            .into_iter()
+            .filter_map(|k| match k {
+                js_runtime::object::PropertyKey::String(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn own_properties_are_only_error_and_suppressed_and_non_enumerable() {
+        let _globals = install_vm_globals();
+        let e1 = Value::string("e1");
+        let e2 = Value::string("e2");
+        let se = make_suppressed_error(e1.clone(), e2.clone());
+
+        // Own string keys: error + suppressed, both non-enumerable. With no
+        // message argument there must be no own `message`, and `name` must NOT
+        // be an own property (it lives on the prototype).
+        let keys = own_string_keys(&se);
+        assert!(!keys.contains(&"name".to_string()));
+        assert!(!keys.contains(&"message".to_string()));
+        assert!(keys.contains(&"error".to_string()));
+        assert!(keys.contains(&"suppressed".to_string()));
+
+        let handle = obj(&se);
+        let b = handle.borrow();
+        let error = b.properties.get("error").expect("own error");
+        assert!(error.enumerable() == false);
+        assert!(error.writable());
+        assert!(error.configurable());
+        assert!(same_value(
+            &crate::interp::get_property(&se, &Value::string("error")),
+            &e1
+        ));
+        let suppressed = b.properties.get("suppressed").expect("own suppressed");
+        assert!(suppressed.enumerable() == false);
+        assert!(same_value(
+            &crate::interp::get_property(&se, &Value::string("suppressed")),
+            &e2
+        ));
+    }
+
+    #[test]
+    fn message_argument_creates_own_non_enumerable_message() {
+        let _globals = install_vm_globals();
+        let se = make_suppressed_error(Value::integer(1), Value::integer(2));
+        let with_msg = suppressed_error_ctor(
+            &Value::undefined(),
+            &[Value::integer(1), Value::integer(2), Value::string("boom")],
+        );
+        let keys = own_string_keys(&with_msg);
+        assert!(keys.contains(&"message".to_string()));
+
+        let handle = obj(&with_msg);
+        let b = handle.borrow();
+        let msg = b.properties.get("message").expect("own message");
+        assert!(msg.enumerable() == false);
+        assert!(same_value(
+            &crate::interp::get_property(&with_msg, &Value::string("message")),
+            &Value::string("boom")
+        ));
+        // Without a message argument, the prototype default "" applies.
+        assert!(same_value(
+            &crate::interp::get_property(&se, &Value::string("message")),
+            &Value::string("")
+        ));
+    }
+
+    #[test]
+    fn name_reads_from_prototype_and_instanceof_resolves() {
+        let globals = install_vm_globals();
+        let ctor = globals.get("SuppressedError").cloned().expect("ctor");
+        let se = make_suppressed_error(Value::undefined(), Value::undefined());
+
+        // `name` and default `message` resolve through `%SuppressedError.prototype%`.
+        assert!(same_value(
+            &crate::interp::get_property(&se, &Value::string("name")),
+            &Value::string("SuppressedError")
+        ));
+        assert!(same_value(
+            &crate::interp::get_property(&se, &Value::string("message")),
+            &Value::string("")
+        ));
+        // `SuppressedError.prototype.constructor === SuppressedError`.
+        let proto = crate::interp::get_property(&ctor, &Value::string("prototype"));
+        assert!(same_value(
+            &crate::interp::get_property(&proto, &Value::string("constructor")),
+            &ctor
+        ));
+        // The instance's [[Prototype]] chain reaches the constructor's prototype
+        // (i.e. the ERROR_PROTOTYPES link ran), so `instanceof` style checks work.
+        let instance_proto = obj(&se).borrow().proto.clone();
+        assert!(instance_proto.is_some());
+        assert!(same_value(
+            &crate::interp::get_property(
+                &instance_proto.clone().unwrap(),
+                &Value::string("constructor")
+            ),
+            &ctor
+        ));
+    }
+
+    #[test]
+    fn prototype_has_no_own_error_or_suppressed() {
+        let globals = install_vm_globals();
+        let ctor = globals.get("SuppressedError").cloned().unwrap();
+        let proto = crate::interp::get_property(&ctor, &Value::string("prototype"));
+        let keys = own_string_keys(&proto);
+        assert!(!keys.contains(&"error".to_string()));
+        assert!(!keys.contains(&"suppressed".to_string()));
+        // name/message/constructor live on the prototype.
+        assert!(keys.contains(&"name".to_string()));
+        assert!(keys.contains(&"message".to_string()));
+        assert!(keys.contains(&"constructor".to_string()));
     }
 }

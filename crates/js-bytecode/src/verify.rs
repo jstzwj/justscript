@@ -97,6 +97,14 @@ fn verify_function(
             OperandKind::Handler => operand < function.handlers.len(),
             OperandKind::ClassField => true,
             OperandKind::TemplateSite => operand < function.template_sites.len(),
+            // RenewLocal packs (slot, BindingKind) into the operand; only the
+            // low bits are the local slot.
+            OperandKind::RenewLocal => {
+                let (slot, _kind) = crate::decode_renew_local(instruction.operand);
+                (slot as usize) < function.locals.slot_count() as usize
+            }
+            // AddDisposableResource operand: 0 = sync, 1 = async.
+            OperandKind::DisposeKind => instruction.operand <= 1,
         };
         if !valid {
             errors.push(VerifyError {

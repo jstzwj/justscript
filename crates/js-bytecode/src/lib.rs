@@ -23,5 +23,5 @@ pub use compiler::{
 pub use constant::ConstantPool;
 pub use local::LocalTable;
 pub use module::{BytecodeFunction, BytecodeModule, DynamicModuleRequest, DEFAULT_EXPORT_LOCAL};
-pub use opcode::{Instruction, Opcode, OperandKind};
+pub use opcode::{decode_renew_local, pack_renew_local, Instruction, Opcode, OperandKind};
 pub use verify::{verify_module, VerifyError, BYTECODE_FORMAT_VERSION};

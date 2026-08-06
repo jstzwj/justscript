@@ -31,10 +31,13 @@ struct BindingState {
     mutable: bool,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum BindingError {
     Uninitialized,
     Immutable,
+    /// Throw an arbitrary completion value (e.g. the TypeError produced by the
+    /// strict-mode `arguments.callee` / `arguments.caller` thrower accessor).
+    Throw(Value),
 }
 
 impl Cell {
@@ -71,15 +74,43 @@ impl Cell {
         }
     }
 
-    /// Initialize an uninitialized direct binding, or assign an initialized
-    /// mutable binding. Indirect import bindings are always immutable.
-    pub fn set(&self, value: Value) -> Result<(), BindingError> {
+    /// InitializeBinding semantics: write the *first* value into a freshly
+    /// created binding — the path that finalizes a `let`/`const` initializer,
+    /// a destructuring binding pattern, a parameter, or an import.
+    ///
+    /// This is **one-shot**: once the binding holds a value, a second
+    /// `initialize` is rejected (`Immutable`) rather than silently overwriting.
+    /// Reaching an already-initialized cell here would mean the bytecode layer
+    /// reused one slot across block scopes or loop iterations instead of
+    /// minting a fresh cell for each binding — each `let`/`const` in a nested
+    /// block and each `for`/`for-in`/`for-of` iteration must get its own cell,
+    /// so a second initialize is a bug to surface, not paper over. `const`
+    /// single-assignment is still independently enforced by `set_mutable`
+    /// rejecting assignment writes to an immutable cell. Indirect import
+    /// bindings are always immutable.
+    pub fn initialize(&self, value: Value) -> Result<(), BindingError> {
+        match self.0.as_ref() {
+            BindingCell::Direct(state) => {
+                let mut state = state.borrow_mut();
+                if state.value.is_some() {
+                    return Err(BindingError::Immutable);
+                }
+                state.value = Some(value);
+                Ok(())
+            }
+            BindingCell::Indirect(_) => Err(BindingError::Immutable),
+        }
+    }
+
+    /// SetMutableBinding semantics: assign to an already-initialized mutable
+    /// binding. Uninitialized (TDZ) bindings reject with `Uninitialized`;
+    /// immutable bindings (a finalized `const`) reject with `Immutable`.
+    pub fn set_mutable(&self, value: Value) -> Result<(), BindingError> {
         match self.0.as_ref() {
             BindingCell::Direct(state) => {
                 let mut state = state.borrow_mut();
                 if state.value.is_none() {
-                    state.value = Some(value);
-                    return Ok(());
+                    return Err(BindingError::Uninitialized);
                 }
                 if !state.mutable {
                     return Err(BindingError::Immutable);
@@ -89,6 +120,16 @@ impl Cell {
             }
             BindingCell::Indirect(_) => Err(BindingError::Immutable),
         }
+    }
+
+    /// Backwards-compatible alias: callers previously routed both
+    /// InitializeBinding and SetMutableBinding through `set`. New code should
+    /// call [`initialize`](Self::initialize) or [`set_mutable`](Self::set_mutable)
+    /// explicitly so the binding semantics are unambiguous. This resolves to
+    /// SetMutableBinding (the assignment path), matching the historical
+    /// behavior for the still-migrated call sites.
+    pub fn set(&self, value: Value) -> Result<(), BindingError> {
+        self.set_mutable(value)
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -112,7 +153,9 @@ impl fmt::Debug for Cell {
         match self.get() {
             Ok(value) => f.debug_tuple("Cell").field(&value).finish(),
             Err(BindingError::Uninitialized) => f.write_str("Cell(<uninitialized>)"),
-            Err(BindingError::Immutable) => unreachable!(),
+            // `Cell::get` never produces Immutable/Throw — those originate only
+            // in argument-exotic accessor paths, not from reading a binding cell.
+            Err(BindingError::Immutable) | Err(BindingError::Throw(_)) => unreachable!(),
         }
     }
 }
@@ -313,11 +356,21 @@ pub enum ValueData {
 /// be a `Value` variant; the VM converts to/from its `CallFrame` on resume.
 #[derive(Debug)]
 pub struct GeneratorState {
+    /// Index of the defining bytecode module in the active runtime graph — a
+    /// runtime-instance concern, NOT bytecode identity. Kept distinct from
+    /// `code`; will be split into an explicit `ModuleInstanceId`.
     pub module_index: u32,
+    /// Stable, store-scoped identity of the defining bytecode. Identifies
+    /// bytecode ONLY, never a module instance / realm / graph slot.
+    pub code: crate::code::CodeId,
     pub func_index: u32,
     pub pc: usize,
     pub locals: Vec<Cell>,
     pub stack: Vec<Value>,
+    /// Original call arguments, retained so the arguments exotic object can be
+    /// rebuilt when a generator frame is checked out (the live object is not
+    /// itself serialised across suspension).
+    pub arguments: Vec<Value>,
     pub upvalues: Vec<Cell>,
     /// Object Environment Records captured at generator creation.
     pub with_environments: Vec<Value>,
@@ -335,13 +388,77 @@ pub struct GeneratorState {
     pub delegate: Option<IteratorRecord>,
     /// Active handlers must survive suspension just like locals and the stack.
     pub try_stack: Vec<GeneratorTryState>,
-    pub pending_throw: Option<Value>,
-    pub async_executing: bool,
-    pub async_queue: VecDeque<AsyncGeneratorRequest>,
+    /// Pending completion crossing a `finally`: set when an abrupt `return` or
+    /// `throw` (including generator `.return()` / `.throw()`) hits an active
+    /// finally handler. `FinallyEnd` consumes it.
+    pub pending_completion: Option<Completion>,
+    /// Disposable-resource scopes, serialized across suspension so a
+    /// `using`/`await using` inside a generator disposes at the correct scope
+    /// exit even when the body suspends in between.
+    pub disposable_scopes: Vec<DisposableScope>,
+    /// Pending completion crossing a `DisposeResources` boundary, serialized
+    /// like [`Self::pending_completion`].
+    pub pending_control: Option<PendingControl>,
+    /// Async-generator request/await state. `None` for a synchronous generator
+    /// or a started-but-not-yet-resumed async generator.
+    pub async_state: Option<AsyncGeneratorState>,
     /// `true` once the body has completed; further `.next()` returns done.
     pub done: bool,
     /// `false` until the first `.next()` (pc starts at 0).
     pub started: bool,
+}
+
+/// The per-generator async state machine (ECMA-262 §27.6). `active_request`
+/// is the request currently being executed; its promise is owned EXCLUSIVELY
+/// by the active request and never leaves the generator before the request
+/// settles (AsyncGeneratorResumeNext — a queued request is NOT dequeued while
+/// the generator is executing). `await_site` records where the generator body
+/// is suspended awaiting a promise (AsyncGeneratorYield step 8 / yield*), so a
+/// promise reaction can resume exactly there.
+#[derive(Clone, Debug)]
+pub struct AsyncGeneratorState {
+    /// The request currently being executed (or whose promise is pending
+    /// await). `None` while the queue is drained between requests.
+    pub active_request: Option<AsyncGeneratorRequest>,
+    /// Requests waiting behind the active one (AsyncGeneratorQueue).
+    pub queue: VecDeque<AsyncGeneratorRequest>,
+    /// Where the body is suspended awaiting a promise. `None` when the
+    /// generator is running (or between requests).
+    pub await_site: Option<AsyncGeneratorAwaitSite>,
+}
+
+/// Where an async generator is suspended waiting on a promise. Determines how
+/// a reaction (`fulfilled`/`rejected` with the settled value/reason) resumes
+/// the body:
+///
+/// - `YieldValue`: plain `yield v` awaited `v` (AsyncGeneratorYield step 8). A
+///   FULFILLED value ONLY completes the active request's IteratorResult
+///   (`{value, done}`) — the body stays suspended at the `yield`. A REJECTION
+///   is injected into the body as a throw at the `yield` expression (the
+///   consumer's request promise rejects if the throw is uncaught). The body
+///   resumes only on the next consumer request.
+/// - `DelegateResult`: `yield*` awaited the delegate's `next()` result. The
+///   settled value is the iterator result object; resume re-processes it
+///   without re-calling `next()`.
+/// - `DelegateValue`: `yield*` over an async-from-sync iterator awaited the
+///   `.value` of an already-done result. The settled value is the final value;
+///   complete the yield*.
+/// - `ReturnValue` / `CloseResult`: `yield*` awaited the value/close result
+///   during `.return()` / `.throw()`; resume continues the close path.
+#[derive(Clone, Debug)]
+pub enum AsyncGeneratorAwaitSite {
+    YieldValue,
+    DelegateResult {
+        resume_kind: GeneratorResumeKind,
+    },
+    DelegateValue {
+        done: bool,
+        resume_kind: GeneratorResumeKind,
+    },
+    ReturnValue,
+    CloseResult {
+        resume_kind: GeneratorResumeKind,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -357,6 +474,105 @@ pub enum GeneratorResumeKind {
     Next,
     Throw,
     Return,
+}
+
+/// A completion record carried across `finally` blocks. The plain `Return` and
+/// `Throw` opcodes, plus generator `.return()` / `.throw()`, install a pending
+/// completion when they cross an active `finally`; `FinallyEnd` consumes it to
+/// either re-raise (Throw), finish the return (Return), or fall through
+/// (Normal). `Normal` is represented by `None` at the frame level, so this enum
+/// only carries the two abrupt variants.
+#[derive(Clone, Debug)]
+pub enum Completion {
+    /// A `return value;` (or generator `.return(v)`) crossing a `finally`.
+    Return(Value),
+    /// A `throw value;` (or uncaught exception) crossing a `finally`.
+    Throw(Value),
+}
+
+/// Whether a [`DisposableResourceRecord`] releases synchronously or via the
+/// async disposal protocol (ECMA-262 9.1.4.3 AddDisposableResource).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisposeKind {
+    Sync,
+    Async,
+}
+
+/// One resource captured by a `using`/`await using` declaration
+/// (ECMA-262 9.1.4.1 DisposableResourceRecord).
+#[derive(Clone, Debug)]
+pub struct DisposableResourceRecord {
+    /// The resource value. For an async `await using x = null` / `undefined`
+    /// the record keeps `resource: undefined` and `method: None` so that scope
+    /// exit still performs `Await(undefined)` (the spec records the resource
+    /// even though there is no method to call).
+    pub resource: Value,
+    /// The dispose method, `None` when the resource has none (async
+    /// null/undefined only). A sync `using` with null/undefined records NO
+    /// resource at all — the declaration is a no-op binding.
+    pub method: Option<Value>,
+    pub kind: DisposeKind,
+}
+
+/// A single scope's disposable resources, released LIFO on scope exit
+/// (ECMA-262 9.1.4.2 DisposableResourceStack). One entry per active
+/// `using`/`await using` scope in a frame.
+#[derive(Clone, Debug, Default)]
+pub struct DisposableScope {
+    pub resources: Vec<DisposableResourceRecord>,
+}
+
+/// A pending completion that crosses a `DisposeResources` boundary. When a
+/// `return`/`throw`/`break`/`continue` leaves a scope holding disposable
+/// resources, the VM records the pending control flow, runs the disposers, and
+/// resumes the pending action afterwards. `Normal` is represented by `None` on
+/// the frame, so this enum only carries the three abrupt variants.
+#[derive(Clone, Debug)]
+pub enum PendingControl {
+    /// A `return value;` pending completion.
+    Return(Value),
+    /// A `throw value;` (or uncaught exception) pending completion.
+    Throw(Value),
+    /// A `break`/`continue` to `target_pc` pending completion.
+    Jump { target_pc: usize },
+}
+
+/// The in-flight state of a `DisposeResources` sequence that was suspended
+/// awaiting an async disposer. Carried inside [`AsyncContinuation`] so that
+/// disposal survives multiple suspensions: the *remaining* records (still LIFO
+/// pop-from-end order), the aggregation chain accumulated so far, the pending
+/// completion to apply once disposal finishes, and whether a normal fall-through
+/// was pending at suspension time (a disposer error must still turn it into a
+/// thrown `%SuppressedError%`).
+///
+/// FROZEN (Round 7B.1): the interpreter may suspend and resume this structure
+/// across any number of async disposers without losing resources or reordering
+/// disposal; `remaining` is always the as-yet-unreleased tail of the original
+/// declaration-order list, popped from the end.
+#[derive(Clone, Debug)]
+pub struct DisposeContinuation {
+    /// Records not yet released (declaration order; LIFO pop-from-end).
+    pub remaining: Vec<DisposableResourceRecord>,
+    /// The error chain so far. `None` = no disposer error yet. When a new
+    /// disposer throws, ECMA-262 DisposeResources wraps the *current* error as
+    /// the new error's `suppressed` (the newest error becomes `error`), so this
+    /// is `%SuppressedError% { error: new, suppressed: current }` once any
+    /// disposer has failed.
+    pub accumulated: Option<Value>,
+    /// The pending completion to apply once all disposers run. `None` when the
+    /// scope exited normally (no abrupt completion crossed the boundary).
+    pub pending: Option<PendingControl>,
+    /// True when disposal was triggered by a plain fall-through (no pending
+    /// abrupt completion). A disposer error in this case is still thrown; a
+    /// pending `throw` from the finally mechanism (`frame.completion`) may also
+    /// be aggregated beneath it. `awaiting` is set once the sequence suspends on
+    /// an async disposer, so a re-entrant `DisposeResources` from a nested
+    /// scope does not clobber the in-flight aggregation.
+    pub fallthrough: bool,
+    /// True once the sequence has suspended on an async disposer and the rest
+    /// must be resumed by the continuation (not re-entered via a fresh
+    /// `DisposeResources` opcode).
+    pub awaiting: bool,
 }
 
 /// Persistent iterator record for the shared sync/async `yield*` state machine.
@@ -392,8 +608,17 @@ pub struct JsFunction {
     /// the function value gives functions stable object identity and lets
     /// property operations use the same descriptor machinery as objects.
     pub object: JsObject,
-    /// Index of the defining bytecode module in the active runtime graph.
+    /// Index of the defining bytecode module in the active runtime graph — a
+    /// *runtime-instance* concern (graph slot / module instance), NOT bytecode
+    /// identity. Kept distinct from `code`; will be split into an explicit
+    /// `ModuleInstanceId` once the migration drops the graph assumption.
     pub module_index: u32,
+    /// Stable, store-scoped identity of the defining *bytecode* (registered in
+    /// the engine's `CodeStore`). Resolves the function's bytecode across
+    /// executions — the key that lets a helper declared in one Script be called
+    /// from a later Script/Module. Identifies bytecode ONLY, never a module
+    /// instance / realm / graph slot.
+    pub code: crate::code::CodeId,
     pub id: u32,
     pub param_count: u16,
     pub upvalues: Vec<Cell>,
@@ -478,6 +703,7 @@ impl JsFunction {
             name,
             object,
             module_index: 0,
+            code: crate::code::CodeId::NULL,
             id,
             param_count,
             upvalues: Vec::new(),
@@ -591,6 +817,20 @@ impl JsSymbol {
         JsSymbol {
             id: 5,
             description: Some("Symbol.unscopables".into()),
+        }
+    }
+
+    pub fn dispose() -> JsSymbol {
+        JsSymbol {
+            id: 6,
+            description: Some("Symbol.dispose".into()),
+        }
+    }
+
+    pub fn async_dispose() -> JsSymbol {
+        JsSymbol {
+            id: 7,
+            description: Some("Symbol.asyncDispose".into()),
         }
     }
 }

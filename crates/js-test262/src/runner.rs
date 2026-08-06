@@ -307,9 +307,22 @@ pub enum RuntimeOutcome {
     Skip(String),
 }
 
-/// The harness helper files whose API we provide natively (`assert.js`, `sta.js`).
-/// Tests `includes`-ing anything else need helpers we don't have → skip.
-const SUPPORTED_INCLUDES: &[&str] = &["assert.js", "sta.js"];
+/// The harness helper files whose API we provide natively (`assert.js`, `sta.js`)
+/// or inject as a preamble (`asyncHelpers.js`). `deepEqual.js` / `propertyHelper.js`
+/// additionally depend on native `assert` internals (`_formatIdentityFreeValue`,
+/// `fail`, …) the engine does not expose yet, so they stay unsupported.
+const SUPPORTED_INCLUDES: &[&str] = &["assert.js", "sta.js", "asyncHelpers.js"];
+
+/// Harness files that must be evaluated as a JS preamble (their contents are
+/// concatenated before the test source), as opposed to those provided natively
+/// (`assert.js`, `sta.js`).
+const PREAMBLE_INCLUDES: &[&str] = &["asyncHelpers.js"];
+
+/// Whether `include` names a harness file that must run as a JS preamble before
+/// the test source.
+pub fn is_preamble_include(include: &str) -> bool {
+    PREAMBLE_INCLUDES.contains(&include)
+}
 
 /// The Test262 host-only specifier convention documented in
 /// `test262/INTERPRETING.md`: implementers resolve `<module source>` to a
@@ -327,6 +340,11 @@ const MODULE_SOURCE_SENTINEL: &str = "<module source>";
 /// importing `<module source>` share the same Module Record (and therefore
 /// the same `module_source_cell`), which the source-phase ambiguity tests
 /// rely on.
+///
+/// The entry module and every imported fixture load verbatim from disk.
+/// Harness helpers (`includes`) run as independent Scripts in the test realm
+/// BEFORE the module (see `execute_test_file`), so this loader never rewrites
+/// source.
 struct Test262ModuleLoader {
     fs: js_engine::FileModuleLoader,
 }
@@ -366,9 +384,15 @@ impl js_engine::ModuleLoader for Test262ModuleLoader {
 /// (parse/early negatives), async tests, or tests needing unsupported harness
 /// helpers are skipped up front (no child spawned). Module tests execute with
 /// a filesystem-backed host rooted at the test file's directory.
-pub fn run_runtime(root: &Path) -> (Vec<RuntimeResult>, RuntimeStats) {
+pub fn run_runtime(root: &Path, test262_root: &Path) -> (Vec<RuntimeResult>, RuntimeStats) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("js-test262"));
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // `test262_root` is the top-level Test262 checkout (with `harness/`), which
+    // the child `execute-one` needs to inject `asyncHelpers.js`. `root` may be a
+    // subdirectory (e.g. `test/language/statements/await-using`).
+    let test262_root = test262_root
+        .canonicalize()
+        .unwrap_or_else(|_| test262_root.to_path_buf());
     let mut results = Vec::new();
     let mut stats = RuntimeStats::default();
     let mut files: Vec<PathBuf> = Vec::new();
@@ -414,7 +438,7 @@ pub fn run_runtime(root: &Path) -> (Vec<RuntimeResult>, RuntimeStats) {
                 Some(reason) => RuntimeOutcome::Skip(reason.clone()),
                 None => {
                     stats.executed += 1;
-                    spawn_execute_one(&exe, &root, &path, variant)
+                    spawn_execute_one(&exe, &test262_root, &path, variant)
                 }
             };
             match &outcome {
@@ -602,52 +626,58 @@ pub fn execute_test_source(
 /// Execute a Test262 test with its host-visible file identity. Module tests use
 /// this path as the entry module so relative `_FIXTURE.js` requests resolve in
 /// exactly the same directory as the test.
+///
+/// `includes` is the ordered list of harness helper sources (e.g.
+/// `asyncHelpers.js`) to run as independent Scripts in the test's realm BEFORE
+/// the entry — Test262 INTERPRETING.md. Both Script and Module variants share
+/// this pre-execution so helpers like `asyncTest`/`assert.throwsAsync` are in
+/// global scope when the entry body runs (the engine's GlobalEnvironmentRecord
+/// makes a Script's top-level `function`/`var` resolve as `globalThis`
+/// properties and top-level `let`/`const` as global lexical bindings, so a
+/// later Module's free variables find them). A read/parse/execute failure of
+/// an include is classified `Incomplete` (a harness problem), never silently
+/// skipped.
 pub fn execute_test_file(
     path: &Path,
     src: &str,
+    includes: &[String],
     expect: &Option<RuntimeExpect>,
     variant: Variant,
     async_test: bool,
 ) -> RuntimeOutcome {
-    if variant != Variant::Module {
-        let source = variant.source(src);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut engine = js_engine::Engine::default_interpreter();
-            if variant != Variant::Raw {
-                engine.install_test262_harness();
-            }
-            let execution = engine.execute(&source);
-            (
-                execution,
-                engine.test262_done_called(),
-                engine.test262_done_error(),
-            )
-        }));
-        return match outcome {
-            Ok((exec, done, done_error)) => {
-                classify_async_outcome(exec, expect, async_test, done, done_error)
-            }
-            Err(_) => RuntimeOutcome::Incomplete("engine PANICKED".into()),
-        };
-    }
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut engine = js_engine::Engine::default_interpreter();
-        engine.install_test262_harness();
-        let loader = Test262ModuleLoader::new();
-        let execution = match engine.run_module(&path.display().to_string(), &loader) {
-            Ok(result) => js_engine::ExecutionOutcome::Completed(result.value),
-            Err(error) => js_engine::ExecutionOutcome::Failed(error),
+        if variant != Variant::Raw {
+            engine.install_test262_harness();
+        }
+        // Harness includes run as independent Scripts in the same realm, in
+        // order, BEFORE the entry. A failure here is a harness problem, not a
+        // test failure, so it short-circuits to `Incomplete`.
+        for inc in includes {
+            if let js_engine::ExecutionOutcome::Failed(err) = engine.execute(inc) {
+                return Err(format!("harness include failed: {err}"));
+            }
+        }
+        let execution = if variant == Variant::Module {
+            let loader = Test262ModuleLoader::new();
+            match engine.run_module(&path.display().to_string(), &loader) {
+                Ok(result) => js_engine::ExecutionOutcome::Completed(result.value),
+                Err(error) => js_engine::ExecutionOutcome::Failed(error),
+            }
+        } else {
+            engine.execute(&variant.source(src))
         };
-        (
+        Ok((
             execution,
             engine.test262_done_called(),
             engine.test262_done_error(),
-        )
+        ))
     }));
     match outcome {
-        Ok((exec, done, done_error)) => {
+        Ok(Ok((exec, done, done_error))) => {
             classify_async_outcome(exec, expect, async_test, done, done_error)
         }
+        Ok(Err(message)) => RuntimeOutcome::Incomplete(message),
         Err(_) => RuntimeOutcome::Incomplete("engine PANICKED".into()),
     }
 }
@@ -852,7 +882,7 @@ mod tests {
                    });";
         let path = std::path::Path::new("done-error.js");
         let expect = Some(RuntimeExpect::CleanRun);
-        let outcome = execute_test_file(path, src, &expect, Variant::Sloppy, true);
+        let outcome = execute_test_file(path, src, &[], &expect, Variant::Sloppy, true);
         match outcome {
             RuntimeOutcome::Fail(msg) => assert!(
                 msg.contains("$DONE"),
@@ -869,7 +899,93 @@ mod tests {
         let src = "Promise.resolve().then(function () { $DONE(); });";
         let path = std::path::Path::new("done-ok.js");
         let expect = Some(RuntimeExpect::CleanRun);
-        let outcome = execute_test_file(path, src, &expect, Variant::Sloppy, true);
+        let outcome = execute_test_file(path, src, &[], &expect, Variant::Sloppy, true);
+        assert!(
+            matches!(outcome, RuntimeOutcome::Pass),
+            "expected Pass, got {outcome:?}"
+        );
+    }
+
+    /// Regression (7B.1): module tests with `includes: [asyncHelpers.js]` used
+    /// to SKIP because the harness helper was injected only as a Script-only
+    /// preamble that never reached module code. The harness now evaluates each
+    /// `include` as an INDEPENDENT Script on the same engine BEFORE the entry
+    /// Module runs, so a helper it defines (`asyncTest`) becomes a global-
+    /// object property the Module reaches through the global Environment Record
+    /// — the CodeId-based cross-execution path that lets a function defined by
+    /// one Script be invoked from a later Module. The harness globals
+    /// (`assert`, `$DONE`) resolve through the global object as usual.
+    #[test]
+    fn includes_run_as_independent_script_before_module() {
+        let dir = std::env::temp_dir().join(format!("justscript-t262-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("async_test_module.js");
+        // Module body uses `asyncTest` (defined only by the include) and the
+        // harness globals `assert` / `$DONE` (installed on the global object).
+        std::fs::write(
+            &path,
+            "asyncTest(async () => { assert.sameValue(1 + 1, 2); });",
+        )
+        .unwrap();
+        let include = r#"
+function asyncTest(testFunc) {
+  if (typeof testFunc !== "function") {
+    $DONE(new Test262Error("asyncTest called with non-function argument"));
+    return;
+  }
+  try {
+    testFunc().then(function () { $DONE(); }, function (error) { $DONE(error); });
+  } catch (syncError) {
+    $DONE(syncError);
+  }
+}
+"#;
+        let expect = Some(RuntimeExpect::CleanRun);
+        let outcome = execute_test_file(
+            &path,
+            "",
+            &[include.to_string()],
+            &expect,
+            Variant::Module,
+            true,
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(outcome, RuntimeOutcome::Pass),
+            "expected Pass, got {outcome:?}"
+        );
+    }
+
+    /// Harness `includes` run as independent Scripts — they are NOT prepended
+    /// to any module source, so an imported `_FIXTURE` module stays byte-for-
+    /// byte what it is on disk; its exports are the pristine fixture text,
+    /// unaffected by the include.
+    #[test]
+    fn includes_do_not_leak_into_imported_fixture_modules() {
+        let dir = std::env::temp_dir().join(format!("justscript-t262-mod2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The fixture's exported value must be pristine: the include ran as a
+        // separate Script, so this module's source was never prepended with it.
+        std::fs::write(dir.join("fixture.js"), "export const fromFixture = 7;").unwrap();
+        std::fs::write(
+            dir.join("main.js"),
+            "import { fromFixture } from './fixture.js';\n\
+             if (fromFixture !== 7) { throw new Error('fixture corrupted'); }",
+        )
+        .unwrap();
+        let include = "const harnessOnly = 1;\n";
+        let expect = Some(RuntimeExpect::CleanRun);
+        let outcome = execute_test_file(
+            &dir.join("main.js"),
+            "",
+            &[include.to_string()],
+            &expect,
+            Variant::Module,
+            false,
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(
             matches!(outcome, RuntimeOutcome::Pass),
             "expected Pass, got {outcome:?}"
