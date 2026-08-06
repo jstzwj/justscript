@@ -5,12 +5,23 @@
 //! backends all execute against a [`Realm`].
 
 use crate::builtins;
+use crate::code::RealmId;
 use crate::object::JsObject;
 use crate::value::{Cell, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub struct Realm {
+    /// The stable, engine-scoped identity of this realm (allocated once by the
+    /// engine's `PersistentVmState` when the realm is created). Per-realm caches
+    /// that must NOT leak across realms key on this — most importantly the
+    /// GetTemplateObject cache, whose key is
+    /// `(RealmId, CodeId, function_id, site)`: two realms running the SAME
+    /// bytecode at the SAME call site MUST still produce distinct frozen
+    /// template objects (ECMA-262 13.2.8.5). The id is immutable for the
+    /// realm's lifetime; cloning a `RealmContext` shares the realm (via `Rc`)
+    /// and therefore preserves the id — it is never reallocated.
+    pub realm_id: RealmId,
     /// The global object (`globalThis`).
     pub global_object: JsObject,
     /// Named globals cached for fast lookup during startup.
@@ -80,9 +91,14 @@ pub struct Realm {
 }
 
 impl Realm {
-    /// Create a fresh realm with all built-ins installed.
-    pub fn new() -> Realm {
+    /// Create a fresh realm with all built-ins installed, carrying the given
+    /// engine-allocated [`RealmId`]. The id is the realm's stable identity for
+    /// its entire lifetime and MUST come from the engine's `PersistentVmState`
+    /// allocator (so two realms in one engine get distinct ids); it is not
+    /// forged here.
+    pub fn new(realm_id: RealmId) -> Realm {
         let mut realm = Realm {
+            realm_id,
             global_object: crate::object::ObjectData::new_handle(),
             globals: HashMap::new(),
             global_lexical: RefCell::new(GlobalLexicalRecord::default()),
@@ -156,11 +172,11 @@ impl GlobalLexicalRecord {
     }
 }
 
-impl Default for Realm {
-    fn default() -> Realm {
-        Realm::new()
-    }
-}
+// NOTE: `Realm` deliberately has NO `Default` impl. A realm always carries a
+// real, engine-allocated `RealmId`, and `Default` cannot allocate one (the
+// allocator lives in `js_vm::persistent`, a different crate). Callers build a
+// realm through `Realm::new(id)` with an id minted by the engine, or through
+// `RealmContext::fresh(id)`.
 
 #[cfg(test)]
 mod tests {
@@ -168,6 +184,9 @@ mod tests {
 
     #[test]
     fn realm_constructs() {
-        let _r = Realm::new();
+        // A realm always carries a real, non-zero engine id; forge one for the
+        // unit test (the value is irrelevant here — `Realm::new` only stores it).
+        let id = RealmId::from_raw(1).expect("non-zero test id");
+        let _r = Realm::new(id);
     }
 }

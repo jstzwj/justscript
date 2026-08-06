@@ -22,8 +22,12 @@
 //!   needs distinct `import.meta`; the key is the module instance, not the
 //!   bytecode. That map lives here, keyed by `ModuleInstanceId` (Stage 7B).
 //! - tagged-template objects depend on the calling realm AND the call site.
-//!   A correct key needs at least `(RealmId, CodeId, function_id, site)`;
-//!   `CodeId` alone would collide across realms. (Stage 7C adds `RealmId`.)
+//!   The key is `(RealmId, CodeId, function_id, site)`: the realm (a template
+//!   object MUST NOT leak across realms — ECMA-262 13.2.8.5 is a per-realm
+//!   cache), the bytecode identity of the lexically-containing function, and the
+//!   literal's site within it. `CodeId` alone would collide across realms;
+//!   `RealmId` alone would collide across compilations. (Stage 7C adds
+//!   `RealmId` and widens `function_id` to `u32`.)
 //! - the private-brand counter is **engine/agent** identity: it spans every
 //!   interpreter the engine creates and does NOT key on `CodeId`,
 //!   `ModuleInstanceId`, or `Realm`. Two class expressions evaluated in two
@@ -31,10 +35,11 @@
 //!   `#x` of the other. That counter lives here (Stage 7A).
 //!
 //! The bytecode store, the `ModuleInstanceId` allocator, the private-brand
-//! allocator, and the `import.meta` cache all live here now.
+//! allocator, the `RealmId` allocator, the `import.meta` cache, and the
+//! per-realm tagged-template cache all live here now.
 
 use js_bytecode::BytecodeModule;
-use js_runtime::code::{CodeId, ModuleInstanceId};
+use js_runtime::code::{CodeId, ModuleInstanceId, RealmId};
 use js_runtime::value::Value;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -128,16 +133,29 @@ pub struct PersistentVmState {
     /// therefore spans every interpreter the engine creates; it starts at 0 and
     /// the first allocated brand is 1 (checked allocation, never wraps).
     next_private_brand: u64,
-    /// Tagged-template objects, keyed by `(CodeId, function_id, site)` — the
-    /// bytecode identity of the function that lexically contains the template
-    /// literal, plus the literal's site index within that function. The same
-    /// ParseNode executed repeatedly (the same `CodeId`, e.g. a Script run twice,
-    /// or a function called twice) MUST return the same frozen template object
+    /// Monotonic counter for `RealmId` allocation. A realm id is per-realm
+    /// identity (not `CodeId`, not `ModuleInstanceId`, not a private brand): two
+    /// realms in one engine MUST get distinct ids, so the per-realm
+    /// tagged-template cache can isolate them (the same bytecode at the same
+    /// call site yields a DIFFERENT frozen template object in each realm —
+    /// ECMA-262 13.2.8.5 is a per-realm cache). The counter spans every realm
+    /// the engine creates; it starts at 0 and the first allocated id is 1
+    /// (checked allocation, never wraps).
+    next_realm_id: u64,
+    /// Tagged-template objects, keyed by `(RealmId, CodeId, function_id, site)`
+    /// — the realm, the bytecode identity of the function that lexically
+    /// contains the template literal (its `CodeId`), the function's index within
+    /// that bytecode (`u32`, NOT `u16` — a module with > 65 535 functions must
+    /// not have its function ids truncate and collide), and the literal's site
+    /// index within that function. The same ParseNode executed repeatedly in the
+    /// SAME realm (the same `(RealmId, CodeId)`, e.g. a Script run twice or a
+    /// function called twice) MUST return the same frozen template object
     /// (ECMA-262 13.2.8.5 GetTemplateObject — a per-realm, per-site cache). Two
     /// `eval` compilations of different source get distinct `CodeId`s, so their
-    /// templates never collide. (A multi-realm engine would also key on
-    /// `RealmId`; this engine is single-realm.)
-    templates: HashMap<(CodeId, u16, u16), Value>,
+    /// templates never collide within a realm; two realms sharing the SAME
+    /// `CodeId` are split by `RealmId`. The cache is engine-spanning (lives
+    /// here, not on `Interpreter`) so it survives across executions.
+    templates: HashMap<(RealmId, CodeId, u32, u16), Value>,
 }
 
 impl PersistentVmState {
@@ -155,13 +173,15 @@ impl PersistentVmState {
         self.code.get(id)
     }
 
-    /// Look up a cached tagged-template object by `(CodeId, function_id, site)`.
-    pub fn get_template(&self, key: (CodeId, u16, u16)) -> Option<Value> {
+    /// Look up a cached tagged-template object by
+    /// `(RealmId, CodeId, function_id, site)`.
+    pub fn get_template(&self, key: (RealmId, CodeId, u32, u16)) -> Option<Value> {
         self.templates.get(&key).cloned()
     }
 
-    /// Cache a tagged-template object under `(CodeId, function_id, site)`.
-    pub fn insert_template(&mut self, key: (CodeId, u16, u16), value: Value) {
+    /// Cache a tagged-template object under
+    /// `(RealmId, CodeId, function_id, site)`.
+    pub fn insert_template(&mut self, key: (RealmId, CodeId, u32, u16), value: Value) {
         self.templates.insert(key, value);
     }
 
@@ -200,6 +220,23 @@ impl PersistentVmState {
         Ok(next)
     }
 
+    /// Allocate a fresh, engine-unique [`RealmId`] for a newly created realm.
+    /// A realm id is per-realm identity: it must be unique across every realm
+    /// the engine creates, so that the per-realm tagged-template cache can
+    /// isolate two realms that happen to share bytecode identity (the same
+    /// `CodeId` at the same call site MUST yield distinct frozen template
+    /// objects — ECMA-262 13.2.8.5 is a per-realm cache). The id space is
+    /// checked; on (practically unreachable) exhaustion this returns
+    /// [`CodeStoreError`] (reused as the store's "id space exhausted" sentinel)
+    /// rather than wrapping — a wrap would forge a duplicate realm id and
+    /// silently merge two realms' template caches.
+    pub fn allocate_realm_id(&mut self) -> Result<RealmId, CodeStoreError> {
+        let next = self.next_realm_id.checked_add(1).ok_or(CodeStoreError)?;
+        self.next_realm_id = next;
+        Ok(RealmId::from_raw(next)
+            .expect("checked_add from 0 guarantees the first id is 1 (non-zero), and each successor is larger"))
+    }
+
     /// Look up the cached `import.meta` object for a module instance. Phase 1
     /// (read-only probe) of the `GetImportMeta` dance; the caller MUST release
     /// this borrow before any object creation (see
@@ -226,6 +263,7 @@ impl PersistentVmState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use js_runtime::value::ValueData;
 
     /// Each allocation mints a distinct, non-zero id (uniqueness), and the
     /// counter is checked: saturating the 64-bit space returns `Err` rather
@@ -285,5 +323,114 @@ mod tests {
             state.allocate_private_brand().is_err(),
             "brand id space exhaustion must return Err, not wrap"
         );
+    }
+
+    /// Realm ids are unique, monotonic, non-zero, and checked: each allocation
+    /// mints a fresh id (so two realms in one engine never share an id, which
+    /// would merge their per-realm template caches), and saturating the 64-bit
+    /// space returns `Err` rather than wrapping (a wrap would forge a duplicate
+    /// realm id and silently merge two realms' template caches).
+    #[test]
+    fn realm_ids_are_unique_nonzero_and_checked() {
+        let mut state = PersistentVmState::new();
+        let a = state.allocate_realm_id().expect("first realm");
+        let b = state.allocate_realm_id().expect("second realm");
+        let c = state.allocate_realm_id().expect("third realm");
+        assert_ne!(a, b, "distinct allocations must yield distinct realm ids");
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+        // The allocator starts at 1; a zero id must never be produced.
+        assert_eq!(
+            RealmId::from_raw(0),
+            None,
+            "from_raw(0) must be None — zero is not a valid realm id"
+        );
+
+        // Exhaustion: drive the counter to u64::MAX and confirm the next
+        // allocation is rejected (no wrap-around to 1, which would collide
+        // with an already-handed-out realm id).
+        state.next_realm_id = u64::MAX;
+        assert!(
+            state.allocate_realm_id().is_err(),
+            "realm id space exhaustion must return Err, not wrap"
+        );
+    }
+
+    /// The template-cache `function_id` slot is `u32`, NOT `u16`: a module with
+    /// more than 65 535 functions must not have its ids truncate and collide.
+    /// Before Stage 7C the handler built the key with `func_index as u16`, so
+    /// function_id 65 536 wrapped to 0 and collided with function 0's template.
+    /// Two keys that differ ONLY in function_id (0 vs 65 536) MUST resolve to
+    /// distinct cached objects. (A `u16` slot would make both lookups return the
+    /// same object — the regression this gate pins.)
+    #[test]
+    fn template_cache_distinguishes_function_ids_above_u16_range() {
+        let mut state = PersistentVmState::new();
+        let realm = state.allocate_realm_id().expect("realm");
+        // Forge a shared CodeId: the cache keys on it structurally; validity is
+        // irrelevant to this key-shape test.
+        let code = CodeId::from_raw(7);
+        let site = 0u16;
+
+        let v0 = Value::integer(100);
+        let v_big = Value::integer(200);
+        state.insert_template((realm, code, 0u32, site), v0.clone());
+        state.insert_template((realm, code, 65_536u32, site), v_big.clone());
+
+        let got0 = state
+            .get_template((realm, code, 0u32, site))
+            .expect("function 0 template");
+        let got_big = state
+            .get_template((realm, code, 65_536u32, site))
+            .expect("function 65536 template");
+        match (got0.data(), got_big.data()) {
+            (ValueData::Integer(a), ValueData::Integer(b)) => {
+                assert_eq!(*a, 100, "function 0 → 100");
+                assert_eq!(
+                    *b, 200,
+                    "function 65536 → 200 (NOT 100 from a u16 truncation collision)"
+                );
+            }
+            other => panic!("expected two Integers, got {other:?}"),
+        }
+    }
+
+    /// Two realms sharing the SAME `CodeId` and call site MUST get distinct
+    /// template objects: `RealmId` is part of the cache key precisely so a
+    /// template object never leaks across realms (ECMA-262 13.2.8.5 is a
+    /// per-realm cache). Drop `RealmId` from the key and both lookups below
+    /// return the same object — the cross-realm leak this gate pins.
+    #[test]
+    fn template_cache_isolates_realms_sharing_code_id() {
+        let mut state = PersistentVmState::new();
+        let realm_a = state.allocate_realm_id().expect("realm A");
+        let realm_b = state.allocate_realm_id().expect("realm B");
+        assert_ne!(realm_a, realm_b);
+        // Same CodeId, same function_id, same site for both realms — ONLY the
+        // realm differs.
+        let code = CodeId::from_raw(9);
+        let (func, site) = (0u32, 0u16);
+
+        let va = Value::integer(1);
+        let vb = Value::integer(2);
+        state.insert_template((realm_a, code, func, site), va.clone());
+        state.insert_template((realm_b, code, func, site), vb.clone());
+
+        let got_a = state
+            .get_template((realm_a, code, func, site))
+            .expect("realm A template");
+        let got_b = state
+            .get_template((realm_b, code, func, site))
+            .expect("realm B template");
+        match (got_a.data(), got_b.data()) {
+            (ValueData::Integer(a), ValueData::Integer(b)) => {
+                assert_eq!(*a, 1, "realm A → 1");
+                assert_eq!(
+                    *b, 2,
+                    "realm B → 2 (NOT 1 from a missing-RealmId collision)"
+                );
+            }
+            other => panic!("expected two Integers, got {other:?}"),
+        }
     }
 }

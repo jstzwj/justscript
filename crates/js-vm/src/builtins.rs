@@ -5108,7 +5108,10 @@ mod to_object_tests {
     use super::*;
 
     fn realm() -> js_runtime::realm::Realm {
-        js_runtime::realm::Realm::default()
+        // A realm always carries a real, non-zero engine id; forge one for the
+        // unit test (the value is irrelevant to `to_object`).
+        let id = js_runtime::code::RealmId::from_raw(1).expect("non-zero test realm id");
+        js_runtime::realm::Realm::new(id)
     }
 
     #[test]

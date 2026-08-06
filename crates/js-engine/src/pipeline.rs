@@ -87,11 +87,19 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Engine {
+        let persistent = Rc::new(RefCell::new(js_vm::persistent::PersistentVmState::default()));
+        // A realm always carries a real, engine-allocated id; mint it from the
+        // engine's own persistent state so every realm the engine owns gets a
+        // distinct id (the per-realm template cache keys on it).
+        let realm_id = persistent
+            .borrow_mut()
+            .allocate_realm_id()
+            .expect("engine realm id");
         Engine {
             config,
-            ctx: RealmContext::fresh(),
+            ctx: RealmContext::fresh(realm_id),
             sources: RefCell::new(SourceMap::new()),
-            persistent: Rc::new(RefCell::new(js_vm::persistent::PersistentVmState::default())),
+            persistent,
         }
     }
 
@@ -516,10 +524,9 @@ impl Engine {
 
     fn ctx_realm_clone(&self) -> RealmContext {
         // Each run gets its own interpreter + realm view. The realm itself is
-        // shared via Rc inside RealmContext; clone the handle.
-        RealmContext {
-            realm: self.ctx.realm.clone(),
-        }
+        // shared via Rc inside RealmContext; cloning the context shares the
+        // realm (and therefore its RealmId — never reallocated).
+        self.ctx.clone()
     }
 
     fn run_jit(&self, compiled: &CompiledModule) -> Result<Value, EngineError> {

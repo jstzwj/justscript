@@ -24,9 +24,21 @@
 //!   27 TLA before/after identical; 28 null prototype. (gate 29 — None
 //!   module_instance → InterpError::Internal, not panic — is a js-vm unit test
 //!   in interp.rs.)
+//! - RealmId + template cache (stage 7C): 30 same realm, same Script site
+//!   repeated → identical; 31 same realm, two distinct sites → distinct; 32
+//!   two `eval` compilations of the same source → distinct (different CodeId);
+//!   33 two realms sharing ONE PersistentVmState + ONE CodeId → distinct
+//!   template objects (the RealmId regression catcher). (RealmId allocator
+//!   overflow-no-wrap, function_id > 65 535, and cache-level realm isolation
+//!   are js-vm unit tests in persistent.rs.)
 
 use js_engine::{Engine, EngineConfig, ExecutionMode, MemoryModuleLoader};
 use js_runtime::value::{Value, ValueData};
+use js_runtime::RealmContext;
+use js_vm::persistent::PersistentVmState;
+use js_vm::Interpreter;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 fn engine() -> Engine {
     Engine::new(EngineConfig {
@@ -829,5 +841,126 @@ fn gate28_import_meta_has_null_prototype() {
     match data(&result.value) {
         ValueData::Boolean(b) => assert!(b, "import.meta must have a null prototype"),
         v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+// ===== Stage 7C: RealmId + per-realm template-cache gates =====
+
+/// gate 30 (Stage 7C): within ONE realm and ONE compilation, the same template
+/// site executed twice MUST return the identical frozen object. Adding
+/// `RealmId` to the cache key and widening `function_id` to `u32` must not
+/// break same-realm, same-site dedup. `once()` wraps a single `` `v` ``
+/// literal so both calls hit the same `(RealmId, CodeId, function_id, site)`
+/// key.
+#[test]
+fn gate30_same_realm_same_script_site_repeated_identical() {
+    let mut engine = engine();
+    let result = engine
+        .run(
+            "function tag(s) { return s; }\nfunction once() { return tag`v`; }\nconst a = once();\nconst b = once();\na === b;\n",
+        )
+        .expect("script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "same site repeated in one realm must return the identical template"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 31 (Stage 7C): two DISTINCT template sites in one realm/compilation
+/// MUST yield distinct objects. `` `x` `` and `` `y` `` are two sites (operands
+/// 0 and 1) in the same Script body (same `function_id`), same RealmId/CodeId;
+/// only `site` differs, so the keys differ.
+#[test]
+fn gate31_same_realm_two_distinct_sites_distinct() {
+    let mut engine = engine();
+    let result = engine
+        .run("function tag(s) { return s; }\nconst a = tag`x`;\nconst b = tag`y`;\na !== b;\n")
+        .expect("script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(b, "two distinct sites must yield distinct templates"),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 32 (Stage 7C): two `eval` compilations of the SAME source get DISTINCT
+/// `CodeId`s, so their template objects (same realm, same textual site) MUST
+/// differ — the `CodeId` component of the key keeps per-compilation templates
+/// isolated. Without `CodeId` in the key both evals would resolve one shared
+/// object.
+#[test]
+fn gate32_two_evals_same_source_distinct_templates() {
+    let mut engine = engine();
+    let result = engine
+        .run(
+            "function tag(s) { return s; }\nglobalThis.__a = eval(\"tag`x`\");\nglobalThis.__b = eval(\"tag`x`\");\nglobalThis.__a !== globalThis.__b;\n",
+        )
+        .expect("script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "two eval compilations of the same source must yield distinct templates"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 33 (Stage 7C core — the RealmId regression catcher): two realms sharing
+/// ONE `PersistentVmState` and ONE `CodeId` MUST get distinct template objects
+/// for the same call site. Drop `RealmId` from the cache key and both realms
+/// key on `(CodeId, function_id, site)` → the second realm's
+/// `GetTemplateObject` returns the FIRST realm's frozen object (a cross-realm
+/// leak, violating ECMA-262 13.2.8.5's per-realm cache).
+///
+/// Built at the interpreter level so both realms can share a `CodeId`: the
+/// bytecode is compiled + registered ONCE, then run in two separate realms
+/// (each with its own `RealmId`) via `run_module_with_code_id`. The realms
+/// share the `PersistentVmState` (and thus the template cache); ONLY `RealmId`
+/// distinguishes the two executions — so this gate fails the moment `RealmId`
+/// is removed from the key.
+#[test]
+fn gate33_two_realms_same_codeid_template_objects_differ() {
+    // Shared engine state across both realms (the template cache lives here).
+    let shared = Rc::new(RefCell::new(PersistentVmState::new()));
+    let realm_a = shared.borrow_mut().allocate_realm_id().expect("realm A id");
+    let realm_b = shared.borrow_mut().allocate_realm_id().expect("realm B id");
+    assert_ne!(realm_a, realm_b, "two realms must get distinct ids");
+
+    // Compile + register ONCE → one CodeId shared by both realms. The script's
+    // completion value IS the template object (the tag returns its template
+    // arg), so no globalThis plumbing is needed.
+    let src = "(function (s) { return s; })`x`";
+    let module = Rc::new(
+        js_bytecode::compile_program(&js_parser::parse(src).expect("parse")).expect("compile"),
+    );
+    let code_id = shared
+        .borrow_mut()
+        .register_code(module.clone())
+        .expect("register");
+
+    // Realm A.
+    let mut interp_a = Interpreter::new(RealmContext::fresh(realm_a), shared.clone());
+    let template_a = interp_a
+        .run_module_with_code_id(module.clone(), code_id)
+        .expect("run realm A");
+
+    // Realm B — same CodeId, same site; only RealmId differs.
+    let mut interp_b = Interpreter::new(RealmContext::fresh(realm_b), shared.clone());
+    let template_b = interp_b
+        .run_module_with_code_id(module.clone(), code_id)
+        .expect("run realm B");
+
+    // The two template objects MUST be distinct frozen objects (one per realm).
+    // Compare by object-handle pointer identity: without `RealmId` in the key,
+    // both realms would resolve the SAME cached handle → `ptr_eq` true → this
+    // assertion would fail. That is exactly the regression this gate catches.
+    match (template_a.data(), template_b.data()) {
+        (ValueData::Object(a), ValueData::Object(b)) => assert!(
+            !Rc::ptr_eq(a, b),
+            "template objects for the same CodeId+site in two realms must be distinct"
+        ),
+        other => panic!("expected two template Objects, got {other:?}"),
     }
 }

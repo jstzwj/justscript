@@ -122,3 +122,59 @@ impl ModuleInstanceId {
         }
     }
 }
+
+/// Opaque runtime identity for a *realm* — assigned once when a realm is
+/// created, stable for the engine's lifetime. A realm owns its global
+/// environment, global object, and intrinsic prototypes; anything that is
+/// per-realm — most notably the GetTemplateObject cache (ECMA-262 13.2.8.5:
+/// the frozen template object for a call site is shared within ONE realm but
+/// MUST NOT leak across realms) — keys on `RealmId`.
+///
+/// `RealmId` is **scoped to one engine** (allocated from the engine's
+/// `PersistentVmState`). It is not globally unique across processes or engines.
+///
+/// # What it is — and is not
+///
+/// `RealmId` identifies a *realm*. It deliberately does **not** encode:
+///
+/// - the bytecode (that is [`CodeId`]),
+/// - a Module Record instance (that is [`ModuleInstanceId`]),
+/// - a private brand (that is engine/agent identity, allocated independently),
+/// - an `import.meta` cache key (that is `ModuleInstanceId` alone).
+///
+/// Two realms compiled from the SAME source and registered under the SAME
+/// [`CodeId`] are still DISTINCT realms: a tagged template at the same
+/// `(CodeId, function_id, site)` MUST yield a different frozen object in each
+/// realm. The template cache therefore keys on `(RealmId, CodeId, function_id,
+/// site)` — drop `RealmId` and the two realms would silently share one template
+/// object (a spec violation and a cross-realm leak).
+///
+/// This type deliberately has **no `Default`** and **no public `NULL`**: a
+/// realm always has a real id (minted by the engine at realm creation), and the
+/// absence of a realm is not representable (every execution has exactly one
+/// current realm).
+///
+/// This type lives in the runtime crate (alongside `CodeId` /
+/// `ModuleInstanceId`) so `Realm` can carry it without depending on the
+/// bytecode or engine crate. The allocator lives in `js_vm::persistent`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct RealmId(std::num::NonZeroU64);
+
+impl RealmId {
+    /// Reconstruct an id from its raw counter value, or `None` for `0`.
+    ///
+    /// The inner value is a `NonZeroU64`, so a zero id is unrepresentable at
+    /// the type level: `from_raw(0)` returns `None`. The allocator (the only
+    /// legitimate caller) never passes `0` (it starts counting at 1 via
+    /// checked allocation).
+    ///
+    /// Intentionally `#[doc(hidden)]`: only the allocator in
+    /// `js_vm::persistent` builds ids. Do not call this to forge ids elsewhere.
+    #[doc(hidden)]
+    pub const fn from_raw(raw: u64) -> Option<RealmId> {
+        match std::num::NonZeroU64::new(raw) {
+            Some(value) => Some(RealmId(value)),
+            None => None,
+        }
+    }
+}

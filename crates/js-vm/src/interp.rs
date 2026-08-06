@@ -382,6 +382,11 @@ impl std::error::Error for InterpError {}
 /// The bytecode interpreter.
 pub struct Interpreter {
     ctx: RealmContext,
+    /// The stable realm identity this interpreter executes under, cached from
+    /// `ctx.realm` at construction (it is immutable for the realm's lifetime).
+    /// The per-realm tagged-template cache keys on it — reading the cached copy
+    /// avoids a `RefCell` borrow of the realm on every `GetTemplateObject`.
+    realm_id: js_runtime::code::RealmId,
     frames: Vec<CallFrame>,
     /// Registered native (Rust) builtins, indexed by `JsFunction.native`.
     natives: Vec<Box<dyn NativeFn>>,
@@ -426,8 +431,13 @@ impl Interpreter {
         ctx: RealmContext,
         persistent: Rc<RefCell<crate::persistent::PersistentVmState>>,
     ) -> Interpreter {
+        // Cache the realm id once: it is immutable for the realm's lifetime, so
+        // the per-realm template-cache key can read `self.realm_id` without
+        // borrowing the (shared, sometimes mutably borrowed) realm.
+        let realm_id = ctx.realm.borrow().realm_id;
         let interp = Interpreter {
             ctx,
+            realm_id,
             frames: Vec::new(),
             natives: default_natives(),
             steps: 0,
@@ -620,10 +630,15 @@ impl Interpreter {
 
     /// Construct an interpreter with a fresh realm.
     pub fn fresh() -> Interpreter {
-        Interpreter::new(
-            RealmContext::fresh(),
-            Rc::new(RefCell::new(crate::persistent::PersistentVmState::default())),
-        )
+        let persistent = Rc::new(RefCell::new(crate::persistent::PersistentVmState::default()));
+        // A realm always carries a real, engine-allocated id; mint one from the
+        // interpreter's own fresh persistent state (test/standalone helper — a
+        // real engine shares ONE persistent state across every realm it owns).
+        let realm_id = persistent
+            .borrow_mut()
+            .allocate_realm_id()
+            .expect("fresh interpreter realm id");
+        Interpreter::new(RealmContext::fresh(realm_id), persistent)
     }
 
     fn module_ptr(
@@ -1201,6 +1216,28 @@ impl Interpreter {
         // GlobalDeclarationInstantiation for a classic Script: install var/
         // function/lexical declarations before the body runs. Module bodies
         // keep their top-level bindings module-scoped and skip this.
+        if !module.is_module {
+            self.global_declaration_instantiation(&module, code_id, false)?;
+        }
+        let modules = [&*module];
+        let locals = build_locals(&module.main, &[]);
+        self.run_module_in_graph(&modules, 0, locals, code_id)
+    }
+
+    /// Run bytecode that is ALREADY registered under `code_id` — no fresh
+    /// registration, so two interpreters (e.g. two realms sharing one
+    /// `PersistentVmState`) can execute the SAME `CodeId` and differ ONLY by
+    /// realm. This is what makes the per-realm tagged-template cache
+    /// isolatable: the caller registers once and runs the returned id in each
+    /// realm, so removing `RealmId` from the cache key would make the realms
+    /// share one template object (the regression the realm-isolation gate
+    /// catches). Does everything `run_module` does (GlobalDeclarationInstantiation
+    /// for classic Scripts, local-cell setup) except registering a new id.
+    pub fn run_module_with_code_id(
+        &mut self,
+        module: Rc<BytecodeModule>,
+        code_id: js_runtime::code::CodeId,
+    ) -> Result<Value, InterpError> {
         if !module.is_module {
             self.global_declaration_instantiation(&module, code_id, false)?;
         }
@@ -3068,19 +3105,24 @@ impl Interpreter {
             }
             Opcode::GetTemplateObject => {
                 // The template cache lives in the engine-wide
-                // `PersistentVmState`, keyed by `(CodeId, function_id, site)`:
-                // the same ParseNode executed repeatedly (a Script run twice, a
+                // `PersistentVmState`, keyed by
+                // `(RealmId, CodeId, function_id, site)`: the same ParseNode
+                // executed repeatedly in the SAME realm (a Script run twice, a
                 // function called twice) MUST return the same frozen template
                 // object (ECMA-262 13.2.8.5 — a per-realm, per-site cache). Two
                 // `eval` compilations get distinct `CodeId`s; two modules in a
                 // graph get distinct `CodeId`s (each module's bytecode is
                 // registered separately at graph load) — so templates never
-                // collide across compilations or modules.
+                // collide across compilations or modules. Two realms sharing
+                // the SAME `CodeId` are split by `RealmId`, so a template
+                // object never leaks across realms. `function_id` is widened to
+                // `u32`: a `u16` slot would truncate past 65 535 functions and
+                // collide function N with function N mod 65536.
                 let (code_id, func_index) = {
                     let frame = self.top();
                     (frame.code_id(), frame.func_index)
                 };
-                let key = (code_id, func_index as u16, ins.operand);
+                let key = (self.realm_id, code_id, func_index as u32, ins.operand);
                 // Bind the cache lookup to a local so the persistent `Ref` is
                 // dropped at the end of this statement — otherwise NLL keeps it
                 // alive across the `else`/`None` branch and the subsequent
