@@ -356,10 +356,12 @@ pub enum ValueData {
 /// be a `Value` variant; the VM converts to/from its `CallFrame` on resume.
 #[derive(Debug)]
 pub struct GeneratorState {
-    /// Index of the defining bytecode module in the active runtime graph — a
-    /// runtime-instance concern, NOT bytecode identity. Kept distinct from
-    /// `code`; will be split into an explicit `ModuleInstanceId`.
-    pub module_index: u32,
+    /// The Module Record instance this generator was born in (`None` for a
+    /// generator created from Script/eval code, which has no Module Record).
+    /// Stable identity for the instance — NOT a graph slot (the graph is gone
+    /// by the time a generator is resumed across executions); the VM resolves
+    /// it to the current graph slot at checkout. See `crate::code::ModuleInstanceId`.
+    pub module_instance: Option<crate::code::ModuleInstanceId>,
     /// Stable, store-scoped identity of the defining bytecode. Identifies
     /// bytecode ONLY, never a module instance / realm / graph slot.
     pub code: crate::code::CodeId,
@@ -608,11 +610,13 @@ pub struct JsFunction {
     /// the function value gives functions stable object identity and lets
     /// property operations use the same descriptor machinery as objects.
     pub object: JsObject,
-    /// Index of the defining bytecode module in the active runtime graph — a
-    /// *runtime-instance* concern (graph slot / module instance), NOT bytecode
-    /// identity. Kept distinct from `code`; will be split into an explicit
-    /// `ModuleInstanceId` once the migration drops the graph assumption.
-    pub module_index: u32,
+    /// The Module Record instance this function was born in (`None` for a
+    /// function declared in Script/eval code, which has no Module Record).
+    /// Stable identity for the instance — NOT a graph slot (the graph is gone
+    /// once the function escapes to a later execution); the VM resolves it to
+    /// the current graph slot at the call boundary. See
+    /// `crate::code::ModuleInstanceId`.
+    pub module_instance: Option<crate::code::ModuleInstanceId>,
     /// Stable, store-scoped identity of the defining *bytecode* (registered in
     /// the engine's `CodeStore`). Resolves the function's bytecode across
     /// executions — the key that lets a helper declared in one Script be called
@@ -702,7 +706,7 @@ impl JsFunction {
         JsFunction {
             name,
             object,
-            module_index: 0,
+            module_instance: None,
             code: crate::code::CodeId::NULL,
             id,
             param_count,

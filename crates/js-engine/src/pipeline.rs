@@ -218,10 +218,27 @@ impl Engine {
                     message: format!("code store registration failed: {e}"),
                 })
             })?;
+        // Allocate a fresh ModuleInstanceId per module in the graph. Each module
+        // gets a distinct id per `run_module`, so two instantiations of the same
+        // entry bytecode get distinct ids (their Environment Records / import.meta
+        // are isolated). The ids parallel `code_ids` (index == module_index);
+        // they are installed as the per-execution id↔slot mapping on the
+        // interpreter before any module frame runs (so start_module_in_graph
+        // can resolve the top-level frame's module_instance from its slot).
+        let module_instance_ids: Vec<js_runtime::code::ModuleInstanceId> = (0..graph.modules.len())
+            .map(|_| interpreter.allocate_module_instance())
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                EngineError::Module(ModuleError::Link {
+                    module: "<module graph>".into(),
+                    message: format!("module instance id exhausted: {e}"),
+                })
+            })?;
+        interpreter.configure_module_instances(module_instance_ids.clone());
         // Import bindings must exist before hoisted functions close over the
         // module environment. This is ModuleDeclarationInstantiation order,
         // and matters for functions that reference an imported binding.
-        instantiate_module_functions(&mut graph, &code_ids)?;
+        instantiate_module_functions(&mut graph, &code_ids, &module_instance_ids)?;
         materialize_namespaces(&mut graph)?;
 
         // Keep bytecode owners separate from mutable graph state while the VM
@@ -565,6 +582,7 @@ impl Engine {
 fn instantiate_module_functions(
     graph: &mut ModuleGraph,
     code_ids: &[js_runtime::code::CodeId],
+    module_instance_ids: &[js_runtime::code::ModuleInstanceId],
 ) -> Result<(), EngineError> {
     for (module_index, module) in graph.modules.iter_mut().enumerate() {
         for &(slot, function_id) in &module.compiled.bytecode.module_function_initializers {
@@ -574,6 +592,7 @@ fn instantiate_module_functions(
                 function_id,
                 module.environment.cells(),
                 code_ids[module_index],
+                Some(module_instance_ids[module_index]),
             )
             .map_err(|message| {
                 EngineError::Module(ModuleError::Link {

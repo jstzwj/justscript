@@ -60,3 +60,65 @@ impl CodeId {
         CodeId(raw)
     }
 }
+
+/// Opaque runtime identity for a Module Record *instance* — assigned once each
+/// time a module is instantiated (each `run_module` graph), stable for the
+/// engine's lifetime. Two instantiations of the SAME bytecode get DISTINCT
+/// `ModuleInstanceId`s even though they share a [`CodeId`]: the bytecode is one
+/// immutable artifact, but each instantiation has its own Environment Record,
+/// its own `import.meta`, its own top-level-await/suspend state.
+///
+/// This is the identity that module-instance-scoped state keys on. A
+/// per-execution graph slot cannot serve that role — two unrelated executions
+/// both have a module at slot 0 — so anything that must distinguish one
+/// instantiation from another uses `ModuleInstanceId`.
+///
+/// `ModuleInstanceId` is **scoped to one engine** (allocated from the engine's
+/// `PersistentVmState`). It is not globally unique across processes or engines.
+///
+/// # What it is — and is not
+///
+/// `ModuleInstanceId` identifies a *runtime Module Record instance*. It
+/// deliberately does **not** encode:
+///
+/// - the bytecode (that is [`CodeId`]),
+/// - the module-graph slot the instance currently occupies (a transient
+///   addressing concern, kept on `CallFrame` as `graph_slot`, never on an
+///   escape-capable struct),
+/// - a realm.
+///
+/// Identity-bearing structs that escape a single execution (`JsFunction`,
+/// `GeneratorState`, `ConstructorIdentity`) carry `Option<ModuleInstanceId>`:
+/// `None` for Script/eval-defined values (no Module Record), `Some(id)` for
+/// values born inside a module instance. The graph-slot ↔ instance-id mapping
+/// for the *current* execution lives on the `Interpreter`.
+///
+/// This type deliberately has **no `Default`** and **no public `NULL`**: the
+/// absence of an instance is `Option::None`, not a zero id.
+///
+/// This type lives in the runtime crate (alongside `CodeId`) so the
+/// identity-bearing structs can carry it without depending on the bytecode or
+/// engine crate. The allocator lives in `js_vm::persistent`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ModuleInstanceId(std::num::NonZeroU64);
+
+impl ModuleInstanceId {
+    /// Reconstruct an id from its raw counter value, or `None` for `0`.
+    ///
+    /// The inner value is a `NonZeroU64`, so a zero id is unrepresentable at
+    /// the type level: `from_raw(0)` returns `None` rather than constructing a
+    /// sentinel. The allocator (the only legitimate caller) never passes `0`
+    /// (it starts counting at 1 via checked allocation). Escape-capable structs
+    /// represent "no instance" with `Option::<ModuleInstanceId>::None`, NOT a
+    /// zero id.
+    ///
+    /// Intentionally `#[doc(hidden)]`: only the allocator in
+    /// `js_vm::persistent` builds ids. Do not call this to forge ids elsewhere.
+    #[doc(hidden)]
+    pub const fn from_raw(raw: u64) -> Option<ModuleInstanceId> {
+        match std::num::NonZeroU64::new(raw) {
+            Some(value) => Some(ModuleInstanceId(value)),
+            None => None,
+        }
+    }
+}

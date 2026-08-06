@@ -26,10 +26,11 @@ pub type JsObject = Rc<RefCell<ObjectData>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConstructorIdentity {
-    /// Index of the defining bytecode module in the active runtime graph — a
-    /// runtime-instance concern, NOT bytecode identity. Kept distinct from
-    /// `code`; will be split into an explicit `ModuleInstanceId`.
-    pub module_index: u32,
+    /// The Module Record instance the constructor was born in (`None` for
+    /// native constructors and Script/eval-defined classes, which have no
+    /// Module Record). Stable identity for the instance — NOT a graph slot.
+    /// See `crate::code::ModuleInstanceId`.
+    pub module_instance: Option<crate::code::ModuleInstanceId>,
     /// Stable, store-scoped identity of the defining bytecode. Identifies
     /// bytecode ONLY, never a module instance / realm / graph slot.
     pub code: crate::code::CodeId,

@@ -722,7 +722,7 @@ fn new_promise() -> JsObject {
         object
             .constructor_chain
             .push(js_runtime::object::ConstructorIdentity {
-                module_index: 0,
+                module_instance: None,
                 code: js_runtime::code::CodeId::NULL,
                 function_id: 0,
                 native_id: Some(id::PROMISE_CTOR),
@@ -3727,7 +3727,7 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
 fn module_source_identity() -> js_runtime::object::ConstructorIdentity {
     use id::*;
     js_runtime::object::ConstructorIdentity {
-        module_index: 0,
+        module_instance: None,
         code: js_runtime::code::CodeId::NULL,
         function_id: 0,
         native_id: Some(ABSTRACT_MODULE_SOURCE_CTOR),

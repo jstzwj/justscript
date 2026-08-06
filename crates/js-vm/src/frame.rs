@@ -8,7 +8,7 @@
 
 use crate::stack::OperandStack;
 use js_bytecode::BytecodeModule;
-use js_runtime::code::CodeId;
+use js_runtime::code::{CodeId, ModuleInstanceId};
 use js_runtime::value::{
     Cell, Completion, DisposableScope, DisposeContinuation, GeneratorResumeKind, PendingControl,
     Value,
@@ -46,8 +46,32 @@ pub enum FrameCodeSource {
 }
 
 pub struct CallFrame {
-    /// Index of the defining bytecode module in the active module graph.
-    pub module_index: usize,
+    /// Transient graph-slot index for the *current* execution's module graph —
+    /// `Some(slot)` ONLY when this frame's [`module_instance`](Self::module_instance)
+    /// is present in the active graph's instance→slot mapping, i.e. while the
+    /// frame runs inside the very `run_module` that owns its module. Used for
+    /// hot-path bytecode addressing (the `ModuleGraph` source resolves it against
+    /// the active `BytecodeGraph`) and for the few operations that genuinely need
+    /// an active host graph (dynamic import, deferred-namespace environment
+    /// lookup).
+    ///
+    /// `None` for:
+    /// - Script/eval frames (no Module Record, no graph — `Stored` bytecode),
+    /// - a module function/generator/continuation that has *escaped* the graph
+    ///   it was born in (its mapping is gone); such a frame resolves bytecode by
+    ///   `CodeId` and runs on captured cells, and an operation that needs an
+    ///   active host graph must report a clear error rather than silently
+    ///   aliasing to another graph's slot 0.
+    ///
+    /// Renamed from `module_index` to make clear this is addressing, NOT
+    /// identity. Operations that need a slot MUST handle `None` explicitly —
+    /// there is deliberately no fallback to slot 0.
+    pub graph_slot: Option<usize>,
+    /// The Module Record instance this frame runs in (`None` for Script/eval
+    /// frames, which have no Module Record). Stable identity inherited by child
+    /// frames/generators/continuations; the VM never keys persistent state on
+    /// `graph_slot`. See `js_runtime::code::ModuleInstanceId`.
+    pub module_instance: Option<ModuleInstanceId>,
     /// Where this frame's bytecode comes from — [`FrameCodeSource::Stored`] for
     /// Script/eval frames (bytecode retained by the engine code store),
     /// [`FrameCodeSource::ModuleGraph`] for module-graph frames (resolved via
@@ -152,21 +176,22 @@ pub struct ActiveTry {
 
 impl CallFrame {
     pub fn new(func_index: usize, slot_count: u16, span: Span) -> CallFrame {
-        Self::for_module(0, func_index, slot_count, span)
+        Self::for_module(None, func_index, slot_count, span)
     }
 
     /// Construct a module-graph frame: bytecode is later resolved via
-    /// `module_index` against the active graph. Script/eval frames start here
-    /// and then call [`CallFrame::set_stored_code`] to attach engine-store
-    /// bytecode.
+    /// `graph_slot` against the active graph. Script/eval frames start here
+    /// (with `graph_slot = None`) and then call [`CallFrame::set_stored_code`]
+    /// to attach engine-store bytecode.
     pub fn for_module(
-        module_index: usize,
+        graph_slot: Option<usize>,
         func_index: usize,
         slot_count: u16,
         span: Span,
     ) -> CallFrame {
         CallFrame {
-            module_index,
+            graph_slot,
+            module_instance: None,
             code_source: FrameCodeSource::ModuleGraph,
             func_index,
             pc: 0,
@@ -204,12 +229,12 @@ impl CallFrame {
     }
 
     pub fn with_locals(
-        module_index: usize,
+        graph_slot: Option<usize>,
         func_index: usize,
         locals: Vec<Cell>,
         span: Span,
     ) -> CallFrame {
-        let mut frame = Self::for_module(module_index, func_index, 0, span);
+        let mut frame = Self::for_module(graph_slot, func_index, 0, span);
         frame.locals = locals;
         frame
     }

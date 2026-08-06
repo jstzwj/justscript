@@ -133,6 +133,16 @@ struct DeferredModuleGraph {
     evaluated: Vec<bool>,
 }
 
+/// Per-execution mapping between `ModuleInstanceId` (stable identity) and the
+/// current graph's slot index (transient addressing). Installed once per
+/// `run_module` via [`Interpreter::configure_module_instances`]; absent for
+/// Script/eval runs. Identity lives on escape-capable structs (`JsFunction`,
+/// etc.); this map is the VM-internal bridge from identity to the active graph.
+struct ModuleInstanceMap {
+    forward: Vec<js_runtime::code::ModuleInstanceId>,
+    reverse: HashMap<js_runtime::code::ModuleInstanceId, usize>,
+}
+
 /// A Rust-implemented builtin function. `this` is the call receiver (e.g. the
 /// array for `arr.push`); `f` is the callee value (so generator methods can
 /// read their bound generator).
@@ -385,15 +395,18 @@ pub struct Interpreter {
     error_trace: Vec<RuntimeFrame>,
     /// PromiseJobs run FIFO at explicit microtask checkpoints.
     jobs: VecDeque<PromiseJob>,
-    suspended_modules: HashMap<usize, SuspendedModule>,
+    suspended_modules: HashMap<js_runtime::code::ModuleInstanceId, SuspendedModule>,
     dynamic_imports: Option<Vec<Vec<Result<usize, String>>>>,
     dynamic_import_requests: VecDeque<DynamicImportRequest>,
     deferred_modules: Option<DeferredModuleGraph>,
+    /// Per-execution `ModuleInstanceId` ↔ graph-slot mapping (transient:
+    /// rebuilt every `run_module`). `None` for Script/eval runs.
+    module_instances: Option<ModuleInstanceMap>,
     next_private_brand: u64,
     suspended_async: HashMap<u64, AsyncContinuation>,
     suspended_async_generators: HashMap<u64, AsyncGeneratorAwaitContinuation>,
     next_async_continuation: u64,
-    import_meta_objects: HashMap<usize, Value>,
+    import_meta_objects: HashMap<js_runtime::code::ModuleInstanceId, Value>,
     /// Engine-owned, execution-spanning state (the code store, plus identity-
     /// bearing caches that migrate here in later steps). Shared via
     /// `Rc<RefCell<...>>` with the engine so bytecode registered in one
@@ -426,6 +439,7 @@ impl Interpreter {
             dynamic_imports: None,
             dynamic_import_requests: VecDeque::new(),
             deferred_modules: None,
+            module_instances: None,
             next_private_brand: 1,
             suspended_async: HashMap::new(),
             suspended_async_generators: HashMap::new(),
@@ -639,7 +653,7 @@ impl Interpreter {
     ) -> Option<&'a BytecodeModule> {
         frame
             .stored_module()
-            .or_else(|| modules.get(frame.module_index).copied())
+            .or_else(|| frame.graph_slot.and_then(|slot| modules.get(slot).copied()))
     }
 
     /// Resolve a non-null `CodeId` to its bytecode. The store never forgets a
@@ -671,6 +685,68 @@ impl Interpreter {
             .borrow_mut()
             .register_code(module)
             .map_err(|_| InterpError::Internal("code store id space exhausted".into()))
+    }
+
+    /// Allocate a fresh `ModuleInstanceId` for a newly-instantiated Module
+    /// Record. Called by the module-graph loader (pipeline) once per module per
+    /// `run_module`, so two instantiations of the same bytecode get distinct
+    /// ids. Mirrors `register_code`'s wrapping of the private `persistent`.
+    pub fn allocate_module_instance(
+        &self,
+    ) -> Result<js_runtime::code::ModuleInstanceId, InterpError> {
+        self.persistent
+            .borrow_mut()
+            .allocate_module_instance()
+            .map_err(|_| InterpError::Internal("module instance id space exhausted".into()))
+    }
+
+    /// Install the per-execution `ModuleInstanceId` ↔ graph-slot mapping.
+    /// Called once per `run_module` after the graph is loaded; each module gets
+    /// a fresh `ModuleInstanceId` (allocated in pipeline). Script/eval runs
+    /// leave this unset.
+    pub fn configure_module_instances(&mut self, ids: Vec<js_runtime::code::ModuleInstanceId>) {
+        let reverse = ids
+            .iter()
+            .enumerate()
+            .map(|(slot, id)| (*id, slot))
+            .collect();
+        self.module_instances = Some(ModuleInstanceMap {
+            forward: ids,
+            reverse,
+        });
+    }
+
+    /// Resolve a module instance id to the current graph's slot index. `None`
+    /// if the instance is not in the active graph (a function born in a prior
+    /// `run_module` whose mapping is gone — its bytecode is still resolvable by
+    /// `CodeId`, and a graph slot is only needed for module-internal
+    /// environment/deferred lookups, which such a call never makes).
+    fn slot_for(&self, instance: js_runtime::code::ModuleInstanceId) -> Option<usize> {
+        self.module_instances
+            .as_ref()?
+            .reverse
+            .get(&instance)
+            .copied()
+    }
+
+    /// Resolve a graph slot back to its `ModuleInstanceId`. Used only at module-
+    /// graph suspension/resumption boundaries (TLA `await`, dynamic-import
+    /// dispatch), which are reached exclusively by module frames — never by
+    /// Script/eval, which cannot trigger TLA suspension. The forward mapping is
+    /// always installed for these call sites (configure_module_instances runs
+    /// before the graph executes), so a missing entry is an engine-internal bug
+    /// — reported as [`InterpError::Internal`], never a `panic` (a corrupted
+    /// invariant must surface as a test failure, not abort the process).
+    fn instance_at(
+        &self,
+        graph_slot: usize,
+    ) -> Result<js_runtime::code::ModuleInstanceId, InterpError> {
+        self.module_instances
+            .as_ref()
+            .and_then(|m| m.forward.get(graph_slot).copied())
+            .ok_or_else(|| {
+                InterpError::Internal(format!("module graph slot {graph_slot} has no instance id"))
+            })
     }
 
     /// Register the instantiated module graph used by deferred namespace
@@ -805,7 +881,9 @@ impl Interpreter {
         function_id: u32,
         locals: &[js_runtime::value::Cell],
         code_id: js_runtime::code::CodeId,
+        module_instance: Option<js_runtime::code::ModuleInstanceId>,
     ) -> Result<Value, String> {
+        let _ = module_index; // addressing-only; identity is `module_instance`
         let function = func_ref(module, function_id as usize);
         let mut upvalues = Vec::with_capacity(function.upvalues.len());
         for spec in &function.upvalues {
@@ -824,7 +902,7 @@ impl Interpreter {
             upvalues.push(cell);
         }
         let mut value = JsFunction::new(function.name.clone(), function_id, function.param_count);
-        value.module_index = module_index as u32;
+        value.module_instance = module_instance;
         value.code = code_id;
         value.upvalues = upvalues;
         value.is_generator = function.is_generator;
@@ -940,7 +1018,7 @@ impl Interpreter {
         let locals = build_locals(&module.main, &[]);
         let object_proto = self.ctx.realm.borrow().object_proto.clone();
         for (name, fid) in &decls.functions {
-            let value = Self::instantiate_module_function(module, 0, *fid, &locals, code_id)
+            let value = Self::instantiate_module_function(module, 0, *fid, &locals, code_id, None)
                 .map_err(|message| {
                     InterpError::Throw(crate::builtins::error_ctor(
                         &Value::undefined(),
@@ -1155,15 +1233,34 @@ impl Interpreter {
                 module.main.locals.slot_count()
             )));
         }
-        if self.suspended_modules.contains_key(&module_index) {
-            return Err(InterpError::Internal(format!(
-                "module {module_index} is already suspended"
-            )));
+        // The suspended-state guard only applies to module-graph frames
+        // (Script/eval cannot suspend on TLA `await`). When no instance mapping
+        // is installed (Script/eval runs), there is by construction nothing
+        // suspended for this slot, so skip the check.
+        if let Some(instance) = self
+            .module_instances
+            .as_ref()
+            .and_then(|m| m.forward.get(module_index).copied())
+        {
+            if self.suspended_modules.contains_key(&instance) {
+                return Err(InterpError::Internal(format!(
+                    "module {module_index} is already suspended"
+                )));
+            }
         }
         self.error_trace.clear();
         self.steps = 0;
         self.frames.clear();
-        let mut frame = CallFrame::with_locals(module_index, 0, locals, module.main.span);
+        let mut frame = CallFrame::with_locals(Some(module_index), 0, locals, module.main.span);
+        // Set the top-level module frame's Module Record identity from the
+        // current graph's forward mapping (`Some` for module frames; absent for
+        // Script/eval runs, where module_instances is None → identity stays
+        // `None`). Identity is what import.meta / suspension state keys on;
+        // graph_slot is addressing only.
+        frame.module_instance = self
+            .module_instances
+            .as_ref()
+            .and_then(|m| m.forward.get(module_index).copied());
         if !code_id.is_null() {
             // Script/eval frame: attach the registered bytecode so dispatch
             // resolves it without a per-instruction store lookup. A non-null id
@@ -1204,19 +1301,17 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         module_index: usize,
     ) -> Result<ModuleExecution, InterpError> {
-        let suspended = self
-            .suspended_modules
-            .remove(&module_index)
-            .ok_or_else(|| {
-                InterpError::Internal(format!("module {module_index} is not suspended"))
-            })?;
+        let instance = self.instance_at(module_index)?;
+        let suspended = self.suspended_modules.remove(&instance).ok_or_else(|| {
+            InterpError::Internal(format!("module {module_index} is not suspended"))
+        })?;
         let disposing = suspended
             .frames
             .last()
             .is_some_and(|frame| frame.dispose_continuation.is_some());
         match crate::builtins::promise_result(&suspended.awaited) {
             Some(crate::builtins::AwaitedPromise::Pending) => {
-                self.suspended_modules.insert(module_index, suspended);
+                self.suspended_modules.insert(instance, suspended);
                 return Ok(ModuleExecution::Suspended);
             }
             Some(crate::builtins::AwaitedPromise::Fulfilled(value)) => {
@@ -1256,8 +1351,15 @@ impl Interpreter {
     }
 
     pub fn module_is_ready(&self, module_index: usize) -> bool {
+        let Some(instance) = self
+            .module_instances
+            .as_ref()
+            .and_then(|m| m.forward.get(module_index).copied())
+        else {
+            return false;
+        };
         self.suspended_modules
-            .get(&module_index)
+            .get(&instance)
             .is_some_and(|suspended| {
                 !matches!(
                     crate::builtins::promise_result(&suspended.awaited),
@@ -1314,8 +1416,9 @@ impl Interpreter {
             Step::Done(value) => Ok(ModuleExecution::Completed(value)),
             Step::Suspend(awaited) => {
                 let frames = std::mem::take(&mut self.frames);
+                let instance = self.instance_at(module_index)?;
                 self.suspended_modules
-                    .insert(module_index, SuspendedModule { frames, awaited });
+                    .insert(instance, SuspendedModule { frames, awaited });
                 Ok(ModuleExecution::Suspended)
             }
             Step::More => unreachable!(),
@@ -1453,8 +1556,8 @@ impl Interpreter {
                     let frame = self.frames.last().unwrap();
                     let module = Self::frame_module_ref(modules, frame).ok_or_else(|| {
                         InterpError::Internal(format!(
-                            "frame refers to missing bytecode module {}",
-                            frame.module_index
+                            "frame refers to missing bytecode module (graph_slot = {:?})",
+                            frame.graph_slot
                         ))
                     })?;
                     if let Some(generator) = frame.generator.clone() {
@@ -1545,30 +1648,41 @@ impl Interpreter {
             }
         }
         // Script/eval frames carry their bytecode in `retained_module` (stable
-        // across executions); module-graph frames resolve via `module_index`
-        // against the active graph. The raw pointer does not borrow the frame,
-        // so the subsequent `last_mut` is sound.
-        let (module_index, module_ptr): (usize, *const BytecodeModule) = {
+        // across executions); module-graph frames resolve via `graph_slot`
+        // against the active graph. A `ModuleGraph`-sourced frame exists only
+        // while it runs inside its own graph, so its `graph_slot` is `Some`;
+        // `None` here means a module-graph frame lost its slot (an internal
+        // invariant violation) — never a reason to alias another graph's slot
+        // 0. The raw pointer does not borrow the frame, so the subsequent
+        // `last_mut` is sound.
+        let (module_index, module_ptr): (Option<usize>, *const BytecodeModule) = {
             let frame = self.frames.last().unwrap();
-            let module_index = frame.module_index;
+            let module_index = frame.graph_slot;
             let ptr = match frame.stored_module() {
                 // SAFETY: the Stored `Rc` lives in `frame.code_source`, which
                 // lives in `self.frames`; it outlives this borrow while the
                 // frame stays on the stack. The raw pointer does not borrow the
                 // frame, so the subsequent `last_mut` is sound.
                 Some(module) => module as *const BytecodeModule,
-                None => match self.module_ptr(modules, module_index) {
-                    Some(p) => p,
-                    None => {
-                        return Err(InterpError::Internal(format!(
-                            "frame refers to missing bytecode module {}",
-                            module_index
-                        )))
+                None => {
+                    let Some(slot) = module_index else {
+                        return Err(InterpError::Internal(
+                            "module-graph frame has no active graph slot".into(),
+                        ));
+                    };
+                    match self.module_ptr(modules, slot) {
+                        Some(p) => p,
+                        None => {
+                            return Err(InterpError::Internal(format!(
+                                "frame refers to missing bytecode module {slot}"
+                            )))
+                        }
                     }
-                },
+                }
             };
             (module_index, ptr)
         };
+        let _ = module_index;
         let module = unsafe { &*module_ptr };
         // Fetch + advance the PC without holding a long-lived borrow.
         let ins = {
@@ -2937,9 +3051,19 @@ impl Interpreter {
                 self.top().stack.push(value);
             }
             Opcode::GetImportMeta => {
+                // `import.meta` is keyed by Module Record identity
+                // (`module_instance`), not graph slot: the meta object must be
+                // stable across resumptions/continuations even if the active
+                // graph is rebuilt. Script/eval frames never execute this opcode
+                // (the compiler rejects `import.meta` outside a module body), so
+                // `None` here is an internal error — surfaced as
+                // `InterpError::Internal`, never a `panic`.
+                let instance = self.top().module_instance.ok_or_else(|| {
+                    InterpError::Internal("GetImportMeta executed outside a module frame".into())
+                })?;
                 let value = self
                     .import_meta_objects
-                    .entry(module_index)
+                    .entry(instance)
                     .or_insert_with(|| {
                         let object = js_runtime::object::ObjectData::new_handle();
                         object.borrow_mut().explicit_null_prototype = true;
@@ -3241,16 +3365,27 @@ impl Interpreter {
                 // with no host resolution yields "unresolved".
                 let _specifier = to_string(&self.top().stack.pop());
                 let request_index = ins.operand as usize;
-                let module_index = self.top().module_index;
-                let resolution = self
-                    .dynamic_imports
-                    .as_ref()
-                    .and_then(|modules| modules.get(module_index))
-                    .and_then(|requests| requests.get(request_index))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        Err("dynamic import was not resolved by the module host".to_string())
-                    });
+                // Dynamic import needs the active host graph to look up the
+                // request's resolution. A frame with `graph_slot = None`
+                // (Script/eval, or a module function that escaped its graph and
+                // is now invoked with that graph gone) has no host graph to
+                // query — reject the import explicitly rather than aliasing
+                // another graph's slot 0.
+                let resolution = match self.top().graph_slot {
+                    Some(module_index) => self
+                        .dynamic_imports
+                        .as_ref()
+                        .and_then(|modules| modules.get(module_index))
+                        .and_then(|requests| requests.get(request_index))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            Err("dynamic import was not resolved by the module host".to_string())
+                        }),
+                    None => Err(
+                        "dynamic import is not available outside an active module graph"
+                            .to_string(),
+                    ),
+                };
                 let promise = crate::builtins::promise_pending();
                 self.dynamic_import_requests
                     .push_back(DynamicImportRequest {
@@ -5469,7 +5604,7 @@ impl Interpreter {
             // function resolved via `module_index`. The host frame is
             // transient — `invoke` re-resolves the callee — but it must carry
             // the retained handle so any step it runs finds valid bytecode.
-            let (module_index, code, retained, span) = match callee.as_function() {
+            let (graph_slot, code, retained, span, instance) = match callee.as_function() {
                 Some(f) if !f.code.is_null() => {
                     let rc = self
                         .persistent
@@ -5479,26 +5614,44 @@ impl Interpreter {
                             InterpError::Internal("host callback CodeId not registered".into())
                         })?;
                     let span = rc.main.span;
-                    (0usize, f.code, Some(rc), span)
+                    // Bytecode resolves by `CodeId` (Stored), so no graph slot is
+                    // consulted — `None` is correct for both Script/eval callbacks
+                    // and module functions whose instance mapping is gone.
+                    (None, f.code, Some(rc), span, None)
                 }
                 Some(f) => {
-                    let module_index = f.module_index as usize;
-                    let module_ptr = self.module_ptr(modules, module_index).ok_or_else(|| {
-                        InterpError::Internal(format!(
-                            "PromiseJob callback refers to missing module {module_index}"
-                        ))
-                    })?;
-                    let span = unsafe { &*module_ptr }.main.span;
-                    (module_index, js_runtime::code::CodeId::NULL, None, span)
+                    // No CodeId → bytecode must come from the active graph, which
+                    // needs a real slot. Propagate `None` when the instance is not
+                    // in this graph (a stale callback whose mapping is gone); the
+                    // span falls back to DUMMY and any later host-graph op errors
+                    // rather than aliasing slot 0.
+                    let graph_slot = f.module_instance.and_then(|id| self.slot_for(id));
+                    let span = match graph_slot {
+                        Some(slot) => match self.module_ptr(modules, slot) {
+                            Some(p) => unsafe { &*p }.main.span,
+                            None => js_syntax::Span::DUMMY,
+                        },
+                        None => js_syntax::Span::DUMMY,
+                    };
+                    let instance = f.module_instance;
+                    (
+                        graph_slot,
+                        js_runtime::code::CodeId::NULL,
+                        None,
+                        span,
+                        instance,
+                    )
                 }
                 None => (
-                    0usize,
+                    None,
                     js_runtime::code::CodeId::NULL,
                     None,
                     js_syntax::Span::DUMMY,
+                    None,
                 ),
             };
-            let mut frame = CallFrame::for_module(module_index, 0, 0, span);
+            let mut frame = CallFrame::for_module(graph_slot, 0, 0, span);
+            frame.module_instance = instance;
             if let Some(module) = retained {
                 frame.set_stored_code(code, module);
             }
@@ -5983,7 +6136,7 @@ impl Interpreter {
         gen: Rc<RefCell<GeneratorState>>,
     ) -> Result<CallFrame, InterpError> {
         let (
-            module_index,
+            module_instance,
             code,
             func_index,
             pc,
@@ -6002,7 +6155,7 @@ impl Interpreter {
         ) = {
             let mut s = gen.borrow_mut();
             (
-                s.module_index,
+                s.module_instance,
                 s.code,
                 s.func_index,
                 s.pc,
@@ -6020,12 +6173,15 @@ impl Interpreter {
                 s.pending_completion.take(),
             )
         };
-        let mut frame = CallFrame::for_module(
-            module_index as usize,
-            func_index as usize,
-            0,
-            js_syntax::Span::DUMMY,
-        );
+        // Resolve the generator's Module Record identity to the active graph's
+        // slot, propagating `None`. A generator suspended across a `run_module`
+        // boundary (its mapping gone) resumes by `CodeId` (Stored) on captured
+        // cells; `graph_slot` stays `None`, and a host-graph op — which such a
+        // resume never makes — would error rather than alias slot 0.
+        let graph_slot = module_instance.and_then(|id| self.slot_for(id));
+        let mut frame =
+            CallFrame::for_module(graph_slot, func_index as usize, 0, js_syntax::Span::DUMMY);
+        frame.module_instance = module_instance;
         if !code.is_null() {
             frame.set_stored_code(code, self.resolve_frame_code(code)?);
         }
@@ -6130,11 +6286,25 @@ impl Interpreter {
         })?;
         let target_depth = self.frames.len();
         self.frames.push(CallFrame::with_locals(
-            module_index,
+            Some(module_index),
             0,
             locals,
             module.main.span,
         ));
+        // Carry the deferred module's instance identity, mirroring the top-level
+        // module frame (`start_module_in_graph`): a deferred module runs inside
+        // its own Module Record, so a function created in its body inherits the
+        // instance id and resolves a graph slot via the instance→slot map at
+        // call time. Without this, such a function got `module_instance = None`
+        // and (the frame being `ModuleGraph`-sourced) NULL `code`, so `invoke`
+        // could only "resolve" it by aliasing slot 0 — exactly the addressing
+        // confusion `graph_slot: Option<usize>` removes.
+        if let Some(frame) = self.frames.last_mut() {
+            frame.module_instance = self
+                .module_instances
+                .as_ref()
+                .and_then(|m| m.forward.get(module_index).copied());
+        }
         while self.frames.len() > target_depth {
             match self.step(modules) {
                 Ok(Step::More) => {}
@@ -6177,9 +6347,13 @@ impl Interpreter {
     fn function_value(
         &mut self,
         module: &BytecodeModule,
-        module_index: usize,
+        _graph_slot: Option<usize>,
         id: u32,
     ) -> JsFunction {
+        // `module_instance` is inherited from the caller frame below; the
+        // `graph_slot` parameter is no longer needed here since nested function
+        // identity comes from the enclosing frame, not the slot. Kept in the
+        // signature to avoid churning the dispatch call site.
         let func = func_ref(module, id as usize);
         let is_arrow = func.is_arrow;
         // Capture upvalue cells from the current (enclosing) frame.
@@ -6194,7 +6368,9 @@ impl Interpreter {
                     .or_else(|| {
                         self.deferred_modules
                             .as_ref()
-                            .and_then(|graph| graph.locals.get(frame.module_index))
+                            .and_then(|graph| {
+                                frame.graph_slot.and_then(|slot| graph.locals.get(slot))
+                            })
                             .and_then(|locals| locals.get(spec.index as usize))
                             .cloned()
                     })
@@ -6259,7 +6435,11 @@ impl Interpreter {
                 },
             );
         }
-        f.module_index = module_index as u32;
+        // Inherit the caller frame's Module Record identity: a nested function
+        // declaration/expression runs in the same Module Record as its enclosing
+        // frame. Script/eval frames have `module_instance = None`, so their
+        // nested functions correctly carry `None`.
+        f.module_instance = self.frames.last().map(|fr| fr.module_instance).flatten();
         f.code = self
             .frames
             .last()
@@ -6571,7 +6751,7 @@ impl Interpreter {
         })?;
         let caller_depth = self.frames.len();
         let mut frame = CallFrame::for_module(
-            0,
+            None,
             0,
             eval_bytecode.main.locals.slot_count(),
             eval_bytecode.main.span,
@@ -6733,7 +6913,14 @@ impl Interpreter {
             }
             return Ok(());
         }
-        let module_index = f.module_index as usize;
+        // Resolve the callee's Module Record identity to the active graph's
+        // slot, propagating `None`: a Script/eval function (no Module Record),
+        // or a module function whose instance was created by a prior
+        // `run_module` whose mapping is gone, has no slot in the active graph.
+        // Such callees resolve bytecode by `CodeId` and run on captured cells;
+        // the few operations that DO need an active host graph check for `None`
+        // and report a clear error rather than aliasing another graph's slot 0.
+        let module_index = f.module_instance.and_then(|id| self.slot_for(id));
         // Script/eval functions resolve their bytecode by `CodeId` from the
         // engine code store (so a helper declared in one execution stays
         // callable in the next); module-graph functions (code == NULL) resolve
@@ -6748,9 +6935,18 @@ impl Interpreter {
         let module: &BytecodeModule = match &callee_retained {
             Some(rc) => &**rc,
             None => {
-                let Some(module_ptr) = self.module_ptr(modules, module_index) else {
+                // No CodeId → resolve bytecode from the active graph, which
+                // needs a real slot. `None` means the callee's instance is not
+                // in this graph (and its `code` would otherwise be non-null) —
+                // an internal invariant violation, never slot 0.
+                let Some(slot) = module_index else {
+                    return Err(InterpError::Internal(
+                        "module-graph function has no active graph slot to resolve bytecode".into(),
+                    ));
+                };
+                let Some(module_ptr) = self.module_ptr(modules, slot) else {
                     return Err(InterpError::Internal(format!(
-                        "function refers to missing bytecode module {module_index}"
+                        "function refers to missing bytecode module {slot}"
                     )));
                 };
                 // SAFETY: graph modules outlive this dispatch call.
@@ -6820,6 +7016,10 @@ impl Interpreter {
         }
         let (slot_count, _param_count, span) = func_meta(module, id);
         let mut nf = CallFrame::for_module(module_index, id, slot_count, span);
+        // Inherit the callee's Module Record identity: a function declared in a
+        // module body always runs in that module's instance, regardless of where
+        // it is invoked from. Script/eval functions carry `None`.
+        nf.module_instance = f.module_instance;
         if let Some(rc) = &callee_retained {
             nf.set_stored_code(f.code, rc.clone());
         }
@@ -7057,7 +7257,7 @@ impl Interpreter {
     fn make_generator_state(
         &self,
         module: &BytecodeModule,
-        module_index: usize,
+        _graph_slot: Option<usize>,
         id: usize,
         f: &JsFunction,
         callee: Value,
@@ -7077,7 +7277,11 @@ impl Interpreter {
             self.install_arguments_object(func, &callee, &args, &mut locals);
         }
         GeneratorState {
-            module_index: module_index as u32,
+            // Copy the JsFunction's Module Record identity into the suspended
+            // generator state so the generator resumes in its declaring module
+            // even after the active graph is rebuilt. Script/eval functions
+            // carry `None`.
+            module_instance: f.module_instance,
             code: f.code,
             func_index: id as u32,
             pc: 0,
@@ -7120,7 +7324,7 @@ impl Interpreter {
         let (
             done,
             started,
-            module_index,
+            module_instance,
             code,
             func_index,
             pc,
@@ -7151,7 +7355,7 @@ impl Interpreter {
             (
                 false,
                 started,
-                s.module_index,
+                s.module_instance,
                 s.code,
                 s.func_index,
                 s.pc,
@@ -7172,12 +7376,14 @@ impl Interpreter {
             )
         };
         let _ = done;
-        let mut frame = CallFrame::for_module(
-            module_index as usize,
-            func_index as usize,
-            0,
-            js_syntax::Span::DUMMY,
-        );
+        // Resolve the generator's Module Record identity to the active graph's
+        // slot, propagating `None`. A generator suspended across a `run_module`
+        // boundary resumes by `CodeId` (Stored); `graph_slot` stays `None` and a
+        // host-graph op would error rather than alias slot 0.
+        let graph_slot = module_instance.and_then(|id| self.slot_for(id));
+        let mut frame =
+            CallFrame::for_module(graph_slot, func_index as usize, 0, js_syntax::Span::DUMMY);
+        frame.module_instance = module_instance;
         if !code.is_null() {
             frame.set_stored_code(code, self.resolve_frame_code(code)?);
         }
@@ -8215,7 +8421,7 @@ fn set_constructor_chain(object: &Value, constructor: &Value) {
             return;
         };
         let identity = js_runtime::object::ConstructorIdentity {
-            module_index: function.module_index,
+            module_instance: function.module_instance,
             code: function.code,
             function_id: function.id,
             native_id: function.native,

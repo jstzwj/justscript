@@ -319,3 +319,178 @@ fn gate14_module_async_function_survives_across_execution() {
         v => panic!("expected Integer(42), got {v:?}"),
     }
 }
+
+// ===== Stage 6: ModuleInstanceId gates =====
+
+/// gate 15 (reviewer design): the same bytecode instantiated twice (two
+/// `run_module` of the same entry) MUST produce DISTINCT module instances —
+/// independent Environment Records. Observed behaviorally: each instance's
+/// `count` starts at 0 and increments independently. Both functions still
+/// resolve their own bytecode (via their own CodeId), proving CodeId is
+/// "sharable" (resolvable across executions) WITHOUT being de-duplicated.
+/// `f1()=1, f2()=1, f1()=2, f2()=2`.
+#[test]
+fn gate15_two_instances_have_independent_environment_records() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "let count = 0;\nexport function next() { return ++count; }\n",
+    );
+    loader.insert(
+        "install.js",
+        "import { next } from './m.js';\nif (!globalThis.__n) globalThis.__n = [];\nglobalThis.__n.push(next);\n",
+    );
+    let mut engine = engine();
+    engine
+        .run_module("install.js", &loader)
+        .expect("instance 1");
+    engine
+        .run_module("install.js", &loader)
+        .expect("instance 2");
+    let result = engine
+        .run(
+            "var f1 = globalThis.__n[0]; var f2 = globalThis.__n[1];\
+             String(f1()) + ',' + String(f2()) + ',' + String(f1()) + ',' + String(f2())",
+        )
+        .expect("call both");
+    match data(&result.value) {
+        ValueData::String(s) => assert_eq!(
+            s.as_str(),
+            "1,1,2,2",
+            "two instances must have independent Environment Records"
+        ),
+        v => panic!("expected \"1,1,2,2\", got {v:?}"),
+    }
+}
+
+/// gate 16: within ONE module instance, the function, generator, and its
+/// continuation all carry the SAME ModuleInstanceId. The generator body reads
+/// `import.meta` (resolved through `import_meta_objects`, keyed by
+/// ModuleInstanceId) and calls a sibling function; after checkout/resume the
+/// generator's `import.meta` is the SAME object another generator from the same
+/// instance yields — proving the instance id propagates into generator state
+/// and survives the resume boundary. `Object.is(meta1, meta2) === true`.
+#[test]
+fn gate16_one_instance_shares_id_across_function_generator_continuation() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "function helper() { return 1; }\nexport function* gen() { yield helper(); yield import.meta; }\n",
+    );
+    loader.insert(
+        "main.js",
+        "import { gen } from './m.js';\nconst g1 = gen(); g1.next(); const a = g1.next().value;\nconst g2 = gen(); g2.next(); const b = g2.next().value;\nglobalThis.__same = (a === b);\n",
+    );
+    let mut engine = engine();
+    engine.run_module("main.js", &loader).expect("graph");
+    let result = engine.run("globalThis.__same").expect("read");
+    match data(&result.value) {
+        ValueData::Boolean(same) => assert!(
+            same,
+            "same-instance generators must resolve the same import.meta (shared ModuleInstanceId)"
+        ),
+        v => panic!("expected true, got {v:?}"),
+    }
+}
+
+/// gate 17: a module generator that has ESCAPED its graph (the `run_module` is
+/// over) is created and stepped from later Scripts, where no module graph is
+/// active at all — `graph_slot` is `None` on every resume. It must still execute
+/// correctly, resolving its bytecode by `CodeId` and mutating its captured
+/// module-environment cell (`count`). The generator is created in one Script and
+/// resumed in a SECOND Script, proving the suspended generator state survives
+/// across executions with no active graph. `1,11` = (count→1, yield), then
+/// (count+=10→11, yield).
+#[test]
+fn gate17_escaped_generator_resumes_with_no_graph_slot() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "let count = 0;\nexport function* gen() { count += 1; yield count; count += 10; yield count; }\n",
+    );
+    loader.insert(
+        "install.js",
+        "import { gen } from './m.js';\nglobalThis.__gen = gen;\n",
+    );
+    let mut engine = engine();
+    engine
+        .run_module("install.js", &loader)
+        .expect("install module (graph A now destroyed)");
+    // Create the generator and take the first value in a graph-less Script.
+    engine
+        .run("globalThis.__g = globalThis.__gen(); globalThis.__a = globalThis.__g.next().value;")
+        .expect("create + first next");
+    // Resume the SAME generator in a separate Script — still no active graph.
+    engine
+        .run("globalThis.__b = globalThis.__g.next().value;")
+        .expect("second next in a fresh graph-less Script");
+    let result = engine
+        .run("String(globalThis.__a) + ',' + String(globalThis.__b)")
+        .expect("read");
+    match data(&result.value) {
+        ValueData::String(s) => assert_eq!(
+            s.as_str(),
+            "1,11",
+            "escaped generator must resume via CodeId + captured cell with graph_slot = None"
+        ),
+        v => panic!("expected \"1,11\", got {v:?}"),
+    }
+}
+
+/// gate 18 (P0 regression guard): a function from instance A, invoked WHILE
+/// instance B's graph is active, must NOT alias A's identity to B's slot 0.
+/// During `install2` (graph B), `globalThis.__next` (instance A's function,
+/// whose instance mapping is gone) is called. Its `graph_slot` resolves to
+/// `None` (A is not in B's mapping); it runs by `CodeId` on A's captured cell.
+/// Observed: A's `count` and B's `count` increment independently (1,1); A's
+/// `import.meta` and B's `import.meta` are distinct objects; calling A's `meta`
+/// again returns the SAME object (stable, not aliased to B). Before the
+/// `graph_slot: Option<usize>` fix, A would have been silently mapped to slot 0
+/// of graph B, corrupting any host-graph lookup A made.
+#[test]
+fn gate18_cross_graph_call_does_not_alias_to_slot_zero() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "let count = 0;\nexport function next() { return ++count; }\nexport function meta() { return import.meta; }\n",
+    );
+    loader.insert(
+        "install1.js",
+        "import { next, meta } from './m.js';\nglobalThis.__next = next;\nglobalThis.__meta = meta;\n",
+    );
+    loader.insert(
+        "install2.js",
+        "import { next, meta } from './m.js';\n\
+         const crossNext = globalThis.__next();\n\
+         const selfNext = next();\n\
+         const crossMeta = globalThis.__meta();\n\
+         const selfMeta = meta();\n\
+         globalThis.__crossNext = crossNext;\n\
+         globalThis.__selfNext = selfNext;\n\
+         globalThis.__metaDistinct = (crossMeta !== selfMeta);\n\
+         globalThis.__crossMetaStable = (globalThis.__meta() === crossMeta);\n",
+    );
+    let mut engine = engine();
+    engine
+        .run_module("install1.js", &loader)
+        .expect("instance A");
+    // install2 runs with graph B active and calls instance A's escaped functions
+    // mid-execution — the exact cross-graph scenario.
+    engine
+        .run_module("install2.js", &loader)
+        .expect("instance B");
+    let result = engine
+        .run(
+            "String(globalThis.__crossNext) + ',' + String(globalThis.__selfNext) + ','\
+             + String(globalThis.__metaDistinct) + ',' + String(globalThis.__crossMetaStable)",
+        )
+        .expect("read");
+    match data(&result.value) {
+        ValueData::String(s) => assert_eq!(
+            s.as_str(),
+            "1,1,true,true",
+            "instance A called during graph B must stay isolated (no slot-0 aliasing)"
+        ),
+        v => panic!("expected \"1,1,true,true\", got {v:?}"),
+    }
+}

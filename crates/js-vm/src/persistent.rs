@@ -30,7 +30,7 @@
 //! For now the store holds bytecode only.
 
 use js_bytecode::BytecodeModule;
-use js_runtime::code::CodeId;
+use js_runtime::code::{CodeId, ModuleInstanceId};
 use js_runtime::value::Value;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -97,6 +97,13 @@ impl CodeStore {
 #[derive(Default)]
 pub struct PersistentVmState {
     code: CodeStore,
+    /// Monotonic counter for `ModuleInstanceId` allocation (starts at 0; the
+    /// first real id is 1, leaving 0 as the internal "unallocated" sentinel).
+    /// The allocator holds NO map — a module instance's content (Environment
+    /// Record, `import.meta`, suspend state) lives in the per-execution
+    /// Interpreter/graph; the id is pure identity, minted once per
+    /// instantiation, engine-unique.
+    next_module_instance: u64,
     /// Tagged-template objects, keyed by `(CodeId, function_id, site)` — the
     /// bytecode identity of the function that lexically contains the template
     /// literal, plus the literal's site index within that function. The same
@@ -132,5 +139,57 @@ impl PersistentVmState {
     /// Cache a tagged-template object under `(CodeId, function_id, site)`.
     pub fn insert_template(&mut self, key: (CodeId, u16, u16), value: Value) {
         self.templates.insert(key, value);
+    }
+
+    /// Allocate a fresh, engine-unique [`ModuleInstanceId`] for a newly
+    /// instantiated Module Record. The id space is checked; on (practically
+    /// unreachable) exhaustion this returns [`CodeStoreError`] (reused as the
+    /// store's "id space exhausted" sentinel). The counter starts at 0 and the
+    /// first allocated id is 1, so `from_raw` always yields `Some` here — the
+    /// `NonZeroU64` invariant makes a zero id unrepresentable.
+    pub fn allocate_module_instance(&mut self) -> Result<ModuleInstanceId, CodeStoreError> {
+        let next = self
+            .next_module_instance
+            .checked_add(1)
+            .ok_or(CodeStoreError)?;
+        self.next_module_instance = next;
+        Ok(ModuleInstanceId::from_raw(next).expect(
+            "checked_add from 0 guarantees the first id is 1 (non-zero), and each successor is larger",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each allocation mints a distinct, non-zero id (uniqueness), and the
+    /// counter is checked: saturating the 64-bit space returns `Err` rather
+    /// than wrapping to 0 (which would forge a second identity for id 1, or —
+    /// were 0 representable — a spurious "no instance" id).
+    #[test]
+    fn module_instance_ids_are_unique_nonzero_and_checked() {
+        let mut state = PersistentVmState::new();
+        let a = state.allocate_module_instance().expect("first alloc");
+        let b = state.allocate_module_instance().expect("second alloc");
+        let c = state.allocate_module_instance().expect("third alloc");
+        assert_ne!(a, b, "distinct allocations must yield distinct ids");
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+        // The allocator starts at 1; a zero id must never be produced (it is
+        // unrepresentable as NonZeroU64, so this is a type-level guarantee).
+        assert_eq!(
+            ModuleInstanceId::from_raw(0),
+            None,
+            "from_raw(0) must be None — zero is not a valid instance id"
+        );
+
+        // Exhaustion: drive the counter to u64::MAX and confirm the next
+        // allocation is rejected (no wrap-around to 0/1).
+        state.next_module_instance = u64::MAX;
+        assert!(
+            state.allocate_module_instance().is_err(),
+            "id space exhaustion must return Err, not wrap"
+        );
     }
 }
