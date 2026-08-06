@@ -19,6 +19,11 @@
 //! - Private brand (stage 7A): 19 Script A vs Script B `#x` brand isolation;
 //!   20 module class vs Script class; 21 repeated class expression within one
 //!   execution; 22 eval class vs Script class; 23 wrong-receiver TypeError.
+//! - import.meta (stage 7B): 24 cross-execution object identity (graph gone);
+//!   25 escaped generator resumed in a later Script; 26 two instances differ;
+//!   27 TLA before/after identical; 28 null prototype. (gate 29 — None
+//!   module_instance → InterpError::Internal, not panic — is a js-vm unit test
+//!   in interp.rs.)
 
 use js_engine::{Engine, EngineConfig, ExecutionMode, MemoryModuleLoader};
 use js_runtime::value::{Value, ValueData};
@@ -655,6 +660,174 @@ fn gate23_private_access_on_wrong_receiver_throws_type_error() {
             b,
             "private access on a receiver lacking the field must throw TypeError"
         ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+// ===== Stage 7B: import.meta cross-execution identity gates =====
+//
+// `import.meta` is keyed by ModuleInstanceId and now lives in the engine-
+// spanning PersistentVmState, so the object materialized during a module
+// execution stays identical when the module's escaped function/generator reads
+// it again from a LATER execution (after the original graph is gone). Pre-7B
+// the map was per-Interpreter, so a later execution re-materialized a fresh
+// object and `===` broke.
+
+/// gate 24 (Stage 7B regression catcher): the `import.meta` object read during
+/// the module execution (`__meta`) and the one read by re-calling the escaped
+/// `meta` function from a graph-less Script must be STRICTLY EQUAL. The install
+/// module's graph is destroyed before the Script runs, so the second read
+/// happens on a fresh interpreter. Pre-7B its per-execution map was empty → a
+/// brand-new object → not `===`.
+#[test]
+fn gate24_import_meta_identity_survives_graph_destruction() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("m.js", "export function meta() { return import.meta; }\n");
+    loader.insert(
+        "install.js",
+        "import { meta } from './m.js';\n\
+         globalThis.__meta = meta();\n\
+         globalThis.__metaFn = meta;\n",
+    );
+    let mut engine = engine();
+    engine
+        .run_module("install.js", &loader)
+        .expect("install (graph now destroyed)");
+    let result = engine
+        .run("globalThis.__meta === globalThis.__metaFn()")
+        .expect("re-read from a graph-less Script");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "import.meta must keep identity after its graph is destroyed (escaped fn re-read)"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 25: an escaped module generator that yields `import.meta` is created
+/// and stepped across TWO graph-less Scripts (fresh interpreter each). Both
+/// yields must produce the SAME object. The generator's `import.meta` is keyed
+/// by its module instance id; the second yield (a later execution) must hit the
+/// engine-spanning cache rather than re-materialize. Pre-7B the two yields ran
+/// on different per-execution maps → different objects.
+#[test]
+fn gate25_import_meta_stable_across_generator_resume_in_later_script() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "export function* gen() { yield import.meta; yield import.meta; }\n",
+    );
+    loader.insert(
+        "install.js",
+        "import { gen } from './m.js';\nglobalThis.__gen = gen;\n",
+    );
+    let mut engine = engine();
+    engine
+        .run_module("install.js", &loader)
+        .expect("install (graph now destroyed)");
+    engine
+        .run(
+            "globalThis.__g = globalThis.__gen();\n\
+             globalThis.__a = globalThis.__g.next().value;",
+        )
+        .expect("create + first yield (Script 1)");
+    engine
+        .run("globalThis.__b = globalThis.__g.next().value;")
+        .expect("second yield (Script 2, fresh interpreter)");
+    let result = engine
+        .run("globalThis.__a === globalThis.__b")
+        .expect("compare");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "generator import.meta must stay identical across yields in separate executions"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 26: two instantiations of the same entry (two `run_module`) get
+/// DISTINCT `import.meta` objects — each instantiation allocates a fresh
+/// ModuleInstanceId (Stage 6), so each caches its own object. Guards against
+/// the migration accidentally keying on something shared (CodeId/graph).
+#[test]
+fn gate26_two_instances_have_distinct_import_meta() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("m.js", "export function meta() { return import.meta; }\n");
+    loader.insert(
+        "install.js",
+        "import { meta } from './m.js';\n\
+         if (!globalThis.__metas) globalThis.__metas = [];\n\
+         globalThis.__metas.push(meta());\n",
+    );
+    let mut engine = engine();
+    engine
+        .run_module("install.js", &loader)
+        .expect("instance 1");
+    engine
+        .run_module("install.js", &loader)
+        .expect("instance 2");
+    let result = engine
+        .run("globalThis.__metas[0] !== globalThis.__metas[1]")
+        .expect("compare");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "two module instances must have distinct import.meta objects"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 27: within ONE module instance, `import.meta` is identical before and
+/// after a top-level `await`. The TLA suspends and resumes the same instance,
+/// so both reads hit the same cache entry. The TLA lives in a dependency module
+/// imported by a plain entry.
+#[test]
+fn gate27_import_meta_identical_across_top_level_await() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "tla.js",
+        "globalThis.__before = import.meta;\n\
+         await Promise.resolve(1);\n\
+         globalThis.__after = import.meta;\n",
+    );
+    loader.insert("main.js", "import './tla.js';\n");
+    let mut engine = engine();
+    engine
+        .run_module("main.js", &loader)
+        .expect("graph (TLA resolved)");
+    let result = engine
+        .run("globalThis.__before === globalThis.__after")
+        .expect("compare");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "import.meta must be identical before and after a top-level await"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// gate 28: `import.meta` is an ordinary object with a NULL prototype (per
+/// ECMA-262 GetModuleNamespace / module meta semantics). `Object.getPrototypeOf`
+/// must return `null`.
+#[test]
+fn gate28_import_meta_has_null_prototype() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "export const protoIsNull = Object.getPrototypeOf(import.meta) === null;\n",
+    );
+    loader.insert(
+        "main.js",
+        "import { protoIsNull } from './m.js';\nprotoIsNull;\n",
+    );
+    let mut engine = engine();
+    let result = engine.run_module("main.js", &loader).expect("graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(b, "import.meta must have a null prototype"),
         v => panic!("expected Boolean(true), got {v:?}"),
     }
 }

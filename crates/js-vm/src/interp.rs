@@ -405,7 +405,6 @@ pub struct Interpreter {
     suspended_async: HashMap<u64, AsyncContinuation>,
     suspended_async_generators: HashMap<u64, AsyncGeneratorAwaitContinuation>,
     next_async_continuation: u64,
-    import_meta_objects: HashMap<js_runtime::code::ModuleInstanceId, Value>,
     /// Engine-owned, execution-spanning state (the code store, plus identity-
     /// bearing caches that migrate here in later steps). Shared via
     /// `Rc<RefCell<...>>` with the engine so bytecode registered in one
@@ -442,7 +441,6 @@ impl Interpreter {
             suspended_async: HashMap::new(),
             suspended_async_generators: HashMap::new(),
             next_async_continuation: 1,
-            import_meta_objects: HashMap::new(),
             persistent,
         };
         // Install the VM intrinsics (global builtins, `globalThis`, the
@@ -759,6 +757,46 @@ impl Interpreter {
             .ok_or_else(|| {
                 InterpError::Internal(format!("module graph slot {graph_slot} has no instance id"))
             })
+    }
+
+    /// Resolve `import.meta` for the current frame's Module Record instance.
+    ///
+    /// `import.meta` is keyed by Module Record identity (`module_instance`),
+    /// NOT graph slot: the meta object must stay stable across
+    /// resumptions/continuations AND across executions — an escaped module
+    /// function called after its graph is destroyed resolves `import.meta` on a
+    /// LATER interpreter, so the cache lives in the engine-spanning
+    /// `PersistentVmState`, not on `Interpreter`.
+    ///
+    /// The two-phase borrow dance keeps the cache reentrancy-safe:
+    /// 1. `module_instance` is read off the top frame. `None` is impossible in
+    ///    well-formed execution (the compiler rejects `import.meta` outside a
+    ///    module body, so a module frame always carries an instance), so it is
+    ///    surfaced as `InterpError::Internal` — never a `panic`.
+    /// 2. A read-only probe of the persistent cache (brief borrow, released at
+    ///    the statement end).
+    /// 3. On a miss, the null-prototype object is built with NO persistent
+    ///    borrow held — so no JS/getter/host hook can ever run under a
+    ///    `RefMut<PersistentVmState>`.
+    /// 4. A second (mutable) borrow inserts via entry/`or_insert`: if a value
+    ///    for this id appeared between 2 and 4, the existing one wins and the
+    ///    fresh object is dropped — no duplicate, no overwrite.
+    fn get_import_meta_value(&mut self) -> Result<Value, InterpError> {
+        let instance = self.top().module_instance.ok_or_else(|| {
+            InterpError::Internal("GetImportMeta executed outside a module frame".into())
+        })?;
+        let cached = self.persistent.borrow().get_import_meta(instance);
+        Ok(match cached {
+            Some(value) => value,
+            None => {
+                let object = js_runtime::object::ObjectData::new_handle();
+                object.borrow_mut().explicit_null_prototype = true;
+                let created = Value::object(object);
+                self.persistent
+                    .borrow_mut()
+                    .get_or_insert_import_meta(instance, created)
+            }
+        })
     }
 
     /// Register the instantiated module graph used by deferred namespace
@@ -3063,25 +3101,7 @@ impl Interpreter {
                 self.top().stack.push(value);
             }
             Opcode::GetImportMeta => {
-                // `import.meta` is keyed by Module Record identity
-                // (`module_instance`), not graph slot: the meta object must be
-                // stable across resumptions/continuations even if the active
-                // graph is rebuilt. Script/eval frames never execute this opcode
-                // (the compiler rejects `import.meta` outside a module body), so
-                // `None` here is an internal error — surfaced as
-                // `InterpError::Internal`, never a `panic`.
-                let instance = self.top().module_instance.ok_or_else(|| {
-                    InterpError::Internal("GetImportMeta executed outside a module frame".into())
-                })?;
-                let value = self
-                    .import_meta_objects
-                    .entry(instance)
-                    .or_insert_with(|| {
-                        let object = js_runtime::object::ObjectData::new_handle();
-                        object.borrow_mut().explicit_null_prototype = true;
-                        Value::object(object)
-                    })
-                    .clone();
+                let value = self.get_import_meta_value()?;
                 self.top().stack.push(value);
             }
             Opcode::GetProp => {
@@ -8955,6 +8975,28 @@ mod tests {
             .run_module(Rc::new(module))
             .expect("run");
         assert!(v.is_undefined());
+    }
+
+    /// `GetImportMeta` on a frame with no Module Record identity
+    /// (`module_instance == None`) is impossible in well-formed execution — the
+    /// compiler rejects `import.meta` outside a module body, so a module frame
+    /// always carries an instance. It MUST therefore surface as
+    /// `InterpError::Internal`, never a `panic` (a corrupted invariant becomes a
+    /// test failure, not a process abort). A None-instance frame is constructed
+    /// directly here (`CallFrame::new` defaults `module_instance` to `None`).
+    #[test]
+    fn get_import_meta_without_module_instance_is_internal_not_panic() {
+        let mut interp = Interpreter::fresh();
+        interp
+            .frames
+            .push(CallFrame::new(0, 0, js_syntax::Span::DUMMY));
+        match interp.get_import_meta_value() {
+            Err(InterpError::Internal(msg)) => assert!(
+                msg.contains("module"),
+                "expected an Internal error mentioning module, got: {msg}"
+            ),
+            other => panic!("expected InterpError::Internal, got {other:?}"),
+        }
     }
 
     // ---- IteratorRecord / iterator-opcode semantics -----------------------

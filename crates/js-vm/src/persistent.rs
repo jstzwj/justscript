@@ -20,7 +20,7 @@
 //! - `import.meta` objects belong to a *Module Record / instance*. The same
 //!   bytecode instantiated in two modules — or a single module re-evaluated —
 //!   needs distinct `import.meta`; the key is the module instance, not the
-//!   bytecode. (Stage 7B migrates that map here.)
+//!   bytecode. That map lives here, keyed by `ModuleInstanceId` (Stage 7B).
 //! - tagged-template objects depend on the calling realm AND the call site.
 //!   A correct key needs at least `(RealmId, CodeId, function_id, site)`;
 //!   `CodeId` alone would collide across realms. (Stage 7C adds `RealmId`.)
@@ -30,8 +30,8 @@
 //!   executions must not share a brand, or `#x` of one would resolve against
 //!   `#x` of the other. That counter lives here (Stage 7A).
 //!
-//! The bytecode store, the `ModuleInstanceId` allocator, and the private-brand
-//! allocator all live here now.
+//! The bytecode store, the `ModuleInstanceId` allocator, the private-brand
+//! allocator, and the `import.meta` cache all live here now.
 
 use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId};
@@ -108,6 +108,17 @@ pub struct PersistentVmState {
     /// Interpreter/graph; the id is pure identity, minted once per
     /// instantiation, engine-unique.
     next_module_instance: u64,
+    /// `import.meta` objects, keyed by [`ModuleInstanceId`] ONLY. An
+    /// `import.meta` belongs to a Module Record *instance*: each instantiation
+    /// gets its own object, stable for that instance's lifetime, and shared by
+    /// every function/generator/TLA continuation that runs inside it. The key
+    /// is the instance id alone — NOT `CodeId` (the same bytecode instantiated
+    /// twice must yield distinct meta objects) and NOT `RealmId` (an instance id
+    /// is already engine-unique within this state). The object MUST be stable
+    /// across executions: an escaped module function called after its graph is
+    /// destroyed resolves `import.meta` on a later interpreter, so the cache
+    /// lives here (engine-spanning), not on `Interpreter` (per-execution).
+    import_meta_objects: HashMap<ModuleInstanceId, Value>,
     /// Monotonic counter for private-brand id allocation. A private brand is
     /// **engine/agent** identity (not `CodeId`, not `ModuleInstanceId`, not
     /// `Realm`): the same class expression evaluated in two executions — or a
@@ -187,6 +198,28 @@ impl PersistentVmState {
             .ok_or(CodeStoreError)?;
         self.next_private_brand = next;
         Ok(next)
+    }
+
+    /// Look up the cached `import.meta` object for a module instance. Phase 1
+    /// (read-only probe) of the `GetImportMeta` dance; the caller MUST release
+    /// this borrow before any object creation (see
+    /// [`get_or_insert_import_meta`]).
+    ///
+    /// [`get_or_insert_import_meta`]: PersistentVmState::get_or_insert_import_meta
+    pub fn get_import_meta(&self, id: ModuleInstanceId) -> Option<Value> {
+        self.import_meta_objects.get(&id).cloned()
+    }
+
+    /// Return the cached `import.meta` for `id`, inserting `value` only if none
+    /// is cached yet (entry/`or_insert` semantics). This is the write phase of
+    /// the `GetImportMeta` dance: the caller creates `value` — a fresh null-
+    /// prototype object — with NO `PersistentVmState` borrow held, then hands it
+    /// here. Using entry/`or_insert` makes the cache reentrancy-safe: if a value
+    /// for `id` somehow appeared between the caller's phase-1 probe and this
+    /// call, the existing value wins and the freshly-built `value` is dropped —
+    /// no duplicate object, no overwrite.
+    pub fn get_or_insert_import_meta(&mut self, id: ModuleInstanceId, value: Value) -> Value {
+        self.import_meta_objects.entry(id).or_insert(value).clone()
     }
 }
 
