@@ -1,21 +1,23 @@
-//! CodeId 阶段 2+3+4 gate tests.
+//! CodeId gate tests (stages 2-5).
 //!
 //! Bytecode registered in the engine `CodeStore` survives across `run`
-//! executions, so a function declared in one Script (or by `eval`) stays
-//! callable in the next. Each `run` builds a fresh `Interpreter`, but they
-//! share the engine-owned `PersistentVmState`, which is the whole point of the
-//! refactor: function identity is `CodeId` (engine-global bytecode identity),
-//! not a per-execution graph index.
+//! executions, so a function declared in one Script (or by `eval`, or in a
+//! module graph) stays callable later. Each `run`/`run_module` builds a fresh
+//! `Interpreter`, but they share the engine-owned `PersistentVmState`, which is
+//! the whole point of the refactor: function identity is `CodeId` (engine-
+//! global bytecode identity), not a per-execution graph index.
 //!
-//! Gates (reviewer's stage-2 acceptance):
-//! 1. Script A declares a function → Script B calls it.
-//! 2. Two Scripts that both compile their function at function_id=1 do NOT
-//!    cross-talk (distinct CodeIds resolve distinct bytecode).
-//! 3. An `eval`-created function is callable across executions.
-//! 4. Native (builtin) call paths are unaffected (they need no CodeId).
-//! 5. Module-graph behaviour is unchanged — covered by `modules.rs`.
+//! Gates:
+//! - Script/eval (stages 2-4): 1 Script fn → next Script; 2 same-function_id
+//!   Scripts don't cross-talk; 3 eval fn across executions; 4 native
+//!   unaffected; 5-7 direct eval reads caller bytecode/locals/strictness.
+//! - Module graph (stage 5): 8 two modules same function_id no cross-talk;
+//!   9 two modules same template site → distinct objects; 10 same module same
+//!   site repeated → identical object; 11 module generator resolves its
+//!   bytecode; 12 module function survives across executions (graph gone);
+//!   13 module direct eval reads caller bytecode.
 
-use js_engine::{Engine, EngineConfig, ExecutionMode};
+use js_engine::{Engine, EngineConfig, ExecutionMode, MemoryModuleLoader};
 use js_runtime::value::{Value, ValueData};
 
 fn engine() -> Engine {
@@ -153,5 +155,167 @@ fn gate7_direct_eval_inherits_caller_strictness_across_executions() {
             "strict eval var must not leak into the caller's scope"
         ),
         v => panic!("expected \"undefined\", got {v:?}"),
+    }
+}
+
+// ===== Stage 5: module-graph CodeId gates =====
+
+/// gate 8: two modules in one graph each declare a function at the same
+/// `function_id` (the first hoisted module function). After Stage 5 each
+/// carries its OWN module's CodeId, so `invoke` resolves the right bytecode;
+/// `module_index` still selects the right graph module for the environment.
+/// `fa() + fb()` must be 1 + 2 = 3.
+#[test]
+fn gate8_two_modules_same_function_id_no_cross_talk() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("a.js", "export function f() { return 1; }");
+    loader.insert("b.js", "export function f() { return 2; }");
+    loader.insert(
+        "main.js",
+        "import { f as fa } from './a.js';\nimport { f as fb } from './b.js';\nfa() + fb();",
+    );
+    let mut engine = engine();
+    let result = engine.run_module("main.js", &loader).expect("graph");
+    match data(&result.value) {
+        ValueData::Integer(n) => assert_eq!(n, 3, "fa() + fb() must be 1 + 2"),
+        v => panic!("expected Integer(3), got {v:?}"),
+    }
+}
+
+/// gate 9 (Stage 5 core): two modules each have a tagged-template call at the
+/// SAME source site (site 0, inside an arrow at the same function_id). Before
+/// Stage 5 both keyed on `CodeId::NULL` and shared ONE frozen template object
+/// (violating ECMA-262 13.2.8.5 per-site identity). After Stage 5 each module
+/// has its own CodeId, so `ca() !== cb()` is true.
+#[test]
+fn gate9_two_modules_same_template_site_distinct_objects() {
+    let body = "export const call = () => tag`x`;\nfunction tag(s) { return s; }\n";
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("a.js", body);
+    loader.insert("b.js", body);
+    loader.insert(
+        "main.js",
+        "import { call as ca } from './a.js';\nimport { call as cb } from './b.js';\nca() !== cb();",
+    );
+    let mut engine = engine();
+    let result = engine.run_module("main.js", &loader).expect("graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(b, "template objects from two modules must differ"),
+        v => panic!("expected true, got {v:?}"),
+    }
+}
+
+/// gate 10: the same template site executed twice MUST return the identical
+/// frozen template object (ECMA-262 13.2.8.5 — the persistent cache hits on
+/// `(CodeId, function_id, site)`). Two textual `` `v` `` literals are TWO
+/// sites, so this wraps ONE literal in `once()` and calls it twice — the same
+/// `GetTemplateObject` instruction runs twice with the same key.
+#[test]
+fn gate10_same_module_same_template_site_repeated_identity() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "function tag(s) { return s; }\nfunction once() { return tag`v`; }\nconst a = once();\nconst b = once();\na === b;\n",
+    );
+    let mut engine = engine();
+    let result = engine.run_module("m.js", &loader).expect("module");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(b, "same site repeated must return identical template"),
+        v => panic!("expected true, got {v:?}"),
+    }
+}
+
+/// gate 11: a module's generator function resolves its own bytecode through
+/// `checkout_generator` (the generator's `code = f.code`, non-null after Stage
+/// 5). `gen()` yields 1 then 2; summing across `next()` calls exercises the
+/// generator body.
+#[test]
+fn gate11_module_generator_resolves_own_bytecode() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "export function* gen() { yield 1; yield 2; }\nexport const run = () => {\n  const g = gen();\n  return g.next().value + g.next().value;\n};\n",
+    );
+    loader.insert("main.js", "import { run } from './m.js';\nrun();\n");
+    let mut engine = engine();
+    let result = engine.run_module("main.js", &loader).expect("graph");
+    match data(&result.value) {
+        ValueData::Integer(n) => assert_eq!(n, 3, "generator body must resolve"),
+        v => panic!("expected Integer(3), got {v:?}"),
+    }
+}
+
+/// gate 12 (strongest): a module function installed onto the global object is
+/// called from a LATER Script execution AFTER the module graph is gone. Before
+/// Stage 5 `helper.code` was NULL and `module_index` pointed at the (now empty)
+/// graph — the call failed. After Stage 5 `helper.code` resolves the bytecode
+/// from the engine code store across executions.
+#[test]
+fn gate12_module_function_survives_across_execution() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("m.js", "export function helper() { return 42; }");
+    loader.insert(
+        "install.js",
+        "import { helper } from './m.js';\nglobalThis.__h = helper;\n",
+    );
+    let mut engine = engine();
+    engine
+        .run_module("install.js", &loader)
+        .expect("install module");
+    let result = engine.run("__h()").expect("script call after graph gone");
+    match data(&result.value) {
+        ValueData::Integer(n) => assert_eq!(n, 42),
+        v => panic!("expected Integer(42), got {v:?}"),
+    }
+}
+
+/// gate 13: a module function whose body runs `eval` resolves the CALLER'S
+/// bytecode (the module function's retained handle via its non-null CodeId),
+/// not `module_index`. The eval reads `f`'s `var x = 40` and returns `x + 2`.
+#[test]
+fn gate13_module_direct_eval_reads_caller_bytecode() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "export function f() { var x = 40; return eval('x + 2'); }\n",
+    );
+    loader.insert("main.js", "import { f } from './m.js';\nf();\n");
+    let mut engine = engine();
+    let result = engine.run_module("main.js", &loader).expect("graph");
+    match data(&result.value) {
+        ValueData::Integer(n) => assert_eq!(n, 42),
+        v => panic!("expected Integer(42), got {v:?}"),
+    }
+}
+
+/// gate 14: a module ASYNC function installed on the global object is called
+/// from a LATER Script AFTER the module graph is gone. Unlike gate 12 (sync),
+/// this exercises the async body's Promise-job / async-continuation path: the
+/// continuation's frame is rebuilt from the generator/async state whose `code`
+/// is the module function's non-null CodeId, resolving bytecode from the
+/// CodeStore with the graph already destroyed. `helper()` resolves to 42; the
+/// `.then` reaction runs during the Script's Promise-job drain and stashes the
+/// value on the global, read by a third Script.
+#[test]
+fn gate14_module_async_function_survives_across_execution() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "export async function helper() { return 42; }\nglobalThis.__asyncHelper = helper;\n",
+    );
+    let mut engine = engine();
+    engine
+        .run_module("m.js", &loader)
+        .expect("install module (graph now destroyed)");
+    // Call the async helper from a Script on a fresh (graph-less) interpreter;
+    // its Promise reaction stashes the resolved value during the drain.
+    engine
+        .run("__asyncHelper().then(function (v) { globalThis.__r = v; });")
+        .expect("call async helper");
+    // A later Script reads the stashed value (set during the prior drain).
+    let result = engine.run("globalThis.__r").expect("read result");
+    match data(&result.value) {
+        ValueData::Integer(n) => assert_eq!(n, 42, "async helper body must resolve via CodeId"),
+        v => panic!("expected Integer(42), got {v:?}"),
     }
 }

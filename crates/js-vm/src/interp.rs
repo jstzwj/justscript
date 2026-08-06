@@ -654,6 +654,25 @@ impl Interpreter {
         })
     }
 
+    /// Register bytecode into the engine's code store and return its stable
+    /// [`CodeId`]. Called by the module-graph loader (pipeline) so every
+    /// module's functions and top-level frame carry a non-null CodeId — the
+    /// same store `run_module` registers Script/eval bytecode into. `&self` is
+    /// enough: the mutable state lives behind the shared `Rc<RefCell<..>>`.
+    /// The id space is practically unbounded (64-bit); a failure here is an
+    /// engine-internal bug.
+    ///
+    /// [`CodeId`]: js_runtime::code::CodeId
+    pub fn register_code(
+        &self,
+        module: Rc<BytecodeModule>,
+    ) -> Result<js_runtime::code::CodeId, InterpError> {
+        self.persistent
+            .borrow_mut()
+            .register_code(module)
+            .map_err(|_| InterpError::Internal("code store id space exhausted".into()))
+    }
+
     /// Register the instantiated module graph used by deferred namespace
     /// objects. Ordinary dependencies are evaluated recursively when a
     /// deferred namespace first becomes observable.
@@ -2889,10 +2908,10 @@ impl Interpreter {
                 // the same ParseNode executed repeatedly (a Script run twice, a
                 // function called twice) MUST return the same frozen template
                 // object (ECMA-262 13.2.8.5 — a per-realm, per-site cache). Two
-                // `eval` compilations get distinct `CodeId`s, so their templates
-                // never collide. `CodeId::NULL` (module-graph frames) is fine:
-                // those frames are not reused across executions, and
-                // `function_id` + `site` disambiguate within one graph run.
+                // `eval` compilations get distinct `CodeId`s; two modules in a
+                // graph get distinct `CodeId`s (each module's bytecode is
+                // registered separately at graph load) — so templates never
+                // collide across compilations or modules.
                 let (code_id, func_index) = {
                     let frame = self.top();
                     (frame.code_id(), frame.func_index)

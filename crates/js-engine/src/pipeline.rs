@@ -199,10 +199,29 @@ impl Engine {
                 link_module(&mut graph, index).map_err(EngineError::Module)?;
             }
         }
+        // Register every module's bytecode into the engine code store ONCE
+        // (constraint: per-graph single registration). The returned CodeId
+        // (index == module_index) is carried by the module's top-level frame,
+        // its functions, generators and async continuations, so they resolve
+        // their bytecode from the store instead of the graph-local
+        // `module_index` fallback — and a function defined by one graph remains
+        // callable after that graph is gone. This runs after link (bytecode is
+        // final) and before instantiate (functions need their CodeId).
+        let code_ids: Vec<js_runtime::code::CodeId> = graph
+            .modules
+            .iter()
+            .map(|module| interpreter.register_code(module.compiled.bytecode.clone()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                EngineError::Module(ModuleError::Link {
+                    module: "<module graph>".into(),
+                    message: format!("code store registration failed: {e}"),
+                })
+            })?;
         // Import bindings must exist before hoisted functions close over the
         // module environment. This is ModuleDeclarationInstantiation order,
         // and matters for functions that reference an imported binding.
-        instantiate_module_functions(&mut graph)?;
+        instantiate_module_functions(&mut graph, &code_ids)?;
         materialize_namespaces(&mut graph)?;
 
         // Keep bytecode owners separate from mutable graph state while the VM
@@ -247,8 +266,8 @@ impl Engine {
             })
             .collect();
         interpreter.configure_dynamic_imports(dynamic_imports);
-        let value =
-            ModuleEvaluator::new(&mut graph, &bytecodes, &mut interpreter).evaluate(entry_index)?;
+        let value = ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
+            .evaluate(entry_index)?;
         Ok(RunResult {
             value,
             mode: self.config.mode,
@@ -543,7 +562,10 @@ impl Engine {
     }
 }
 
-fn instantiate_module_functions(graph: &mut ModuleGraph) -> Result<(), EngineError> {
+fn instantiate_module_functions(
+    graph: &mut ModuleGraph,
+    code_ids: &[js_runtime::code::CodeId],
+) -> Result<(), EngineError> {
     for (module_index, module) in graph.modules.iter_mut().enumerate() {
         for &(slot, function_id) in &module.compiled.bytecode.module_function_initializers {
             let value = js_vm::Interpreter::instantiate_module_function(
@@ -551,7 +573,7 @@ fn instantiate_module_functions(graph: &mut ModuleGraph) -> Result<(), EngineErr
                 module_index,
                 function_id,
                 module.environment.cells(),
-                js_runtime::code::CodeId::NULL,
+                code_ids[module_index],
             )
             .map_err(|message| {
                 EngineError::Module(ModuleError::Link {
@@ -879,6 +901,7 @@ fn collect_export_names(
 struct ModuleEvaluator<'a, 'b> {
     graph: &'a mut ModuleGraph,
     bytecodes: &'b [&'b js_bytecode::BytecodeModule],
+    code_ids: &'b [js_runtime::code::CodeId],
     interpreter: &'a mut js_vm::Interpreter,
     next_async_order: u64,
 }
@@ -887,11 +910,13 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     fn new(
         graph: &'a mut ModuleGraph,
         bytecodes: &'b [&'b js_bytecode::BytecodeModule],
+        code_ids: &'b [js_runtime::code::CodeId],
         interpreter: &'a mut js_vm::Interpreter,
     ) -> Self {
         Self {
             graph,
             bytecodes,
+            code_ids,
             interpreter,
             next_async_order: 0,
         }
@@ -1112,12 +1137,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         let locals = self.graph.modules[index].environment.snapshot();
         match self
             .interpreter
-            .start_module_in_graph_report(
-                self.bytecodes,
-                index,
-                locals,
-                js_runtime::code::CodeId::NULL,
-            )
+            .start_module_in_graph_report(self.bytecodes, index, locals, self.code_ids[index])
             .map_err(EngineError::from)?
         {
             js_vm::ModuleExecution::Completed(value) => self.complete_module(index, value),
