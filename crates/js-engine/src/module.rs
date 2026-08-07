@@ -6,6 +6,7 @@ use js_runtime::value::{Cell, Value};
 use js_syntax::ast::pat::{ArrayPatElement, ObjectPatProp, Pat};
 use js_syntax::ast::stmt::{Decl, ExportSpec, ImportSpec, ModuleRequest, VarKind};
 use js_syntax::{ImportPhase, Program, ProgramItem, SourceFile};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -119,17 +120,11 @@ impl ModuleLoader for FileModuleLoader {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ModuleStatus {
-    Unlinked,
-    Linking,
-    Linked,
-    Evaluating,
-    /// Evaluation crossed a top-level `await` and is running PromiseJobs.
-    EvaluatingAsync,
-    Evaluated,
-    Errored,
-}
+// `ModuleStatus` is defined in the VM crate (`js_vm::ModuleStatus`) so the
+// interpreter (ReadyForSyncExecution / deferred-namespace evaluation) and the
+// engine evaluation driver share ONE source of truth for a module's status.
+// Re-exported here for `js_engine::ModuleStatus` callers.
+pub use js_vm::ModuleStatus;
 
 #[derive(Clone, Debug)]
 pub enum ModuleError {
@@ -360,7 +355,14 @@ pub(crate) struct RuntimeModule {
     /// Per-Module-Record identity exposed by source-phase imports.
     pub module_source_cell: Cell,
     pub deferred_namespace: Option<Value>,
-    pub status: ModuleStatus,
+    /// Whether `load_module_graph` finished loading this record (source parsed,
+    /// every requested dependency recursively loaded). A record whose load
+    /// FAILED midway (e.g. a transitive `import defer` target is missing) keeps
+    /// `loaded = false`, so the link loop skips it instead of producing a
+    /// spurious "request was not loaded" link error — the failure is surfaced
+    /// as the dynamic-import Promise rejection that triggered the load.
+    pub loaded: bool,
+    /// (Status lives on `ModuleGraph.evaluation_status`, shared Engine↔VM.)
     pub pending_async_dependencies: usize,
     pub async_parent_modules: Vec<usize>,
     pub async_evaluation_order: Option<u64>,
@@ -425,6 +427,29 @@ pub(crate) struct ModuleGraph {
     /// type). The same URL loaded as both JavaScript and
     /// `{ type: "text" }` therefore occupies two distinct slots.
     pub by_key: HashMap<ModuleIdentity, usize>,
+    /// The SINGLE source of truth for each module's evaluation status, indexed
+    /// by graph slot (parallel to `modules`). Shared by `Rc` into every
+    /// `Interpreter` so a deferred-namespace `[[Get]]` reads the LIVE status
+    /// while a module is mid-(async-)evaluation — no competing boolean table.
+    /// An entry (`Unlinked`) is appended in `load_module_graph` next to each
+    /// `modules.push`; access goes through [`status`](Self::status) /
+    /// [`set_status`](Self::set_status) so the `RefCell` borrow never crosses a
+    /// VM-dispatch boundary.
+    pub evaluation_status: Rc<RefCell<Vec<ModuleStatus>>>,
+}
+
+impl ModuleGraph {
+    /// Read a module's status (Copy out; the `RefCell` borrow is released
+    /// before return).
+    pub fn status(&self, index: usize) -> ModuleStatus {
+        self.evaluation_status.borrow()[index]
+    }
+
+    /// Write a module's status (the `RefCell` borrow_mut is released before
+    /// return).
+    pub fn set_status(&self, index: usize, status: ModuleStatus) {
+        self.evaluation_status.borrow_mut()[index] = status;
+    }
 }
 
 pub(crate) fn analyze_module(compiled: &CompiledModule) -> Result<ModuleMetadata, ModuleError> {

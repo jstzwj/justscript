@@ -203,7 +203,11 @@ impl Engine {
         let entry_index = self.load_module_graph(loader, &entry_identity, &mut graph)?;
         link_module(&mut graph, entry_index).map_err(EngineError::Module)?;
         for index in 0..graph.modules.len() {
-            if graph.modules[index].status == ModuleStatus::Unlinked {
+            // Skip records whose load did not complete (a transitive dependency
+            // — possibly under a `import defer` — failed to resolve). Their
+            // failure is surfaced as a dynamic-import Promise rejection, not a
+            // fatal "request was not loaded" link error here.
+            if graph.status(index) == ModuleStatus::Unlinked && graph.modules[index].loaded {
                 link_module(&mut graph, index).map_err(EngineError::Module)?;
             }
         }
@@ -262,7 +266,16 @@ impl Engine {
             .iter()
             .map(|module| module.environment.snapshot())
             .collect();
-        let module_dependencies = graph
+        // Per-module top-level-await flag and ALL-phase requested-module
+        // adjacency (Eval AND Defer), used by ReadyForSyncExecution: a deferred
+        // module is sync-ready only if it (and every requested dependency,
+        // including defer-imported ones) has no TLA and is Linked.
+        let module_has_tla: Vec<bool> = graph
+            .modules
+            .iter()
+            .map(|module| module.metadata.has_top_level_await)
+            .collect();
+        let module_requested_deps: Vec<Vec<usize>> = graph
             .modules
             .iter()
             .map(|module| {
@@ -270,12 +283,14 @@ impl Engine {
                     .metadata
                     .requests
                     .iter()
-                    .filter(|request| request.phase == js_syntax::ImportPhase::Eval)
                     .filter_map(|request| module.dependencies.get(request).copied())
                     .collect()
             })
             .collect();
-        interpreter.configure_module_graph(module_locals, module_dependencies);
+        interpreter.configure_module_graph(module_locals, module_has_tla, module_requested_deps);
+        // Share the single source of truth for module status (Engine↔VM) so a
+        // deferred-namespace [[Get]] during evaluation reads LIVE status.
+        interpreter.configure_module_evaluation_state(graph.evaluation_status.clone());
         let dynamic_imports = graph
             .modules
             .iter()
@@ -408,7 +423,9 @@ impl Engine {
                 false,
             ),
             deferred_namespace: None,
-            status: ModuleStatus::Unlinked,
+            loaded: false,
+            // (Status lives on `ModuleGraph.evaluation_status`, appended below
+            // in lockstep with this `modules.push` so the index stays parallel.)
             pending_async_dependencies: 0,
             async_parent_modules: Vec::new(),
             async_evaluation_order: None,
@@ -418,6 +435,10 @@ impl Engine {
             dynamic_import_waiters: Vec::new(),
             module_type: identity.module_type,
         });
+        graph
+            .evaluation_status
+            .borrow_mut()
+            .push(ModuleStatus::Unlinked);
 
         for request in requests {
             // Validate the importer's attribute selection (C2) before resolving
@@ -477,6 +498,12 @@ impl Engine {
             };
             graph.modules[index].dynamic_dependencies.push(resolution);
         }
+        // The record is fully loaded: source parsed, every requested dependency
+        // (including defer and dynamic preloads) recursively resolved. A failed
+        // load returns early below this point is unreachable; a partial record
+        // (a transitive load failed mid-recursion) keeps `loaded = false` and is
+        // skipped by the link loop.
+        graph.modules[index].loaded = true;
         Ok(index)
     }
 
@@ -643,7 +670,7 @@ fn instantiate_module_functions(
 }
 
 fn link_module(graph: &mut ModuleGraph, index: usize) -> Result<(), ModuleError> {
-    match graph.modules[index].status {
+    match graph.status(index) {
         ModuleStatus::Linked
         | ModuleStatus::Evaluating
         | ModuleStatus::EvaluatingAsync
@@ -657,7 +684,7 @@ fn link_module(graph: &mut ModuleGraph, index: usize) -> Result<(), ModuleError>
         }
         ModuleStatus::Unlinked => {}
     }
-    graph.modules[index].status = ModuleStatus::Linking;
+    graph.set_status(index, ModuleStatus::Linking);
 
     let dependency_order: Vec<_> = graph.modules[index]
         .metadata
@@ -667,7 +694,7 @@ fn link_module(graph: &mut ModuleGraph, index: usize) -> Result<(), ModuleError>
         .collect();
     for dependency in dependency_order {
         if let Err(error) = link_module(graph, dependency) {
-            graph.modules[index].status = ModuleStatus::Errored;
+            graph.set_status(index, ModuleStatus::Errored);
             return Err(error);
         }
     }
@@ -729,14 +756,14 @@ fn link_module(graph: &mut ModuleGraph, index: usize) -> Result<(), ModuleError>
         .collect();
     for exported in indirect_exports {
         if resolve_export(graph, index, &exported, &mut HashSet::new())?.is_none() {
-            graph.modules[index].status = ModuleStatus::Errored;
+            graph.set_status(index, ModuleStatus::Errored);
             return Err(ModuleError::Link {
                 module: graph.modules[index].key.clone(),
                 message: format!("indirect export `{exported}` cannot be resolved"),
             });
         }
     }
-    graph.modules[index].status = ModuleStatus::Linked;
+    graph.set_status(index, ModuleStatus::Linked);
     Ok(())
 }
 
@@ -961,15 +988,15 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 .modules
                 .iter()
                 .enumerate()
-                .filter(|(index, module)| {
-                    module.status == ModuleStatus::EvaluatingAsync
+                .filter(|(index, _module)| {
+                    self.graph.status(*index) == ModuleStatus::EvaluatingAsync
                         && self.interpreter.module_is_ready(*index)
                 })
                 .map(|(index, module)| (module.async_evaluation_order.unwrap_or(u64::MAX), index))
                 .collect();
             ready.sort_unstable();
             for (_, index) in ready {
-                if self.graph.modules[index].status != ModuleStatus::EvaluatingAsync
+                if self.graph.status(index) != ModuleStatus::EvaluatingAsync
                     || !self.interpreter.module_is_ready(index)
                 {
                     continue;
@@ -987,7 +1014,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 }
             }
 
-            if self.graph.modules[entry].status == ModuleStatus::Evaluated
+            if self.graph.status(entry) == ModuleStatus::Evaluated
                 && !self.interpreter.has_dynamic_import_requests()
                 && !self.interpreter.has_promise_jobs()
                 && !self
@@ -1028,7 +1055,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                     continue;
                 }
             };
-            match self.graph.modules[target].status {
+            match self.graph.status(target) {
                 ModuleStatus::Evaluated => {
                     let namespace = self.graph.modules[target]
                         .namespace
@@ -1061,7 +1088,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                     self.graph.modules[target]
                         .dynamic_import_waiters
                         .push(request.promise);
-                    if self.graph.modules[target].status == ModuleStatus::Linked {
+                    if self.graph.status(target) == ModuleStatus::Linked {
                         if let Err(error) = self.inner_evaluation(target) {
                             self.fail_module(target, error)?;
                         }
@@ -1077,7 +1104,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             EngineError::Exception(exception) => exception.value,
             other => return Err(other),
         };
-        self.graph.modules[index].status = ModuleStatus::Errored;
+        self.graph.set_status(index, ModuleStatus::Errored);
         self.graph.modules[index].evaluation_error = Some(reason.clone());
         let waiters = std::mem::take(&mut self.graph.modules[index].dynamic_import_waiters);
         if waiters.is_empty() {
@@ -1095,7 +1122,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     }
 
     fn inner_evaluation(&mut self, index: usize) -> Result<(), EngineError> {
-        match self.graph.modules[index].status {
+        match self.graph.status(index) {
             ModuleStatus::Evaluated | ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => {
                 return Ok(())
             }
@@ -1113,7 +1140,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 }))
             }
         }
-        self.graph.modules[index].status = ModuleStatus::Evaluating;
+        self.graph.set_status(index, ModuleStatus::Evaluating);
 
         let mut seen = HashSet::new();
         let dependency_order: Vec<_> = self.graph.modules[index]
@@ -1126,7 +1153,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             .collect();
         for dependency in dependency_order {
             self.inner_evaluation(dependency)?;
-            if self.graph.modules[dependency].status == ModuleStatus::EvaluatingAsync {
+            if self.graph.status(dependency) == ModuleStatus::EvaluatingAsync {
                 self.graph.modules[index].pending_async_dependencies += 1;
                 if !self.graph.modules[dependency]
                     .async_parent_modules
@@ -1175,7 +1202,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     }
 
     fn mark_async(&mut self, index: usize) {
-        self.graph.modules[index].status = ModuleStatus::EvaluatingAsync;
+        self.graph.set_status(index, ModuleStatus::EvaluatingAsync);
         if self.graph.modules[index].async_evaluation_order.is_none() {
             self.graph.modules[index].async_evaluation_order = Some(self.next_async_order);
             self.next_async_order += 1;
@@ -1183,9 +1210,8 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     }
 
     fn complete_module(&mut self, index: usize, value: Value) -> Result<(), EngineError> {
-        self.graph.modules[index].status = ModuleStatus::Evaluated;
+        self.graph.set_status(index, ModuleStatus::Evaluated);
         self.graph.modules[index].evaluation_value = Some(value);
-        self.interpreter.mark_module_evaluated(index);
 
         let namespace = self.graph.modules[index]
             .namespace
@@ -1206,7 +1232,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 .unwrap_or(u64::MAX)
         });
         for parent in available {
-            if self.graph.modules[parent].status == ModuleStatus::EvaluatingAsync
+            if self.graph.status(parent) == ModuleStatus::EvaluatingAsync
                 && self.graph.modules[parent].pending_async_dependencies == 0
             {
                 self.start_module(parent)?;
@@ -1221,7 +1247,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             let pending = &mut self.graph.modules[parent].pending_async_dependencies;
             *pending = pending.saturating_sub(1);
             if *pending == 0
-                && self.graph.modules[parent].status == ModuleStatus::EvaluatingAsync
+                && self.graph.status(parent) == ModuleStatus::EvaluatingAsync
                 && !available.contains(&parent)
             {
                 available.push(parent);

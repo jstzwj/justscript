@@ -7,6 +7,7 @@
 //! recursion.
 
 use crate::frame::CallFrame;
+use crate::ModuleStatus;
 use crate::{EngineFault, JsException, RuntimeError, RuntimeFrame};
 use js_bytecode::local::BindingKind;
 use js_bytecode::{BytecodeFunction, BytecodeModule, Opcode};
@@ -129,8 +130,16 @@ pub(crate) enum PromiseJob {
 
 struct DeferredModuleGraph {
     locals: Vec<Vec<js_runtime::value::Cell>>,
-    dependencies: Vec<Vec<usize>>,
-    evaluated: Vec<bool>,
+    /// Per-module top-level-await flag (`metadata.has_top_level_await`), used by
+    /// `ReadyForSyncExecution`: a deferred module with TLA can NEVER be
+    /// synchronously evaluated from a namespace `[[Get]]`.
+    has_tla: Vec<bool>,
+    /// ALL-phase requested-module adjacency (Eval AND Defer), used by
+    /// `ReadyForSyncExecution`'s dependency scan AND by `evaluate_deferred_sync`
+    /// (per spec, `[[RequestedModules]]` is all phases, so a deferred module's
+    /// defer dependencies are evaluated too). Module STATUS lives on the shared
+    /// `evaluation_status` table, not here (single source).
+    requested_deps: Vec<Vec<usize>>,
 }
 
 /// Per-execution mapping between `ModuleInstanceId` (stable identity) and the
@@ -415,6 +424,12 @@ pub struct Interpreter {
     /// `Rc<RefCell<...>>` with the engine so bytecode registered in one
     /// execution stays resolvable in the next — the foundation of `CodeId`.
     persistent: Rc<RefCell<crate::persistent::PersistentVmState>>,
+    /// The SINGLE source of truth for module evaluation status, shared (by
+    /// `Rc`) with the engine's `ModuleGraph.evaluation_status`. Lets a deferred
+    /// namespace `[[Get]]` read the LIVE status of a module while it is
+    /// mid-(async-)evaluation (ReadyForSyncExecution + the TypeError guard).
+    /// `None` for Script/eval runs (no module graph).
+    evaluation_status: Option<Rc<RefCell<Vec<crate::ModuleStatus>>>>,
 }
 
 /// Hard cap on instructions per program. Generous enough for legitimate
@@ -452,6 +467,7 @@ impl Interpreter {
             suspended_async_generators: HashMap::new(),
             next_async_continuation: 1,
             persistent,
+            evaluation_status: None,
         };
         // Install the VM intrinsics (global builtins, `globalThis`, the
         // per-realm intrinsic prototypes, and the `Array.prototype` wiring)
@@ -820,18 +836,30 @@ impl Interpreter {
     pub fn configure_module_graph(
         &mut self,
         locals: Vec<Vec<js_runtime::value::Cell>>,
-        dependencies: Vec<Vec<usize>>,
+        has_tla: Vec<bool>,
+        requested_deps: Vec<Vec<usize>>,
     ) {
-        let evaluated = vec![false; locals.len()];
         self.deferred_modules = Some(DeferredModuleGraph {
             locals,
-            dependencies,
-            evaluated,
+            has_tla,
+            requested_deps,
         });
     }
 
     pub fn configure_dynamic_imports(&mut self, resolutions: Vec<Vec<Result<usize, String>>>) {
         self.dynamic_imports = Some(resolutions);
+    }
+
+    /// Install the shared module-evaluation-status table (the same
+    /// `Rc<RefCell<...>>` the engine's `ModuleGraph` owns), so a deferred
+    /// namespace `[[Get]]` can read a module's LIVE status while it is
+    /// mid-(async-)evaluation. Called once per `run_module`, after
+    /// `configure_module_graph`; `None`/absent for Script/eval runs.
+    pub fn configure_module_evaluation_state(
+        &mut self,
+        status: Rc<RefCell<Vec<crate::ModuleStatus>>>,
+    ) {
+        self.evaluation_status = Some(status);
     }
 
     pub fn take_dynamic_import_requests(&mut self) -> Vec<DynamicImportRequest> {
@@ -927,14 +955,6 @@ impl Interpreter {
 
     pub fn reject_host_promise(&mut self, promise: js_runtime::object::JsObject, reason: Value) {
         crate::builtins::reject_promise(self, promise, reason);
-    }
-
-    pub fn mark_module_evaluated(&mut self, module_index: usize) {
-        if let Some(graph) = &mut self.deferred_modules {
-            if let Some(evaluated) = graph.evaluated.get_mut(module_index) {
-                *evaluated = true;
-            }
-        }
     }
 
     /// Instantiate a top-level function declaration against an already-created
@@ -3921,7 +3941,22 @@ impl Interpreter {
             return Ok(Step::More);
         }
         if self.frames.len() == 1 {
-            self.drain_jobs(modules)?;
+            // Drain pending PromiseJobs when the TOP-LEVEL frame returns — but
+            // ONLY for a classic Script/eval frame (no Module Record). A module
+            // top-level return is handled by the engine evaluation driver: it
+            // transitions the module to `Evaluated` (`complete_module`) and THEN
+            // drains jobs in its own loop, so a reaction queued during the
+            // module body (e.g. by a promise a deferred namespace read observes)
+            // sees the module as `Evaluated`. Draining here for a module would
+            // run those reactions before the `Evaluated` transition, leaking an
+            // `EvaluatingAsync` status to spec code that must see `Evaluated`.
+            let is_script_top_level = self
+                .frames
+                .last()
+                .map_or(true, |frame| frame.module_instance.is_none());
+            if is_script_top_level {
+                self.drain_jobs(modules)?;
+            }
         }
         self.frames.pop();
         let ret = if was_construct && !ret.is_object() {
@@ -6341,36 +6376,130 @@ impl Interpreter {
             ValueData::Object(object) => object.borrow().deferred_module,
             _ => None,
         };
-        if let Some(module_index) = module_index {
-            self.ensure_deferred_module(modules, module_index)?;
+        let Some(module_index) = module_index else {
+            return Ok(());
+        };
+        // Status is the single source of truth (shared with the engine's
+        // evaluation driver). An already-evaluated module needs no work.
+        if self.module_status(module_index) == ModuleStatus::Evaluated {
+            return Ok(());
         }
-        Ok(())
+        // ECMA-262 import-defer EnsureDeferredNamespaceEvaluation: if the module
+        // is not yet evaluated and cannot be synchronously evaluated RIGHT NOW
+        // (it is mid-evaluation / mid-async-evaluation, has a top-level `await`,
+        // or one of its requested dependencies is not sync-ready), a namespace
+        // [[Get]] MUST throw TypeError. It must NOT attempt to run a possibly-
+        // suspending module inline (the old nested-`step` path panicked here on
+        // TLA via `unreachable!("nested module execution cannot suspend")`).
+        let mut seen = std::collections::HashSet::new();
+        if !self.ready_for_sync_execution(module_index, &mut seen) {
+            return Err(InterpError::Throw(type_error(
+                "Cannot evaluate deferred module synchronously: it is evaluating, \
+                 awaits, or a requested dependency is not ready",
+            )));
+        }
+        // ReadyForSyncExecution is true → the module and its whole requested-dep
+        // cone are Linked with no top-level await, so running them here CANNOT
+        // suspend. This is the ONLY path that uses a nested `step` loop, and it
+        // is gated so Suspend is unreachable.
+        self.evaluate_deferred_sync(modules, module_index)
     }
 
-    fn ensure_deferred_module(
+    /// Read a module's evaluation status from the shared table (single source).
+    /// `Unlinked` when no module graph is configured (Script/eval — a deferred
+    /// namespace is never observed there).
+    fn module_status(&self, index: usize) -> ModuleStatus {
+        self.evaluation_status
+            .as_ref()
+            .and_then(|state| state.borrow().get(index).copied())
+            .unwrap_or(ModuleStatus::Unlinked)
+    }
+
+    /// Write a module's evaluation status on the shared table.
+    fn set_module_status(&self, index: usize, status: ModuleStatus) {
+        if let Some(state) = self.evaluation_status.as_ref() {
+            if let Some(slot) = state.borrow_mut().get_mut(index) {
+                *slot = status;
+            }
+        }
+    }
+
+    /// ECMA-262 import-defer ReadyForSyncExecution: can `module` be evaluated to
+    /// completion synchronously (no top-level await, nowhere to suspend)? A
+    /// `seen` set terminates cycles (a module re-encountered mid-DFS is treated
+    /// as ready — its evaluation is already in progress on an outer frame).
+    fn ready_for_sync_execution(
+        &self,
+        module: usize,
+        seen: &mut std::collections::HashSet<usize>,
+    ) -> bool {
+        if !seen.insert(module) {
+            return true; // cycle — already being evaluated (or evaluated) above
+        }
+        match self.module_status(module) {
+            ModuleStatus::Evaluated => true,
+            ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => false,
+            ModuleStatus::Linked => {
+                let has_tla = self
+                    .deferred_modules
+                    .as_ref()
+                    .and_then(|graph| graph.has_tla.get(module).copied())
+                    .unwrap_or(false);
+                if has_tla {
+                    return false;
+                }
+                let deps = self
+                    .deferred_modules
+                    .as_ref()
+                    .and_then(|graph| graph.requested_deps.get(module).cloned())
+                    .unwrap_or_default();
+                deps.iter()
+                    .all(|dependency| self.ready_for_sync_execution(*dependency, seen))
+            }
+            // Unlinked / Linking / Errored → not sync-ready.
+            _ => false,
+        }
+    }
+
+    /// Synchronously evaluate a deferred module that ReadyForSyncExecution has
+    /// confirmed is safe (Linked, no TLA, all requested deps sync-ready).
+    /// Mirrors the engine's `inner_evaluation` structure: status guard →
+    /// Evaluating → recurse requested deps → run body → Evaluated. The
+    /// `Evaluating` guard terminates cycles (an outer frame owns the re-entry).
+    fn evaluate_deferred_sync(
         &mut self,
         modules: &BytecodeGraph<'_>,
         module_index: usize,
     ) -> Result<(), InterpError> {
-        let (dependencies, locals) = {
-            let graph = self.deferred_modules.as_mut().ok_or_else(|| {
+        match self.module_status(module_index) {
+            ModuleStatus::Evaluated | ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => {
+                return Ok(())
+            }
+            ModuleStatus::Linked => {}
+            other => {
+                return Err(InterpError::Internal(format!(
+                    "deferred sync evaluation of module {module_index} in unexpected state {other:?}"
+                )));
+            }
+        }
+        self.set_module_status(module_index, ModuleStatus::Evaluating);
+        let (requested_deps, locals) = {
+            let graph = self.deferred_modules.as_ref().ok_or_else(|| {
                 InterpError::Internal("deferred namespace has no registered module graph".into())
             })?;
-            let evaluated = graph.evaluated.get_mut(module_index).ok_or_else(|| {
-                InterpError::Internal(format!("missing deferred module {module_index}"))
-            })?;
-            if *evaluated {
-                return Ok(());
-            }
-            // Mark before descending so cycles terminate.
-            *evaluated = true;
             (
-                graph.dependencies[module_index].clone(),
-                graph.locals[module_index].clone(),
+                graph
+                    .requested_deps
+                    .get(module_index)
+                    .cloned()
+                    .unwrap_or_default(),
+                graph.locals.get(module_index).cloned().ok_or_else(|| {
+                    InterpError::Internal(format!("missing deferred module {module_index}"))
+                })?,
             )
         };
-        for dependency in dependencies {
-            self.ensure_deferred_module(modules, dependency)?;
+        for dependency in requested_deps {
+            self.evaluate_deferred_sync(modules, dependency)?;
         }
         let module = modules.get(module_index).copied().ok_or_else(|| {
             InterpError::Internal(format!(
@@ -6402,7 +6531,13 @@ impl Interpreter {
             match self.step(modules) {
                 Ok(Step::More) => {}
                 Ok(Step::Done(_)) => break,
-                Ok(Step::Suspend(_)) => unreachable!("nested module execution cannot suspend"),
+                // ReadyForSyncExecution excluded TLA from this whole cone, so a
+                // suspend is mathematically impossible — a genuine invariant
+                // violation if it ever fires (was the panic that made
+                // `get-other-while-evaluating-async` INCOMPLETE).
+                Ok(Step::Suspend(_)) => unreachable!(
+                    "deferred sync evaluation cannot suspend: ReadyForSyncExecution excluded TLA"
+                ),
                 Err(error) => match self.handle_exception(modules, error, target_depth) {
                     Ok(()) => {}
                     Err(error) => return Err(error),
@@ -6413,6 +6548,7 @@ impl Interpreter {
         if let Some(frame) = self.frames.last_mut() {
             let _ = frame.stack.pop();
         }
+        self.set_module_status(module_index, ModuleStatus::Evaluated);
         Ok(())
     }
 
