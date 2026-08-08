@@ -121,3 +121,82 @@ fn comparison_uses_same_value_not_strict_equals() {
         "compareArray must use SameValue (NaN===NaN; 1!==2)"
     );
 }
+
+/// A STRING `.length` is honored as a numeric bound, not folded to 0. With
+/// `{length:"1"}` on both sides the strict length check passes ("1"==="1"), so
+/// the loop runs one iteration and the differing index 0 makes it throw. (An
+/// earlier impl treated any non-numeric length as 0, so both looked empty and
+/// this falsely passed.)
+#[test]
+fn string_length_is_used_as_numeric_bound() {
+    let value = run(
+        "function caught(fn) { try { fn(); return null; } catch (e) { return e; } }\n\
+         const e = caught(function () {\n\
+             assert.compareArray({ length: '1', 0: 1 }, { length: '1', 0: 2 });\n\
+         });\n\
+         e !== null;\n",
+    );
+    assert!(
+        boolean(&value),
+        "a string length '1' must drive a one-element comparison (not be folded to 0)"
+    );
+}
+
+/// The two lengths are compared with STRICT equality, so `{length:1}` (number)
+/// and `{length:"1"}` (string) differ and the comparison returns false (throws).
+#[test]
+fn numeric_length_not_strict_equal_to_string_length() {
+    let value = run(
+        "function caught(fn) { try { fn(); return null; } catch (e) { return e; } }\n\
+         const e = caught(function () {\n\
+             assert.compareArray({ length: 1, 0: 1 }, { length: '1', 0: 1 });\n\
+         });\n\
+         e !== null;\n",
+    );
+    assert!(
+        boolean(&value),
+        "numeric length 1 and string length '1' must not be strict-equal"
+    );
+}
+
+/// A `NaN` length fails the strict length check (NaN !== NaN), so the
+/// comparison returns false (throws) even when the elements would match.
+#[test]
+fn nan_length_fails_strict_length_check() {
+    let value = run(
+        "function caught(fn) { try { fn(); return null; } catch (e) { return e; } }\n\
+         const e = caught(function () {\n\
+             assert.compareArray({ length: NaN, 0: 1 }, { length: NaN, 0: 1 });\n\
+         });\n\
+         e !== null;\n",
+    );
+    assert!(
+        boolean(&value),
+        "a NaN length must fail the strict length check (NaN !== NaN)"
+    );
+}
+
+/// Property-read order matches upstream `compareArray`: `expected.length`
+/// before `actual.length`, then `expected[0]` before `actual[0]`. Getter
+/// side-effects observe the sequence `e-len, a-len, e-0, a-0`.
+#[test]
+fn length_and_element_reads_observe_upstream_order() {
+    let value = run("const order = [];\n\
+         const actual = {\n\
+             get length() { order.push('a-len'); return 1; },\n\
+             get 0() { order.push('a-0'); return 1; },\n\
+         };\n\
+         const expected = {\n\
+             get length() { order.push('e-len'); return 1; },\n\
+             get 0() { order.push('e-0'); return 1; },\n\
+         };\n\
+         let ok = true;\n\
+         try { assert.compareArray(actual, expected); } catch (e) { ok = false; }\n\
+         ok && order.length === 4 &&\n\
+         order[0] === 'e-len' && order[1] === 'a-len' &&\n\
+         order[2] === 'e-0' && order[3] === 'a-0';\n");
+    assert!(
+        boolean(&value),
+        "reads must observe upstream order: expected.length, actual.length, expected[0], actual[0]"
+    );
+}

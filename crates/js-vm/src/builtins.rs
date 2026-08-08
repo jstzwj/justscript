@@ -3664,46 +3664,84 @@ fn is_primitive(value: &Value) -> bool {
     !matches!(value.data(), ValueData::Object(_) | ValueData::Function(_))
 }
 
-/// Read a non-negative integer `length` from an array-like Value via the real
-/// `[[Get]]` (`Interpreter::get_property_value`), so a throwing `length`
-/// getter, a Proxy `get` trap, or property access on `null`/`undefined`
-/// (TypeError) all propagate as-is. A present but non-numeric `length` reads
-/// as 0.
-fn array_like_length(
-    interp: &mut Interpreter,
-    module: &BytecodeGraph<'_>,
-    value: &Value,
-) -> Result<usize, InterpError> {
-    let len = interp.get_property_value(module, value, &Value::string("length"), value)?;
-    Ok(match len.data() {
-        ValueData::Integer(i) if *i >= 0 => *i as usize,
-        ValueData::Number(n) if *n >= 0.0 && n.is_finite() => *n as usize,
-        _ => 0,
-    })
+/// JS `ToNumber` for a (primitive) `length` value: Integer/Number as-is,
+/// Boolean → 1/0, String trimmed then parsed (`""`/whitespace → 0, else the
+/// parsed f64 or NaN), `null` → 0, `undefined`/everything else → NaN. A `length`
+/// is a primitive in practice, so this skips the `valueOf` branch of full
+/// `ToNumber` (no test262 `compareArray` passes an object `length`).
+fn length_to_number(value: &Value) -> f64 {
+    match value.data() {
+        ValueData::Integer(i) => *i as f64,
+        ValueData::Number(n) => *n,
+        ValueData::Boolean(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        ValueData::String(s) => {
+            let t = s.as_str().trim();
+            if t.is_empty() {
+                0.0
+            } else {
+                t.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        ValueData::Null => 0.0,
+        _ => f64::NAN,
+    }
 }
 
-/// `compareArray(actual, expected)` (test262 harness): `true` iff the two
-/// array-likes have equal `length` and are element-wise `SameValue`. This is
-/// the comparison core shared by the global `compareArray` and
-/// `assert.compareArray`. Every property read goes through `[[Get]]`, so getter
-/// throws, Proxy traps, and `null`/`undefined` TypeErrors propagate rather than
-/// being swallowed into a false `undefined === undefined` match.
+/// The `compareArray` loop bound — the count of non-negative integers `i` with
+/// `i < ToNumber(length)` (mirroring upstream's `for (var i = 0; i < a.length;
+/// i++)`). A string `"1"` therefore yields 1 (NOT 0); a numeric `1.5` yields 2;
+/// `NaN`, negative, or non-finite yields 0 (the loop never runs). Used for both
+/// the comparison loop and the diagnostic format.
+fn length_to_bound(length: &Value) -> usize {
+    let n = length_to_number(length);
+    if n.is_finite() && n > 0.0 {
+        n.ceil() as usize
+    } else {
+        0
+    }
+}
+
+/// `compareArray(actual, expected)` (test262 harness) — mirrors upstream
+/// `assert.js`:
+///   function compareArray(a, b) {            // a = actual, b = expected
+///     if (b.length !== a.length) return false;   // STRICT; reads b.length then a.length
+///     for (var i = 0; i < a.length; i++)
+///       if (!assert._isSameValue(b[i], a[i])) return false;   // reads b[i] then a[i]
+///     return true;
+///   }
+/// Lengths are compared with strict equality (`{length:1}` vs `{length:"1"}`
+/// differ → `false`); the loop bound is `ToNumber(actual.length)` (a string
+/// `"1"` → 1, not 0). Property reads go through the real `[[Get]]`, so getter
+/// throws, Proxy `get` traps, and `null`/`undefined` TypeErrors propagate
+/// rather than being swallowed. Read order matches upstream (expected before
+/// actual) so getter side-effects observe the same sequence.
 fn compare_array_values(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     actual: &Value,
     expected: &Value,
 ) -> Result<bool, InterpError> {
-    let la = array_like_length(interp, module, actual)?;
-    let le = array_like_length(interp, module, expected)?;
-    if la != le {
+    // Upstream reads expected.length (b) BEFORE actual.length (a).
+    let expected_len =
+        interp.get_property_value(module, expected, &Value::string("length"), expected)?;
+    let actual_len = interp.get_property_value(module, actual, &Value::string("length"), actual)?;
+    // Strict-equal length check: {length:1} differs from {length:"1"}.
+    if !value_eq_strict(&expected_len, &actual_len) {
         return Ok(false);
     }
-    for i in 0..la {
+    let bound = length_to_bound(&actual_len);
+    for i in 0..bound {
         let key = Value::string(i.to_string());
-        let a = interp.get_property_value(module, actual, &key, actual)?;
+        // Upstream reads expected[i] (b) BEFORE actual[i] (a).
         let b = interp.get_property_value(module, expected, &key, expected)?;
-        if !same_value(&a, &b) {
+        let a = interp.get_property_value(module, actual, &key, actual)?;
+        if !same_value(&b, &a) {
             return Ok(false);
         }
     }
@@ -3711,17 +3749,18 @@ fn compare_array_values(
 }
 
 /// Format an array-like as `"[a, b, c]"` (each element via `ToString`) for the
-/// mismatch diagnostic — the role `compareArray.format` plays upstream. Property
-/// reads go through `[[Get]]`; only called after a comparison already read the
-/// elements without throwing, so re-reading for the message is safe.
+/// mismatch diagnostic — the role `compareArray.format` plays upstream. The
+/// bound uses the same `ToNumber(length)` rule as the comparison; only called
+/// after a comparison already read the elements without throwing.
 fn format_array_like(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     value: &Value,
 ) -> Result<String, InterpError> {
-    let len = array_like_length(interp, module, value)?;
-    let mut parts = Vec::with_capacity(len);
-    for i in 0..len {
+    let length = interp.get_property_value(module, value, &Value::string("length"), value)?;
+    let bound = length_to_bound(&length);
+    let mut parts = Vec::with_capacity(bound);
+    for i in 0..bound {
         let v = interp.get_property_value(module, value, &Value::string(i.to_string()), value)?;
         parts.push(to_string(&v));
     }

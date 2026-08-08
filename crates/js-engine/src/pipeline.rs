@@ -1308,12 +1308,25 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             | ModuleStatus::Errored => return Ok(()),
             ModuleStatus::Linked => {}
             ModuleStatus::Unlinked | ModuleStatus::Linking => {
-                return Err(EngineError::Module(ModuleError::Link {
-                    module: self.graph.modules[module].key.clone(),
-                    message: format!(
-                        "GatherAsynchronousTransitiveDependencies on module in state {status:?}"
+                // Engine invariant, not a user module-link error: gather runs
+                // only over the linked graph, so these states mean a
+                // graph↔status-table desync (a VM/backend bug). Surface it as an
+                // `EngineFault` — the runner maps Fault to Incomplete (and, for
+                // a resolution-throws expectation, NOT to a spurious Pass the
+                // way a Module error would) — carrying the module's source/span.
+                let compiled = &self.graph.modules[module].compiled;
+                return Err(EngineError::Fault(js_vm::EngineFault::new(
+                    format!(
+                        "GatherAsynchronousTransitiveDependencies on module {:?} in state {status:?}",
+                        self.graph.modules[module].key,
                     ),
-                }));
+                    Some(compiled.source.clone()),
+                    vec![js_vm::RuntimeFrame {
+                        function: compiled.bytecode.main.name.clone(),
+                        span: compiled.bytecode.main.span,
+                        source: Some(compiled.source.clone()),
+                    }],
+                )));
             }
         }
         if self.graph.modules[module].metadata.has_top_level_await {
