@@ -3727,7 +3727,8 @@ fn compare_array_values(
     actual: &Value,
     expected: &Value,
 ) -> Result<bool, InterpError> {
-    // Upstream reads expected.length (b) BEFORE actual.length (a).
+    // Upstream reads expected.length (b) BEFORE actual.length (a), once, for the
+    // strict length check.
     let expected_len =
         interp.get_property_value(module, expected, &Value::string("length"), expected)?;
     let actual_len = interp.get_property_value(module, actual, &Value::string("length"), actual)?;
@@ -3735,8 +3736,20 @@ fn compare_array_values(
     if !value_eq_strict(&expected_len, &actual_len) {
         return Ok(false);
     }
-    let bound = length_to_bound(&actual_len);
-    for i in 0..bound {
+    // Upstream `for (var i = 0; i < a.length; i++)` RE-READS `actual.length` on
+    // every condition check, so a dynamic `length` getter drives the loop bound
+    // live — a getter that reports the strict-check length first, then grows,
+    // makes the loop compare the extra indices. The `actual_len` read above is
+    // intentionally discarded: caching it would bound the loop at the stale
+    // value and silently pass when the live getter would not.
+    let mut i: usize = 0;
+    loop {
+        let cur_actual_len =
+            interp.get_property_value(module, actual, &Value::string("length"), actual)?;
+        let bound = length_to_bound(&cur_actual_len);
+        if i >= bound {
+            break;
+        }
         let key = Value::string(i.to_string());
         // Upstream reads expected[i] (b) BEFORE actual[i] (a).
         let b = interp.get_property_value(module, expected, &key, expected)?;
@@ -3744,6 +3757,7 @@ fn compare_array_values(
         if !same_value(&b, &a) {
             return Ok(false);
         }
+        i += 1;
     }
     Ok(true)
 }

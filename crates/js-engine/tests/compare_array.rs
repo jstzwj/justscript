@@ -176,9 +176,50 @@ fn nan_length_fails_strict_length_check() {
     );
 }
 
-/// Property-read order matches upstream `compareArray`: `expected.length`
-/// before `actual.length`, then `expected[0]` before `actual[0]`. Getter
-/// side-effects observe the sequence `e-len, a-len, e-0, a-0`.
+/// Upstream `compareArray` is `for (var i = 0; i < a.length; i++)`, which
+/// RE-READS `actual.length` on every loop condition, so a dynamic `length`
+/// getter drives the loop bound live. A getter that reports the strict-check
+/// length first (matching `expected.length`), then grows, must make the loop
+/// compare the extra indices and throw when they differ. An impl that caches
+/// `actual.length` once would bound the loop at the stale value and silently
+/// pass — a false PASS. (Stage 9A-0.)
+#[test]
+fn dynamic_length_getter_drives_live_loop_bound() {
+    let value = run(
+        "function caught(fn) { try { fn(); return null; } catch (e) { return e; } }\n\
+         let calls = 0;\n\
+         const actual = {\n\
+             get length() {\n\
+                 calls += 1;\n\
+                 // 1st read is the strict check vs expected.length === 2, so it\n\
+                 // must report 2 to pass; every later loop-condition read reports\n\
+                 // 4, forcing the loop to also compare indices 2 and 3.\n\
+                 return calls === 1 ? 2 : 4;\n\
+             },\n\
+             0: 1, 1: 2, 2: 999, 3: 4,\n\
+         };\n\
+         const expected = [1, 2];\n\
+         const e = caught(function () { assert.compareArray(actual, expected); });\n\
+         // Must throw: index 2 (999) differs from expected[2] (undefined), which\n\
+         // is only reached when the loop re-reads length === 4. A single-read\n\
+         // impl would bound the loop at 2 and not throw (false PASS).\n\
+         e !== null && e.name === 'Test262Error' && calls >= 2;\n",
+    );
+    assert!(
+        boolean(&value),
+        "a dynamic length getter must re-drive the loop bound each iteration (upstream re-reads a.length)"
+    );
+}
+
+/// Property-read order matches upstream `compareArray`:
+///   `b.length !== a.length`            → reads expected.length then actual.length;
+///   `for (var i = 0; i < a.length; …)` → RE-READS actual.length on every
+///                                        condition check (i=0 enter, i=1 exit);
+///   `_isSameValue(b[i], a[i])`         → reads expected[i] then actual[i].
+/// For a 1-element equal pair the getter side-effect sequence is therefore
+/// `e-len, a-len, a-len, e-0, a-0, a-len` (6 reads — the strict check's
+/// `a.length`, the loop's enter re-read, and the loop's exit re-read all hit
+/// the `a.length` getter).
 #[test]
 fn length_and_element_reads_observe_upstream_order() {
     let value = run("const order = [];\n\
@@ -192,11 +233,11 @@ fn length_and_element_reads_observe_upstream_order() {
          };\n\
          let ok = true;\n\
          try { assert.compareArray(actual, expected); } catch (e) { ok = false; }\n\
-         ok && order.length === 4 &&\n\
-         order[0] === 'e-len' && order[1] === 'a-len' &&\n\
-         order[2] === 'e-0' && order[3] === 'a-0';\n");
+         ok && order.length === 6 &&\n\
+         order[0] === 'e-len' && order[1] === 'a-len' && order[2] === 'a-len' &&\n\
+         order[3] === 'e-0' && order[4] === 'a-0' && order[5] === 'a-len';\n");
     assert!(
         boolean(&value),
-        "reads must observe upstream order: expected.length, actual.length, expected[0], actual[0]"
+        "reads must observe upstream order: e-len, a-len(check), a-len(cond), e-0, a-0, a-len(cond)"
     );
 }
