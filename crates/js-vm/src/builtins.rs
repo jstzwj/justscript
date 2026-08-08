@@ -628,8 +628,8 @@ impl NativeFn for Builtin {
             ASSERT_NOT_SAME_VALUE => return assert_same_value(&args, true),
             ASSERT_THROWS => return assert_throws(interp, module, &args),
             ASSERT => return assert_truthy(&args),
-            ASSERT_COMPARE_ARRAY => return assert_compare_array(&args),
-            COMPARE_ARRAY => return compare_array_native(&args),
+            ASSERT_COMPARE_ARRAY => return assert_compare_array(interp, module, &args),
+            COMPARE_ARRAY => return compare_array_native(interp, module, &args),
             DONE => return done(interp, &args),
             PROMISE_CTOR => return promise_constructor(interp, module, &this, args),
             PROMISE_RESOLVE => {
@@ -3656,73 +3656,121 @@ fn done(interp: &mut Interpreter, args: &[Value]) -> Result<NativeResult, Interp
     }
 }
 
-/// Read a non-negative integer `length` from an array-like Value (an Array's
-/// `length` data property). Non-objects / missing `length` read as 0 — mirrors
-/// how the index iterator treats a missing length, and matches `compareArray`'s
-/// "primitive → empty" behavior.
-fn array_like_length(value: &Value) -> usize {
-    let len = crate::interp::get_property(value, &Value::string("length"));
-    match len.data() {
+/// Whether `value` is a primitive per test262's `isPrimitive`: not an Object
+/// and not a Function. `assert.compareArray` rejects a primitive
+/// actual/expected BEFORE comparing (the spec throws `Test262Error` for a
+/// primitive argument rather than reading properties off it).
+fn is_primitive(value: &Value) -> bool {
+    !matches!(value.data(), ValueData::Object(_) | ValueData::Function(_))
+}
+
+/// Read a non-negative integer `length` from an array-like Value via the real
+/// `[[Get]]` (`Interpreter::get_property_value`), so a throwing `length`
+/// getter, a Proxy `get` trap, or property access on `null`/`undefined`
+/// (TypeError) all propagate as-is. A present but non-numeric `length` reads
+/// as 0.
+fn array_like_length(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: &Value,
+) -> Result<usize, InterpError> {
+    let len = interp.get_property_value(module, value, &Value::string("length"), value)?;
+    Ok(match len.data() {
         ValueData::Integer(i) if *i >= 0 => *i as usize,
         ValueData::Number(n) if *n >= 0.0 && n.is_finite() => *n as usize,
         _ => 0,
-    }
+    })
 }
 
 /// `compareArray(actual, expected)` (test262 harness): `true` iff the two
 /// array-likes have equal `length` and are element-wise `SameValue`. This is
 /// the comparison core shared by the global `compareArray` and
-/// `assert.compareArray`.
-fn compare_array_values(actual: &Value, expected: &Value) -> bool {
-    let la = array_like_length(actual);
-    let le = array_like_length(expected);
+/// `assert.compareArray`. Every property read goes through `[[Get]]`, so getter
+/// throws, Proxy traps, and `null`/`undefined` TypeErrors propagate rather than
+/// being swallowed into a false `undefined === undefined` match.
+fn compare_array_values(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    actual: &Value,
+    expected: &Value,
+) -> Result<bool, InterpError> {
+    let la = array_like_length(interp, module, actual)?;
+    let le = array_like_length(interp, module, expected)?;
     if la != le {
-        return false;
+        return Ok(false);
     }
     for i in 0..la {
-        let a = crate::interp::get_property(actual, &Value::string(i.to_string()));
-        let b = crate::interp::get_property(expected, &Value::string(i.to_string()));
+        let key = Value::string(i.to_string());
+        let a = interp.get_property_value(module, actual, &key, actual)?;
+        let b = interp.get_property_value(module, expected, &key, expected)?;
         if !same_value(&a, &b) {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Format an array-like as `"[a, b, c]"` (each element via `ToString`) for the
-/// mismatch diagnostic — the role `compareArray.format` plays upstream.
-fn format_array_like(value: &Value) -> String {
-    let len = array_like_length(value);
+/// mismatch diagnostic — the role `compareArray.format` plays upstream. Property
+/// reads go through `[[Get]]`; only called after a comparison already read the
+/// elements without throwing, so re-reading for the message is safe.
+fn format_array_like(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: &Value,
+) -> Result<String, InterpError> {
+    let len = array_like_length(interp, module, value)?;
     let mut parts = Vec::with_capacity(len);
     for i in 0..len {
-        let v = crate::interp::get_property(value, &Value::string(i.to_string()));
+        let v = interp.get_property_value(module, value, &Value::string(i.to_string()), value)?;
         parts.push(to_string(&v));
     }
-    format!("[{}]", parts.join(", "))
+    Ok(format!("[{}]", parts.join(", ")))
 }
 
-/// Global `compareArray(actual, expected)` — returns a Boolean.
-fn compare_array_native(args: &[Value]) -> Result<NativeResult, InterpError> {
+/// Global `compareArray(actual, expected)` — returns a Boolean. Property-access
+/// exceptions propagate.
+fn compare_array_native(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
     let actual = args.get(0).cloned().unwrap_or_else(Value::undefined);
     let expected = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    Ok(NativeResult::Value(Value::boolean(compare_array_values(
-        &actual, &expected,
-    ))))
+    let eq = compare_array_values(interp, module, &actual, &expected)?;
+    Ok(NativeResult::Value(Value::boolean(eq)))
 }
 
 /// `assert.compareArray(actual, expected[, message])` — throw `Test262Error`
-/// unless the two array-likes have the same contents.
-fn assert_compare_array(args: &[Value]) -> Result<NativeResult, InterpError> {
+/// unless the two array-likes have the same contents. A primitive
+/// actual/expected is rejected with `Test262Error` BEFORE any property read
+/// (matching upstream `assert.js`); property-access exceptions from getters /
+/// Proxy traps / `null`/`undefined` propagate as-is.
+fn assert_compare_array(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
     let actual = args.get(0).cloned().unwrap_or_else(Value::undefined);
     let expected = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    if compare_array_values(&actual, &expected) {
+    if is_primitive(&actual) || is_primitive(&expected) {
+        let which = if is_primitive(&actual) {
+            "Actual"
+        } else {
+            "Expected"
+        };
+        return Err(InterpError::Throw(test262_error(&format!(
+            "{which} argument shouldn't be primitive"
+        ))));
+    }
+    if compare_array_values(interp, module, &actual, &expected)? {
         return Ok(NativeResult::Value(Value::undefined()));
     }
     let prefix = args.get(2).map(to_string).unwrap_or_default();
     let msg = format!(
-        "{prefix}Expected {} and {} to have the same contents",
-        format_array_like(&actual),
-        format_array_like(&expected),
+        "{prefix}Actual {} and expected {} should have the same contents",
+        format_array_like(interp, module, &actual)?,
+        format_array_like(interp, module, &expected)?,
     );
     Err(InterpError::Throw(test262_error(&msg)))
 }

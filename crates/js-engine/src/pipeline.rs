@@ -1230,7 +1230,11 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 js_syntax::ImportPhase::Defer => {
                     let mut exec_list = Vec::new();
                     let mut gather_seen = HashSet::new();
-                    self.gather_async_transitive_deps(dependency, &mut exec_list, &mut gather_seen);
+                    self.gather_async_transitive_deps(
+                        dependency,
+                        &mut exec_list,
+                        &mut gather_seen,
+                    )?;
                     for async_dep in exec_list {
                         if seen.insert(async_dep) {
                             dependency_order.push(async_dep);
@@ -1267,8 +1271,14 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     /// import-defer proposal): collect the TLA modules reachable from a deferred
     /// request's target into `exec_list`, in a stable source order.
     ///
-    /// 1. A module already evaluating (`Evaluating`) or done (`Evaluated`)
-    ///    contributes nothing — it is (being) handled elsewhere.
+    /// 1. A module whose evaluation has already begun or finished — `Evaluating`,
+    ///    `EvaluatingAsync`, `Evaluated`, OR `Errored` — contributes nothing. The
+    ///    first three are (being) handled elsewhere; `Errored` is a completed
+    ///    module whose cached error already propagates via the normal status
+    ///    machinery, so re-gathering it would re-enter `inner_evaluation` and
+    ///    surface a spurious/duplicate failure. (An `EvaluatingAsync` module
+    ///    re-added here would also re-decrement its parents' pending counts,
+    ///    corrupting the async bookkeeping.)
     /// 2. `seen` breaks cycles (a deferred cone may be cyclic).
     /// 3. A module with `[[HasTLA]]` is appended and recursion STOPS: its own
     ///    sync dependencies are evaluated as part of evaluating it (via its own
@@ -1277,31 +1287,48 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     ///    defer-of-defer chain must still reach the TLA leaf) in source order.
     /// De-duplication keeps the first (source-order) occurrence of each TLA
     /// module, so the flattened order is deterministic.
+    ///
+    /// Returns `Err(Internal)` for `Unlinked`/`Linking` — gather runs only over
+    /// the linked graph, so those states mean a graph↔status-table desync that
+    /// must not be silently swallowed.
     fn gather_async_transitive_deps(
         &self,
         module: usize,
         exec_list: &mut Vec<usize>,
         seen: &mut HashSet<usize>,
-    ) {
-        let status = self.graph.status(module);
-        if status == ModuleStatus::Evaluating || status == ModuleStatus::Evaluated {
-            return;
-        }
+    ) -> Result<(), EngineError> {
         if !seen.insert(module) {
-            return;
+            return Ok(());
+        }
+        let status = self.graph.status(module);
+        match status {
+            ModuleStatus::Evaluating
+            | ModuleStatus::EvaluatingAsync
+            | ModuleStatus::Evaluated
+            | ModuleStatus::Errored => return Ok(()),
+            ModuleStatus::Linked => {}
+            ModuleStatus::Unlinked | ModuleStatus::Linking => {
+                return Err(EngineError::Module(ModuleError::Link {
+                    module: self.graph.modules[module].key.clone(),
+                    message: format!(
+                        "GatherAsynchronousTransitiveDependencies on module in state {status:?}"
+                    ),
+                }));
+            }
         }
         if self.graph.modules[module].metadata.has_top_level_await {
             if !exec_list.contains(&module) {
                 exec_list.push(module);
             }
-            return;
+            return Ok(());
         }
         for request in self.graph.modules[module].metadata.requests.iter() {
             let Some(&dependency) = self.graph.modules[module].dependencies.get(request) else {
                 continue;
             };
-            self.gather_async_transitive_deps(dependency, exec_list, seen);
+            self.gather_async_transitive_deps(dependency, exec_list, seen)?;
         }
+        Ok(())
     }
 
     fn start_module(&mut self, index: usize) -> Result<(), EngineError> {
@@ -1403,7 +1430,21 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         let parents = std::mem::take(&mut self.graph.modules[index].async_parent_modules);
         for parent in parents {
             let pending = &mut self.graph.modules[parent].pending_async_dependencies;
-            *pending = pending.saturating_sub(1);
+            // Checked decrement: a parent's pending count was incremented once
+            // per async dependency when that dependency was first observed
+            // async, and each dependency completes exactly once, so this count
+            // must still be positive. Hitting zero here means a module
+            // completed more than once (a graph/corruption bug) — surface it as
+            // Internal rather than silently masking the duplicate completion.
+            if *pending == 0 {
+                return Err(EngineError::Module(ModuleError::Link {
+                    module: self.graph.modules[parent].key.clone(),
+                    message: format!(
+                        "async dependency {index} completed more times than pending for parent"
+                    ),
+                }));
+            }
+            *pending -= 1;
             if *pending == 0
                 && self.graph.status(parent) == ModuleStatus::EvaluatingAsync
                 && !work.contains(&parent)

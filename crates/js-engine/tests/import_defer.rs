@@ -421,3 +421,74 @@ fn nested_sync_defer_grandchild_stays_lazy() {
         v => panic!("expected Boolean(true), got {v:?}"),
     }
 }
+
+/// GatherAsynchronousTransitiveDependencies must NOT re-add a module that is
+/// already mid-async-evaluation (`EvaluatingAsync`). Here `w` eagerly imports
+/// the TLA module `s` (so `s` suspends at its await before `x` is processed),
+/// and `x` defer-imports `z` whose cone reaches the SAME `s`. When `x`'s
+/// `gather(z)` walks into `s`, it must skip it (status `EvaluatingAsync`).
+///
+/// Decisive order check: with the skip, `x` has NO async dependency, so it runs
+/// synchronously DURING the entry's evaluation loop — before `s`'s await
+/// resolves — yielding `["s-start", "x", "s-end", "w"]`. Without the skip,
+/// gather would re-add `s`, making `x` await it, so `x` would run only after
+/// `s-end`/`w` — a different order. (`z` itself stays lazy: its body never
+/// runs, so "z" never appears.)
+#[test]
+fn gather_skips_module_already_in_async_evaluation() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "s.js",
+        "globalThis.order = (globalThis.order || []).concat('s-start');\nawait Promise.resolve(0);\nglobalThis.order.push('s-end');\nexport const sv = 1;\n",
+    );
+    loader.insert(
+        "w.js",
+        "import './s.js';\nglobalThis.order.push('w');\nexport const wv = 1;\n",
+    );
+    loader.insert(
+        "z.js",
+        "import './s.js';\nglobalThis.order.push('z');\nexport const zv = 1;\n",
+    );
+    loader.insert(
+        "x.js",
+        "import defer * as zNs from './z.js';\nglobalThis.order.push('x');\nexport const xv = 1;\n",
+    );
+    loader.insert(
+        "entry.js",
+        "import './w.js';\nimport './x.js';\nconst o = globalThis.order;\no.length === 4 && o[0] === 's-start' && o[1] === 'x' && o[2] === 's-end' && o[3] === 'w';\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "gather must skip an already-EvaluatingAsync TLA module (x runs before s resumes)"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// A deferred TLA module whose body throws is eagerly gathered + evaluated; on
+/// resume it throws, so the entry rejects (the error propagates — it is not
+/// swallowed into a silent pass, and the run does not hang or go incomplete).
+/// This exercises the gather → evaluate → `Errored` path of the worklist.
+#[test]
+fn gathered_throwing_tla_module_propagates_error_to_entry() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "throw-tla.js",
+        "globalThis.__runs = (globalThis.__runs || 0) + 1;\nawait Promise.resolve(0);\nthrow new Error('boom');\n",
+    );
+    loader.insert(
+        "entry.js",
+        "import defer * as ns from './throw-tla.js';\nglobalThis.__entryRan = true;\n",
+    );
+    let mut engine = engine();
+    let result = engine.run_module("entry.js", &loader);
+    assert!(
+        result.is_err(),
+        "entry must reject when a gathered deferred TLA dependency throws"
+    );
+}
