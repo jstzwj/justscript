@@ -3,9 +3,9 @@
 use crate::config::{EngineConfig, ExecutionMode};
 use crate::module::{
     analyze_module, fresh_module_environment, synthetic_text_module_source, CompiledModule,
-    DynamicResolution, ExportEntry, ImportedName, ModuleError, ModuleGraph, ModuleIdentity,
-    ModuleLoader, ModuleStatus, ModuleType, RequestEntry, RuntimeModule,
-    SYNTHETIC_JSON_MODULE_SOURCE,
+    DynamicResolution, ExportEntry, ImportedName, ModuleError, ModuleEvaluationState, ModuleGraph,
+    ModuleIdentity, ModuleLoadState, ModuleLoader, ModuleStatus, ModuleType, RequestEntry,
+    RuntimeModule, SYNTHETIC_JSON_MODULE_SOURCE,
 };
 use js_diagnostics::DiagnosticReport;
 use js_runtime::context::RealmContext;
@@ -203,11 +203,14 @@ impl Engine {
         let entry_index = self.load_module_graph(loader, &entry_identity, &mut graph)?;
         link_module(&mut graph, entry_index).map_err(EngineError::Module)?;
         for index in 0..graph.modules.len() {
-            // Skip records whose load did not complete (a transitive dependency
-            // — possibly under a `import defer` — failed to resolve). Their
-            // failure is surfaced as a dynamic-import Promise rejection, not a
-            // fatal "request was not loaded" link error here.
-            if graph.status(index) == ModuleStatus::Unlinked && graph.modules[index].loaded {
+            // Skip records whose load did not complete — only a `Loaded`
+            // record is linked. A `Loading` record is mid-recursion (cycle) and
+            // a `Failed` record is a partial load whose failure is surfaced as a
+            // dynamic-import Promise rejection, not a fatal "request was not
+            // loaded" link error here.
+            if graph.status(index) == ModuleStatus::Unlinked
+                && matches!(graph.modules[index].load_state, ModuleLoadState::Loaded)
+            {
                 link_module(&mut graph, index).map_err(EngineError::Module)?;
             }
         }
@@ -287,7 +290,34 @@ impl Engine {
                     .collect()
             })
             .collect();
-        interpreter.configure_module_graph(module_locals, module_has_tla, module_requested_deps);
+        // The Eval-phase adjacency used by the actual synchronous deferred
+        // evaluation. ReadyForSyncExecution must scan the WHOLE requested cone
+        // (all phases) to know the module can be evaluated without suspending,
+        // but the evaluation itself only runs the module's ordinary (Eval)
+        // dependencies — `import defer` children are NOT evaluated when their
+        // parent's namespace is touched (defer delays their evaluation until
+        // their own namespace is accessed). For a sync-ready cone this also
+        // covers GatherAsynchronousTransitiveDependencies' contribution (empty:
+        // ReadyForSync excluded every TLA module from the cone).
+        let module_evaluation_deps: Vec<Vec<usize>> = graph
+            .modules
+            .iter()
+            .map(|module| {
+                module
+                    .metadata
+                    .requests
+                    .iter()
+                    .filter(|request| request.phase == js_syntax::ImportPhase::Eval)
+                    .filter_map(|request| module.dependencies.get(request).copied())
+                    .collect()
+            })
+            .collect();
+        interpreter.configure_module_graph(
+            module_locals,
+            module_has_tla,
+            module_requested_deps,
+            module_evaluation_deps,
+        );
         // Share the single source of truth for module status (Engine↔VM) so a
         // deferred-namespace [[Get]] during evaluation reads LIVE status.
         interpreter.configure_module_evaluation_state(graph.evaluation_status.clone());
@@ -320,8 +350,16 @@ impl Engine {
         identity: &ModuleIdentity,
         graph: &mut ModuleGraph,
     ) -> Result<usize, EngineError> {
-        if let Some(index) = graph.by_key.get(identity) {
-            return Ok(*index);
+        if let Some(index) = graph.by_key.get(identity).copied() {
+            // The cache entry's transactional load state decides the outcome:
+            // a clean hit (`Loaded`) or a true cycle (`Loading`) reuses the
+            // slot; a record whose dependency load FAILED reproduces the SAME
+            // failure, so a second request for a partially-loaded module is not
+            // mis-resolved as a success.
+            return match &graph.modules[index].load_state {
+                ModuleLoadState::Loading | ModuleLoadState::Loaded => Ok(index),
+                ModuleLoadState::Failed(error) => Err(EngineError::Module(error.clone())),
+            };
         }
         let key = identity.canonical_url.as_str();
         let source_text = loader.load(key).map_err(|message| {
@@ -423,14 +461,14 @@ impl Engine {
                 false,
             ),
             deferred_namespace: None,
-            loaded: false,
-            // (Status lives on `ModuleGraph.evaluation_status`, appended below
-            // in lockstep with this `modules.push` so the index stays parallel.)
+            load_state: ModuleLoadState::Loading,
+            // (Evaluation state lives on `ModuleGraph.evaluation_status`,
+            // appended below in lockstep with this `modules.push` so the index
+            // stays parallel.)
             pending_async_dependencies: 0,
             async_parent_modules: Vec::new(),
             async_evaluation_order: None,
             evaluation_value: None,
-            evaluation_error: None,
             default_export_value,
             dynamic_import_waiters: Vec::new(),
             module_type: identity.module_type,
@@ -438,31 +476,57 @@ impl Engine {
         graph
             .evaluation_status
             .borrow_mut()
-            .push(ModuleStatus::Unlinked);
+            .push(ModuleEvaluationState::unlinked());
 
-        for request in requests {
-            // Validate the importer's attribute selection (C2) before resolving
-            // the dependency. Unsupported types surface as link errors.
-            let dep_module_type = request.resolve_module_type().map_err(|message| {
-                EngineError::Module(ModuleError::Link {
-                    module: key.to_string(),
-                    message,
-                })
-            })?;
-            let resolved = loader
-                .resolve(Some(key), &request.specifier)
-                .map_err(|message| {
-                    EngineError::Module(ModuleError::Resolve {
-                        referrer: Some(key.to_string()),
-                        specifier: request.specifier.clone(),
+        // Recursively load every static request (all phases — Eval, Source, and
+        // Defer). A failure here FAILS this record transactionally: the record is
+        // already published (`by_key` + `modules.push`) as `Loading`, so it is
+        // flipped to `Failed(cached)` and the same error propagates — a repeated
+        // identical request reproduces the failure instead of being mis-resolved
+        // as a clean hit. Dynamic preloads (below) catch their own errors and
+        // never fail this record.
+        let static_outcome: Result<(), EngineError> = (|| {
+            for request in requests {
+                // Validate the importer's attribute selection (C2) before
+                // resolving the dependency. Unsupported types surface as link
+                // errors.
+                let dep_module_type = request.resolve_module_type().map_err(|message| {
+                    EngineError::Module(ModuleError::Link {
+                        module: key.to_string(),
                         message,
                     })
                 })?;
-            let dep_identity = ModuleIdentity::new(resolved, dep_module_type);
-            let dependency = self.load_module_graph(loader, &dep_identity, graph)?;
-            graph.modules[index]
-                .dependencies
-                .insert(request, dependency);
+                let resolved =
+                    loader
+                        .resolve(Some(key), &request.specifier)
+                        .map_err(|message| {
+                            EngineError::Module(ModuleError::Resolve {
+                                referrer: Some(key.to_string()),
+                                specifier: request.specifier.clone(),
+                                message,
+                            })
+                        })?;
+                let dep_identity = ModuleIdentity::new(resolved, dep_module_type);
+                let dependency = self.load_module_graph(loader, &dep_identity, graph)?;
+                graph.modules[index]
+                    .dependencies
+                    .insert(request, dependency);
+            }
+            Ok(())
+        })();
+        if let Err(error) = static_outcome {
+            let cached = match &error {
+                EngineError::Module(module_error) => module_error.clone(),
+                // Non-module failures (e.g. a compile error surfacing through a
+                // dependency) are normalized to a Link error for caching so the
+                // repeated request still reproduces a deterministic failure.
+                other => ModuleError::Link {
+                    module: key.to_string(),
+                    message: other.to_string(),
+                },
+            };
+            graph.modules[index].load_state = ModuleLoadState::Failed(cached);
+            return Err(error);
         }
         for request in dynamic_requests {
             // Each dynamic-import `ModuleRequest` (specifier + phase + literal
@@ -499,11 +563,10 @@ impl Engine {
             graph.modules[index].dynamic_dependencies.push(resolution);
         }
         // The record is fully loaded: source parsed, every requested dependency
-        // (including defer and dynamic preloads) recursively resolved. A failed
-        // load returns early below this point is unreachable; a partial record
-        // (a transitive load failed mid-recursion) keeps `loaded = false` and is
-        // skipped by the link loop.
-        graph.modules[index].loaded = true;
+        // (including defer and dynamic preloads) recursively resolved. A partial
+        // record (a transitive load failed mid-recursion) was flipped to `Failed`
+        // above and returned early; only a fully loaded record reaches here.
+        graph.modules[index].load_state = ModuleLoadState::Loaded;
         Ok(index)
     }
 
@@ -1071,16 +1134,13 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                         .map_err(EngineError::from)?;
                 }
                 ModuleStatus::Errored => {
-                    let reason = self.graph.modules[target]
-                        .evaluation_error
-                        .clone()
-                        .unwrap_or_else(|| {
-                            js_vm::builtins::error_ctor(
-                                &Value::undefined(),
-                                &[Value::string("dynamic module evaluation failed")],
-                                "TypeError",
-                            )
-                        });
+                    let reason = self.graph.cached_error(target).unwrap_or_else(|| {
+                        js_vm::builtins::error_ctor(
+                            &Value::undefined(),
+                            &[Value::string("dynamic module evaluation failed")],
+                            "TypeError",
+                        )
+                    });
                     self.interpreter
                         .reject_host_promise(request.promise, reason);
                 }
@@ -1104,8 +1164,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             EngineError::Exception(exception) => exception.value,
             other => return Err(other),
         };
-        self.graph.set_status(index, ModuleStatus::Errored);
-        self.graph.modules[index].evaluation_error = Some(reason.clone());
+        self.graph.set_errored(index, reason.clone());
         let waiters = std::mem::take(&mut self.graph.modules[index].dynamic_import_waiters);
         if waiters.is_empty() {
             return Err(EngineError::Exception(js_vm::JsException {

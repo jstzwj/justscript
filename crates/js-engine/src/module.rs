@@ -120,11 +120,40 @@ impl ModuleLoader for FileModuleLoader {
     }
 }
 
-// `ModuleStatus` is defined in the VM crate (`js_vm::ModuleStatus`) so the
-// interpreter (ReadyForSyncExecution / deferred-namespace evaluation) and the
-// engine evaluation driver share ONE source of truth for a module's status.
-// Re-exported here for `js_engine::ModuleStatus` callers.
-pub use js_vm::ModuleStatus;
+// `ModuleStatus` / `ModuleEvaluationState` are defined in the VM crate
+// (`js_vm`) so the interpreter (ReadyForSyncExecution / deferred-namespace
+// evaluation) and the engine evaluation driver share ONE source of truth for a
+// module's status (and its cached error). Re-exported here for
+// `js_engine::ModuleStatus` / `js_engine::ModuleEvaluationState` callers.
+pub use js_vm::{ModuleEvaluationState, ModuleStatus};
+
+/// The transactional load state of a Module Record, tracked alongside the
+/// graph cache (`ModuleGraph::by_key`) so a request for a module whose load
+/// FAILED midway is NOT mistaken for a successfully loaded record on a later
+/// identical request.
+///
+/// `load_module_graph` inserts the cache entry (`by_key`) and pushes the record
+/// as soon as the source is parsed, BEFORE recursively loading its requested
+/// dependencies. A transitive load failure (e.g. a `import defer` target whose
+/// own dependency is missing) therefore leaves a record behind. The three states:
+///
+/// - [`ModuleLoadState::Loading`] — the record exists but its dependency load is
+///   not yet complete. A re-entrant request for the same identity (a true import
+///   cycle) reuses this slot and gets `Ok` (the cycle is resolved by the
+///   already-pushed record). The link loop does NOT link a `Loading` record.
+/// - [`ModuleLoadState::Loaded`] — every requested dependency recursively
+///   loaded. The link loop links only these. A repeated request is a clean
+///   cache hit (`Ok`).
+/// - [`ModuleLoadState::Failed`] — a dependency failed to resolve/load. A
+///   repeated request reproduces the SAME failure (`Err`), so two dynamic
+///   imports of a partially-loaded module both reject instead of the second one
+///   silently resolving to the partial record.
+#[derive(Clone, Debug)]
+pub(crate) enum ModuleLoadState {
+    Loading,
+    Loaded,
+    Failed(ModuleError),
+}
 
 #[derive(Clone, Debug)]
 pub enum ModuleError {
@@ -355,19 +384,17 @@ pub(crate) struct RuntimeModule {
     /// Per-Module-Record identity exposed by source-phase imports.
     pub module_source_cell: Cell,
     pub deferred_namespace: Option<Value>,
-    /// Whether `load_module_graph` finished loading this record (source parsed,
-    /// every requested dependency recursively loaded). A record whose load
-    /// FAILED midway (e.g. a transitive `import defer` target is missing) keeps
-    /// `loaded = false`, so the link loop skips it instead of producing a
-    /// spurious "request was not loaded" link error — the failure is surfaced
-    /// as the dynamic-import Promise rejection that triggered the load.
-    pub loaded: bool,
-    /// (Status lives on `ModuleGraph.evaluation_status`, shared Engine↔VM.)
+    /// Transactional load state — see [`ModuleLoadState`]. Replaces a bare
+    /// `loaded: bool`, which could not distinguish "loading" (cycle reuse) from
+    /// "loaded" (cache hit) from "failed" (reproduce the same error), so a
+    /// second request for a partially-loaded module was mis-resolved.
+    pub load_state: ModuleLoadState,
+    /// (Status + cached error live on `ModuleGraph.evaluation_status`, shared
+    /// Engine↔VM.)
     pub pending_async_dependencies: usize,
     pub async_parent_modules: Vec<usize>,
     pub async_evaluation_order: Option<u64>,
     pub evaluation_value: Option<Value>,
-    pub evaluation_error: Option<Value>,
     /// Pre-parsed default export for synthetic JSON modules (`ParseJSONModule`):
     /// the value produced by the engine's intrinsic JSON parser at load time,
     /// injected into the `*default*` cell without evaluating any bytecode. This
@@ -427,28 +454,46 @@ pub(crate) struct ModuleGraph {
     /// type). The same URL loaded as both JavaScript and
     /// `{ type: "text" }` therefore occupies two distinct slots.
     pub by_key: HashMap<ModuleIdentity, usize>,
-    /// The SINGLE source of truth for each module's evaluation status, indexed
-    /// by graph slot (parallel to `modules`). Shared by `Rc` into every
-    /// `Interpreter` so a deferred-namespace `[[Get]]` reads the LIVE status
-    /// while a module is mid-(async-)evaluation — no competing boolean table.
-    /// An entry (`Unlinked`) is appended in `load_module_graph` next to each
+    /// The SINGLE source of truth for each module's evaluation state (status
+    /// PLUS cached error), indexed by graph slot (parallel to `modules`).
+    /// Shared by `Rc` into every `Interpreter` so a deferred-namespace `[[Get]]`
+    /// reads the LIVE status while a module is mid-(async-)evaluation — no
+    /// competing boolean table, and the engine (`fail_module`) and the VM
+    /// (`evaluate_deferred_sync`) cache the SAME error for later re-throw. An
+    /// entry (`unlinked()`) is appended in `load_module_graph` next to each
     /// `modules.push`; access goes through [`status`](Self::status) /
-    /// [`set_status`](Self::set_status) so the `RefCell` borrow never crosses a
-    /// VM-dispatch boundary.
-    pub evaluation_status: Rc<RefCell<Vec<ModuleStatus>>>,
+    /// [`set_status`](Self::set_status) / [`cached_error`](Self::cached_error)
+    /// / [`set_errored`](Self::set_errored) so the `RefCell` borrow never
+    /// crosses a VM-dispatch boundary.
+    pub evaluation_status: Rc<RefCell<Vec<ModuleEvaluationState>>>,
 }
 
 impl ModuleGraph {
     /// Read a module's status (Copy out; the `RefCell` borrow is released
     /// before return).
     pub fn status(&self, index: usize) -> ModuleStatus {
-        self.evaluation_status.borrow()[index]
+        self.evaluation_status.borrow()[index].status
     }
 
     /// Write a module's status (the `RefCell` borrow_mut is released before
     /// return).
     pub fn set_status(&self, index: usize, status: ModuleStatus) {
-        self.evaluation_status.borrow_mut()[index] = status;
+        self.evaluation_status.borrow_mut()[index].status = status;
+    }
+
+    /// Read a module's cached evaluation error (`None` unless `Errored`).
+    pub fn cached_error(&self, index: usize) -> Option<Value> {
+        self.evaluation_status.borrow()[index].error.clone()
+    }
+
+    /// Atomically mark a module `Errored` and cache the original thrown value,
+    /// so a later namespace `[[Get]]` or `dynamic import(...)` re-throws /
+    /// rejects the SAME error object. The single source for both the status
+    /// transition and the cached error (no separate `evaluation_error` field).
+    pub fn set_errored(&self, index: usize, error: Value) {
+        let mut state = self.evaluation_status.borrow_mut();
+        state[index].status = ModuleStatus::Errored;
+        state[index].error = Some(error);
     }
 }
 

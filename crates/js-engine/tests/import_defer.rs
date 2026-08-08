@@ -164,3 +164,122 @@ fn deferred_transitive_link_failure_rejects_dynamic_import() {
         v => panic!("expected Boolean(true), got {v:?}"),
     }
 }
+
+/// Evaluating a deferred PARENT module does NOT evaluate its `import defer`
+/// children: defer delays a child's evaluation until ITS OWN namespace is
+/// touched. `ReadyForSyncExecution` scans the whole requested cone (so it can
+/// guarantee no suspension), but the actual evaluation runs only the parent's
+/// ordinary (Eval-phase) imports. Here the parent defer-imports the child;
+/// touching the parent's namespace runs the parent body exactly once and leaves
+/// the child un-evaluated. (Stage 8A used the all-phase adjacency for
+/// evaluation too, wrongly evaluating the defer child.)
+#[test]
+fn parent_deferred_evaluation_skips_sync_defer_child() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "child.js",
+        "globalThis.__childRuns = (globalThis.__childRuns || 0) + 1;\nexport const childVal = 1;\n",
+    );
+    loader.insert(
+        "parent.js",
+        "import defer * as childNs from './child.js';\nglobalThis.__parentRuns = (globalThis.__parentRuns || 0) + 1;\nexport const parentVal = 10;\n",
+    );
+    loader.insert(
+        "entry.js",
+        "import defer * as parentNs from './parent.js';\nparentNs.parentVal;\nglobalThis.__parentRuns === 1 && globalThis.__childRuns === undefined;\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "evaluating the parent namespace must not evaluate its defer child"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// A deferred module whose body throws caches the ORIGINAL error on the shared
+/// evaluation-state table: two namespace accesses re-throw the SAME error
+/// object (identity), and the body runs exactly once (the second access is a
+/// cache hit on the `Errored` status). (Stage 8A left the status stranded at
+/// `Evaluating`, so the second access threw a fresh `TypeError` instead.)
+#[test]
+fn throwing_deferred_module_same_error_twice() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "dep.js",
+        "globalThis.__runs = (globalThis.__runs || 0) + 1;\nthrow new Error('boom');\n",
+    );
+    loader.insert(
+        "entry.js",
+        "import defer * as ns from './dep.js';\nlet e1 = null, e2 = null;\ntry { ns.foo; } catch (e) { e1 = e; }\ntry { ns.foo; } catch (e) { e2 = e; }\ne1 instanceof Error && e2 instanceof Error && e1 === e2 && globalThis.__runs === 1;\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "a throwing deferred module must re-throw the same error and run its body once"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// A module that throws during evaluation caches its error on the SINGLE shared
+/// table, so a `dynamic import(...)` that triggers the failure and a LATER
+/// deferred-namespace access re-throw / reject with the SAME error object. The
+/// engine's `fail_module` and the VM's `evaluate_deferred_sync` share one cached
+/// value (no separate `evaluation_error` field).
+#[test]
+fn dynamic_import_failure_then_namespace_same_error() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("dep.js", "throw new Error('boom');\n");
+    loader.insert(
+        "entry.js",
+        "import defer * as ns from './dep.js';\nlet dynErr = null, nsErr = null;\ntry { await import('./dep.js'); } catch (e) { dynErr = e; }\ntry { ns.foo; } catch (e) { nsErr = e; }\ndynErr instanceof Error && nsErr instanceof Error && dynErr === nsErr;\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "dynamic import and deferred namespace must surface the same cached error"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// Two dynamic imports of the SAME partially-loaded module both REJECT. A
+/// partially-loaded record (its load failed mid-recursion because a transitive
+/// dependency is missing) is cached as `Failed`; the old `loaded: bool` cache
+/// mis-resolved the second request as a success. With `ModuleLoadState`, the
+/// second request reproduces the failure — neither import hangs nor resolves.
+#[test]
+fn two_dynamic_imports_of_partially_loaded_module_both_reject() {
+    let mut loader = MemoryModuleLoader::new();
+    // `partial.js` statically imports a missing module, so its load fails
+    // midway and its record stays behind as `Failed`.
+    loader.insert("partial.js", "import './missing.js';\n");
+    loader.insert(
+        "entry.js",
+        "let r1 = null, r2 = null;\ntry { await import('./partial.js'); } catch (e) { r1 = true; }\ntry { await import('./partial.js'); } catch (e) { r2 = true; }\nr1 === true && r2 === true;\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "two dynamic imports of a partially-loaded module must both reject"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}

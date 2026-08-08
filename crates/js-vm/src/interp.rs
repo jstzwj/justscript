@@ -134,12 +134,21 @@ struct DeferredModuleGraph {
     /// `ReadyForSyncExecution`: a deferred module with TLA can NEVER be
     /// synchronously evaluated from a namespace `[[Get]]`.
     has_tla: Vec<bool>,
-    /// ALL-phase requested-module adjacency (Eval AND Defer), used by
-    /// `ReadyForSyncExecution`'s dependency scan AND by `evaluate_deferred_sync`
-    /// (per spec, `[[RequestedModules]]` is all phases, so a deferred module's
-    /// defer dependencies are evaluated too). Module STATUS lives on the shared
-    /// `evaluation_status` table, not here (single source).
+    /// ALL-phase requested-module adjacency (Eval AND Defer), used ONLY by
+    /// `ReadyForSyncExecution`: a deferred module is sync-ready only if it AND
+    /// every requested dependency (including defer-imported ones) is Linked with
+    /// no TLA. This is the full cone scan that proves evaluation will not
+    /// suspend.
     requested_deps: Vec<Vec<usize>>,
+    /// The ordinary (Eval-phase) dependency adjacency used by the ACTUAL
+    /// synchronous deferred evaluation (`evaluate_deferred_sync`). It deliberately
+    /// EXCLUDES `import defer` children: touching a parent's namespace evaluates
+    /// the parent and its regular imports, but does NOT evaluate its defer
+    /// children (defer delays their evaluation until their own namespace is
+    /// accessed). For a sync-ready cone this also covers the
+    /// GatherAsynchronousTransitiveDependencies contribution, which is empty
+    /// here because ReadyForSyncExecution excluded every TLA module.
+    evaluation_deps: Vec<Vec<usize>>,
 }
 
 /// Per-execution mapping between `ModuleInstanceId` (stable identity) and the
@@ -424,12 +433,14 @@ pub struct Interpreter {
     /// `Rc<RefCell<...>>` with the engine so bytecode registered in one
     /// execution stays resolvable in the next — the foundation of `CodeId`.
     persistent: Rc<RefCell<crate::persistent::PersistentVmState>>,
-    /// The SINGLE source of truth for module evaluation status, shared (by
-    /// `Rc`) with the engine's `ModuleGraph.evaluation_status`. Lets a deferred
-    /// namespace `[[Get]]` read the LIVE status of a module while it is
-    /// mid-(async-)evaluation (ReadyForSyncExecution + the TypeError guard).
-    /// `None` for Script/eval runs (no module graph).
-    evaluation_status: Option<Rc<RefCell<Vec<crate::ModuleStatus>>>>,
+    /// The SINGLE source of truth for module evaluation state (status PLUS
+    /// cached error), shared (by `Rc`) with the engine's
+    /// `ModuleGraph.evaluation_status`. Lets a deferred namespace `[[Get]]` read
+    /// the LIVE status of a module while it is mid-(async-)evaluation
+    /// (ReadyForSyncExecution + the TypeError guard) and re-throw the SAME
+    /// cached error if it previously threw. `None` for Script/eval runs (no
+    /// module graph).
+    evaluation_status: Option<Rc<RefCell<Vec<crate::ModuleEvaluationState>>>>,
 }
 
 /// Hard cap on instructions per program. Generous enough for legitimate
@@ -838,11 +849,13 @@ impl Interpreter {
         locals: Vec<Vec<js_runtime::value::Cell>>,
         has_tla: Vec<bool>,
         requested_deps: Vec<Vec<usize>>,
+        evaluation_deps: Vec<Vec<usize>>,
     ) {
         self.deferred_modules = Some(DeferredModuleGraph {
             locals,
             has_tla,
             requested_deps,
+            evaluation_deps,
         });
     }
 
@@ -850,16 +863,17 @@ impl Interpreter {
         self.dynamic_imports = Some(resolutions);
     }
 
-    /// Install the shared module-evaluation-status table (the same
+    /// Install the shared module-evaluation-state table (the same
     /// `Rc<RefCell<...>>` the engine's `ModuleGraph` owns), so a deferred
     /// namespace `[[Get]]` can read a module's LIVE status while it is
-    /// mid-(async-)evaluation. Called once per `run_module`, after
-    /// `configure_module_graph`; `None`/absent for Script/eval runs.
+    /// mid-(async-)evaluation and re-throw its cached error. Called once per
+    /// `run_module`, after `configure_module_graph`; `None`/absent for
+    /// Script/eval runs.
     pub fn configure_module_evaluation_state(
         &mut self,
-        status: Rc<RefCell<Vec<crate::ModuleStatus>>>,
+        state: Rc<RefCell<Vec<crate::ModuleEvaluationState>>>,
     ) {
-        self.evaluation_status = Some(status);
+        self.evaluation_status = Some(state);
     }
 
     pub fn take_dynamic_import_requests(&mut self) -> Vec<DynamicImportRequest> {
@@ -6379,10 +6393,22 @@ impl Interpreter {
         let Some(module_index) = module_index else {
             return Ok(());
         };
-        // Status is the single source of truth (shared with the engine's
-        // evaluation driver). An already-evaluated module needs no work.
-        if self.module_status(module_index) == ModuleStatus::Evaluated {
-            return Ok(());
+        // Status + cached error are the single source of truth (shared with the
+        // engine's evaluation driver). An already-evaluated module needs no work.
+        match self.module_status(module_index)? {
+            ModuleStatus::Evaluated => return Ok(()),
+            // A module that previously threw re-throws the SAME cached error
+            // object — its body is never re-run. The engine's `fail_module` and
+            // `evaluate_deferred_sync` both cache the original value on the
+            // shared table, so a later namespace `[[Get]]` and a
+            // `dynamic import(...)` see one and the same error.
+            ModuleStatus::Errored => {
+                let cached = self
+                    .module_cached_error(module_index)?
+                    .unwrap_or_else(|| type_error("deferred module evaluation failed"));
+                return Err(InterpError::Throw(cached));
+            }
+            _ => {}
         }
         // ECMA-262 import-defer EnsureDeferredNamespaceEvaluation: if the module
         // is not yet evaluated and cannot be synchronously evaluated RIGHT NOW
@@ -6392,7 +6418,7 @@ impl Interpreter {
         // suspending module inline (the old nested-`step` path panicked here on
         // TLA via `unreachable!("nested module execution cannot suspend")`).
         let mut seen = std::collections::HashSet::new();
-        if !self.ready_for_sync_execution(module_index, &mut seen) {
+        if !self.ready_for_sync_execution(module_index, &mut seen)? {
             return Err(InterpError::Throw(type_error(
                 "Cannot evaluate deferred module synchronously: it is evaluating, \
                  awaits, or a requested dependency is not ready",
@@ -6405,40 +6431,98 @@ impl Interpreter {
         self.evaluate_deferred_sync(modules, module_index)
     }
 
-    /// Read a module's evaluation status from the shared table (single source).
-    /// `Unlinked` when no module graph is configured (Script/eval — a deferred
-    /// namespace is never observed there).
-    fn module_status(&self, index: usize) -> ModuleStatus {
-        self.evaluation_status
-            .as_ref()
-            .and_then(|state| state.borrow().get(index).copied())
-            .unwrap_or(ModuleStatus::Unlinked)
+    /// The shared evaluation-state table, or `Internal` when no module graph is
+    /// configured (Script/eval — a deferred namespace is never observed there,
+    /// so a read at that point is a corrupted invariant, NOT a silent `Unlinked`).
+    fn eval_state_table(
+        &self,
+    ) -> Result<&Rc<RefCell<Vec<crate::ModuleEvaluationState>>>, InterpError> {
+        self.evaluation_status.as_ref().ok_or_else(|| {
+            InterpError::Internal(
+                "deferred-namespace status read/written with no module evaluation state table"
+                    .into(),
+            )
+        })
     }
 
-    /// Write a module's evaluation status on the shared table.
-    fn set_module_status(&self, index: usize, status: ModuleStatus) {
-        if let Some(state) = self.evaluation_status.as_ref() {
-            if let Some(slot) = state.borrow_mut().get_mut(index) {
-                *slot = status;
-            }
+    /// Read a module's evaluation status from the shared table (single source).
+    /// A missing table or an out-of-bounds index is an `Internal` error — the
+    /// graph and the status table MUST stay slot-parallel, so a mismatch is a
+    /// bug to surface, never a silent fallback to `Unlinked` (which would mask
+    /// the corruption and re-evaluate, or skip, the wrong module).
+    fn module_status(&self, index: usize) -> Result<ModuleStatus, InterpError> {
+        let state = self.eval_state_table()?.borrow();
+        if index >= state.len() {
+            return Err(InterpError::Internal(format!(
+                "module evaluation state index {index} out of bounds (len {})",
+                state.len()
+            )));
         }
+        Ok(state[index].status)
+    }
+
+    /// Read a module's cached evaluation error (`None` unless `Errored`). Same
+    /// bounds contract as [`module_status`](Self::module_status).
+    fn module_cached_error(&self, index: usize) -> Result<Option<Value>, InterpError> {
+        let state = self.eval_state_table()?.borrow();
+        if index >= state.len() {
+            return Err(InterpError::Internal(format!(
+                "module evaluation state index {index} out of bounds (len {})",
+                state.len()
+            )));
+        }
+        Ok(state[index].error.clone())
+    }
+
+    /// Write a module's evaluation status on the shared table. Same bounds
+    /// contract as [`module_status`](Self::module_status) — no silent no-op.
+    fn set_module_status(&self, index: usize, status: ModuleStatus) -> Result<(), InterpError> {
+        let mut state = self.eval_state_table()?.borrow_mut();
+        if index >= state.len() {
+            return Err(InterpError::Internal(format!(
+                "module evaluation state index {index} out of bounds (len {})",
+                state.len()
+            )));
+        }
+        state[index].status = status;
+        Ok(())
+    }
+
+    /// Atomically mark a module `Errored` and cache the original thrown value
+    /// on the shared table, so a later namespace `[[Get]]` or
+    /// `dynamic import(...)` re-throws / rejects the SAME error object. Same
+    /// bounds contract as [`module_status`](Self::module_status).
+    fn set_module_errored(&self, index: usize, error: Value) -> Result<(), InterpError> {
+        let mut state = self.eval_state_table()?.borrow_mut();
+        if index >= state.len() {
+            return Err(InterpError::Internal(format!(
+                "module evaluation state index {index} out of bounds (len {})",
+                state.len()
+            )));
+        }
+        state[index].status = ModuleStatus::Errored;
+        state[index].error = Some(error);
+        Ok(())
     }
 
     /// ECMA-262 import-defer ReadyForSyncExecution: can `module` be evaluated to
     /// completion synchronously (no top-level await, nowhere to suspend)? A
     /// `seen` set terminates cycles (a module re-encountered mid-DFS is treated
     /// as ready — its evaluation is already in progress on an outer frame).
+    /// Scans the ALL-phase requested cone (`requested_deps`): a module is
+    /// sync-ready only if it AND every requested dependency (including
+    /// defer-imported ones) is Linked with no TLA.
     fn ready_for_sync_execution(
         &self,
         module: usize,
         seen: &mut std::collections::HashSet<usize>,
-    ) -> bool {
+    ) -> Result<bool, InterpError> {
         if !seen.insert(module) {
-            return true; // cycle — already being evaluated (or evaluated) above
+            return Ok(true); // cycle — already being evaluated (or evaluated) above
         }
-        match self.module_status(module) {
-            ModuleStatus::Evaluated => true,
-            ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => false,
+        match self.module_status(module)? {
+            ModuleStatus::Evaluated => Ok(true),
+            ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => Ok(false),
             ModuleStatus::Linked => {
                 let has_tla = self
                     .deferred_modules
@@ -6446,32 +6530,41 @@ impl Interpreter {
                     .and_then(|graph| graph.has_tla.get(module).copied())
                     .unwrap_or(false);
                 if has_tla {
-                    return false;
+                    return Ok(false);
                 }
                 let deps = self
                     .deferred_modules
                     .as_ref()
                     .and_then(|graph| graph.requested_deps.get(module).cloned())
                     .unwrap_or_default();
-                deps.iter()
-                    .all(|dependency| self.ready_for_sync_execution(*dependency, seen))
+                for dependency in deps {
+                    if !self.ready_for_sync_execution(dependency, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
             // Unlinked / Linking / Errored → not sync-ready.
-            _ => false,
+            _ => Ok(false),
         }
     }
 
     /// Synchronously evaluate a deferred module that ReadyForSyncExecution has
     /// confirmed is safe (Linked, no TLA, all requested deps sync-ready).
     /// Mirrors the engine's `inner_evaluation` structure: status guard →
-    /// Evaluating → recurse requested deps → run body → Evaluated. The
-    /// `Evaluating` guard terminates cycles (an outer frame owns the re-entry).
+    /// Evaluating → recurse the ordinary (Eval-phase) deps → run body →
+    /// Evaluated. The `Evaluating` guard terminates cycles (an outer frame owns
+    /// the re-entry). On ANY failure (a dep or the body throwing) the module is
+    /// flipped to `Errored` with the ORIGINAL error cached before the error
+    /// propagates — so a repeat access re-throws the same value and never
+    /// re-runs the body (it was previously left stranded at `Evaluating`, which
+    /// made the second access throw a fresh `TypeError` instead).
     fn evaluate_deferred_sync(
         &mut self,
         modules: &BytecodeGraph<'_>,
         module_index: usize,
     ) -> Result<(), InterpError> {
-        match self.module_status(module_index) {
+        match self.module_status(module_index)? {
             ModuleStatus::Evaluated | ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => {
                 return Ok(())
             }
@@ -6482,14 +6575,50 @@ impl Interpreter {
                 )));
             }
         }
-        self.set_module_status(module_index, ModuleStatus::Evaluating);
-        let (requested_deps, locals) = {
+        self.set_module_status(module_index, ModuleStatus::Evaluating)?;
+        let outcome = self.run_deferred_module_body(modules, module_index);
+        match outcome {
+            Ok(()) => {
+                self.set_module_status(module_index, ModuleStatus::Evaluated)?;
+                Ok(())
+            }
+            Err(InterpError::Throw(value)) => {
+                // The body (or an ordinary Eval dependency) threw: cache the
+                // ORIGINAL error and flip to Errored atomically, then propagate
+                // the same value. A later namespace [[Get]] / dynamic import
+                // reads this cached value back.
+                self.set_module_errored(module_index, value.clone())?;
+                Err(InterpError::Throw(value))
+            }
+            Err(error) => {
+                // A non-JS-throw internal fault: still mark Errored (no cached
+                // value) so re-access fails fast via ReadyForSync=false, and
+                // propagate the original internal error for diagnosis.
+                self.set_module_status(module_index, ModuleStatus::Errored)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Run the deferred module's ordinary (Eval-phase) dependencies, then its
+    /// body. The status guard and the `Evaluating` transition are the caller's
+    /// ([`evaluate_deferred_sync`](Self::evaluate_deferred_sync)); this performs
+    /// only the work and returns the raw outcome so the caller caches the error
+    /// on failure. Uses `evaluation_deps` (NOT the all-phase `requested_deps`):
+    /// touching a parent namespace evaluates the parent and its regular imports
+    /// but NOT its `import defer` children.
+    fn run_deferred_module_body(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        module_index: usize,
+    ) -> Result<(), InterpError> {
+        let (evaluation_deps, locals) = {
             let graph = self.deferred_modules.as_ref().ok_or_else(|| {
                 InterpError::Internal("deferred namespace has no registered module graph".into())
             })?;
             (
                 graph
-                    .requested_deps
+                    .evaluation_deps
                     .get(module_index)
                     .cloned()
                     .unwrap_or_default(),
@@ -6498,7 +6627,7 @@ impl Interpreter {
                 })?,
             )
         };
-        for dependency in requested_deps {
+        for dependency in evaluation_deps {
             self.evaluate_deferred_sync(modules, dependency)?;
         }
         let module = modules.get(module_index).copied().ok_or_else(|| {
@@ -6548,7 +6677,6 @@ impl Interpreter {
         if let Some(frame) = self.frames.last_mut() {
             let _ = frame.stack.pop();
         }
-        self.set_module_status(module_index, ModuleStatus::Evaluated);
         Ok(())
     }
 
@@ -9216,6 +9344,51 @@ mod tests {
                 panic!("expected InterpError::Internal for an unregistered code id, got {other:?}")
             }
         }
+    }
+
+    /// A deferred-namespace status read/write MUST surface a missing or
+    /// out-of-bounds evaluation-state table as `InterpError::Internal`. The graph
+    /// and the status table are kept slot-parallel by construction, so a mismatch
+    /// is a corrupted invariant — never a silent fallback to `Unlinked` (which
+    /// would re-evaluate or skip the wrong module) and never a `panic`. Forged
+    /// index 5 is out of bounds for the single-entry table installed below, and
+    /// `fresh()` carries no table at all.
+    #[test]
+    fn evaluation_state_table_out_of_bounds_is_internal_not_silent() {
+        let mut interp = Interpreter::fresh();
+        // No table configured (Script/eval): a read must NOT silently yield
+        // `Unlinked`.
+        match interp.module_status(0) {
+            Err(InterpError::Internal(msg)) => assert!(
+                msg.contains("state"),
+                "expected an Internal error mentioning the state table, got: {msg}"
+            ),
+            other => panic!("missing table must be Internal, got {other:?}"),
+        }
+        // Install a single-entry table; index 5 is out of bounds.
+        let table = Rc::new(RefCell::new(vec![crate::ModuleEvaluationState {
+            status: ModuleStatus::Linked,
+            error: None,
+        }]));
+        interp.configure_module_evaluation_state(table);
+        match interp.module_status(5) {
+            Err(InterpError::Internal(msg)) => assert!(
+                msg.contains("out of bounds"),
+                "expected an out-of-bounds Internal error, got: {msg}"
+            ),
+            other => panic!("OOB index must be Internal, got {other:?}"),
+        }
+        match interp.set_module_status(5, ModuleStatus::Evaluating) {
+            Err(InterpError::Internal(_)) => {}
+            other => panic!("OOB set must be Internal, got {other:?}"),
+        }
+        match interp.module_cached_error(5) {
+            Err(InterpError::Internal(_)) => {}
+            other => panic!("OOB error read must be Internal, got {other:?}"),
+        }
+        // In-bounds access still works and is unchanged by the hardening.
+        assert_eq!(interp.module_status(0).unwrap(), ModuleStatus::Linked);
+        assert!(interp.module_cached_error(0).unwrap().is_none());
     }
 
     // ---- IteratorRecord / iterator-opcode semantics -----------------------
