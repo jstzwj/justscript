@@ -33,20 +33,25 @@ fn data(value: &Value) -> ValueData {
     value.data().clone()
 }
 
-/// A deferred module with a top-level `await` can NEVER be synchronously
-/// evaluated from a namespace `[[Get]]`. Nothing eager-imports it here, so it
-/// stays `Linked`; `ns.foo` MUST throw `TypeError` (ReadyForSyncExecution is
-/// false because `[[HasTLA]]` is true), not panic and not run the body.
+/// `import defer * as ns` of a module with a top-level `await` EAGERLY
+/// evaluates that target: `GatherAsynchronousTransitiveDependencies` pulls the
+/// TLA module into the evaluation list, so by the time the importing module's
+/// body runs the deferred module has completed and a namespace `[[Get]]` returns
+/// its export. It does NOT throw — defer delays only synchronous evaluation; the
+/// async evaluation of a TLA target still runs ahead of the importer. (Stage
+/// 8A.1 left the module `Linked` and made `ns.foo` throw `TypeError`; Stage 8A.2
+/// makes the gather evaluate it eagerly. Covers: defer directly to a TLA module,
+/// TLA executes eagerly.)
 #[test]
-fn deferred_namespace_with_tla_throws_typeerror() {
+fn deferred_tla_module_is_eagerly_evaluated() {
     let mut loader = MemoryModuleLoader::new();
     loader.insert(
         "dep.js",
-        "await Promise.resolve(1);\nexport const foo = 1;\n",
+        "globalThis.__depRan = (globalThis.__depRan || 0) + 1;\nawait Promise.resolve(1);\nexport const foo = 7;\n",
     );
     loader.insert(
         "entry.js",
-        "import defer * as ns from './dep.js';\nlet r = false;\ntry { ns.foo; } catch (e) { r = e instanceof TypeError; }\nr;\n",
+        "import defer * as ns from './dep.js';\nns.foo === 7 && globalThis.__depRan === 1;\n",
     );
     let mut engine = engine();
     let result = engine
@@ -55,7 +60,7 @@ fn deferred_namespace_with_tla_throws_typeerror() {
     match data(&result.value) {
         ValueData::Boolean(b) => assert!(
             b,
-            "ns.foo on a TLA deferred module must throw TypeError before evaluation"
+            "a deferred TLA module is eagerly evaluated; ns.foo returns its export, body runs once"
         ),
         v => panic!("expected Boolean(true), got {v:?}"),
     }
@@ -279,6 +284,139 @@ fn two_dynamic_imports_of_partially_loaded_module_both_reject() {
         ValueData::Boolean(b) => assert!(
             b,
             "two dynamic imports of a partially-loaded module must both reject"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// A deferred target that ITSELF has no TLA, but eagerly imports a TLA module:
+/// `GatherAsynchronousTransitiveDependencies` reaches past the sync wrapper and
+/// eagerly evaluates only the TLA leaf. The sync wrapper stays lazy until its
+/// own namespace is touched. (Covers: defer target reaches a TLA through a sync
+/// wrapper; only the TLA cone is eagerly evaluated.)
+#[test]
+fn defer_reaches_tla_through_sync_wrapper_only_tla_eager() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "tla.js",
+        "globalThis.__tlaRan = 1;\nawait Promise.resolve(0);\nexport const x = 5;\n",
+    );
+    loader.insert(
+        "wrapper.js",
+        "import './tla.js';\nglobalThis.__wrapperRan = 1;\nexport { x } from './tla.js';\n",
+    );
+    loader.insert(
+        "entry.js",
+        "import defer * as ns from './wrapper.js';\nconst tlaDone = globalThis.__tlaRan === 1;\nconst wrapperLazy = globalThis.__wrapperRan === undefined;\nns.x;\ntlaDone && wrapperLazy && globalThis.__wrapperRan === 1 && ns.x === 5;\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "only the TLA leaf (not the sync wrapper) is eagerly evaluated through a deferred target"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// A TLA module's OWN synchronous dependencies are eagerly evaluated too, as
+/// part of evaluating the TLA module (its `inner_evaluation` runs its Eval deps
+/// before its body). The intermediate non-TLA deferred module stays lazy until
+/// its namespace is touched. (Covers: the TLA's sync dependency is eagerly
+/// evaluated.)
+#[test]
+fn sync_dependency_of_deferred_tla_is_eager() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("dep.js", "globalThis.__depRan = 1;\nexport const d = 9;\n");
+    loader.insert(
+        "tla-with-dep.js",
+        "import './dep.js';\nglobalThis.__tlaRan = 1;\nawait Promise.resolve(0);\nexport const x = 9;\n",
+    );
+    loader.insert(
+        "imports-tla-with-dep.js",
+        "import './tla-with-dep.js';\nglobalThis.__importsRan = 1;\nexport { x } from './tla-with-dep.js';\n",
+    );
+    loader.insert(
+        "entry.js",
+        "import defer * as ns from './imports-tla-with-dep.js';\nconst depDone = globalThis.__depRan === 1;\nconst tlaDone = globalThis.__tlaRan === 1;\nconst importsLazy = globalThis.__importsRan === undefined;\nns.x;\ndepDone && tlaDone && importsLazy && globalThis.__importsRan === 1;\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "the TLA's own sync dependency is eagerly evaluated with it; the wrapper stays lazy"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// Stable flattening order across mixed Eval and Defer requests: a `import
+/// defer` of a sync module contributes NOTHING to the evaluation list (no TLA in
+/// its cone), so the module is evaluated at the position of its ordinary (Eval)
+/// import, in source order, with its own Eval dependencies first. (Covers: a
+/// mix of defer/Eval dependencies produces a stable flattened evaluation order.)
+#[test]
+fn mixed_defer_and_eval_dependencies_flatten_in_source_order() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("setup.js", "globalThis.ev = [];\n");
+    loader.insert("a.js", "globalThis.ev.push(10);\nexport const a = 1;\n");
+    loader.insert("c.js", "globalThis.ev.push(30);\nexport const c = 1;\n");
+    loader.insert(
+        "b.js",
+        "import './c.js';\nglobalThis.ev.push(20);\nexport const b = 1;\n",
+    );
+    loader.insert(
+        "entry.js",
+        "import './setup.js';\nimport defer * as nsB from './b.js';\nimport './a.js';\nimport './b.js';\nglobalThis.ev.length === 3 && globalThis.ev[0] === 10 && globalThis.ev[1] === 30 && globalThis.ev[2] === 20;\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "defer contributes nothing; the module evaluates at its Eval-import position in order"
+        ),
+        v => panic!("expected Boolean(true), got {v:?}"),
+    }
+}
+
+/// `import defer` of a sync module that ITSELF `import defer`s another sync
+/// module: evaluating the outer namespace evaluates the outer module only; the
+/// deferred grandchild stays lazy. GatherAsynchronousTransitiveDependencies
+/// returns nothing for an all-sync cone, so nested defer does not pull the
+/// grandchild in eagerly. (Covers: a synchronous deferred sub-dependency stays
+/// lazy even through a deeper defer chain.)
+#[test]
+fn nested_sync_defer_grandchild_stays_lazy() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "leaf.js",
+        "globalThis.__leafRan = 1;\nexport const lv = 1;\n",
+    );
+    loader.insert(
+        "mid.js",
+        "import defer * as leafNs from './leaf.js';\nglobalThis.__midRan = 1;\nexport const mv = 2;\n",
+    );
+    loader.insert(
+        "entry.js",
+        "import defer * as ns from './mid.js';\nns.mv;\nglobalThis.__midRan === 1 && globalThis.__leafRan === undefined;\n",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::Boolean(b) => assert!(
+            b,
+            "a nested sync defer grandchild must stay lazy when the outer namespace is touched"
         ),
         v => panic!("expected Boolean(true), got {v:?}"),
     }

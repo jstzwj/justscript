@@ -1201,15 +1201,45 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         }
         self.graph.set_status(index, ModuleStatus::Evaluating);
 
+        // Build the evaluation dependency list in source order, dispatching on
+        // each request's phase (ECMA-262 InnerModuleEvaluation as modified by
+        // the import-defer proposal):
+        //  - Eval requests are evaluated directly (ordinary imports).
+        //  - Defer requests do NOT evaluate the requested module synchronously,
+        //    but GatherAsynchronousTransitiveDependencies collects the TLA
+        //    modules in the defer cone — those MUST be eagerly awaited, because
+        //    defer delays only synchronous evaluation, never the async one. A
+        //    defer cone with no TLA contributes nothing (the whole point: the
+        //    deferred sub-graph stays lazy until its own namespace is touched).
+        //  - Source requests carry no evaluation dependency.
+        // The result is stably de-duplicated; the existing async-parent /
+        // pending-dependency machinery then drives evaluation exactly as for
+        // ordinary dependencies.
         let mut seen = HashSet::new();
-        let dependency_order: Vec<_> = self.graph.modules[index]
-            .metadata
-            .requests
-            .iter()
-            .filter(|request| request.phase == js_syntax::ImportPhase::Eval)
-            .filter_map(|request| self.graph.modules[index].dependencies.get(request).copied())
-            .filter(|dependency| seen.insert(*dependency))
-            .collect();
+        let mut dependency_order: Vec<usize> = Vec::new();
+        for request in self.graph.modules[index].metadata.requests.iter() {
+            let Some(&dependency) = self.graph.modules[index].dependencies.get(request) else {
+                continue;
+            };
+            match request.phase {
+                js_syntax::ImportPhase::Eval => {
+                    if seen.insert(dependency) {
+                        dependency_order.push(dependency);
+                    }
+                }
+                js_syntax::ImportPhase::Defer => {
+                    let mut exec_list = Vec::new();
+                    let mut gather_seen = HashSet::new();
+                    self.gather_async_transitive_deps(dependency, &mut exec_list, &mut gather_seen);
+                    for async_dep in exec_list {
+                        if seen.insert(async_dep) {
+                            dependency_order.push(async_dep);
+                        }
+                    }
+                }
+                js_syntax::ImportPhase::Source => {}
+            }
+        }
         for dependency in dependency_order {
             self.inner_evaluation(dependency)?;
             if self.graph.status(dependency) == ModuleStatus::EvaluatingAsync {
@@ -1233,31 +1263,75 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         }
     }
 
-    fn start_module(&mut self, index: usize) -> Result<(), EngineError> {
-        // Synthetic JSON modules never execute bytecode: their default export is
-        // the host-parsed JSON value (`ParseJSONModule`), pre-set into the
-        // `*default*` cell at load time. Running the skeleton's
-        // `export default null;` would clobber it, and would also re-introduce a
-        // realm-global dependency if the skeleton ever changed — so skip
-        // evaluation entirely. The module completes immediately; importers and
-        // the namespace read the pre-set cell.
-        if self.graph.modules[index].module_type == ModuleType::Json
-            && self.graph.modules[index].default_export_value.is_some()
-        {
-            return self.complete_module(index, Value::undefined());
+    /// GatherAsynchronousTransitiveDependencies (ECMA-262, as modified by the
+    /// import-defer proposal): collect the TLA modules reachable from a deferred
+    /// request's target into `exec_list`, in a stable source order.
+    ///
+    /// 1. A module already evaluating (`Evaluating`) or done (`Evaluated`)
+    ///    contributes nothing — it is (being) handled elsewhere.
+    /// 2. `seen` breaks cycles (a deferred cone may be cyclic).
+    /// 3. A module with `[[HasTLA]]` is appended and recursion STOPS: its own
+    ///    sync dependencies are evaluated as part of evaluating it (via its own
+    ///    `inner_evaluation`), so they need not be gathered separately.
+    /// 4. Otherwise recurse into ALL of its requested modules (every phase — a
+    ///    defer-of-defer chain must still reach the TLA leaf) in source order.
+    /// De-duplication keeps the first (source-order) occurrence of each TLA
+    /// module, so the flattened order is deterministic.
+    fn gather_async_transitive_deps(
+        &self,
+        module: usize,
+        exec_list: &mut Vec<usize>,
+        seen: &mut HashSet<usize>,
+    ) {
+        let status = self.graph.status(module);
+        if status == ModuleStatus::Evaluating || status == ModuleStatus::Evaluated {
+            return;
         }
-        let locals = self.graph.modules[index].environment.snapshot();
-        match self
-            .interpreter
-            .start_module_in_graph_report(self.bytecodes, index, locals, self.code_ids[index])
-            .map_err(EngineError::from)?
-        {
+        if !seen.insert(module) {
+            return;
+        }
+        if self.graph.modules[module].metadata.has_top_level_await {
+            if !exec_list.contains(&module) {
+                exec_list.push(module);
+            }
+            return;
+        }
+        for request in self.graph.modules[module].metadata.requests.iter() {
+            let Some(&dependency) = self.graph.modules[module].dependencies.get(request) else {
+                continue;
+            };
+            self.gather_async_transitive_deps(dependency, exec_list, seen);
+        }
+    }
+
+    fn start_module(&mut self, index: usize) -> Result<(), EngineError> {
+        match self.launch_module(index)? {
             js_vm::ModuleExecution::Completed(value) => self.complete_module(index, value),
             js_vm::ModuleExecution::Suspended => {
                 self.mark_async(index);
                 Ok(())
             }
         }
+    }
+
+    /// Begin evaluating `index` for the first time — either the entry / a module
+    /// whose async dependencies have all completed, or a module with no async
+    /// dependencies at all. Returns the raw execution outcome WITHOUT advancing
+    /// the completion cascade; [`start_module`] drives the cascade for a
+    /// top-level launch, and [`complete_module`]'s worklist drives it for the
+    /// cascaded launches. Synthetic JSON modules complete immediately without
+    /// running bytecode (their default export is the host-parsed JSON value,
+    /// pre-set into the `*default*` cell at load time).
+    fn launch_module(&mut self, index: usize) -> Result<js_vm::ModuleExecution, EngineError> {
+        if self.graph.modules[index].module_type == ModuleType::Json
+            && self.graph.modules[index].default_export_value.is_some()
+        {
+            return Ok(js_vm::ModuleExecution::Completed(Value::undefined()));
+        }
+        let locals = self.graph.modules[index].environment.snapshot();
+        self.interpreter
+            .start_module_in_graph_report(self.bytecodes, index, locals, self.code_ids[index])
+            .map_err(EngineError::from)
     }
 
     fn mark_async(&mut self, index: usize) {
@@ -1269,6 +1343,49 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     }
 
     fn complete_module(&mut self, index: usize, value: Value) -> Result<(), EngineError> {
+        let mut work: Vec<usize> = Vec::new();
+        self.finish_module(index, value, &mut work)?;
+        // Drive the completion cascade iteratively. Each step launches the
+        // runnable module with the LOWEST async-evaluation-order (DFS order),
+        // matching the spec's evaluation-list ordering — the same global order
+        // the old `gather_available_ancestors` batch used. A synchronous
+        // completion enqueues its newly-runnable DIRECT parents for a later
+        // step; a module that re-suspends on its own top-level `await`
+        // enqueues nothing, so ITS parents become runnable only when it later
+        // reaches `Evaluated`. That is the fix: the old eager recursion walked
+        // through a runnable-but-incomplete module and pre-decremented its
+        // parents, which started a dependent before a re-suspending async
+        // dependency finished (the import-defer flattening-order diamond).
+        while let Some(pos) = (0..work.len()).min_by_key(|&i| {
+            self.graph.modules[work[i]]
+                .async_evaluation_order
+                .unwrap_or(u64::MAX)
+        }) {
+            let module = work.swap_remove(pos);
+            if self.graph.status(module) != ModuleStatus::EvaluatingAsync
+                || self.graph.modules[module].pending_async_dependencies != 0
+            {
+                continue;
+            }
+            match self.launch_module(module)? {
+                js_vm::ModuleExecution::Completed(v) => self.finish_module(module, v, &mut work)?,
+                js_vm::ModuleExecution::Suspended => self.mark_async(module),
+            }
+        }
+        Ok(())
+    }
+
+    /// Mark `index` Evaluated with `value`, resolve its dynamic-import waiters,
+    /// then notify its DIRECT dependents and enqueue any that just became
+    /// runnable. Does NOT recurse: a runnable parent may still suspend before
+    /// completing, so its own parents are reached only when it finishes (via a
+    /// later step of [`complete_module`]'s worklist).
+    fn finish_module(
+        &mut self,
+        index: usize,
+        value: Value,
+        work: &mut Vec<usize>,
+    ) -> Result<(), EngineError> {
         self.graph.set_status(index, ModuleStatus::Evaluated);
         self.graph.modules[index].evaluation_value = Some(value);
 
@@ -1283,36 +1400,18 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 .map_err(EngineError::from)?;
         }
 
-        let mut available = Vec::new();
-        self.gather_available_ancestors(index, &mut available);
-        available.sort_by_key(|parent| {
-            self.graph.modules[*parent]
-                .async_evaluation_order
-                .unwrap_or(u64::MAX)
-        });
-        for parent in available {
-            if self.graph.status(parent) == ModuleStatus::EvaluatingAsync
-                && self.graph.modules[parent].pending_async_dependencies == 0
-            {
-                self.start_module(parent)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn gather_available_ancestors(&mut self, index: usize, available: &mut Vec<usize>) {
         let parents = std::mem::take(&mut self.graph.modules[index].async_parent_modules);
         for parent in parents {
             let pending = &mut self.graph.modules[parent].pending_async_dependencies;
             *pending = pending.saturating_sub(1);
             if *pending == 0
                 && self.graph.status(parent) == ModuleStatus::EvaluatingAsync
-                && !available.contains(&parent)
+                && !work.contains(&parent)
             {
-                available.push(parent);
-                self.gather_available_ancestors(parent, available);
+                work.push(parent);
             }
         }
+        Ok(())
     }
 }
 

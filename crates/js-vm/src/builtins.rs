@@ -198,8 +198,15 @@ pub mod id {
     /// the throw seeds the `%SuppressedError%` aggregation chain. The bound
     /// disposer is carried in `bound_object`.
     pub const SYNC_DISPOSE_FALLBACK: u16 = 142;
+    /// Global `compareArray(actual, expected)` — the test262 harness helper
+    /// returning a Boolean (equal length + element-wise SameValue). Exposed both
+    /// as a global and as the comparison core of `assert.compareArray`.
+    pub const COMPARE_ARRAY: u16 = 143;
+    /// `assert.compareArray(actual, expected[, message])` — throws Test262Error
+    /// unless `compareArray(actual, expected)` is true.
+    pub const ASSERT_COMPARE_ARRAY: u16 = 144;
     /// One-past-the-last id (for registering the dispatch table).
-    pub const COUNT: u16 = 143;
+    pub const COUNT: u16 = 145;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -621,6 +628,8 @@ impl NativeFn for Builtin {
             ASSERT_NOT_SAME_VALUE => return assert_same_value(&args, true),
             ASSERT_THROWS => return assert_throws(interp, module, &args),
             ASSERT => return assert_truthy(&args),
+            ASSERT_COMPARE_ARRAY => return assert_compare_array(&args),
+            COMPARE_ARRAY => return compare_array_native(&args),
             DONE => return done(interp, &args),
             PROMISE_CTOR => return promise_constructor(interp, module, &this, args),
             PROMISE_RESOLVE => {
@@ -3647,6 +3656,77 @@ fn done(interp: &mut Interpreter, args: &[Value]) -> Result<NativeResult, Interp
     }
 }
 
+/// Read a non-negative integer `length` from an array-like Value (an Array's
+/// `length` data property). Non-objects / missing `length` read as 0 — mirrors
+/// how the index iterator treats a missing length, and matches `compareArray`'s
+/// "primitive → empty" behavior.
+fn array_like_length(value: &Value) -> usize {
+    let len = crate::interp::get_property(value, &Value::string("length"));
+    match len.data() {
+        ValueData::Integer(i) if *i >= 0 => *i as usize,
+        ValueData::Number(n) if *n >= 0.0 && n.is_finite() => *n as usize,
+        _ => 0,
+    }
+}
+
+/// `compareArray(actual, expected)` (test262 harness): `true` iff the two
+/// array-likes have equal `length` and are element-wise `SameValue`. This is
+/// the comparison core shared by the global `compareArray` and
+/// `assert.compareArray`.
+fn compare_array_values(actual: &Value, expected: &Value) -> bool {
+    let la = array_like_length(actual);
+    let le = array_like_length(expected);
+    if la != le {
+        return false;
+    }
+    for i in 0..la {
+        let a = crate::interp::get_property(actual, &Value::string(i.to_string()));
+        let b = crate::interp::get_property(expected, &Value::string(i.to_string()));
+        if !same_value(&a, &b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Format an array-like as `"[a, b, c]"` (each element via `ToString`) for the
+/// mismatch diagnostic — the role `compareArray.format` plays upstream.
+fn format_array_like(value: &Value) -> String {
+    let len = array_like_length(value);
+    let mut parts = Vec::with_capacity(len);
+    for i in 0..len {
+        let v = crate::interp::get_property(value, &Value::string(i.to_string()));
+        parts.push(to_string(&v));
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+/// Global `compareArray(actual, expected)` — returns a Boolean.
+fn compare_array_native(args: &[Value]) -> Result<NativeResult, InterpError> {
+    let actual = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    let expected = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    Ok(NativeResult::Value(Value::boolean(compare_array_values(
+        &actual, &expected,
+    ))))
+}
+
+/// `assert.compareArray(actual, expected[, message])` — throw `Test262Error`
+/// unless the two array-likes have the same contents.
+fn assert_compare_array(args: &[Value]) -> Result<NativeResult, InterpError> {
+    let actual = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    let expected = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    if compare_array_values(&actual, &expected) {
+        return Ok(NativeResult::Value(Value::undefined()));
+    }
+    let prefix = args.get(2).map(to_string).unwrap_or_default();
+    let msg = format!(
+        "{prefix}Expected {} and {} to have the same contents",
+        format_array_like(&actual),
+        format_array_like(&expected),
+    );
+    Err(InterpError::Throw(test262_error(&msg)))
+}
+
 /// Install the test262 harness globals (`assert`, `Test262Error`, `$DONE`,
 /// `$262.AbstractModuleSource`) into a realm's global map. Not installed in a
 /// plain realm — the runtime conformance runner opts in.
@@ -3667,6 +3747,10 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
             native_fn("notSameValue", ASSERT_NOT_SAME_VALUE),
         ),
         ("throws", native_fn("throws", ASSERT_THROWS)),
+        (
+            "compareArray",
+            native_fn("compareArray", ASSERT_COMPARE_ARRAY),
+        ),
     ] {
         assert.object.borrow_mut().properties.insert(
             name.into(),
@@ -3676,6 +3760,9 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     let assert_value = Value::function(assert);
     let test262_error_value = native_fn("Test262Error", TEST262_ERROR_CTOR);
     let done_value = native_fn("$DONE", DONE);
+    // Global `compareArray` (the boolean-valued helper); `assert.compareArray`
+    // wraps it to throw on mismatch.
+    let compare_array_value = native_fn("compareArray", COMPARE_ARRAY);
 
     // `%AbstractModuleSource%`: host-only constructor surfaced as
     // `$262.AbstractModuleSource` per INTERPRETING.md. It is intentionally NOT
@@ -3692,6 +3779,7 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     globals.insert("Test262Error".to_string(), test262_error_value.clone());
     globals.insert("$DONE".to_string(), done_value.clone());
     globals.insert("$262".to_string(), dollar_262_value.clone());
+    globals.insert("compareArray".to_string(), compare_array_value.clone());
 
     // Mirror the harness bindings onto the real global object so
     // `globalThis.assert` / `globalThis.$DONE` (used by `asyncHelpers.js`'s
@@ -3715,6 +3803,10 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
         obj.properties.insert(
             "$262".into(),
             js_runtime::object::PropertyDescriptor::data(dollar_262_value),
+        );
+        obj.properties.insert(
+            "compareArray".into(),
+            js_runtime::object::PropertyDescriptor::data(compare_array_value),
         );
     }
 }

@@ -307,16 +307,30 @@ pub enum RuntimeOutcome {
     Skip(String),
 }
 
-/// The harness helper files whose API we provide natively (`assert.js`, `sta.js`)
-/// or inject as a preamble (`asyncHelpers.js`). `deepEqual.js` / `propertyHelper.js`
-/// additionally depend on native `assert` internals (`_formatIdentityFreeValue`,
-/// `fail`, …) the engine does not expose yet, so they stay unsupported.
-const SUPPORTED_INCLUDES: &[&str] = &["assert.js", "sta.js", "asyncHelpers.js"];
+/// The harness helper files whose API we provide natively (`assert.js`,
+/// `sta.js`, `compareArray.js`) or inject as a preamble (`asyncHelpers.js`).
+/// `compareArray.js` is a deprecated empty stub upstream — `compareArray` is
+/// defined natively (and on `assert`) — so listing it here only stops the
+/// include gate from skipping tests that pull it in. `deepEqual.js` /
+/// `propertyHelper.js` additionally depend on native `assert` internals
+/// (`_formatIdentityFreeValue`, `fail`, …) the engine does not expose yet, so
+/// they stay unsupported.
+const SUPPORTED_INCLUDES: &[&str] = &["assert.js", "sta.js", "compareArray.js", "asyncHelpers.js"];
 
 /// Harness files that must be evaluated as a JS preamble (their contents are
 /// concatenated before the test source), as opposed to those provided natively
 /// (`assert.js`, `sta.js`).
 const PREAMBLE_INCLUDES: &[&str] = &["asyncHelpers.js"];
+
+/// Features backed by proposals this engine has not implemented. Tests
+/// requiring them are skipped up front rather than run into an `Incomplete`
+/// (the proposal's machinery is absent, so they cannot pass and only muddy the
+/// incomplete count). `import-bytes` — the `type: "bytes"` module type
+/// (`sec-create-bytes-module`, a 2025 proposal) — is the current entry: its
+/// tests `include compareArray.js`, so they stopped being skipped on the
+/// include once `compareArray` was provided natively, and instead surfaced as
+/// link-time incompletes.
+const UNSUPPORTED_FEATURES: &[&str] = &["import-bytes"];
 
 /// Whether `include` names a harness file that must run as a JS preamble before
 /// the test source.
@@ -583,6 +597,13 @@ pub fn classify_runtime(fm: &Option<FrontMatter>) -> (Option<RuntimeExpect>, Opt
     for inc in &f.includes {
         if !SUPPORTED_INCLUDES.contains(&inc.as_str()) {
             return (None, Some(format!("unsupported include: {inc}")));
+        }
+    }
+    // Features backed by unimplemented proposals — skip up front rather than
+    // surface an Incomplete from the missing machinery.
+    for feature in &f.features {
+        if UNSUPPORTED_FEATURES.contains(&feature.as_str()) {
+            return (None, Some(format!("unsupported feature: {feature}")));
         }
     }
     let expect = match &f.negative_phase {
