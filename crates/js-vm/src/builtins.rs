@@ -3860,6 +3860,42 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     }
     let assert_value = Value::function(assert);
     let test262_error_value = native_fn("Test262Error", TEST262_ERROR_CTOR);
+    // Mirror the per-error setup `install_globals` does for the native error
+    // constructors: back-link `Test262Error.prototype.constructor = Test262Error`
+    // and register the prototype in the name→prototype cache. The `new`
+    // machinery sets an instance's [[Prototype]] to the constructor's
+    // `prototype` already, so without this back-link `new
+    // Test262Error().constructor` falls through to `%ObjectPrototype%.constructor`
+    // (`Object`) instead of `Test262Error` — which the for-await-of (and many
+    // other) `assert.sameValue(e.constructor, Test262Error)` tests assert
+    // against. Real test262 defines `class Test262Error extends Error`.
+    if let Some(proto_value) = test262_error_value
+        .as_function()
+        .and_then(|f| f.object.borrow().properties.get("prototype").cloned())
+    {
+        if let js_runtime::object::PropertyDescriptor::Data {
+            value: proto_obj, ..
+        } = proto_value
+        {
+            if let js_runtime::value::ValueData::Object(proto_handle) = proto_obj.data() {
+                proto_handle.borrow_mut().properties.insert(
+                    "constructor".to_string(),
+                    js_runtime::object::PropertyDescriptor::Data {
+                        value: test262_error_value.clone(),
+                        attr: js_runtime::object::Attribute {
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    },
+                );
+            }
+        }
+    }
+    ERROR_PROTOTYPES.with(|cell| {
+        let proto = crate::interp::get_property(&test262_error_value, &Value::string("prototype"));
+        cell.borrow_mut().insert("Test262Error".to_string(), proto);
+    });
     let done_value = native_fn("$DONE", DONE);
     // Global `compareArray` (the boolean-valued helper); `assert.compareArray`
     // wraps it to throw on mismatch.
