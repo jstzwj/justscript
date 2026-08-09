@@ -54,7 +54,25 @@ pub enum NativeResult {
 pub(crate) enum Step {
     More,
     Done(Value),
-    Suspend(Value),
+    /// A top-level module await suspended. Carries the await metadata so the
+    /// module resume path (`resume_module_in_graph`) routes the settled Promise
+    /// through the SAME completion-precedence logic as an in-frame async
+    /// continuation (`resume_async_continuation`) — a top-level `for await`
+    /// close obeys "original Throw wins" identically to an async-function one.
+    Suspend(AwaitSuspend),
+}
+
+/// Metadata for a top-level module suspension (the only producer of
+/// [`Step::Suspend`]). Mirrors the fields of an in-frame [`AsyncContinuation`]:
+/// the awaited value, whether the fulfilled value is pushed back onto the
+/// stack, and the await-site that determines how a rejection / non-object
+/// close result is routed. Carrying this explicitly on the suspension (rather
+/// than dropping it and distinguishing only `disposing` on resume) is what lets
+/// a top-level `for await` AsyncIterClose reuse the shared completion router.
+pub(crate) struct AwaitSuspend {
+    awaited: Value,
+    push_result: bool,
+    site: AsyncAwaitSite,
 }
 
 #[derive(Debug)]
@@ -71,6 +89,14 @@ pub struct DynamicImportRequest {
 struct SuspendedModule {
     frames: Vec<CallFrame>,
     awaited: Value,
+    /// Whether the fulfilled value is pushed back onto the module frame's stack
+    /// on resume (ordinary top-level `await`). A disposer / `for await` close
+    /// carries `false`.
+    push_result: bool,
+    /// The await-site, so the module resume path routes the settled result
+    /// through `route_await_completion` identically to an in-frame
+    /// continuation (an AsyncIterClose enforces "original Throw wins").
+    site: AsyncAwaitSite,
 }
 
 struct AsyncContinuation {
@@ -78,7 +104,7 @@ struct AsyncContinuation {
     /// Whether the settled await value is pushed onto the frame's stack on
     /// resume. `true` for `Opcode::Await` (which pops it), `false` for an
     /// async disposer (`DisposeResources` does not consume a result — it just
-    /// continues from the resumption point).
+    /// continues from the resumption point) and for the for-await close.
     push_result: bool,
     /// In-flight disposal state, present when the continuation resumed a
     /// suspended `DisposeResources` sequence. The frame's pc replays the
@@ -87,6 +113,32 @@ struct AsyncContinuation {
     /// the opcode's own entry, which would clobber the aggregation), and only
     /// falls through to normal re-entry when the sequence is drained.
     dispose: Option<DisposeContinuation>,
+    /// What this continuation is resuming from. Carries the metadata the resume
+    /// path needs to route the settled value/rejection correctly — most
+    /// importantly the for-await close's ORIGINAL completion, so a rejected
+    /// `return()` never overrides an in-flight body `throw` (ECMA-262
+    /// AsyncIteratorClose: a throw completion always wins).
+    site: AsyncAwaitSite,
+}
+
+/// The kind of await a suspended [`AsyncContinuation`] is resuming from. This
+/// replaces ad-hoc frame flags (`async_close_resuming`) and pc-rewind replay
+/// with explicit metadata on the continuation itself.
+#[derive(Clone)]
+enum AsyncAwaitSite {
+    /// An ordinary `await` (or async-disposer await): the settled value is
+    /// pushed on fulfil; a rejection is injected as a throw at the await site
+    /// (catchable by an enclosing `try/catch`).
+    Plain,
+    /// A `for await` AsyncIteratorClose awaiting `return()`'s result.
+    /// `completion` is the ORIGINAL completion crossing the close (`None` for a
+    /// `break`/normal, `Some(Return)` for a `return`, `Some(Throw)` for a body
+    /// throw). On resume the close's post-await validation runs HERE (not via
+    /// opcode replay): a fulfilled non-object result throws UNLESS the original
+    /// was a Throw; a rejected `return()` is SUPPRESSED when the original was a
+    /// Throw (the body throw wins, re-raised by the surrounding finally) and
+    /// otherwise propagates as the close error.
+    AsyncIterClose { completion: Option<Completion> },
 }
 
 /// A continuation suspended on a pending Promise inside an async generator.
@@ -225,7 +277,7 @@ fn begin_async_generator_request(
 impl NativeFn for GenThrow {
     fn call(
         &self,
-        _interp: &mut Interpreter,
+        interp: &mut Interpreter,
         _modules: &BytecodeGraph<'_>,
         _this: Value,
         f: &JsFunction,
@@ -244,13 +296,13 @@ impl NativeFn for GenThrow {
             gen.borrow_mut().done = true;
             if is_async {
                 return Ok(NativeResult::Value(crate::builtins::promise_rejected(
-                    value,
+                    interp, value,
                 )));
             }
             return Err(InterpError::Throw(value));
         }
         if is_async {
-            let promise = crate::builtins::promise_pending();
+            let promise = crate::builtins::promise_pending(interp);
             if !begin_async_generator_request(
                 &gen,
                 GeneratorResumeKind::Throw,
@@ -298,7 +350,7 @@ impl NativeFn for GenNext {
                 )?;
                 return Ok(NativeResult::Value(promise));
             }
-            let promise = crate::builtins::promise_pending();
+            let promise = crate::builtins::promise_pending(interp);
             if !begin_async_generator_request(
                 &gen,
                 GeneratorResumeKind::Next,
@@ -352,7 +404,7 @@ impl NativeFn for GenReturn {
             return Ok(NativeResult::Value(result));
         }
         if is_async {
-            let promise = crate::builtins::promise_pending();
+            let promise = crate::builtins::promise_pending(interp);
             if !begin_async_generator_request(
                 &gen,
                 GeneratorResumeKind::Return,
@@ -564,6 +616,12 @@ impl Interpreter {
                 // current frame's handler) rather than escaping a native call.
                 let array_iterator_fn =
                     crate::builtins::install_iterator_builtins(&array_proto, &string_proto);
+                // Wire `%PromisePrototype%.constructor = %Promise%` and cache
+                // the realm's `%Promise%` for `PromiseResolve`'s species check.
+                crate::builtins::wire_promise_constructor(&mut realm);
+                // Mint `%AsyncFromSyncIteratorPrototype%` (next/return/throw)
+                // for `for await (x of syncIterable)` adaptation.
+                crate::builtins::install_async_from_sync_prototype(&mut realm);
                 // `%Array.prototype.values%` doubles as the arguments object's
                 // stable `@@iterator` (§10.4.4.7/8). Cache it on the realm so
                 // `install_arguments_object` uses the intrinsic, never a later
@@ -581,6 +639,29 @@ impl Interpreter {
                             value: Value::object(array_proto),
                             attr: js_runtime::object::Attribute {
                                 writable: true,
+                                enumerable: false,
+                                configurable: false,
+                            },
+                        },
+                    );
+                }
+                // Wire `Promise.prototype` to this realm's per-realm
+                // `%PromisePrototype%` as a real property on the Promise
+                // constructor (mirroring `Array.prototype` above), so
+                // `Promise.prototype` and `SubPromise instanceof Promise`
+                // resolve to the CURRENT realm's prototype through the ordinary
+                // property walk — no thread-local, so two interpreters on one
+                // thread never cross-contaminate Promise prototypes.
+                if let (Some(promise_ctor), Some(promise_proto)) = (
+                    realm.globals.get("Promise").and_then(obj_as_object),
+                    realm.promise_proto.clone(),
+                ) {
+                    promise_ctor.borrow_mut().properties.insert(
+                        "prototype".into(),
+                        js_runtime::object::PropertyDescriptor::Data {
+                            value: Value::object(promise_proto),
+                            attr: js_runtime::object::Attribute {
+                                writable: false,
                                 enumerable: false,
                                 configurable: false,
                             },
@@ -920,6 +1001,42 @@ impl Interpreter {
             .realm
             .borrow()
             .object_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    /// The current realm's `%Promise%` constructor, cached at bootstrap so
+    /// `PromiseResolve(%Promise%, x)` can do the spec's species identity check
+    /// `SameValue(Get(x, "constructor"), %Promise%)` without a global lookup on
+    /// every `await`. `None` only before `wire_promise_constructor` runs.
+    pub fn promise_constructor(&self) -> Option<Value> {
+        self.ctx.realm.borrow().promise_ctor.clone()
+    }
+
+    /// The current realm's PER-REALM `%PromisePrototype%` as a `Value`, used as
+    /// the `[[Prototype]]` of every promise created in this realm. Falls back to
+    /// a bare ordinary object only before `wire_promise_constructor` runs (so
+    /// promises allocated during bootstrap still get a valid prototype); the
+    /// species check is unreachable until bootstrap finishes anyway. Per-realm,
+    /// not a thread-local — two realms on one thread keep independent prototypes.
+    pub(crate) fn promise_prototype_value(&self) -> Value {
+        self.ctx
+            .realm
+            .borrow()
+            .promise_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+            .unwrap_or_else(|| Value::object(js_runtime::object::ObjectData::new_handle()))
+    }
+
+    /// The current realm's `%AsyncFromSyncIteratorPrototype%`, the
+    /// `[[Prototype]]` of every async-from-sync iterator wrapper. `None` until
+    /// `install_async_from_sync_prototype` runs at bootstrap.
+    pub fn async_from_sync_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .async_from_sync_proto
             .as_ref()
             .map(|handle| Value::object(handle.clone()))
     }
@@ -1445,10 +1562,8 @@ impl Interpreter {
         let suspended = self.suspended_modules.remove(&instance).ok_or_else(|| {
             InterpError::Internal(format!("module {module_index} is not suspended"))
         })?;
-        let disposing = suspended
-            .frames
-            .last()
-            .is_some_and(|frame| frame.dispose_continuation.is_some());
+        let push_result = suspended.push_result;
+        let site = suspended.site.clone();
         match crate::builtins::promise_result(&suspended.awaited) {
             Some(crate::builtins::AwaitedPromise::Pending) => {
                 self.suspended_modules.insert(instance, suspended);
@@ -1456,25 +1571,18 @@ impl Interpreter {
             }
             Some(crate::builtins::AwaitedPromise::Fulfilled(value)) => {
                 self.frames = suspended.frames;
-                // A module-level async disposer's fulfilled result is observed
-                // for abruptness only; the replayed `DisposeResources` does not
-                // consume a value. Pushing it would corrupt the operand stack.
-                if !disposing {
-                    self.top().stack.push(value);
+                // `push_result` (ordinary top-level `await`) pushes the resolved
+                // value back for the opcode to consume; a disposer / `for await`
+                // close never does (the replayed `DisposeResources` / the
+                // following finally reads no value here).
+                if push_result {
+                    self.top().stack.push(value.clone());
                 }
+                self.route_await_completion(modules, &site, push_result, value, false, 0)?;
             }
             Some(crate::builtins::AwaitedPromise::Rejected(value)) => {
                 self.frames = suspended.frames;
-                if disposing {
-                    // An async disposer rejected: record its reason as the
-                    // pending throw so the replayed `DisposeResources` continues
-                    // disposing the remaining resources and aggregates the error
-                    // (into `%SuppressedError%` when one is already pending),
-                    // rather than unwinding past the disposal sequence.
-                    self.top().completion = Some(js_runtime::value::Completion::Throw(value));
-                } else {
-                    self.handle_exception(modules, InterpError::Throw(value), 0)?;
-                }
+                self.route_await_completion(modules, &site, push_result, value, true, 0)?;
             }
             None => unreachable!("await continuation must hold a Promise"),
         }
@@ -1554,11 +1662,18 @@ impl Interpreter {
     ) -> Result<ModuleExecution, InterpError> {
         match self.dispatch(modules)? {
             Step::Done(value) => Ok(ModuleExecution::Completed(value)),
-            Step::Suspend(awaited) => {
+            Step::Suspend(suspend) => {
                 let frames = std::mem::take(&mut self.frames);
                 let instance = self.instance_at(module_index)?;
-                self.suspended_modules
-                    .insert(instance, SuspendedModule { frames, awaited });
+                self.suspended_modules.insert(
+                    instance,
+                    SuspendedModule {
+                        frames,
+                        awaited: suspend.awaited,
+                        push_result: suspend.push_result,
+                        site: suspend.site,
+                    },
+                );
                 Ok(ModuleExecution::Suspended)
             }
             Step::More => unreachable!(),
@@ -2025,6 +2140,71 @@ impl Interpreter {
                 // `[iterRecord] -> []` — IteratorClose, completion-aware.
                 let record = self.top().stack.pop();
                 self.iterator_close(modules, &record, false, Value::undefined())?;
+            }
+            Opcode::GetAsyncIterator => {
+                // `[iterable] -> [iterRecord]` — GetIterator(async): prefer
+                // `Symbol.asyncIterator`; else `Symbol.iterator` + an
+                // Async-from-Sync wrapper so the body sees a uniform async
+                // iterator (`.next()` returns the continuation Promise).
+                let v = self.top().stack.pop();
+                let record = self.get_iterator_record(modules, v, true)?;
+                let record = if record.async_from_sync {
+                    self.wrap_async_from_sync(modules, record)?
+                } else {
+                    record
+                };
+                self.top().stack.push(iterator_record_value(record));
+            }
+            Opcode::AsyncIterNext => {
+                // `[iterRecord] -> [nextRaw]` — call next, push the raw result
+                // (a Promise for a native async iterator / the inline
+                // async-from-sync wrapper, or a plain result object). A separate
+                // `Await` follows so the suspension goes through the Promise job.
+                let record = self.top().stack.pop();
+                let raw = self.iterator_call_next_raw(modules, &record)?;
+                self.top().stack.push(raw);
+            }
+            Opcode::AsyncIterComplete => {
+                // `[iterRecord, result] -> [result | false]` — validate the
+                // (awaited) result is an object, then observe `done`. Output
+                // mirrors sync `IterStep` so the compiler branches identically.
+                let result = self.top().stack.pop();
+                let record = self.top().stack.pop();
+                if !result.is_object() {
+                    self.mark_iter_done(&record);
+                    return Err(InterpError::Throw(type_error(
+                        "iterator result is not an object",
+                    )));
+                }
+                let done_val = self.iterator_complete(modules, &result)?;
+                if is_truthy(&done_val) {
+                    self.mark_iter_done(&record);
+                    self.top().stack.push(Value::boolean(false));
+                } else {
+                    self.top().stack.push(result);
+                }
+            }
+            Opcode::AsyncIterValue => {
+                // `[iterRecord, result] -> [value]`. Read `value` via an
+                // observable Get; an abrupt getter marks `[[Done]]` so a later
+                // close is a no-op. The value is already unwrapped for an
+                // async-from-sync iterator (the wrapper's continuation awaited
+                // it), so no extra await is needed here.
+                let result = self.top().stack.pop();
+                let record = self.top().stack.pop();
+                let value = match self.iterator_value(modules, &result) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        self.mark_iter_done(&record);
+                        return Err(error);
+                    }
+                };
+                self.top().stack.push(value);
+            }
+            Opcode::AsyncIterClose => {
+                // `[iterRecord] -> []` — AsyncIteratorClose, completion-aware;
+                // the return() result is AWAITED (replay-on-resume pattern).
+                return self.async_iter_close(modules);
             }
             Opcode::RequireObjectCoercible => {
                 // `[value] -> [value]`; throw TypeError on null/undefined.
@@ -2917,32 +3097,7 @@ impl Interpreter {
             Opcode::YieldStar => return self.step_yield_star(modules),
             Opcode::Await => {
                 let awaited = self.top().stack.pop();
-                let awaited = crate::builtins::promise_resolved(self, modules, awaited)?;
-                if self.frames.len() == 1 && self.top().func_index == 0 {
-                    return Ok(Step::Suspend(awaited));
-                }
-                let await_id = self.next_async_continuation;
-                self.next_async_continuation += 1;
-                let frame = self.frames.pop().expect("awaiting frame");
-                let result_promise = frame
-                    .async_generator_promise
-                    .clone()
-                    .or_else(|| frame.async_promise.clone())
-                    .ok_or_else(|| {
-                        InterpError::Internal("await executed outside an async function".into())
-                    })?;
-                self.suspended_async.insert(
-                    await_id,
-                    AsyncContinuation {
-                        frame,
-                        push_result: true,
-                        dispose: None,
-                    },
-                );
-                crate::builtins::register_await_reaction(self, &awaited, await_id)?;
-                if let Some(caller) = self.frames.last_mut() {
-                    caller.stack.push(Value::object(result_promise));
-                }
+                return self.suspend_async_await(modules, awaited, true, AsyncAwaitSite::Plain);
             }
 
             // ---- calls ----
@@ -3513,7 +3668,7 @@ impl Interpreter {
                             .to_string(),
                     ),
                 };
-                let promise = crate::builtins::promise_pending();
+                let promise = crate::builtins::promise_pending(self);
                 self.dynamic_import_requests
                     .push_back(DynamicImportRequest {
                         resolution,
@@ -3785,7 +3940,11 @@ impl Interpreter {
                         fallthrough: pending_fallthrough,
                         awaiting: true,
                     });
-                    return Ok(Step::Suspend(awaited));
+                    return Ok(Step::Suspend(AwaitSuspend {
+                        awaited,
+                        push_result: false,
+                        site: AsyncAwaitSite::Plain,
+                    }));
                 }
                 // Await inside an async function: register a reaction and let
                 // the shared continuation resume the frame when the promise
@@ -3819,6 +3978,7 @@ impl Interpreter {
                             fallthrough: pending_fallthrough,
                             awaiting: true,
                         }),
+                        site: AsyncAwaitSite::Plain,
                     },
                 );
                 crate::builtins::register_await_reaction(self, &awaited, await_id)?;
@@ -4630,6 +4790,33 @@ impl Interpreter {
         })
     }
 
+    /// Wrap a sync `IteratorRecord` (the `Symbol.iterator` fallback of a `for
+    /// await` iterable, or a sync generator iterated by `for await`) into an
+    /// Async-from-Sync iterator so the loop body observes a uniform async
+    /// iterator whose `.next()` returns the continuation Promise. Returns a
+    /// fresh OUTER record whose `iterator`/`next_method` point at the wrapper;
+    /// `async_from_sync` is false on the outer record because the wrapper — not
+    /// a flag — now owns the value-unwrap (no `AwaitIfAsyncFromSync` needed).
+    fn wrap_async_from_sync(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        sync_record: IteratorRecord,
+    ) -> Result<IteratorRecord, InterpError> {
+        let proto = self.async_from_sync_prototype().ok_or_else(|| {
+            InterpError::Internal("%AsyncFromSyncIteratorPrototype% not bootstrapped".into())
+        })?;
+        let wrapper = crate::builtins::make_async_from_sync_iterator(proto, sync_record);
+        let next_method =
+            self.get_property_value(modules, &wrapper, &Value::string("next"), &wrapper)?;
+        Ok(IteratorRecord {
+            iterator: wrapper,
+            next_method,
+            done: false,
+            async_from_sync: false,
+            intrinsic_next: false,
+        })
+    }
+
     // ---- IteratorRecord primitives (ECMA-262 §7.4) --------------------------
     //
     // The bytecode iterator opcodes (`IterStep`, `IterValue`, `IterCollect`,
@@ -4838,6 +5025,150 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Suspend the active frame awaiting `value` through the Promise job queue,
+    /// exactly like the `Await` opcode: `value` is wrapped via
+    /// `PromiseResolve` (which observes `value.constructor`), the frame is
+    /// parked under `await_id`, and a reaction is registered that resumes it.
+    /// On fulfil the resolved value is pushed back when `push_result`; a
+    /// rejection is injected per `site` (a throw at the await site for
+    /// [`AsyncAwaitSite::Plain`]; completion-precedence routing for
+    /// [`AsyncAwaitSite::AsyncIterClose`]). Every `for await` await — even of
+    /// an already-settled Promise — goes through a microtask. Top-level
+    /// (`func_index == 0`, single frame) await suspends the whole module.
+    fn suspend_async_await(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: Value,
+        push_result: bool,
+        site: AsyncAwaitSite,
+    ) -> Result<Step, InterpError> {
+        let awaited = crate::builtins::promise_resolved(self, modules, value)?;
+        if self.frames.len() == 1 && self.top().func_index == 0 {
+            // Top-level await (module body): suspend the whole module, carrying
+            // the await-site + push_result so `resume_module_in_graph` routes
+            // the settled result through the shared completion router (an
+            // AsyncIterClose enforces "original Throw wins" here too).
+            return Ok(Step::Suspend(AwaitSuspend {
+                awaited,
+                push_result,
+                site,
+            }));
+        }
+        let result_promise = self
+            .top()
+            .async_generator_promise
+            .clone()
+            .or_else(|| self.top().async_promise.clone())
+            .ok_or_else(|| {
+                InterpError::Internal("await executed outside an async function".into())
+            })?;
+        let await_id = self.next_async_continuation;
+        self.next_async_continuation += 1;
+        let frame = self.frames.pop().expect("awaiting frame");
+        self.suspended_async.insert(
+            await_id,
+            AsyncContinuation {
+                frame,
+                push_result,
+                dispose: None,
+                site,
+            },
+        );
+        crate::builtins::register_await_reaction(self, &awaited, await_id)?;
+        if let Some(caller) = self.frames.last_mut() {
+            caller.stack.push(Value::object(result_promise));
+        }
+        Ok(Step::More)
+    }
+
+    /// `for await` next — like `iterator_call_next` but WITHOUT object
+    /// validation: the caller awaits the raw result first, then
+    /// `AsyncIterComplete` validates the resolved value. A synchronous throw
+    /// from `next()` still marks `[[Done]]` and propagates (close-skip), and a
+    /// `[[Done]]` record yields a synthesized done result.
+    fn iterator_call_next_raw(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        record_value: &Value,
+    ) -> Result<Value, InterpError> {
+        let (iterator, next_method, done, intrinsic) = {
+            let record = self.iter_record_snapshot(record_value)?;
+            (
+                record.iterator.clone(),
+                record.next_method.clone(),
+                record.done,
+                record.intrinsic_next,
+            )
+        };
+        if done {
+            return Ok(iter_result(Value::undefined(), true));
+        }
+        if intrinsic {
+            return Ok(step_array_iterator(&iterator));
+        }
+        if !next_method.is_function() {
+            self.mark_iter_done(record_value);
+            return Err(InterpError::Throw(type_error(
+                "iterator.next is not callable",
+            )));
+        }
+        match self.call_value(modules, next_method, Vec::new(), iterator) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.mark_iter_done(record_value);
+                Err(e)
+            }
+        }
+    }
+
+    /// `for await` AsyncIteratorClose (`AsyncIterClose` opcode). First-entry
+    /// only: marks `[[Done]]`, looks up `return()`, and — when present — calls
+    /// it and suspends awaiting the result, carrying the ORIGINAL completion
+    /// (None/Return/Throw crossing the close) in the [`AsyncAwaitSite`] so the
+    /// resume path in `resume_async_continuation` can enforce completion
+    /// precedence (a body `throw` always wins over a close rejection / non-object
+    /// / getter-or-call abrupt; a `break`/`return`/normal close lets the close
+    /// error propagate). A missing/non-callable `return`, and any abrupt from the
+    /// `return` getter/call when the original completion is a Throw, are no-ops.
+    /// There is no pc rewind and no frame bool — the post-await validation runs
+    /// in `resume_async_continuation`, not by re-entering this opcode.
+    fn async_iter_close(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
+        let record_value = self.top().stack.pop();
+        let snapshot = self.iter_record_snapshot(&record_value)?;
+        if snapshot.done {
+            return Ok(Step::More);
+        }
+        self.mark_iter_done(&record_value);
+        let iterator = snapshot.iterator;
+        // The original completion crossing the close: None (break/normal),
+        // Some(Return) (return), or Some(Throw) (body throw). A Throw always
+        // wins — any error from the close is suppressed.
+        let completion = self.top_opt().and_then(|f| f.completion.clone());
+        let is_throw = matches!(completion, Some(Completion::Throw(_)));
+        let return_method =
+            match self.get_optional_method(modules, &iterator, Value::string("return")) {
+                Ok(m) => m,
+                Err(_) if is_throw => return Ok(Step::More),
+                Err(e) => return Err(e),
+            };
+        let Some(return_method) = return_method else {
+            return Ok(Step::More);
+        };
+        let raw = match self.call_value(modules, return_method, Vec::new(), iterator.clone()) {
+            Ok(r) => r,
+            Err(_) if is_throw => return Ok(Step::More),
+            Err(e) => return Err(e),
+        };
+        // Await the return() result. `push_result = false` (the resume path
+        // validates the result inline); the site carries the original completion.
+        self.suspend_async_await(
+            modules,
+            raw,
+            false,
+            AsyncAwaitSite::AsyncIterClose { completion },
+        )
+    }
+
     /// IfAbruptCloseIterator for opcodes that own their record across an
     /// internal loop (`IterCollect`). Closes the iterator unconditionally and
     /// *suppresses* any error raised by `return()`: the caller is about to
@@ -4867,6 +5198,30 @@ impl Interpreter {
         self.frames.last()
     }
 
+    /// IteratorClose with a NormalCompletion — the cleanup path used by
+    /// %AsyncFromSyncIteratorPrototype%.throw when the sync iterator has no
+    /// `throw` (ECMA-262 27.1.5.2.3 step 8c). Calls `return()` if present; an
+    /// abrupt `return` getter or call propagates; a non-object `return()` result
+    /// throws TypeError. The result value is discarded (cleanup only).
+    pub(crate) fn close_sync_iterator_normal(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        record: js_runtime::value::IteratorRecord,
+    ) -> Result<(), InterpError> {
+        let return_method =
+            self.get_optional_method(modules, &record.iterator, Value::string("return"))?;
+        let Some(return_method) = return_method else {
+            return Ok(());
+        };
+        let result = self.call_value(modules, return_method, Vec::new(), record.iterator)?;
+        if !result.is_object() {
+            return Err(InterpError::Throw(type_error(
+                "iterator return result is not an object",
+            )));
+        }
+        Ok(())
+    }
+
     fn get_required_method(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -4877,7 +5232,7 @@ impl Interpreter {
             .ok_or_else(|| InterpError::Throw(type_error("value is not iterable")))
     }
 
-    fn get_optional_method(
+    pub(crate) fn get_optional_method(
         &mut self,
         modules: &BytecodeGraph<'_>,
         object: &Value,
@@ -6049,6 +6404,76 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Route a settled await's result per its [`AsyncAwaitSite`]. The SINGLE
+    /// source of completion-precedence logic, shared by the in-frame
+    /// continuation resume (`resume_async_continuation`) and the top-level
+    /// module resume (`resume_module_in_graph`) — so a `for await`
+    /// AsyncIteratorClose obeys "the original Throw always wins over a close
+    /// rejection / non-object / getter-or-call abrupt" at ANY frame depth.
+    /// Called AFTER the frame is restored and (for a fulfilled Plain await with
+    /// `push_result`) the value pushed onto the stack; `target_depth` is the
+    /// floor `handle_exception` may not pop below (0 for a module frame).
+    fn route_await_completion(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        site: &AsyncAwaitSite,
+        push_result: bool,
+        argument: Value,
+        rejected: bool,
+        target_depth: usize,
+    ) -> Result<(), InterpError> {
+        match site {
+            AsyncAwaitSite::Plain => {
+                if rejected {
+                    if push_result {
+                        // An ordinary `await` rejection: inject a throw at the
+                        // await point, catchable by an enclosing try/catch.
+                        self.handle_exception(modules, InterpError::Throw(argument), target_depth)?;
+                    } else {
+                        // An async disposer rejected: record its reason as the
+                        // pending throw completion so the resumed
+                        // `DisposeResources` aggregates it (into
+                        // `%SuppressedError%` when one is already pending). No
+                        // handler to route through.
+                        self.top().completion =
+                            Some(js_runtime::value::Completion::Throw(argument));
+                    }
+                }
+            }
+            AsyncAwaitSite::AsyncIterClose { completion } => {
+                // Post-await validation of a `for await` close runs HERE (no
+                // opcode replay). `completion` is the ORIGINAL completion that
+                // crossed the close.
+                let is_throw = matches!(completion, Some(Completion::Throw(_)));
+                if !rejected {
+                    // `return()` fulfilled. A non-object result throws UNLESS
+                    // the original completion was a Throw (the original body
+                    // throw wins, re-raised by the surrounding finally).
+                    if !is_throw && !argument.is_object() {
+                        self.handle_exception(
+                            modules,
+                            InterpError::Throw(type_error(
+                                "iterator return result is not an object",
+                            )),
+                            target_depth,
+                        )?;
+                    }
+                    // Else fall through: `frame.completion` still holds the
+                    // original (None/Return/Throw) and propagates via the
+                    // following FinallyEnd / break jump.
+                } else if !is_throw {
+                    // `return()` rejected on a break/return/normal close → the
+                    // close error overrides the original completion.
+                    self.handle_exception(modules, InterpError::Throw(argument), target_depth)?;
+                }
+                // rejected && is_throw: a body `throw` wins — the close
+                // rejection is suppressed. `frame.completion` already holds the
+                // original Throw; the surrounding finally re-raises it.
+            }
+        }
+        Ok(())
+    }
+
     fn resume_async_continuation(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -6071,8 +6496,10 @@ impl Interpreter {
         })?;
         let target_depth = self.frames.len();
         let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
+        let push_result = continuation.push_result;
+        let site = continuation.site.clone();
         let mut frame = continuation.frame;
-        if !rejected && continuation.push_result {
+        if !rejected && push_result {
             frame.stack.push(argument.clone());
         }
         // A resumed `DisposeResources` suspension carries its in-flight disposal
@@ -6082,19 +6509,17 @@ impl Interpreter {
         // (which would lose the already-disposed records).
         frame.dispose_continuation = continuation.dispose;
         self.frames.push(frame);
-        if rejected {
-            if continuation.push_result {
-                // An ordinary `await` rejection: inject a throw at the await
-                // point, catchable by the enclosing try/catch.
-                self.handle_exception(modules, InterpError::Throw(argument), target_depth)?;
-            } else {
-                // An async disposer rejected: record it as the pending throw
-                // completion so the resumed `DisposeResources` aggregates it
-                // (the disposer "threw"). No handler to route through — the
-                // dispose sequence turns it into `%SuppressedError%`/throw.
-                self.top().completion = Some(js_runtime::value::Completion::Throw(argument));
-            }
-        }
+        // Route the settled result through the SAME completion router the
+        // top-level module resume uses, so a `for await` close (AsyncIterClose)
+        // obeys "original Throw wins" uniformly regardless of frame depth.
+        self.route_await_completion(
+            modules,
+            &site,
+            push_result,
+            argument,
+            rejected,
+            target_depth,
+        )?;
         while self.frames.len() > target_depth {
             match self.step(modules) {
                 Ok(Step::More) => {}
@@ -7388,7 +7813,7 @@ impl Interpreter {
         nf.upvalues = f.upvalues.clone();
         nf.with_environments = f.with_environments.clone();
         if func.is_async {
-            nf.async_promise = Some(crate::builtins::promise_pending());
+            nf.async_promise = Some(crate::builtins::promise_pending(self));
         }
         if f.this_cell.is_some() {
             nf.captured_this = f.this_cell.clone();
@@ -9787,5 +10212,300 @@ mod tests {
                    'caught:' + thrown";
         let v = run_ok(src);
         assert_eq!(as_string(&v), "caught:ret-throws");
+    }
+}
+
+/// White-box tests for the `%AsyncFromSyncIteratorPrototype%` native methods
+/// (`next`/`return`/`throw`), constructed directly via
+/// `make_async_from_sync_iterator` and invoked as the prototype natives — NOT
+/// driven through bytecode or `for await`. These pin the ECMA-262 27.1.5.2 /
+/// 27.5.1.1.1 behaviour the for-await path relies on but the end-to-end
+/// (yield* / for-await) tests exercise only indirectly:
+///   * `.return(42)` with no underlying `return` → fulfilled `{value: 42,
+///     done: true}` (suppliedValue carried verbatim, not forced to undefined).
+///   * `.throw(input)` with no underlying `throw` → close the sync iterator by
+///     calling its `return()`, then reject with a FRESH TypeError ≠ input.
+///   * `.next()` whose sync call is abrupt → a REJECTED Promise (never a
+///     synchronous throw escaping the native).
+#[cfg(test)]
+mod async_from_sync_native_tests {
+    use super::*;
+    use js_runtime::object::{Attribute, JsObject, ObjectData, PromiseState};
+
+    /// Build a native function Value bound to native-table index `id`. Mirrors
+    /// `builtins::native_fn` (private): the test registers its own `NativeFn`
+    /// impls by pushing onto `interp.natives` and referencing that index here.
+    fn native_fn_at(name: &str, id: u16) -> Value {
+        let mut f = JsFunction::new(name, 0, 0);
+        f.native = Some(id);
+        Value::function(f)
+    }
+
+    /// Push a test `NativeFn` onto the interpreter's native table and return
+    /// `(index, function-value)` bound to it. The table is grown once during
+    /// setup and never mutated during a subsequent `call_value`, so the
+    /// dispatch borrow (`self.natives[nid]`) taken fresh per call stays valid.
+    fn add_native(interp: &mut Interpreter, name: &str, native: Box<dyn NativeFn>) -> Value {
+        let id = interp.natives.len() as u16;
+        interp.natives.push(native);
+        native_fn_at(name, id)
+    }
+
+    /// The realm's `%AsyncFromSyncIteratorPrototype%` (installed by the
+    /// interpreter bootstrap) as a Value — the `[[Prototype]]` for the wrapper
+    /// built by `make_async_from_sync_iterator`.
+    fn afs_proto(interp: &Interpreter) -> Value {
+        let proto = interp
+            .ctx
+            .realm
+            .borrow()
+            .async_from_sync_proto
+            .clone()
+            .expect("bootstrap installed %AsyncFromSyncIteratorPrototype%");
+        Value::object(proto)
+    }
+
+    /// Build an `%AsyncFromSyncIterator%` wrapper around a sync iterator object
+    /// (methods installed by the caller) — the white-box entry point that
+    /// for-await `GetAsyncIterator` produces for a sync iterable. The wrapper
+    /// captures `next_method` from the iterator's `next` property, mirroring
+    /// GetAsyncIterator (the spec captures it once at iterator creation and the
+    /// prototype `next` calls THAT, not a fresh Get).
+    fn make_wrapper(interp: &Interpreter, sync_iter: &JsObject) -> Value {
+        let next_method = sync_iter
+            .borrow()
+            .properties
+            .get("next")
+            .and_then(|d| match d {
+                PropertyDescriptor::Data { value, .. } => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(Value::undefined);
+        let record = IteratorRecord {
+            iterator: Value::object(sync_iter.clone()),
+            next_method,
+            done: false,
+            async_from_sync: false,
+            intrinsic_next: false,
+        };
+        crate::builtins::make_async_from_sync_iterator(afs_proto(interp), record)
+    }
+
+    /// Install `method` as a data property `name` on `obj`.
+    fn install_method(obj: &JsObject, name: &str, method: Value) {
+        obj.borrow_mut().properties.insert(
+            name.to_string(),
+            PropertyDescriptor::Data {
+                value: method,
+                attr: Attribute {
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                },
+            },
+        );
+    }
+
+    /// Read a data field off an iter-result object.
+    fn iter_field(obj: &Value, name: &str) -> Value {
+        let ValueData::Object(o) = obj.data() else {
+            panic!("iter result is not an object");
+        };
+        match o.borrow().properties.get(name) {
+            Some(PropertyDescriptor::Data { value, .. }) => value.clone(),
+            _ => panic!("iter result missing field {name}"),
+        }
+    }
+
+    /// Assert `promise` settled synchronously and return its (cloned) state.
+    fn settled(promise: &Value) -> PromiseState {
+        let o = match promise.data() {
+            ValueData::Object(o) => o.clone(),
+            _ => panic!("expected a Promise object, got {:?}", promise.data()),
+        };
+        let state = o
+            .borrow()
+            .promise
+            .as_ref()
+            .expect("value carries a Promise slot")
+            .state
+            .clone();
+        assert!(
+            !matches!(state, PromiseState::Pending),
+            "the native must settle its returned Promise synchronously"
+        );
+        state
+    }
+
+    /// ECMA-262 27.1.5.2.2 step 8: a sync iterator with no `return` makes
+    /// `%AsyncFromSyncIteratorPrototype%.return(42)` resolve to a Promise
+    /// fulfilled with `{value: 42, done: true}`. The wrapper's `return` IS the
+    /// new prototype native, and the supplied value is carried verbatim (not
+    /// forced to `undefined`).
+    #[test]
+    fn return_with_no_underlying_return_fulfills_value_42_done_true() {
+        let mut interp = Interpreter::fresh();
+        // Sync iterator with no `return` at all.
+        let sync_iter = ObjectData::new_handle();
+        let wrapper = make_wrapper(&interp, &sync_iter);
+
+        let result = crate::builtins::async_from_sync_return(
+            &mut interp,
+            &[],
+            &wrapper,
+            vec![Value::integer(42)],
+        );
+        let promise = match result {
+            Ok(NativeResult::Value(v)) => v,
+            Ok(_) => panic!("return() returned an unexpected NativeResult variant"),
+            Err(e) => panic!("return() returned an error: {e:?}"),
+        };
+        match settled(&promise) {
+            PromiseState::Fulfilled(value) => {
+                assert!(
+                    value.is_object(),
+                    "fulfilled value is an iter-result object"
+                );
+                assert!(
+                    matches!(iter_field(&value, "done").data(), ValueData::Boolean(true)),
+                    "done === true"
+                );
+                assert!(
+                    matches!(iter_field(&value, "value").data(), ValueData::Integer(i) if *i == 42),
+                    "value === 42 (suppliedValue carried verbatim)"
+                );
+            }
+            other => panic!("expected Fulfilled, got {other:?}"),
+        }
+    }
+
+    /// A native `return()` that records it was called and returns a valid
+    /// iter-result object so `IteratorClose`'s result validation passes.
+    struct RecordingReturn {
+        called: Rc<RefCell<bool>>,
+    }
+    impl NativeFn for RecordingReturn {
+        fn call(
+            &self,
+            _interp: &mut Interpreter,
+            _modules: &BytecodeGraph<'_>,
+            _this: Value,
+            _f: &JsFunction,
+            _args: Vec<Value>,
+            _is_construct: bool,
+        ) -> Result<NativeResult, InterpError> {
+            *self.called.borrow_mut() = true;
+            Ok(NativeResult::Value(iter_result(Value::undefined(), true)))
+        }
+    }
+
+    /// ECMA-262 27.1.5.2.3 step 8: a sync iterator with no `throw` makes
+    /// `%AsyncFromSyncIteratorPrototype%.throw(input)` (1) close the sync
+    /// iterator via its `return()` (observed here), then (2) reject with a FRESH
+    /// TypeError — the input value is deliberately NOT the rejection.
+    #[test]
+    fn throw_with_no_underlying_throw_closes_then_rejects_fresh_typeerror() {
+        let mut interp = Interpreter::fresh();
+        let return_called = Rc::new(RefCell::new(false));
+        let return_fn = add_native(
+            &mut interp,
+            "return",
+            Box::new(RecordingReturn {
+                called: return_called.clone(),
+            }),
+        );
+        // Sync iterator: has `return`, NO `throw`.
+        let sync_iter = ObjectData::new_handle();
+        install_method(&sync_iter, "return", return_fn);
+        let wrapper = make_wrapper(&interp, &sync_iter);
+
+        let result = crate::builtins::async_from_sync_throw(
+            &mut interp,
+            &[],
+            &wrapper,
+            vec![Value::string("boom")],
+        );
+        let promise = match result {
+            Ok(NativeResult::Value(v)) => v,
+            Ok(_) => panic!("throw() returned an unexpected NativeResult variant"),
+            Err(e) => panic!("throw() returned an error: {e:?}"),
+        };
+        // (1) The close path invoked the underlying `return()`.
+        assert!(
+            *return_called.borrow(),
+            "missing `throw` must close the sync iterator by calling its `return()`"
+        );
+        // (2) Rejected with a fresh TypeError that is NOT the input value.
+        match settled(&promise) {
+            PromiseState::Rejected(reason) => {
+                assert!(
+                    !matches!(reason.data(), ValueData::String(s) if s.as_str() == "boom"),
+                    "rejection must be a fresh TypeError, not the input value"
+                );
+                assert!(
+                    matches!(reason.data(), ValueData::Object(_)),
+                    "rejection reason is a TypeError object"
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+    }
+
+    /// A native `next()` that is abrupt — models a sync iterator whose `next()`
+    /// call throws.
+    struct ThrowingNext {
+        err: Value,
+    }
+    impl NativeFn for ThrowingNext {
+        fn call(
+            &self,
+            _interp: &mut Interpreter,
+            _modules: &BytecodeGraph<'_>,
+            _this: Value,
+            _f: &JsFunction,
+            _args: Vec<Value>,
+            _is_construct: bool,
+        ) -> Result<NativeResult, InterpError> {
+            Err(InterpError::Throw(self.err.clone()))
+        }
+    }
+
+    /// ECMA-262 27.5.1.1.1 IfAbruptRejectPromise: an abrupt `next()` call MUST
+    /// surface as a REJECTED Promise — never a synchronous throw escaping the
+    /// native. The thrown value is carried verbatim as the rejection reason.
+    #[test]
+    fn next_sync_abrupt_surfaces_as_rejected_promise_not_throw() {
+        let mut interp = Interpreter::fresh();
+        let sentinel = Value::string("next-ka-boom");
+        let next_fn = add_native(
+            &mut interp,
+            "next",
+            Box::new(ThrowingNext {
+                err: sentinel.clone(),
+            }),
+        );
+        let sync_iter = ObjectData::new_handle();
+        install_method(&sync_iter, "next", next_fn);
+        let wrapper = make_wrapper(&interp, &sync_iter);
+
+        // The KEY assertion: the abrupt becomes a rejected Promise, not an
+        // `Err(InterpError::Throw(_))` escaping the native.
+        let result = crate::builtins::async_from_sync_next(&mut interp, &[], &wrapper, vec![]);
+        let promise = match result {
+            Ok(NativeResult::Value(v)) => v,
+            Ok(_) => panic!("next() returned an unexpected NativeResult variant"),
+            Err(e) => panic!(
+                "next() abrupt must return Ok(rejected-promise), not escape synchronously; got error: {e:?}"
+            ),
+        };
+        match settled(&promise) {
+            PromiseState::Rejected(reason) => {
+                assert!(
+                    matches!(reason.data(), ValueData::String(s) if s.as_str() == "next-ka-boom"),
+                    "rejection carries the original thrown value verbatim"
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
     }
 }

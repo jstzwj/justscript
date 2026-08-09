@@ -647,9 +647,13 @@ fn compile_stmt_with_labels(
             compile_try(block, handler.as_deref(), finalizer.as_ref(), func, ctx);
         }
         Stmt::ForOf {
-            left, right, body, ..
+            left,
+            right,
+            body,
+            is_async,
+            ..
         } => {
-            compile_for_of(left, right, body, func, ctx, target_labels);
+            compile_for_of(left, right, body, func, ctx, target_labels, *is_async);
         }
         Stmt::ForIn {
             left, right, body, ..
@@ -2872,6 +2876,7 @@ fn compile_for_of(
     func: &mut BytecodeFunction,
     ctx: &mut CompilerCtx,
     target_labels: &[String],
+    is_async: bool,
 ) {
     // The whole `for (let x of ...)` is one lexical block. Pre-allocate the
     // head's lexical loop-variable bindings and entry-renew their cells so a
@@ -2904,16 +2909,31 @@ fn compile_for_of(
         }
     }
     let iter = func.locals.intern("<forof-iter>");
-    // ITER = GetIterator(right)
+    // ITER = GetIterator(right)  (async hint for `for await`)
     compile_expr(right, func, ctx);
-    func.emit_bare(Opcode::GetIterator);
+    func.emit_bare(if is_async {
+        Opcode::GetAsyncIterator
+    } else {
+        Opcode::GetIterator
+    });
     func.emit(Instruction::new(Opcode::StaLocal, iter));
 
     let start = func.here();
-    // IteratorStep: false means [[Done]] (no further next() calls).
+    // IteratorStep: false means [[Done]] (no further next() calls). For
+    // `for await` the step is `await iter.next()` then validate + read `done`.
     let step = fresh_temp(func, "forof-step");
-    func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iter]
-    func.emit_bare(Opcode::IterStep); // [result | false]
+    if is_async {
+        func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iterRecord]
+        func.emit_bare(Opcode::AsyncIterNext); // [nextRaw]
+        func.emit_bare(Opcode::Await); // [nextResult]
+        func.emit(Instruction::new(Opcode::StaLocal, step)); // []
+        func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iterRecord]
+        func.emit(Instruction::new(Opcode::LdaLocal, step)); // [iterRecord, result]
+        func.emit_bare(Opcode::AsyncIterComplete); // [result | false]
+    } else {
+        func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iter]
+        func.emit_bare(Opcode::IterStep); // [result | false]
+    }
     func.emit(Instruction::new(Opcode::StaLocal, step)); // []
     func.emit(Instruction::new(Opcode::LdaLocal, step)); // [result | false]
                                                          // JumpIfFalse pops its operand; reload the saved result below.
@@ -2924,7 +2944,11 @@ fn compile_for_of(
     // iterator record so a value-getter abrupt can mark `[[Done]]` true.
     func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iterRecord]
     func.emit(Instruction::new(Opcode::LdaLocal, step)); // [iterRecord, result]
-    func.emit_bare(Opcode::IterValue); // [value]
+    func.emit_bare(if is_async {
+        Opcode::AsyncIterValue
+    } else {
+        Opcode::IterValue
+    }); // [value]
 
     if for_target_is_using(left) {
         // `for (using x of ...)` / `for (await using x of ...)`: each iteration's
@@ -2966,7 +2990,11 @@ fn compile_for_of(
         func.emit_bare(Opcode::TryEnd);
         func.emit_bare(Opcode::DisposeResources);
         func.emit(Instruction::new(Opcode::LdaLocal, iter));
-        func.emit_bare(Opcode::IterClose);
+        func.emit_bare(if is_async {
+            Opcode::AsyncIterClose
+        } else {
+            Opcode::IterClose
+        });
         let break_exit = emit_placeholder(func, Opcode::Jump);
 
         // Finally (body threw / returned): the VM enters with a pending
@@ -2975,7 +3003,11 @@ fn compile_for_of(
         let finally_pc = func.here();
         func.emit_bare(Opcode::DisposeResources);
         func.emit(Instruction::new(Opcode::LdaLocal, iter));
-        func.emit_bare(Opcode::IterClose);
+        func.emit_bare(if is_async {
+            Opcode::AsyncIterClose
+        } else {
+            Opcode::IterClose
+        });
         func.emit_bare(Opcode::FinallyEnd);
 
         let end = func.here();
@@ -3010,21 +3042,32 @@ fn compile_for_of(
 
     // `break`: pop the handler, close the iterator (normal completion), then
     // exit. The explicit TryEnd keeps the handler stack consistent because the
-    // VM auto-pops a handler only when dispatching an exception to finally.
+    // VM auto-pops a handler only when dispatching an exception to finally. A
+    // `for await` close must AWAIT `return()` — use `AsyncIterClose`.
     let break_target = func.here();
     func.emit_bare(Opcode::TryEnd);
     func.emit(Instruction::new(Opcode::LdaLocal, iter));
-    func.emit_bare(Opcode::IterClose);
+    func.emit_bare(if is_async {
+        Opcode::AsyncIterClose
+    } else {
+        Opcode::IterClose
+    });
     let break_exit = emit_placeholder(func, Opcode::Jump);
 
     // Finally (body threw): the VM enters with `completion = Some(Throw(thrown))`
-    // and the thrown value is NOT on the operand stack. Close the iterator —
-    // `IterClose` observes the pending throw and suppresses any error raised by
+    // and the thrown value is NOT on the operand stack. Close the iterator. The
+    // close observes the pending throw and suppresses any error raised by
     // `return()` so the original exception wins (IteratorClose precedence) —
-    // then `FinallyEnd` re-raises the original throw.
+    // then `FinallyEnd` re-raises the original throw. A `for await` close
+    // AWAITS `return()` first (`AsyncIterClose`), carrying the original Throw
+    // completion so a rejected `return()` cannot override it.
     let finally_pc = func.here();
     func.emit(Instruction::new(Opcode::LdaLocal, iter));
-    func.emit_bare(Opcode::IterClose);
+    func.emit_bare(if is_async {
+        Opcode::AsyncIterClose
+    } else {
+        Opcode::IterClose
+    });
     func.emit_bare(Opcode::FinallyEnd);
 
     // Real loop exit. Reached by iterator exhaustion (jmp_end — handler never

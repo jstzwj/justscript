@@ -52,6 +52,33 @@ pub struct Realm {
     pub symbol_proto: Option<JsObject>,
     /// `%BigIntPrototype%`.
     pub bigint_proto: Option<JsObject>,
+    /// `%Promise%`: the realm's Promise constructor, cached so
+    /// `PromiseResolve(%Promise%, x)` can do the spec's `SameValue(Get(x,
+    /// "constructor"), %Promise%)` identity check (ECMA-262 27.5.4.7.1 step 2)
+    /// without a global-object lookup on every `await`. `None` until
+    /// `install_globals` registers `Promise` and the interpreter bootstrap wires
+    /// `Promise.prototype.constructor` to this same handle.
+    pub promise_ctor: Option<Value>,
+    /// `%PromisePrototype%`: a PER-REALM ordinary object (proto
+    /// `%ObjectPrototype%`) whose `constructor` is this realm's `%Promise%`. It
+    /// is the `[[Prototype]]` of every promise created in this realm and the
+    /// value of the Promise constructor's `prototype` property. PER-REALM (not a
+    /// thread-local) so two realms on one thread keep independent prototypes —
+    /// realm B wiring its `%Promise%` as `constructor` never rewrites realm A's,
+    /// which would otherwise corrupt `PromiseResolve`'s species check across
+    /// realms. `None` until `wire_promise_constructor` mints it.
+    pub promise_proto: Option<JsObject>,
+    /// `%AsyncIteratorPrototype%`: the `[[Prototype]]` of
+    /// `%AsyncFromSyncIteratorPrototype%` (ECMA-262 27.1.4), itself with proto
+    /// `%ObjectPrototype%` and an `%Symbol.asyncIterator%` identity method. Per-
+    /// realm so the async-from-sync wrapper's prototype chain is correct.
+    /// `None` until the interpreter bootstrap mints it.
+    pub async_iterator_proto: Option<JsObject>,
+    /// `%AsyncFromSyncIteratorPrototype%`: the `[[Prototype]]` of every
+    /// async-from-sync iterator wrapper, carrying the intrinsic
+    /// `next`/`return`/`throw` that build the `AsyncFromSyncIteratorContinuation`
+    /// promise. `None` until the interpreter bootstrap mints it.
+    pub async_from_sync_proto: Option<JsObject>,
     /// `%AbstractModuleSourcePrototype%`: the prototype of every host-created
     /// ModuleSource object, so `moduleSource instanceof $262.AbstractModuleSource`
     /// resolves through the real prototype chain (not the legacy
@@ -111,6 +138,10 @@ impl Realm {
             symbol_proto: None,
             bigint_proto: None,
             abstract_module_source_proto: None,
+            promise_ctor: None,
+            promise_proto: None,
+            async_iterator_proto: None,
+            async_from_sync_proto: None,
             throw_type_error: None,
             array_iterator_fn: None,
             test262_done_called: false,

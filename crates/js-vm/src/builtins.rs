@@ -205,8 +205,22 @@ pub mod id {
     /// `assert.compareArray(actual, expected[, message])` — throws Test262Error
     /// unless `compareArray(actual, expected)` is true.
     pub const ASSERT_COMPARE_ARRAY: u16 = 144;
+    /// `%AsyncFromSyncIteratorPrototype%.next` — wraps the sync iterator's
+    /// `next()` result in an `AsyncFromSyncIteratorContinuation` promise.
+    pub const ASYNC_FROM_SYNC_NEXT: u16 = 145;
+    /// `%AsyncFromSyncIteratorPrototype%.return`.
+    pub const ASYNC_FROM_SYNC_RETURN: u16 = 146;
+    /// `%AsyncFromSyncIteratorPrototype%.throw`.
+    pub const ASYNC_FROM_SYNC_THROW: u16 = 147;
+    /// The `F` function passed to `Invoke(valueWrapperPromise, "then", « F »)`
+    /// inside `AsyncFromSyncIteratorContinuation`: maps the awaited value `v`
+    /// to `CreateIterResultObject(v, done)`. Bound with `done` as `bound_args`.
+    pub const ASYNC_FROM_SYNC_VALUE_HANDLER: u16 = 148;
+    /// `%AsyncIteratorPrototype%[Symbol.asyncIterator]` — the identity method
+    /// (returns `this`), ECMA-262 27.1.4.2.
+    pub const ASYNC_ITERATOR_IDENTITY: u16 = 149;
     /// One-past-the-last id (for registering the dispatch table).
-    pub const COUNT: u16 = 145;
+    pub const COUNT: u16 = 150;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -242,13 +256,11 @@ pub fn native_static_id(obj: &Value, name: &str) -> Option<u16> {
 
 pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
     let function = obj.as_function()?;
-    if function.native == Some(id::PROMISE_CTOR) && name == "prototype" {
-        return Some(promise_prototype());
-    }
-    // `Array.prototype` is NOT handled here: it is a real per-realm property on
-    // the Array constructor (set in `Interpreter::new`), so the ordinary
-    // property walk resolves it to the current realm's `%ArrayPrototype%`
-    // without any thread-local.
+    // Neither `Promise.prototype` nor `Array.prototype` is handled here: both are
+    // real per-realm properties on their constructors (set in `Interpreter::new`
+    // via `wire_promise_constructor` / the Array wiring), so the ordinary
+    // property walk resolves them to the CURRENT realm's prototype — no
+    // thread-local, so two realms on one thread never cross-contaminate.
     if function.native == Some(id::SYMBOL_FN) {
         return match name {
             "toStringTag" => Some(Value::symbol(js_runtime::value::JsSymbol::to_string_tag())),
@@ -637,10 +649,11 @@ impl NativeFn for Builtin {
             }
             PROMISE_REJECT => {
                 return Ok(NativeResult::Value(promise_rejected(
+                    interp,
                     args.into_iter().next().unwrap_or_else(Value::undefined),
                 )))
             }
-            PROMISE_ALL => return promise_all(&args, interp.array_prototype()),
+            PROMISE_ALL => return promise_all(interp, &args, interp.array_prototype()),
             PROXY_CTOR => return proxy_constructor(&args),
             // Test262 `%AbstractModuleSource%` host constructor. Returns a fresh
             // ModuleSource object tagged with this constructor identity so the
@@ -673,6 +686,23 @@ impl NativeFn for Builtin {
             ARRAY_PROTO_ITERATOR => return array_proto_iterator(&this),
             STRING_PROTO_ITERATOR => return string_proto_iterator(&this),
             INDEX_ITERATOR_NEXT => return index_iterator_next(&this),
+            ASYNC_FROM_SYNC_NEXT => return async_from_sync_next(interp, module, &this, args),
+            ASYNC_FROM_SYNC_RETURN => return async_from_sync_return(interp, module, &this, args),
+            ASYNC_FROM_SYNC_THROW => return async_from_sync_throw(interp, module, &this, args),
+            ASYNC_ITERATOR_IDENTITY => return Ok(NativeResult::Value(this)),
+            ASYNC_FROM_SYNC_VALUE_HANDLER => {
+                // The `.then(F)` value unwrap. `done` is carried as a single
+                // bound argument; `invoke` PREPENDS bound_args to the call
+                // arguments, so the fulfilled value sits at index
+                // `bound_args.len()`. Maps it to CreateIterResultObject(v, done)
+                // — the value is the resolved valueWrapper, NOT forced to
+                // undefined when done (ECMA-262 27.1.5.4 step 9: IteratorValue
+                // is always read, regardless of done).
+                let bound = _f.bound_args.len();
+                let done = _f.bound_args.first().map(is_truthy).unwrap_or(false);
+                let v = args.get(bound).cloned().unwrap_or_else(Value::undefined);
+                return Ok(NativeResult::Value(crate::interp::iter_result(v, done)));
+            }
             SYNC_DISPOSE_FALLBACK => {
                 // `await using` fell back to a synchronous `@@dispose` (no
                 // `@@asyncDispose`). Per GetDisposeMethod the disposer is called
@@ -690,7 +720,7 @@ impl NativeFn for Builtin {
                 return match result {
                     Ok(_value) => Ok(NativeResult::Value(Value::undefined())),
                     Err(InterpError::Throw(reason)) => {
-                        Ok(NativeResult::Value(promise_rejected(reason)))
+                        Ok(NativeResult::Value(promise_rejected(interp, reason)))
                     }
                     Err(error) => Err(error),
                 };
@@ -723,11 +753,19 @@ pub(crate) fn make_throw_type_error() -> Value {
     native_fn("%ThrowTypeError%", id::THROW_TYPE_ERROR)
 }
 
-fn new_promise() -> JsObject {
+/// Construct a fresh Promise belonging to the CURRENT realm: its
+/// `[[Prototype]]` is that realm's `%PromisePrototype%`
+/// (`Interpreter::promise_prototype_value`), so `promise.constructor` resolves
+/// to the realm's own `%Promise%` — never a foreign realm's. Methods
+/// (`.then`/`.catch`) are dispatched by the `Promise` class brand, not the
+/// prototype chain, so the per-realm prototype only governs the
+/// `constructor`/`Promise.prototype` lookups `PromiseResolve`'s species check
+/// observes.
+fn new_promise(interp: &Interpreter) -> JsObject {
     let promise = js_runtime::object::ObjectData::promise();
     {
         let mut object = promise.borrow_mut();
-        object.proto = Some(promise_prototype());
+        object.proto = Some(interp.promise_prototype_value());
         object
             .constructor_chain
             .push(js_runtime::object::ConstructorIdentity {
@@ -740,25 +778,365 @@ fn new_promise() -> JsObject {
     promise
 }
 
-fn promise_prototype() -> Value {
-    thread_local! {
-        static PROTOTYPE: JsObject = js_runtime::object::ObjectData::new_handle();
+/// Mint the realm's PER-REALM `%PromisePrototype%` (a fresh ordinary object
+/// whose `[[Prototype]]` is `%ObjectPrototype%`) and cache it on
+/// `realm.promise_proto`; then wire `constructor = %Promise%` and cache the
+/// realm's `%Promise%` on `realm.promise_ctor`. `PromiseResolve(%Promise%, x)`
+/// performs `SameValue(Get(x, "constructor"), %Promise%)` to decide whether a
+/// Promise is already the right species and can be returned as-is. PER-REALM
+/// (not a thread-local): each realm owns its own prototype, so wiring realm B's
+/// `%Promise%` as `constructor` never rewrites realm A's — the species check and
+/// the microtask-precision contract (`await` of an already-resolved same-species
+/// Promise adds no extra lookup) stay correct across realms on one thread. Runs
+/// once per realm; the `constructor` property is configurable so a test may
+/// redefine it (the lookup is still observable, which is the point). Idempotent.
+pub(crate) fn wire_promise_constructor(realm: &mut js_runtime::Realm) {
+    let Some(promise_ctor) = realm.globals.get("Promise").cloned() else {
+        return;
+    };
+    if realm.promise_proto.is_none() {
+        let proto = js_runtime::object::ObjectData::new_handle();
+        proto.borrow_mut().proto = realm
+            .object_proto
+            .as_ref()
+            .map(|h| Value::object(h.clone()));
+        realm.promise_proto = Some(proto);
     }
-    PROTOTYPE.with(|prototype| Value::object(prototype.clone()))
+    if let Some(proto) = realm.promise_proto.as_ref() {
+        proto.borrow_mut().properties.insert(
+            "constructor".to_string(),
+            PropertyDescriptor::Data {
+                value: promise_ctor.clone(),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    realm.promise_ctor = Some(promise_ctor);
 }
 
-// Per-realm `%ArrayPrototype%` / `%ObjectPrototype%` are read directly from the
-// interpreter's realm (`Interpreter::array_prototype` / `object_prototype`) and
-// threaded through ordinary array/object construction. There is deliberately no
-// thread-local here: a thread-local would let a second interpreter on the same
-// thread overwrite the first's prototypes, breaking realm isolation.
-
-pub(crate) fn promise_pending() -> JsObject {
-    new_promise()
+/// Mint the realm's `%AsyncIteratorPrototype%` (ECMA-262 27.1.4): a fresh
+/// ordinary object whose `[[Prototype]]` is `%ObjectPrototype%` and whose
+/// `%Symbol.asyncIterator%` is the identity (returns `this`). This is the
+/// `[[Prototype]]` of `%AsyncFromSyncIteratorPrototype%`, completing the wrapper
+/// chain `wrapper → %AsyncFromSyncIteratorPrototype% → %AsyncIteratorPrototype%
+/// → %ObjectPrototype%`. Cached on `realm.async_iterator_proto`. Idempotent.
+pub(crate) fn install_async_iterator_prototype(realm: &mut js_runtime::Realm) {
+    if realm.async_iterator_proto.is_some() {
+        return;
+    }
+    let proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut p = proto.borrow_mut();
+        p.proto = realm
+            .object_proto
+            .as_ref()
+            .map(|h| Value::object(h.clone()));
+        // %Symbol.asyncIterator% is the identity method (27.1.4.2): `this`.
+        p.symbol_properties.insert(
+            js_runtime::value::JsSymbol::async_iterator().id,
+            PropertyDescriptor::Data {
+                value: native_fn("[Symbol.asyncIterator]", id::ASYNC_ITERATOR_IDENTITY),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    realm.async_iterator_proto = Some(proto);
 }
 
-pub(crate) fn promise_rejected(value: Value) -> Value {
-    let promise = new_promise();
+// ---- %AsyncFromSyncIterator% (ECMA-262 25.1.4) -------------------------------
+//
+// `for await (x of syncIterable)` adapts the sync iterator into an async
+// iterator via `CreateAsyncFromSyncIterator`: a wrapper object whose
+// `[[Prototype]]` is `%AsyncFromSyncIteratorPrototype%` and whose
+// `[[SyncIteratorRecord]]` slot holds the sync record. The prototype's
+// `next`/`return`/`throw` are native methods that build the
+// `AsyncFromSyncIteratorContinuation` promise, so the `for await` opcodes treat
+// a wrapper exactly like a native async iterator — they call `.next()`, await
+// the returned Promise, and read `done`/`value` off the resolved IteratorResult.
+// The value unwrap (PromiseResolve + await) happens INSIDE the continuation, so
+// no `AwaitIfAsyncFromSync` opcode is needed.
+
+/// Mint the realm's `%AsyncFromSyncIteratorPrototype%` with the intrinsic
+/// `next`/`return`/`throw` and cache it on the realm. Called once during
+/// interpreter bootstrap.
+pub(crate) fn install_async_from_sync_prototype(realm: &mut js_runtime::Realm) {
+    use id::*;
+    // %AsyncFromSyncIteratorPrototype%.[[Prototype]] is %AsyncIteratorPrototype%
+    // (ECMA-262 27.1.5.2), NOT %ObjectPrototype% — mint it first so the chain
+    // wrapper → %AsyncFromSyncIteratorPrototype% → %AsyncIteratorPrototype% →
+    // %ObjectPrototype% is correct.
+    install_async_iterator_prototype(realm);
+    let proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut p = proto.borrow_mut();
+        p.proto = realm
+            .async_iterator_proto
+            .as_ref()
+            .map(|h| Value::object(h.clone()));
+        let method = |id: u16| PropertyDescriptor::Data {
+            value: native_fn("", id),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        };
+        p.properties
+            .insert("next".to_string(), method(ASYNC_FROM_SYNC_NEXT));
+        p.properties
+            .insert("return".to_string(), method(ASYNC_FROM_SYNC_RETURN));
+        p.properties
+            .insert("throw".to_string(), method(ASYNC_FROM_SYNC_THROW));
+        p.symbol_properties.insert(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Async-from-Sync Iterator"),
+                attr: Attribute::read_only(),
+            },
+        );
+    }
+    realm.async_from_sync_proto = Some(proto);
+}
+
+/// Build a `%AsyncFromSyncIterator%` wrapper around `sync_record`. The wrapper
+/// is an ordinary object linked to `%AsyncFromSyncIteratorPrototype%` carrying
+/// the sync record in its `async_from_sync` slot; its `next`/`return`/`throw`
+/// resolve through the prototype.
+pub(crate) fn make_async_from_sync_iterator(
+    proto: Value,
+    sync_record: js_runtime::value::IteratorRecord,
+) -> Value {
+    let wrapper = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut w = wrapper.borrow_mut();
+        w.proto = Some(proto);
+        w.async_from_sync = Some(Box::new(sync_record));
+    }
+    Value::object(wrapper)
+}
+
+/// Read the `[[SyncIteratorRecord]]` slot off an async-from-sync wrapper
+/// (`this` of a prototype method). Throws if `this` is not such a wrapper.
+fn async_from_sync_record(this: &Value) -> Result<js_runtime::value::IteratorRecord, InterpError> {
+    match this.data() {
+        ValueData::Object(o) => o
+            .borrow()
+            .async_from_sync
+            .as_ref()
+            .map(|r| (**r).clone())
+            .ok_or_else(|| InterpError::Throw(type_error_value("not an Async-from-Sync iterator"))),
+        _ => Err(InterpError::Throw(type_error_value(
+            "not an Async-from-Sync iterator",
+        ))),
+    }
+}
+
+/// Unwrap a step result from an %AsyncFromSyncIteratorPrototype% method,
+/// converting an abrupt Throw into a rejected-Promise `NativeResult`
+/// (ECMA-262 27.5.1.1.1 IfAbruptRejectPromise): the wrapper's methods surface
+/// every sync-iterator abrupt (a `next()`/`return()`/`throw()` call throw, a
+/// `done`/`value` getter throw, a non-callable lookup) as a rejected Promise —
+/// never a synchronous throw. Internal (non-throw) errors still propagate.
+macro_rules! afs_reject_on_throw {
+    ($interp:expr, $expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(InterpError::Throw(reason)) => {
+                return Ok(NativeResult::Value(promise_rejected($interp, reason)));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+}
+
+/// The `F` passed to `Invoke(valueWrapperPromise, "then", « F »)` in
+/// `AsyncFromSyncIteratorContinuation`: maps the awaited value `v` to
+/// `CreateIterResultObject(v, done)` (ECMA-262 27.1.5.4 step 9). `done` is
+/// bound as the single bound argument; the fulfilled value arrives as the call
+/// argument. The value is NOT forced to undefined when done — IteratorValue is
+/// always read, and the result carries the resolved value verbatim.
+fn async_from_sync_value_fn(done: bool) -> Value {
+    let mut f = JsFunction::new("AsyncFromSyncIterator value unwrap", 0, 1);
+    f.native = Some(id::ASYNC_FROM_SYNC_VALUE_HANDLER);
+    f.bound_args = vec![Value::boolean(done)];
+    Value::function(f)
+}
+
+/// `AsyncFromSyncIteratorContinuation(result)` (ECMA-262 27.1.5.4): adapt a
+/// sync iterator `result` into a Promise resolving to `{value, done}` with the
+/// value awaited through `PromiseResolve`. Steps: read `done` (Get + ToBoolean);
+/// read `value` via IteratorValue (ALWAYS, regardless of done); PromiseResolve
+/// the value (an OBSERVABLE `constructor` lookup — the microtask-precision tests
+/// count it); return `Invoke(valueWrapperPromise, "then", « F »)`. Each `?`
+/// rejects the capability (IfAbruptRejectPromise) rather than throwing.
+fn async_from_sync_continuation(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    result: Value,
+) -> Result<NativeResult, InterpError> {
+    if !result.is_object() {
+        return Ok(NativeResult::Value(promise_rejected(
+            interp,
+            type_error_value("iterator result is not an object"),
+        )));
+    }
+    let done_v = afs_reject_on_throw!(
+        interp,
+        interp.get_property_value(modules, &result, &Value::string("done"), &result)
+    );
+    let done = is_truthy(&done_v);
+    // IteratorValue(result) — Get(result, "value") is ALWAYS performed, even
+    // when done is true (27.1.5.4 step 4); an abrupt getter rejects here.
+    let value_wrapper = afs_reject_on_throw!(
+        interp,
+        interp.get_property_value(modules, &result, &Value::string("value"), &result)
+    );
+    // PromiseResolve(%Promise%, valueWrapper) — IfAbruptRejectPromise.
+    let value_wrapper_promise =
+        afs_reject_on_throw!(interp, promise_resolved(interp, modules, value_wrapper));
+    // Invoke(valueWrapperPromise, "then", « F ») — F builds {value: v, done}.
+    let f = async_from_sync_value_fn(done);
+    promise_then(interp, &value_wrapper_promise, vec![f])
+}
+
+/// `%AsyncFromSyncIteratorPrototype%.next ( [ value ] )` (ECMA-262 27.1.5.2.1):
+/// `IteratorNext` the sync iterator (presence-aware value arg), then build the
+/// continuation. Every abrupt rejects the capability (IfAbruptRejectPromise).
+pub(crate) fn async_from_sync_next(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let record = afs_reject_on_throw!(interp, async_from_sync_record(this));
+    let value_arg = args.into_iter().next();
+    // IteratorNext: Call(nextMethod, iterator, « value ») when value is present,
+    // else Call(nextMethod, iterator) — presence, not undefined-ness, decides.
+    let next_args = match &value_arg {
+        Some(v) => vec![v.clone()],
+        None => Vec::new(),
+    };
+    let result = afs_reject_on_throw!(
+        interp,
+        interp.call_value(
+            modules,
+            record.next_method.clone(),
+            next_args,
+            record.iterator.clone()
+        )
+    );
+    // IteratorNext step 3: non-object result throws TypeError → IfAbruptRejectPromise.
+    if !result.is_object() {
+        return Ok(NativeResult::Value(promise_rejected(
+            interp,
+            type_error_value("iterator result is not an object"),
+        )));
+    }
+    async_from_sync_continuation(interp, modules, result)
+}
+
+/// `%AsyncFromSyncIteratorPrototype%.return ( [ value ] )` (ECMA-262
+/// 27.1.5.2.2): `GetMethod(iterator, "return")`; if absent, resolve to
+/// `{value: suppliedValue, done: true}`; else call it (presence-aware) and build
+/// the continuation. Every abrupt rejects the capability.
+pub(crate) fn async_from_sync_return(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let record = afs_reject_on_throw!(interp, async_from_sync_record(this));
+    let value_arg = args.into_iter().next();
+    let return_method = afs_reject_on_throw!(
+        interp,
+        interp.get_optional_method(modules, &record.iterator, Value::string("return"))
+    );
+    let Some(return_method) = return_method else {
+        // No sync `return` → resolve to {value: suppliedValue, done: true}
+        // (27.1.5.2.2 step 8). suppliedValue is the arg, or undefined if absent.
+        let v = value_arg.unwrap_or_else(Value::undefined);
+        let p = promise_resolved(interp, modules, crate::interp::iter_result(v, true))?;
+        return Ok(NativeResult::Value(p));
+    };
+    // Call return with « value » when value is present, else with no args
+    // (27.1.5.2.2 step 9-10) — presence, not undefined-ness, decides.
+    let call_args = match &value_arg {
+        Some(v) => vec![v.clone()],
+        None => Vec::new(),
+    };
+    let result = afs_reject_on_throw!(
+        interp,
+        interp.call_value(modules, return_method, call_args, record.iterator.clone())
+    );
+    if !result.is_object() {
+        return Ok(NativeResult::Value(promise_rejected(
+            interp,
+            type_error_value("iterator result is not an object"),
+        )));
+    }
+    async_from_sync_continuation(interp, modules, result)
+}
+
+/// `%AsyncFromSyncIteratorPrototype%.throw ( [ value ] )` (ECMA-262
+/// 27.1.5.2.3): `GetMethod(iterator, "throw")`; if absent, close the sync
+/// iterator with a NORMAL completion (cleanup) and then reject with a fresh
+/// TypeError — the input value is NOT the rejection (step 8). Else call it
+/// (presence-aware) and build the continuation. Every abrupt rejects the
+/// capability.
+pub(crate) fn async_from_sync_throw(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let record = afs_reject_on_throw!(interp, async_from_sync_record(this));
+    let value_arg = args.into_iter().next();
+    let throw_method = afs_reject_on_throw!(
+        interp,
+        interp.get_optional_method(modules, &record.iterator, Value::string("throw"))
+    );
+    let Some(throw_method) = throw_method else {
+        // No sync `throw`: close the sync iterator with a NormalCompletion
+        // (27.1.5.2.3 step 8c — cleanup; an abrupt from the `return` getter/call
+        // rejects here), then reject with a newly created TypeError. The input
+        // value is deliberately NOT the rejection (step 8g).
+        afs_reject_on_throw!(interp, interp.close_sync_iterator_normal(modules, record));
+        return Ok(NativeResult::Value(promise_rejected(
+            interp,
+            type_error_value("iterator does not have a 'throw' method"),
+        )));
+    };
+    let call_args = match &value_arg {
+        Some(v) => vec![v.clone()],
+        None => Vec::new(),
+    };
+    let result = afs_reject_on_throw!(
+        interp,
+        interp.call_value(modules, throw_method, call_args, record.iterator.clone())
+    );
+    if !result.is_object() {
+        return Ok(NativeResult::Value(promise_rejected(
+            interp,
+            type_error_value("iterator result is not an object"),
+        )));
+    }
+    async_from_sync_continuation(interp, modules, result)
+}
+
+pub(crate) fn promise_pending(interp: &Interpreter) -> JsObject {
+    new_promise(interp)
+}
+
+pub(crate) fn promise_rejected(interp: &Interpreter, value: Value) -> Value {
+    let promise = new_promise(interp);
     promise.borrow_mut().promise.as_mut().unwrap().state = PromiseState::Rejected(value);
     Value::object(promise)
 }
@@ -883,15 +1261,40 @@ pub(crate) fn resolve_promise(
     Ok(())
 }
 
+/// ECMA-262 `PromiseResolve(%Promise%, value)` (25.6.4.5.1) — the shared
+/// species-aware resolve used by ordinary `await`, native async iterators, and
+/// the Async-from-Sync continuation. For a Promise `value`, the spec reads
+/// `value.constructor` (an OBSERVABLE Get — the microtask-precision tests count
+/// it) and returns `value` as-is when it is `SameValue`-identical to `%Promise%`
+/// (same species); only a different-species Promise is wrapped in a fresh
+/// `%Promise%` that follows it. A non-Promise value is always wrapped. An
+/// abrupt `constructor` getter propagates as the caller's `Throw` (Await throws
+/// at the await site; the Async-from-Sync continuation routes it to
+/// IfAbruptRejectPromise).
 pub(crate) fn promise_resolved(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,
     value: Value,
 ) -> Result<Value, InterpError> {
     if promise_object(&value).is_some() {
-        return Ok(value);
+        // Step 2: IsPromise(value) → Get(value, "constructor") is observable.
+        let ctor =
+            interp.get_property_value(modules, &value, &Value::string("constructor"), &value)?;
+        // Step 2b: SameValue(ctor, %Promise%) → return value unchanged.
+        let same_species = interp
+            .promise_constructor()
+            .as_ref()
+            .is_some_and(|promise_ctor| same_value(promise_ctor, &ctor));
+        if same_species {
+            return Ok(value);
+        }
+        // Different species: wrap in a fresh %Promise% that follows `value`
+        // (NewPromiseCapability(%Promise%) + [[Resolve]](value)).
+        let promise = new_promise(interp);
+        resolve_promise(interp, modules, promise.clone(), value)?;
+        return Ok(Value::object(promise));
     }
-    let promise = new_promise();
+    let promise = new_promise(interp);
     resolve_promise(interp, modules, promise.clone(), value)?;
     Ok(Value::object(promise))
 }
@@ -906,7 +1309,7 @@ pub(crate) fn register_await_reaction(
     let reaction = PromiseReaction {
         on_fulfilled: None,
         on_rejected: None,
-        result: new_promise(),
+        result: new_promise(interp),
         await_id: Some(await_id),
     };
     let state = {
@@ -941,14 +1344,17 @@ fn promise_resolve(
     args: Vec<Value>,
 ) -> Result<Value, InterpError> {
     let value = args.into_iter().next().unwrap_or_else(Value::undefined);
-    if promise_object(&value).is_some() {
-        Ok(value)
-    } else {
-        promise_resolved(interp, modules, value)
-    }
+    // `Promise.resolve(x)` IS `PromiseResolve(%Promise%, x)` — share the
+    // species-aware path so the observable `constructor` lookup and abrupt
+    // propagation match `await` and the Async-from-Sync continuation exactly.
+    promise_resolved(interp, modules, value)
 }
 
-fn promise_all(args: &[Value], array_proto: Option<Value>) -> Result<NativeResult, InterpError> {
+fn promise_all(
+    interp: &Interpreter,
+    args: &[Value],
+    array_proto: Option<Value>,
+) -> Result<NativeResult, InterpError> {
     let iterable = args.first().cloned().unwrap_or_else(Value::undefined);
     let length = crate::interp::array_len(&iterable);
     let mut values = Vec::with_capacity(length);
@@ -957,15 +1363,15 @@ fn promise_all(args: &[Value], array_proto: Option<Value>) -> Result<NativeResul
         match promise_result(&value) {
             Some(AwaitedPromise::Fulfilled(value)) => values.push(value),
             Some(AwaitedPromise::Rejected(reason)) => {
-                return Ok(NativeResult::Value(promise_rejected(reason)))
+                return Ok(NativeResult::Value(promise_rejected(interp, reason)))
             }
             Some(AwaitedPromise::Pending) => {
-                return Ok(NativeResult::Value(Value::object(promise_pending())))
+                return Ok(NativeResult::Value(Value::object(promise_pending(interp))))
             }
             None => values.push(value),
         }
     }
-    let promise = new_promise();
+    let promise = new_promise(interp);
     promise.borrow_mut().promise.as_mut().unwrap().state =
         PromiseState::Fulfilled(crate::interp::make_array(values, array_proto));
     Ok(NativeResult::Value(Value::object(promise)))
@@ -1044,7 +1450,7 @@ fn promise_then(
     let reaction = PromiseReaction {
         on_fulfilled: callable(args.first()),
         on_rejected: callable(args.get(1)),
-        result: new_promise(),
+        result: new_promise(interp),
         await_id: None,
     };
     let state = {

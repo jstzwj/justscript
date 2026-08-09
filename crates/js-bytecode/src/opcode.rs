@@ -205,6 +205,40 @@ pub enum Opcode {
     /// destructuring pattern (and its nested patterns) so that destructuring a
     /// nullish source raises rather than silently reading through prototypes.
     RequireObjectCoercible,
+    /// `for await` GetIterator(async). `[iterable] -> [iterRecord]`. Prefers
+    /// `Symbol.asyncIterator`; when absent, falls back to `Symbol.iterator` and
+    /// wraps the sync iterator in a `%AsyncFromSyncIterator%` adapter (whose
+    /// `.next()` returns the `AsyncFromSyncIteratorContinuation` promise), so the
+    /// body observes a uniform async iterator.
+    GetAsyncIterator,
+    /// `for await` step — call `next`. `[iterRecord] -> [nextRaw]`. Drives
+    /// `record.nextMethod(iterator)` and pushes the RAW result (a Promise for a
+    /// native async iterator and for the async-from-sync wrapper alike). A
+    /// synchronous throw from `next()` marks `[[Done]]` and propagates
+    /// (close-skip, matching sync). The caller emits a separate `Await` so the
+    /// suspension goes through the Promise job queue even when the value is
+    /// already settled.
+    AsyncIterNext,
+    /// `for await` validate + read `done`. `[iterRecord, result] -> [result |
+    /// false]`. Validates the (awaited) `next()` result is an object (mark done
+    /// + TypeError otherwise, close-skip), then observes `result.done` via Get;
+    /// when truthy marks `[[Done]]` and pushes `false`, otherwise pushes the
+    /// result object. Mirrors sync `IterStep`'s output so the compiler branches
+    /// identically.
+    AsyncIterComplete,
+    /// `for await` read `value`. `[iterRecord, result] -> [value]`. Reads
+    /// `result.value` via an observable Get; an abrupt value getter marks
+    /// `[[Done]]` true before propagating (matching sync `IterValue`). The value
+    /// is already unwrapped for an async-from-sync iterator (the wrapper's
+    /// continuation awaited it), so no extra unwrap opcode follows.
+    AsyncIterValue,
+    /// `for await` AsyncIteratorClose. `[iterRecord] -> []`. Completion-aware:
+    /// when a `return` method exists it is called and its result AWAITED (the
+    /// opcode suspends and replays on resume), then validated as an object —
+    /// unless the frame is already unwinding (a throw completion is pending), in
+    /// which case any error from `return()` is suppressed so the original
+    /// completion wins. A missing/non-callable `return` is a no-op.
+    AsyncIterClose,
     /// Push the cached frozen template object for function-local site operand.
     GetTemplateObject,
     /// Push the active Module Record's cached import.meta object.

@@ -183,6 +183,13 @@ pub struct ObjectData {
     /// VM-internal Iterator Record. The wrapper object is never exposed by a
     /// language operation; it lets bytecode locals retain the record fields.
     pub iterator_record: Option<crate::value::IteratorRecord>,
+    /// `%AsyncFromSyncIterator%` internal slot: the SYNCHRONOUS `IteratorRecord`
+    /// this async-from-sync iterator wrapper adapts (ECMA-262 25.1.4.2
+    /// `CreateAsyncFromSyncIterator`). Present only on wrapper objects whose
+    /// `[[Prototype]]` is `%AsyncFromSyncIteratorPrototype%`; the prototype's
+    /// `next`/`return`/`throw` read this slot off `this` to build the
+    /// `AsyncFromSyncIteratorContinuation` promise.
+    pub async_from_sync: Option<Box<crate::value::IteratorRecord>>,
     /// Constructor and inherited constructors used by `instanceof`.
     pub constructor_chain: Vec<ConstructorIdentity>,
 }
