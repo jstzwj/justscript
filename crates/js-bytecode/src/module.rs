@@ -68,6 +68,9 @@ pub struct BytecodeFunction {
     /// throws a TypeError before any body runs. Ordinary functions and class
     /// methods are freely callable, so this stays false for them.
     pub is_class_constructor: bool,
+    /// True for object/class methods and accessors. Methods have [[Call]] but
+    /// no [[Construct]], unlike ordinary function declarations/expressions.
+    pub is_method: bool,
     /// Exception-handler specs, indexed by `TryBegin`'s operand.
     pub handlers: Vec<HandlerSpec>,
     /// Parsed template sites used by tagged-template evaluation. Each source
@@ -125,6 +128,7 @@ impl BytecodeFunction {
             is_strict: false,
             is_simple_params: false,
             is_class_constructor: false,
+            is_method: false,
             handlers: Vec::new(),
             template_sites: Vec::new(),
             prologue_end: 0,

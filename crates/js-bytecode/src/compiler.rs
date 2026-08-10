@@ -1067,17 +1067,7 @@ fn compile_function_value(
     // interned it into the same slot `declare_local` returns, so the exotic
     // object and the var share one binding (per spec, `var arguments` and the
     // implicit `arguments` are the same binding).
-    let param_shadows_arguments = nested.locals.param_names.iter().any(|n| n == "arguments");
-    if !is_arrow
-        && !param_shadows_arguments
-        && !nested
-            .upvalue_names
-            .iter()
-            .any(|candidate| candidate == "arguments")
-    {
-        let slot = ctx.declare_local(&mut nested, "arguments");
-        nested.arguments_object_slot = Some(slot);
-    }
+    declare_arguments_binding(&mut nested, is_arrow, ctx);
     capture_visible_environment(ctx);
 
     // Destructure pattern parameters at function entry: each scratch slot
@@ -1133,6 +1123,22 @@ fn compile_function_value(
     ctx.function_dispose_bases.pop();
     ctx.functions[id as usize - 1] = nested;
     id
+}
+
+fn declare_arguments_binding(
+    function: &mut BytecodeFunction,
+    is_arrow: bool,
+    ctx: &mut CompilerCtx,
+) {
+    let param_shadows_arguments = function
+        .locals
+        .param_names
+        .iter()
+        .any(|name| name == "arguments");
+    if !is_arrow && !param_shadows_arguments {
+        let slot = ctx.declare_local(function, "arguments");
+        function.arguments_object_slot = Some(slot);
+    }
 }
 
 struct CompiledClass {
@@ -1210,6 +1216,7 @@ fn compile_class_value(
     // and a class body always executes in strict mode.
     ctor.is_class_constructor = true;
     ctor.is_strict = true;
+    ctor.is_simple_params = ctor_params.iter().all(|p| matches!(p, Pat::Ident { .. }));
     ctx.scopes.push(Scope::function());
     ctx.function_dispose_bases.push(ctx.dispose_depth);
     let mut ctor_pattern_params: Vec<(u16, &Pat)> = Vec::new();
@@ -1253,9 +1260,11 @@ fn compile_class_value(
             ctx.declare_lexical_with_kind(&mut ctor, n, *kind);
         }
     }
+    declare_arguments_binding(&mut ctor, false, ctx);
     capture_visible_environment(ctx);
 
     if superclass.is_some() && !has_constructor {
+        ctor.emit_bare(Opcode::PrepareSuperCall);
         ctor.emit(Instruction::new(Opcode::CallSuper, u16::MAX));
         ctor.emit_bare(Opcode::Pop);
     }
@@ -1415,6 +1424,7 @@ fn compile_class_value(
                     &mut initializer,
                     ctx,
                 );
+                ctx.functions[method_id as usize - 1].is_method = true;
                 class_methods.push((member, computed_indices[member_index], method_id));
             }
         }
@@ -1945,6 +1955,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                             func,
                             ctx,
                         );
+                        ctx.functions[id as usize - 1].is_method = true;
                         func.emit_bare(Opcode::Dup);
                         func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
                         func.emit_bare(Opcode::Swap);
@@ -2114,6 +2125,9 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             // Method call `obj.m(args)` / `obj[k](args)`: keep `obj` as `this`.
             match call.callee.as_ref() {
                 Expr::Super(_) => {
+                    // GetNewTarget/GetSuperConstructor precede argument-list
+                    // evaluation; IsConstructor/Construct follow it.
+                    func.emit_bare(Opcode::PrepareSuperCall);
                     if call
                         .args
                         .iter()
@@ -2269,9 +2283,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             emit_class_value(class, c.superclass.as_deref(), func, ctx);
         }
         Expr::This { .. } => func.emit_bare(Opcode::LdaThis),
-        // The VM does not expose a new-target register yet. Preserve the
-        // previous behavior for ordinary calls until constructor frames carry it.
-        Expr::NewTarget(_) => func.emit_bare(Opcode::LdaUndefined),
+        Expr::NewTarget(_) => func.emit_bare(Opcode::LdaNewTarget),
         Expr::Yield { arg, delegate, .. } => {
             // Push the operand (undefined only for plain `yield`), then let the
             // VM suspend directly or enter the persistent delegation machine.
@@ -2813,6 +2825,12 @@ fn compile_try(
                 None => func.emit_bare(Opcode::Pop),
             }
             compile_block(&catch_items, func, ctx, false);
+            // Exception dispatch re-arms a finally-only handler while the
+            // catch body runs. Normal completion pops it before entering the
+            // finalizer; abrupt completion consumes it in the VM.
+            if finalizer.is_some() {
+                func.emit_bare(Opcode::TryEnd);
+            }
             ctx.leave_block();
         }
         Some(pc)

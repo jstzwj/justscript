@@ -268,7 +268,9 @@ pub mod id {
     pub const BIGINT_PROTO_TO_STRING: u16 = 163;
     pub const SYMBOL_PROTO_TO_STRING: u16 = 164;
     /// One-past-the-last id (for registering the dispatch table).
-    pub const COUNT: u16 = 165;
+    /// `Reflect.construct(target, argumentsList[, newTarget])`.
+    pub const REFLECT_CONSTRUCT: u16 = 165;
+    pub const COUNT: u16 = 166;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -685,9 +687,19 @@ impl NativeFn for Builtin {
                     "'callee' and 'caller' cannot be accessed in strict or unmapped arguments",
                 )));
             }
-            SYMBOL_FN => Value::symbol(js_runtime::value::JsSymbol::new(
-                args.first().map(to_string),
-            )),
+            SYMBOL_FN => {
+                // `%Symbol%` has [[Construct]] so it is a valid class heritage,
+                // but every actual construction attempt throws (ECMA-262
+                // §20.4.1).
+                if is_construct {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Symbol is not intended to be used as a constructor",
+                    )));
+                }
+                Value::symbol(js_runtime::value::JsSymbol::new(
+                    args.first().map(to_string),
+                ))
+            }
             SYMBOL_TO_STRING => Value::string(to_string(&this)),
             SYMBOL_TO_PRIMITIVE => {
                 // §19.4.3.4.1 `ThisSymbolValue`: a Symbol primitive OR a Symbol
@@ -792,6 +804,28 @@ impl NativeFn for Builtin {
                 let receiver = args.get(2).cloned().unwrap_or_else(|| target.clone());
                 return interp
                     .get_property_value(module, &target, &key, &receiver)
+                    .map(NativeResult::Value);
+            }
+            REFLECT_CONSTRUCT => {
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                let arguments = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let new_target = args.get(2).cloned().unwrap_or_else(|| target.clone());
+                // IsConstructor checks precede the observable
+                // CreateListFromArrayLike operation (§28.1.2 steps 1-4).
+                if !target
+                    .as_function()
+                    .is_some_and(|function| function.is_constructor)
+                    || !new_target
+                        .as_function()
+                        .is_some_and(|function| function.is_constructor)
+                {
+                    return Err(InterpError::Throw(type_error_value(
+                        "value is not a constructor",
+                    )));
+                }
+                let values = interp.create_list_from_array_like(module, arguments)?;
+                return interp
+                    .construct_value(module, target, values, new_target)
                     .map(NativeResult::Value);
             }
             REFLECT_HAS => {
@@ -3535,7 +3569,33 @@ fn is_truthy(v: &Value) -> bool {
 fn native_fn(name: &str, id: u16) -> Value {
     let mut f = JsFunction::new(name, 0, 0);
     f.native = Some(id);
+    f.is_constructor = native_has_construct(id);
     Value::function(f)
+}
+
+fn native_has_construct(id: u16) -> bool {
+    use self::id::*;
+    matches!(
+        id,
+        NUMBER_FN
+            | STRING_FN
+            | BOOLEAN_FN
+            | SYMBOL_FN
+            | ERROR_CTOR
+            | TYPE_ERROR_CTOR
+            | RANGE_ERROR_CTOR
+            | SYNTAX_ERROR_CTOR
+            | REF_ERROR_CTOR
+            | TEST262_ERROR_CTOR
+            | PROMISE_CTOR
+            | ARRAY_CTOR
+            | MAP_CTOR
+            | SET_CTOR
+            | OBJECT_CTOR
+            | PROXY_CTOR
+            | ABSTRACT_MODULE_SOURCE_CTOR
+            | SUPPRESSED_ERROR_CTOR
+    )
 }
 
 fn bind_function(this: &Value, mut args: Vec<Value>) -> Result<NativeResult, InterpError> {
@@ -3756,6 +3816,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert(
         "Reflect".to_string(),
         namespace(vec![
+            ("construct", native_fn("construct", REFLECT_CONSTRUCT)),
             (
                 "defineProperty",
                 native_fn("defineProperty", REFLECT_DEFINE_PROP),

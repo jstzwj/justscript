@@ -107,6 +107,9 @@ pub struct CallFrame {
     pub is_construct: bool,
     /// Constructor whose instance elements belong to this construct frame.
     pub constructor: Option<Value>,
+    /// The active constructor invocation's `newTarget`. `None` means
+    /// `new.target` is `undefined`; arrow frames inherit the captured value.
+    pub new_target: Option<Value>,
     /// If this frame runs a generator body, the owning generator object — used
     /// by `Yield` to save the frame back and by `Return` to mark it done.
     pub generator: Option<Rc<RefCell<js_runtime::value::GeneratorState>>>,
@@ -208,6 +211,7 @@ impl CallFrame {
             span,
             is_construct: false,
             constructor: None,
+            new_target: None,
             generator: None,
             async_generator_promise: None,
             async_promise: None,

@@ -1125,6 +1125,11 @@ impl Interpreter {
         value.code = code_id;
         value.upvalues = upvalues;
         value.is_generator = function.is_generator;
+        value.is_constructor = function.is_class_constructor
+            || (!function.is_arrow
+                && !function.is_async
+                && !function.is_generator
+                && !function.is_method);
         Ok(Value::function(value))
     }
 
@@ -1803,7 +1808,17 @@ impl Interpreter {
                         self.error_trace.clear();
                         frame.pc = catch_pc as usize;
                         frame.stack.push(thrown);
-                        frame.completion = None; // caught → normal
+                        frame.completion = None;
+                        // The catch arm consumed the combined handler, but its
+                        // body is still protected by the same finally. Re-arm
+                        // a finally-only handler; the compiler emits a matching
+                        // TryEnd for normal catch fallthrough.
+                        if h.finally_pc.is_some() {
+                            frame.try_stack.push(crate::frame::ActiveTry {
+                                catch_pc: None,
+                                finally_pc: h.finally_pc,
+                            });
+                        }
                     } else if let Some(finally_pc) = h.finally_pc {
                         frame.pc = finally_pc as usize;
                         frame.completion = Some(Completion::Throw(thrown)); // re-raise after finally
@@ -2342,6 +2357,14 @@ impl Interpreter {
                 let v = self.current_this()?;
                 self.top().stack.push(v);
             }
+            Opcode::LdaNewTarget => {
+                let value = self
+                    .frames
+                    .last()
+                    .and_then(|frame| frame.new_target.clone())
+                    .unwrap_or_else(Value::undefined);
+                self.top().stack.push(value);
+            }
             Opcode::LdaSuperBase => {
                 let base = self.super_base_value()?;
                 self.top().stack.push(base);
@@ -2431,7 +2454,11 @@ impl Interpreter {
             Opcode::SetClassHeritage => {
                 let mut class = self.top().stack.pop();
                 let superclass = self.top().stack.pop();
-                if !superclass.is_null() && !superclass.is_function() {
+                if !superclass.is_null()
+                    && !superclass
+                        .as_function()
+                        .is_some_and(|function| function.is_constructor)
+                {
                     return Err(InterpError::Throw(type_error(
                         "class extends value is not a constructor or null",
                     )));
@@ -3116,7 +3143,7 @@ impl Interpreter {
             // ---- calls ----
             Opcode::Call => {
                 let (callee, args) = pop_args(self, ins.operand);
-                self.invoke(modules, callee, args, Value::undefined(), false)?;
+                self.invoke(modules, callee, args, Value::undefined(), false, None)?;
             }
             Opcode::CallWithArgumentList | Opcode::CallDirectEvalWithArgumentList => {
                 let arguments = self.top().stack.pop();
@@ -3131,7 +3158,7 @@ impl Interpreter {
                     let value = self.eval_value(modules, input, true)?;
                     self.top().stack.push(value);
                 } else {
-                    self.invoke(modules, callee, args, Value::undefined(), false)?;
+                    self.invoke(modules, callee, args, Value::undefined(), false, None)?;
                 }
             }
             Opcode::CallDirectEval => {
@@ -3144,7 +3171,7 @@ impl Interpreter {
                     let value = self.eval_value(modules, input, true)?;
                     self.top().stack.push(value);
                 } else {
-                    self.invoke(modules, callee, args, Value::undefined(), false)?;
+                    self.invoke(modules, callee, args, Value::undefined(), false, None)?;
                 }
             }
             Opcode::CallMethod => {
@@ -3170,7 +3197,7 @@ impl Interpreter {
                     }
                     (a, this, callee)
                 };
-                self.invoke(modules, callee, args, this, false)?;
+                self.invoke(modules, callee, args, this, false, None)?;
             }
             Opcode::CallMethodWithArgumentList => {
                 let arguments = self.top().stack.pop();
@@ -3178,7 +3205,27 @@ impl Interpreter {
                 let mut callee = self.top().stack.pop();
                 let this = self.top().stack.pop();
                 inherit_method_context(&this, &mut callee);
-                self.invoke(modules, callee, args, this, false)?;
+                self.invoke(modules, callee, args, this, false, None)?;
+            }
+            Opcode::PrepareSuperCall => {
+                let frame = self.frames.last().expect("active constructor frame");
+                let new_target = frame.new_target.clone().ok_or_else(|| {
+                    InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(
+                            "super() called outside a constructor invocation",
+                        )],
+                        "ReferenceError",
+                    ))
+                })?;
+                let superclass = frame
+                    .constructor
+                    .as_ref()
+                    .and_then(obj_as_object)
+                    .and_then(|constructor| constructor.borrow().proto.clone())
+                    .unwrap_or_else(Value::null);
+                self.top().stack.push(new_target);
+                self.top().stack.push(superclass);
             }
             Opcode::CallSuper | Opcode::CallSuperWithArgumentList => {
                 let args = if ins.op == Opcode::CallSuperWithArgumentList {
@@ -3192,47 +3239,33 @@ impl Interpreter {
                     args.reverse();
                     args
                 };
-                let superclass = self
-                    .frames
-                    .last()
-                    .and_then(|frame| frame.superclass.clone())
-                    .ok_or_else(|| {
-                        InterpError::Internal("super() has no runtime superclass".into())
-                    })?;
+                let superclass = self.top().stack.pop();
+                let new_target = self.top().stack.pop();
                 let derived_constructor = self
                     .frames
                     .last()
                     .and_then(|frame| frame.constructor.clone());
                 let super_base = get_property(&superclass, &Value::string("prototype"));
-                let base = self.frames.last().unwrap().this.clone();
-                if superclass
-                    .as_function()
-                    .is_some_and(|function| function.superclass.is_none())
-                {
-                    self.initialize_instance_elements(modules, &superclass, &base)?;
-                }
-                let result = self.call_value_mode(modules, superclass, args, base.clone(), true)?;
-                // [[Construct]] for `super()`: when the superclass constructor
-                // returns a non-object, the derived instance is the `base`
-                // object prepared by `new` (not the return value). Run the
-                // derived instance-element initializer against that effective
-                // this, not the (possibly non-object) return value, or
-                // `initialize_instance_elements` rejects it.
-                let effective_this = if result.is_object() {
-                    result.clone()
-                } else {
-                    base
-                };
+                let result = self.construct_value(modules, superclass, args, new_target)?;
+                let effective_this = result.clone();
                 if let Some(constructor) = derived_constructor {
                     self.initialize_instance_elements(modules, &constructor, &effective_this)?;
                 }
                 let frame = self.frames.last_mut().unwrap();
                 frame.super_base = Some(super_base);
                 frame.this = effective_this;
-                frame
-                    .this_binding
-                    .initialize(frame.this.clone())
-                    .map_err(binding_error_value)?;
+                let this_binding = frame
+                    .captured_this
+                    .as_ref()
+                    .unwrap_or(&frame.this_binding)
+                    .clone();
+                this_binding.initialize(frame.this.clone()).map_err(|_| {
+                    InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string("this binding is already initialized")],
+                        "ReferenceError",
+                    ))
+                })?;
                 frame.stack.push(result);
             }
             Opcode::SetSuperProp => {
@@ -3730,43 +3763,8 @@ impl Interpreter {
                 } else {
                     pop_args(self, ins.operand)
                 };
-                let realm = self.ctx.realm.clone();
-                let array_proto = self.array_prototype();
-                if let Some(value) = crate::builtins::construct_builtin(
-                    self,
-                    modules,
-                    &callee,
-                    &args,
-                    array_proto,
-                    &realm,
-                )? {
-                    set_constructor_chain(&value, &callee);
-                    self.top().stack.push(value);
-                    return Ok(Step::More);
-                }
-                // Construct a fresh object with the constructor's prototype.
-                let instance = js_runtime::object::ObjectData::new_handle();
-                if let Some(function) = callee.as_function() {
-                    let function_object = function.object.borrow();
-                    instance.borrow_mut().proto = function_object
-                        .properties
-                        .get("prototype")
-                        .and_then(|descriptor| match descriptor {
-                            PropertyDescriptor::Data { value, .. } if value.is_object() => {
-                                Some(value.clone())
-                            }
-                            _ => None,
-                        });
-                }
-                let this = Value::object(instance);
-                if callee
-                    .as_function()
-                    .is_some_and(|function| function.superclass.is_none())
-                {
-                    self.initialize_instance_elements(modules, &callee, &this)?;
-                }
-                set_constructor_chain(&this, &callee);
-                self.invoke(modules, callee, args, this, true)?;
+                let value = self.construct_value(modules, callee.clone(), args, callee)?;
+                self.top().stack.push(value);
             }
             Opcode::DynamicImport => {
                 // The source expression was evaluated for side effects; its
@@ -4216,11 +4214,21 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         ret: Value,
     ) -> Result<Step, InterpError> {
-        let (was_construct, this_obj, gen, async_generator_promise, async_promise) = {
+        let (
+            was_construct,
+            was_derived_construct,
+            this_obj,
+            this_binding,
+            gen,
+            async_generator_promise,
+            async_promise,
+        ) = {
             let f = self.frames.last().expect("frame returning");
             (
                 f.is_construct,
+                f.is_construct && f.superclass.is_some(),
                 f.this.clone(),
+                f.this_binding.clone(),
                 f.generator.clone(),
                 f.async_generator_promise.clone(),
                 f.async_promise.clone(),
@@ -4265,7 +4273,15 @@ impl Interpreter {
             }
         }
         self.frames.pop();
-        let ret = if was_construct && !ret.is_object() {
+        let ret = if was_derived_construct && !ret.is_object() {
+            if ret.is_undefined() {
+                this_binding.get().map_err(binding_error_value)?
+            } else {
+                return Err(InterpError::Throw(type_error(
+                    "derived constructor returned a non-object value",
+                )));
+            }
+        } else if was_construct && !ret.is_object() {
             this_obj
         } else if let Some(promise) = async_promise {
             crate::builtins::resolve_promise(self, modules, promise.clone(), ret)?;
@@ -6235,6 +6251,120 @@ impl Interpreter {
         Ok(())
     }
 
+    /// ECMAScript Construct(target, argumentsList, newTarget). All constructor
+    /// entry points (`new`, `super()`, and `Reflect.construct`) share this path
+    /// so allocation uses `newTarget.prototype` and the active frame observes
+    /// the same `new.target` value through an inheritance chain.
+    pub(crate) fn construct_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        target: Value,
+        args: Vec<Value>,
+        new_target: Value,
+    ) -> Result<Value, InterpError> {
+        let target_function = target
+            .as_function()
+            .cloned()
+            .ok_or_else(|| InterpError::Throw(type_error("value is not a constructor")))?;
+        if !target_function.is_constructor
+            || !new_target
+                .as_function()
+                .is_some_and(|function| function.is_constructor)
+        {
+            return Err(InterpError::Throw(type_error("value is not a constructor")));
+        }
+
+        let prototype = self.get_property_value(
+            modules,
+            &new_target,
+            &Value::string("prototype"),
+            &new_target,
+        )?;
+        let prototype = if prototype.is_object() {
+            prototype
+        } else {
+            self.object_prototype().unwrap_or_else(Value::null)
+        };
+
+        // Wrapper/collection constructors create branded exotic values in the
+        // builtin layer. Re-home that freshly-created value under
+        // newTarget.prototype so subclass construction shares the same
+        // allocation semantics as ordinary constructors.
+        let realm = self.ctx.realm.clone();
+        let array_proto = self.array_prototype();
+        if let Some(value) =
+            crate::builtins::construct_builtin(self, modules, &target, &args, array_proto, &realm)?
+        {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto = Some(prototype);
+            }
+            set_constructor_chain(&value, &target);
+            return Ok(value);
+        }
+
+        let derived = target_function.superclass.is_some();
+        let this = if derived {
+            Value::undefined()
+        } else {
+            let instance = js_runtime::object::ObjectData::new_handle();
+            instance.borrow_mut().proto = Some(prototype);
+            let this = Value::object(instance);
+            self.initialize_instance_elements(modules, &target, &this)?;
+            set_constructor_chain(&this, &target);
+            this
+        };
+        self.call_value_mode(modules, target, args, this, true, Some(new_target))
+    }
+
+    /// CreateListFromArrayLike for host-visible invocation APIs such as
+    /// `Reflect.construct`. Unlike the bytecode helper used for compiler-made
+    /// argument arrays, this accepts any Object and performs observable
+    /// `[[Get]]` operations for `length` and each indexed element.
+    pub(crate) fn create_list_from_array_like(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        arguments: Value,
+    ) -> Result<Vec<Value>, InterpError> {
+        if !arguments.is_object() {
+            return Err(InterpError::Throw(type_error(
+                "argument list is not an object",
+            )));
+        }
+        let length =
+            self.get_property_value(modules, &arguments, &Value::string("length"), &arguments)?;
+        let primitive = self.to_primitive(modules, length, ToPrimitiveHint::Number)?;
+        let numeric = to_number_of_primitive(&primitive)?;
+        let number = match numeric.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            _ => unreachable!("ToNumber returned a non-number"),
+        };
+        let length = if number.is_nan() || number <= 0.0 {
+            0
+        } else {
+            number.floor().min(9_007_199_254_740_991.0) as usize
+        };
+        // Engines may impose an implementation limit on argument-list size;
+        // reject before allocation/iteration rather than risking host OOM.
+        if length > 1_000_000 {
+            return Err(InterpError::Throw(crate::builtins::error_ctor(
+                &Value::undefined(),
+                &[Value::string("argument list is too large")],
+                "RangeError",
+            )));
+        }
+        let mut values = Vec::with_capacity(length);
+        for index in 0..length {
+            values.push(self.get_property_value(
+                modules,
+                &arguments,
+                &Value::string(index.to_string()),
+                &arguments,
+            )?);
+        }
+        Ok(values)
+    }
+
     /// Call a JS `callee` with `args`/`this` and run it to completion
     /// synchronously (used by native builtins that take callbacks, e.g.
     /// `Array.map`). Runs a sub-dispatch loop until the callee's frame returns,
@@ -6246,7 +6376,7 @@ impl Interpreter {
         args: Vec<Value>,
         this: Value,
     ) -> Result<Value, InterpError> {
-        self.call_value_mode(modules, callee, args, this, false)
+        self.call_value_mode(modules, callee, args, this, false, None)
     }
 
     fn call_value_mode(
@@ -6256,6 +6386,7 @@ impl Interpreter {
         args: Vec<Value>,
         this: Value,
         is_construct: bool,
+        new_target: Option<Value>,
     ) -> Result<Value, InterpError> {
         let host_frame = self.frames.is_empty();
         if host_frame {
@@ -6322,7 +6453,7 @@ impl Interpreter {
         // callee, the call-depth limit, or a missing module. Route it through
         // the same handler path as a step-time throw so an enclosing try/catch
         // catches it exactly once (no pending-error side channel).
-        if let Err(e) = self.invoke(modules, callee, args, this, is_construct) {
+        if let Err(e) = self.invoke(modules, callee, args, this, is_construct, new_target) {
             if let Err(e) = self.handle_exception(modules, e, target) {
                 if host_frame {
                     self.frames.clear();
@@ -7353,7 +7484,25 @@ impl Interpreter {
             .map(|frame| frame.with_environments.clone())
             .unwrap_or_default();
         f.this_cell = this_cell;
+        f.lexical_new_target = is_arrow
+            .then(|| {
+                self.frames
+                    .last()
+                    .and_then(|frame| frame.new_target.clone())
+                    .map(Box::new)
+            })
+            .flatten();
+        f.lexical_constructor = is_arrow
+            .then(|| {
+                self.frames
+                    .last()
+                    .and_then(|frame| frame.constructor.clone())
+                    .map(Box::new)
+            })
+            .flatten();
         f.is_generator = func.is_generator;
+        f.is_constructor = func.is_class_constructor
+            || (!func.is_arrow && !func.is_async && !func.is_generator && !func.is_method);
         if is_arrow {
             f.superclass = self
                 .frames
@@ -8063,6 +8212,7 @@ impl Interpreter {
         args: Vec<Value>,
         this: Value,
         is_construct: bool,
+        new_target: Option<Value>,
     ) -> Result<(), InterpError> {
         let f = match callee.as_function() {
             Some(f) => f.clone(),
@@ -8074,6 +8224,9 @@ impl Interpreter {
                 })));
             }
         };
+        if is_construct && !f.is_constructor {
+            return Err(InterpError::Throw(type_error("value is not a constructor")));
+        }
         let mut args = args;
         if !f.bound_args.is_empty() {
             let mut combined = f.bound_args.clone();
@@ -8273,7 +8426,18 @@ impl Interpreter {
             };
         }
         nf.is_construct = is_construct;
-        nf.constructor = is_construct.then(|| callee.clone());
+        nf.constructor = if is_construct {
+            Some(callee.clone())
+        } else if func.is_arrow {
+            f.lexical_constructor.as_deref().cloned()
+        } else {
+            None
+        };
+        nf.new_target = if func.is_arrow {
+            f.lexical_new_target.as_deref().cloned()
+        } else {
+            new_target
+        };
         nf.superclass = f.superclass.as_deref().cloned();
         nf.home_object = f.home_object.as_deref().cloned();
         nf.reject_eval_arguments = f.reject_eval_arguments
@@ -8684,7 +8848,7 @@ fn pop_args(interp: &mut Interpreter, n: u16) -> (Value, Vec<Value>) {
     (callee, args)
 }
 
-fn argument_list_values(arguments: &Value) -> Result<Vec<Value>, InterpError> {
+pub(crate) fn argument_list_values(arguments: &Value) -> Result<Vec<Value>, InterpError> {
     let object = obj_as_object(arguments)
         .ok_or_else(|| InterpError::Internal("dynamic argument list is not an Array".into()))?;
     let length = match get_property(arguments, &Value::string("length")).data() {

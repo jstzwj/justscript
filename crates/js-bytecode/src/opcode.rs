@@ -65,6 +65,9 @@ pub enum Opcode {
     DeactivateClassPrivateEnvironment,
     /// Push the current `this` binding.
     LdaThis,
+    /// Push the current function Environment Record's [[NewTarget]], or
+    /// `undefined` for an ordinary call. Arrow frames carry the lexical value.
+    LdaNewTarget,
     /// Snapshot the active method's super base (`[[HomeObject]].[[Prototype]]`).
     /// Emitted after evaluating a computed key but before `ToPropertyKey`.
     LdaSuperBase,
@@ -281,6 +284,9 @@ pub enum Opcode {
     /// all arguments from a synthesized default constructor.
     CallSuper,
     CallSuperWithArgumentList,
+    /// Capture `[newTarget, superConstructor]` before evaluating a SuperCall's
+    /// argument list. `CallSuper*` consumes these after argument evaluation.
+    PrepareSuperCall,
     /// Set a captured super Reference. Stack:
     /// `[value, base, receiver, key] -> []`.
     SetSuperProp,

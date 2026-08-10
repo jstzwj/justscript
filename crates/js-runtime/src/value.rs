@@ -631,6 +631,13 @@ pub struct JsFunction {
     /// For arrow functions: the lexically captured `this`. `None` for ordinary
     /// functions (which get `this` from their call site).
     pub this_cell: Option<Cell>,
+    /// Lexically captured `new.target` for arrow functions. Ordinary functions
+    /// receive a fresh value from their own [[Call]]/[[Construct]].
+    pub lexical_new_target: Option<Box<Value>>,
+    /// Constructor environment captured by an arrow containing `super()`.
+    /// This survives after the defining constructor frame has returned, just
+    /// like the arrow's lexical `this` cell and `new.target`.
+    pub lexical_constructor: Option<Box<Value>>,
     /// Index into the VM's native-function table, if this is a builtin (e.g.
     /// generator `.next`). `None` for bytecode functions.
     pub native: Option<u16>,
@@ -659,6 +666,10 @@ pub struct JsFunction {
     pub private_brands: HashMap<u32, u64>,
     /// `true` for `function*` — calling it produces a generator object.
     pub is_generator: bool,
+    /// Whether the function has an ECMAScript [[Construct]] internal method.
+    /// Callability and constructability are independent (arrows, methods,
+    /// generators and most native functions are callable but not constructors).
+    pub is_constructor: bool,
 }
 
 impl JsFunction {
@@ -713,6 +724,8 @@ impl JsFunction {
             upvalues: Vec::new(),
             with_environments: Vec::new(),
             this_cell: None,
+            lexical_new_target: None,
+            lexical_constructor: None,
             native: None,
             bound_generator: None,
             bound_object: None,
@@ -725,6 +738,7 @@ impl JsFunction {
             class_field_keys: Rc::new(RefCell::new(Vec::new())),
             private_brands: HashMap::new(),
             is_generator: false,
+            is_constructor: false,
         }
     }
 }
