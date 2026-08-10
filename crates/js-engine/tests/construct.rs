@@ -47,6 +47,47 @@ assert.sameValue(caught.constructor, ReferenceError);
 }
 
 #[test]
+fn second_super_does_not_run_instance_fields_twice() {
+    assert!(sync_pass(
+        r#"
+var baseCalls = 0;
+var fieldCalls = 0;
+class Base { constructor() { baseCalls++; } }
+class Derived extends Base {
+  field = ++fieldCalls;
+  constructor() {
+    super();
+    assert.throws(ReferenceError, () => super());
+  }
+}
+new Derived();
+assert.sameValue(baseCalls, 2);
+assert.sameValue(fieldCalls, 1);
+"#,
+    ));
+}
+
+#[test]
+fn derived_this_is_bound_before_instance_fields_run() {
+    assert!(sync_pass(
+        r#"
+var readThis;
+var fromField;
+class Base { constructor() { assert.throws(ReferenceError, readThis); } }
+class Derived extends Base {
+  field = (fromField = readThis());
+  constructor() {
+    readThis = () => this;
+    super();
+  }
+}
+var instance = new Derived();
+assert.sameValue(fromField, instance);
+"#,
+    ));
+}
+
+#[test]
 fn super_constructor_is_captured_before_argument_evaluation() {
     assert!(sync_pass(
         r#"

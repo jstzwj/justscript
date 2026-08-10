@@ -3345,24 +3345,38 @@ impl Interpreter {
                 let super_base = get_property(&superclass, &Value::string("prototype"));
                 let result = self.construct_value(modules, superclass, args, new_target)?;
                 let effective_this = result.clone();
+                // Evaluate `super()` in spec order: Construct may run even on
+                // a repeated call, but BindThisValue is one-shot and MUST
+                // precede InitializeInstanceElements. Consequently a second
+                // `super()` throws before fields run again, while field
+                // initializers and arrows invoked from them already observe
+                // the initialized derived-constructor `this` binding.
+                let this_binding = {
+                    let frame = self.frames.last().unwrap();
+                    frame
+                        .captured_this
+                        .as_ref()
+                        .unwrap_or(&frame.this_binding)
+                        .clone()
+                };
+                this_binding
+                    .initialize(effective_this.clone())
+                    .map_err(|_| {
+                        InterpError::Throw(crate::builtins::error_ctor(
+                            &Value::undefined(),
+                            &[Value::string("this binding is already initialized")],
+                            "ReferenceError",
+                        ))
+                    })?;
+                {
+                    let frame = self.frames.last_mut().unwrap();
+                    frame.super_base = Some(super_base);
+                    frame.this = effective_this.clone();
+                }
                 if let Some(constructor) = derived_constructor {
                     self.initialize_instance_elements(modules, &constructor, &effective_this)?;
                 }
                 let frame = self.frames.last_mut().unwrap();
-                frame.super_base = Some(super_base);
-                frame.this = effective_this;
-                let this_binding = frame
-                    .captured_this
-                    .as_ref()
-                    .unwrap_or(&frame.this_binding)
-                    .clone();
-                this_binding.initialize(frame.this.clone()).map_err(|_| {
-                    InterpError::Throw(crate::builtins::error_ctor(
-                        &Value::undefined(),
-                        &[Value::string("this binding is already initialized")],
-                        "ReferenceError",
-                    ))
-                })?;
                 frame.stack.push(result);
             }
             Opcode::SetSuperProp => {
