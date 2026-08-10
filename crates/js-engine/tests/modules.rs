@@ -189,6 +189,36 @@ fn assigning_to_a_namespace_property_throws_type_error() {
 }
 
 #[test]
+fn super_set_namespace_receiver_observes_export_tdz() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "main.js",
+        r#"
+import * as ns from './main.js';
+class Base { constructor() { return ns; } }
+class Derived extends Base {
+  constructor() {
+    super();
+    super.value = 1;
+  }
+}
+new Derived();
+export let value = 42;
+"#,
+    );
+
+    let mut engine = Engine::default_interpreter();
+    let error = engine.run_module("main.js", &loader).unwrap_err();
+    let EngineError::Exception(exception) = error else {
+        panic!("expected a ReferenceError, found {error:?}");
+    };
+    assert_eq!(
+        exception.value.error_name().as_deref(),
+        Some("ReferenceError")
+    );
+}
+
+#[test]
 fn cyclic_read_before_lexical_initialization_throws_reference_error() {
     let mut loader = MemoryModuleLoader::new();
     loader.insert("a.js", "import { b } from './b.js'; export const a = b;");

@@ -1562,3 +1562,103 @@ fn super_computed_key_logical_and_assign_converts_once() {
          new B().m();"
     ));
 }
+
+#[test]
+fn super_reference_orders_this_key_expression_base_then_key_conversion() {
+    assert!(sync_pass(
+        // The key expression runs before GetSuperBase, so changing the home
+        // object's prototype in the expression changes the captured base.
+        "var first = { x: 1 }, second = { x: 2 };\n\
+         var obj = { __proto__: first,\n\
+           readAfterKeyChange() {\n\
+             return super[(Object.setPrototypeOf(obj, second), 'x')];\n\
+           }\n\
+         };\n\
+         assert.sameValue(obj.readAfterKeyChange(), 2);\n\
+         // GetSuperBase then precedes ToPropertyKey: mutating the home\n\
+         // object's prototype inside toString cannot change this read's base.\n\
+         Object.setPrototypeOf(obj, first);\n\
+         var key = { toString: function(){\n\
+           Object.setPrototypeOf(obj, second); return 'x';\n\
+         } };\n\
+         obj.readBeforeKeyConversion = function(){};\n\
+         var holder = { __proto__: first,\n\
+           read() { return super[key]; }\n\
+         };\n\
+         key.toString = function(){\n\
+           Object.setPrototypeOf(holder, second); return 'x';\n\
+         };\n\
+         assert.sameValue(holder.read(), 1);"
+    ));
+}
+
+#[test]
+fn super_reference_checks_this_before_computed_key_expression() {
+    assert!(sync_pass(
+        "var keyCalls = 0;\n\
+         class Base {}\n\
+         class Derived extends Base {\n\
+           constructor() {\n\
+             super[(keyCalls++, 'x')];\n\
+           }\n\
+         }\n\
+         assert.throws(ReferenceError, function(){ new Derived(); });\n\
+         assert.sameValue(keyCalls, 0, 'key expression must not run before this TDZ check');"
+    ));
+}
+
+#[test]
+fn object_literal_proto_setter_is_not_a_data_property() {
+    assert!(sync_pass(
+        "var proto = { marker: 1 };\n\
+         var object = { __proto__: proto };\n\
+         assert.sameValue(Object.getPrototypeOf(object), proto);\n\
+         assert.sameValue(Object.getOwnPropertyDescriptor(object, '__proto__'), undefined);\n\
+         // A primitive ProtoSetter RHS is ignored. A computed spelling is an\n\
+         // ordinary own data property, not a ProtoSetterDefinition.\n\
+         var ignored = { __proto__: 1 };\n\
+         assert.sameValue(Object.getPrototypeOf(ignored), Object.prototype);\n\
+         var computed = { ['__proto__']: proto };\n\
+         assert.sameValue(Object.getPrototypeOf(computed), Object.prototype);\n\
+         assert.sameValue(computed.__proto__, proto);\n\
+         var __proto__ = 2;\n\
+         var shorthand = { __proto__, __proto__ };\n\
+         assert.sameValue(Object.getPrototypeOf(shorthand), Object.prototype);\n\
+         assert.sameValue(shorthand.__proto__, 2);\n\
+         var assigned;\n\
+         assigned = { __proto__: function() {} };\n\
+         assert.notSameValue(Object.getPrototypeOf(assigned).name, '__proto__');"
+    ));
+}
+
+#[test]
+fn object_literal_method_has_home_object_and_is_enumerable() {
+    assert!(sync_pass(
+        "var proto = { value: 7 };\n\
+         var object = { __proto__: proto, method() { return super.value; } };\n\
+         assert.sameValue(object.method(), 7);\n\
+         var descriptor = Object.getOwnPropertyDescriptor(object, 'method');\n\
+         assert.sameValue(descriptor.enumerable, true);\n\
+         assert.sameValue(descriptor.writable, true);\n\
+         assert.sameValue(descriptor.configurable, true);"
+    ));
+}
+
+#[test]
+fn super_put_respects_reference_strictness() {
+    assert!(sync_pass(
+        "var sloppy = {\n\
+           method() {\n\
+             super.x = 1;\n\
+             Object.freeze(this);\n\
+             super.y = 2;\n\
+             return Object.getOwnPropertyDescriptor(this, 'y');\n\
+           }\n\
+         };\n\
+         assert.sameValue(sloppy.method(), undefined, 'sloppy failed set is silent');\n\
+         class Strict {\n\
+           method() { Object.freeze(this); super.y = 2; }\n\
+         }\n\
+         assert.throws(TypeError, function(){ new Strict().method(); });"
+    ));
+}

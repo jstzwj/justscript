@@ -2342,6 +2342,10 @@ impl Interpreter {
                 let v = self.current_this()?;
                 self.top().stack.push(v);
             }
+            Opcode::LdaSuperBase => {
+                let base = self.super_base_value()?;
+                self.top().stack.push(base);
+            }
             Opcode::LdaUpvalue => {
                 let v = self.top().upvalues[ins.operand as usize]
                     .get()
@@ -3233,27 +3237,39 @@ impl Interpreter {
             }
             Opcode::SetSuperProp => {
                 let key = self.top().stack.pop();
-                let key = self.to_property_key_value(modules, key)?;
+                let receiver = self.top().stack.pop();
+                let base = self.top().stack.pop();
                 let value = self.top().stack.pop();
-                self.set_super_property(modules, &key, value)?;
+                // GetValue/PutValue perform ToObject(base) before converting a
+                // raw [[ReferencedName]]. A null super base therefore throws
+                // before any observable key conversion.
+                if base.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "cannot set a property through a null super base",
+                    )));
+                }
+                let key = self.to_property_key_value(modules, key)?;
+                let wrote = self.set_property_value(modules, &base, &key, value, &receiver)?;
+                let strict = {
+                    let frame = self.top();
+                    func_ref(module, frame.func_index).is_strict
+                } || module.is_module;
+                if !wrote && strict {
+                    return Err(InterpError::Throw(type_error(
+                        "super property assignment failed",
+                    )));
+                }
             }
             Opcode::GetSuperProp => {
                 let key = self.top().stack.pop();
-                let key = self.to_property_key_value(modules, key)?;
-                let (base, receiver) = self.super_property_base()?;
-                let value = self.get_property_value(modules, &base, &key, &receiver)?;
-                self.top().stack.push(value);
-            }
-            Opcode::GetSuperMemberRef => {
-                // Compound super read (`super[p] op= ...`, `super[p]++`,
-                // `super[p] &&= ...`): ToPropertyKey the key ONCE (stashing the
-                // converted key back into the operand local), then read through
-                // the super base. The matching `SetSuperProp` reloads this key;
-                // ToPropertyKey is idempotent on an already-converted key, so the
-                // user conversion runs exactly once — mirroring `GetMemberRef`.
-                let key = self.top().stack.pop();
+                let receiver = self.top().stack.pop();
+                let base = self.top().stack.pop();
+                if base.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "cannot read a property through a null super base",
+                    )));
+                }
                 let converted = self.to_property_key_value(modules, key)?;
-                let (base, receiver) = self.super_property_base()?;
                 let value = self.get_property_value(modules, &base, &converted, &receiver)?;
                 self.top().locals[ins.operand as usize]
                     .set_mutable(converted)
@@ -3469,7 +3485,7 @@ impl Interpreter {
                     .set_mutable(converted)
                     .map_err(binding_error_value)?;
             }
-            Opcode::DefineDataProperty | Opcode::DefineMethod => {
+            Opcode::DefineDataProperty | Opcode::DefineMethod | Opcode::DefineObjectMethod => {
                 let key = self.top().stack.pop();
                 let key = self.to_property_key_value(modules, key)?;
                 let object = self.top().stack.pop();
@@ -3477,7 +3493,7 @@ impl Interpreter {
                 let handle = obj_as_object(&object).cloned().ok_or_else(|| {
                     InterpError::Throw(type_error("class element base is not an object"))
                 })?;
-                if ins.op == Opcode::DefineMethod {
+                if matches!(ins.op, Opcode::DefineMethod | Opcode::DefineObjectMethod) {
                     if let Some(function) = value.as_function_mut() {
                         function.home_object = Some(Box::new(object.clone()));
                     }
@@ -3486,7 +3502,10 @@ impl Interpreter {
                     value,
                     attr: js_runtime::object::Attribute {
                         writable: true,
-                        enumerable: ins.op == Opcode::DefineDataProperty,
+                        enumerable: matches!(
+                            ins.op,
+                            Opcode::DefineDataProperty | Opcode::DefineObjectMethod
+                        ),
                         configurable: true,
                     },
                 };
@@ -3523,6 +3542,16 @@ impl Interpreter {
                     return Err(InterpError::Throw(type_error(
                         "class element property cannot be defined",
                     )));
+                }
+            }
+            Opcode::SetObjectPrototype => {
+                let prototype = self.top().stack.pop();
+                let object = self.top().stack.pop();
+                if prototype.is_null() || obj_as_object(&prototype).is_some() {
+                    let handle = obj_as_object(&object).ok_or_else(|| {
+                        InterpError::Internal("SetObjectPrototype target is not an object".into())
+                    })?;
+                    handle.borrow_mut().proto = Some(prototype);
                 }
             }
             Opcode::DefineGetter | Opcode::DefineSetter => {
@@ -3684,7 +3713,8 @@ impl Interpreter {
             }
             Opcode::DeleteSuperProp => {
                 let _key = self.top().stack.pop();
-                let _ = self.super_property_base()?;
+                let _receiver = self.top().stack.pop();
+                let _base = self.top().stack.pop();
                 return Err(InterpError::Throw(crate::builtins::error_ctor(
                     &Value::undefined(),
                     &[Value::string("cannot delete a super property")],
@@ -6112,7 +6142,7 @@ impl Interpreter {
                 .map(|result| is_truthy(&result));
         }
         let Some(handle) = obj_as_object(object).cloned() else {
-            return Ok(set_property_checked(receiver, key, value));
+            return self.set_receiver_data_property(receiver, key, value);
         };
         // Symbol-keyed properties live in `symbol_properties`; string keys
         // (incl. numeric indices) in `properties`. `set_property_value` must
@@ -6152,11 +6182,35 @@ impl Interpreter {
                     PropertyDescriptor::Accessor { set: None, .. } => Ok(false),
                     PropertyDescriptor::Data { attr, .. } if !attr.writable => Ok(false),
                     PropertyDescriptor::Data { .. } => {
-                        Ok(set_property_checked(receiver, key, value))
+                        self.set_receiver_data_property(receiver, key, value)
                     }
                 };
             }
             current = prototype.as_ref().and_then(obj_as_object).cloned();
+        }
+        self.set_receiver_data_property(receiver, key, value)
+    }
+
+    /// Complete the receiver-side half of OrdinarySetWithOwnDescriptor for a
+    /// data property. A module namespace's [[GetOwnProperty]] reads its live
+    /// export binding even though the eventual write must fail; that read is
+    /// observable when the binding is still in TDZ.
+    fn set_receiver_data_property(
+        &self,
+        receiver: &Value,
+        key: &Value,
+        value: Value,
+    ) -> Result<bool, InterpError> {
+        if let Some(namespace) =
+            obj_as_object(receiver).and_then(|object| object.borrow().module_namespace.clone())
+        {
+            let ValueData::String(name) = key.data() else {
+                return Ok(false);
+            };
+            if let Some(cell) = namespace.get(name.as_str()) {
+                cell.get().map_err(binding_error_value)?;
+            }
+            return Ok(false);
         }
         Ok(set_property_checked(receiver, key, value))
     }
@@ -6302,50 +6356,12 @@ impl Interpreter {
         Ok(value)
     }
 
-    fn set_super_property(
-        &mut self,
-        modules: &BytecodeGraph<'_>,
-        key: &Value,
-        value: Value,
-    ) -> Result<(), InterpError> {
-        let (base, receiver) = self.super_property_base()?;
-        let name = prop_name(key);
-        let setter = obj_as_object(&base).and_then(|object| {
-            object
-                .borrow()
-                .properties
-                .get(&name)
-                .and_then(|descriptor| match descriptor {
-                    PropertyDescriptor::Accessor { set, .. } => set.clone(),
-                    _ => None,
-                })
-        });
-        if let Some(setter) = setter {
-            self.call_value(modules, setter, vec![value], receiver)?;
-            return Ok(());
-        }
-        if let ValueData::Object(object) = receiver.data() {
-            if let Some(namespace) = &object.borrow().module_namespace {
-                if let Some(binding) = namespace.get(&name) {
-                    binding.get().map_err(binding_error_value)?;
-                }
-                return Err(InterpError::Throw(type_error(
-                    "cannot assign through super to a module namespace",
-                )));
-            }
-        }
-        if set_property_checked(&receiver, key, value) {
-            Ok(())
-        } else {
-            Err(InterpError::Throw(type_error(
-                "super property assignment failed",
-            )))
-        }
-    }
-
-    fn super_property_base(&self) -> Result<(Value, Value), InterpError> {
+    /// Resolve GetSuperBase from the active method environment without reading
+    /// `this`. SuperProperty evaluation reads actualThis before evaluating a
+    /// computed key, then calls GetSuperBase after that expression; keeping
+    /// these operations separate lets bytecode preserve that exact order.
+    fn super_base_value(&self) -> Result<Value, InterpError> {
         let frame = self.frames.last().unwrap();
-        let receiver = self.current_this()?;
         let base = if let Some(home_object) = &frame.home_object {
             obj_as_object(home_object)
                 .and_then(|object| object.borrow().proto.clone())
@@ -6359,7 +6375,7 @@ impl Interpreter {
                 "super property access has no superclass",
             )));
         };
-        Ok((base, receiver))
+        Ok(base)
     }
 
     pub(crate) fn enqueue_promise_job(&mut self, job: PromiseJob) {

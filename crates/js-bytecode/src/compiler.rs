@@ -1884,7 +1884,24 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                         func.emit_bare(Opcode::CopyDataProperties); // [target]
                     }
                     ObjectPropValue::Expr(value) => {
-                        if p.computed {
+                        let proto_setter = !p.computed
+                            && !p.method
+                            && !p.shorthand
+                            && matches!(p.kind, js_syntax::ast::expr::ObjectPropKind::Init)
+                            && matches!(
+                                &p.key,
+                                js_syntax::ast::pat::PropKey::Ident(name)
+                                    | js_syntax::ast::pat::PropKey::String(name)
+                                    if name == "__proto__"
+                            );
+                        if proto_setter {
+                            // ProtoSetterDefinition is not a property write:
+                            // it mutates the literal's [[Prototype]] when the
+                            // RHS is Object/null and leaves no own "__proto__".
+                            func.emit_bare(Opcode::Dup);
+                            compile_expr(value, func, ctx);
+                            func.emit_bare(Opcode::SetObjectPrototype);
+                        } else if p.computed {
                             // KV order: a computed property name evaluates and
                             // ToPropertyKeys the key BEFORE the value
                             // (§13.2.5.5: ComputedPropertyName step 3 runs
@@ -1935,7 +1952,9 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                         let opcode = match p.kind {
                             js_syntax::ast::expr::ObjectPropKind::Get => Opcode::DefineGetter,
                             js_syntax::ast::expr::ObjectPropKind::Set => Opcode::DefineSetter,
-                            js_syntax::ast::expr::ObjectPropKind::Init => Opcode::SetProp,
+                            js_syntax::ast::expr::ObjectPropKind::Init => {
+                                Opcode::DefineObjectMethod
+                            }
                         };
                         func.emit_bare(opcode);
                     }
@@ -1946,8 +1965,9 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             if has_optional_member_chain(expr) {
                 compile_optional_member_chain(expr, func, ctx);
             } else if matches!(m.object.as_ref(), Expr::Super(_)) {
-                compile_member_key_push(&m.property, func, ctx);
-                func.emit_bare(Opcode::GetSuperProp);
+                let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
+                    .expect("super member target must prepare");
+                load_prepared_assignment(&target, func, ctx);
             } else {
                 compile_expr(&m.object, func, ctx);
                 if let MemberProp::Private(name) = &m.property {
@@ -2122,12 +2142,14 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                 }
                 Expr::Member(m) => {
                     if matches!(m.object.as_ref(), Expr::Super(_)) {
-                        // A super property Reference has the current `this`
-                        // value as its receiver, but resolves the method from
-                        // the active method's [[HomeObject]] prototype.
-                        func.emit_bare(Opcode::LdaThis); // [receiver]
-                        compile_member_key_push(&m.property, func, ctx);
-                        func.emit_bare(Opcode::GetSuperProp); // [receiver, method]
+                        let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
+                            .expect("super call target must prepare");
+                        let receiver = prepared_super_receiver(&target);
+                        // CallMethod needs the captured actualThis below the
+                        // method value. The super get itself consumes another
+                        // copy from the captured Reference.
+                        func.emit(Instruction::new(Opcode::LdaLocal, receiver));
+                        load_prepared_assignment(&target, func, ctx);
                     } else {
                         compile_expr(&m.object, func, ctx); // [obj]
                         func.emit_bare(Opcode::Dup); // [obj, obj]
@@ -2351,8 +2373,9 @@ fn compile_optional_member_chain(
         let first = members
             .first()
             .expect("a super optional member chain has a property");
-        compile_member_key_push(&first.property, func, ctx);
-        func.emit_bare(Opcode::GetSuperProp);
+        let target = prepare_assignment_target(&Pat::Member(Box::new((*first).clone())), func, ctx)
+            .expect("super optional-chain target must prepare");
+        load_prepared_assignment(&target, func, ctx);
         member_index = 1;
     } else {
         compile_expr(root, func, ctx);
@@ -2513,9 +2536,11 @@ fn compile_tagged_template(
 ) {
     let method_call = match tag {
         Expr::Member(member) if matches!(member.object.as_ref(), Expr::Super(_)) => {
-            func.emit_bare(Opcode::LdaThis);
-            compile_member_key_push(&member.property, func, ctx);
-            func.emit_bare(Opcode::GetSuperProp);
+            let target = prepare_assignment_target(&Pat::Member(member.clone()), func, ctx)
+                .expect("super tagged-template target must prepare");
+            let receiver = prepared_super_receiver(&target);
+            func.emit(Instruction::new(Opcode::LdaLocal, receiver));
+            load_prepared_assignment(&target, func, ctx);
             true
         }
         Expr::Member(member) => {
@@ -2668,7 +2693,9 @@ fn compile_delete(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx
     match arg {
         Expr::Member(member) => {
             if matches!(member.object.as_ref(), Expr::Super(_)) {
-                compile_member_key_push(&member.property, func, ctx);
+                let target = prepare_assignment_target(&Pat::Member(member.clone()), func, ctx)
+                    .expect("deleted super target must prepare");
+                emit_prepared_super_reference(&target, func);
                 func.emit_bare(Opcode::DeleteSuperProp);
             } else {
                 compile_expr(&member.object, func, ctx);
@@ -3481,9 +3508,44 @@ fn store_leaf_value(
 /// while PutValue happens afterwards.
 enum PreparedAssignmentTarget {
     Ident(String),
-    Private { object: u16, private_name: u16 },
-    Property { object: u16, key: u16 },
-    Super { key: u16 },
+    Private {
+        object: u16,
+        private_name: u16,
+    },
+    Property {
+        object: u16,
+        key: u16,
+    },
+    /// A captured Super Reference. `receiver` is resolved before the computed
+    /// key expression; `base` is snapped afterwards but before ToPropertyKey.
+    Super {
+        base: u16,
+        receiver: u16,
+        key: u16,
+    },
+}
+
+fn prepared_super_receiver(target: &PreparedAssignmentTarget) -> u16 {
+    match target {
+        PreparedAssignmentTarget::Super { receiver, .. } => *receiver,
+        _ => unreachable!("expected a prepared super Reference"),
+    }
+}
+
+/// Push the captured `[base, receiver, key]` components of a Super Reference.
+fn emit_prepared_super_reference(target: &PreparedAssignmentTarget, func: &mut BytecodeFunction) {
+    match target {
+        PreparedAssignmentTarget::Super {
+            base,
+            receiver,
+            key,
+        } => {
+            func.emit(Instruction::new(Opcode::LdaLocal, *base));
+            func.emit(Instruction::new(Opcode::LdaLocal, *receiver));
+            func.emit(Instruction::new(Opcode::LdaLocal, *key));
+        }
+        _ => unreachable!("expected a prepared super Reference"),
+    }
 }
 
 fn fresh_temp(func: &mut BytecodeFunction, purpose: &str) -> u16 {
@@ -3518,10 +3580,28 @@ fn prepare_assignment_target(
         }
         Pat::Member(member) => {
             if matches!(member.object.as_ref(), Expr::Super(_)) {
+                let receiver = fresh_temp(func, "super-ref-receiver");
+                // SuperProperty evaluation obtains actualThis before the key
+                // expression. In a derived constructor this is the TDZ check:
+                // a missing `super()` throws before any key side effect.
+                func.emit_bare(Opcode::LdaThis);
+                func.emit(Instruction::new(Opcode::StaLocal, receiver));
+
                 let key = fresh_temp(func, "destr-ref-super-key");
                 compile_member_key_push(&member.property, func, ctx);
                 func.emit(Instruction::new(Opcode::StaLocal, key));
-                return Some(PreparedAssignmentTarget::Super { key });
+
+                // MakeSuperPropertyReference calls GetSuperBase after the key
+                // expression, but GetValue/PutValue call ToPropertyKey later.
+                // Snapshot the base at precisely that boundary.
+                let base = fresh_temp(func, "super-ref-base");
+                func.emit_bare(Opcode::LdaSuperBase);
+                func.emit(Instruction::new(Opcode::StaLocal, base));
+                return Some(PreparedAssignmentTarget::Super {
+                    base,
+                    receiver,
+                    key,
+                });
             }
             let object = fresh_temp(func, "destr-ref-object");
             compile_expr(&member.object, func, ctx);
@@ -3569,7 +3649,13 @@ fn put_prepared_assignment(
             func.emit(Instruction::new(Opcode::LdaLocal, key));
             func.emit_bare(Opcode::SetProp);
         }
-        PreparedAssignmentTarget::Super { key } => {
+        PreparedAssignmentTarget::Super {
+            base,
+            receiver,
+            key,
+        } => {
+            func.emit(Instruction::new(Opcode::LdaLocal, base));
+            func.emit(Instruction::new(Opcode::LdaLocal, receiver));
             func.emit(Instruction::new(Opcode::LdaLocal, key));
             func.emit_bare(Opcode::SetSuperProp);
         }
@@ -3609,14 +3695,15 @@ fn load_prepared_assignment(
             func.emit(Instruction::new(Opcode::LdaLocal, *key));
             func.emit(Instruction::new(Opcode::GetMemberRef, *key));
         }
-        PreparedAssignmentTarget::Super { key } => {
-            // Compound super read: ToPropertyKey the key ONCE and stash the
-            // converted key back into `key` (mirroring GetMemberRef), so the
-            // matching `SetSuperProp` reloads the already-converted key
-            // (ToPropertyKey idempotent → user conversion runs exactly once
-            // across the super get+set; the 2026 Reference Record contract).
+        PreparedAssignmentTarget::Super {
+            base,
+            receiver,
+            key,
+        } => {
+            func.emit(Instruction::new(Opcode::LdaLocal, *base));
+            func.emit(Instruction::new(Opcode::LdaLocal, *receiver));
             func.emit(Instruction::new(Opcode::LdaLocal, *key));
-            func.emit(Instruction::new(Opcode::GetSuperMemberRef, *key));
+            func.emit(Instruction::new(Opcode::GetSuperProp, *key));
         }
     }
 }

@@ -65,6 +65,9 @@ pub enum Opcode {
     DeactivateClassPrivateEnvironment,
     /// Push the current `this` binding.
     LdaThis,
+    /// Snapshot the active method's super base (`[[HomeObject]].[[Prototype]]`).
+    /// Emitted after evaluating a computed key but before `ToPropertyKey`.
+    LdaSuperBase,
     /// Load captured upvalue slot `operand` and push it.
     LdaUpvalue,
     /// Pop and store into captured upvalue slot `operand`.
@@ -278,18 +281,13 @@ pub enum Opcode {
     /// all arguments from a synthesized default constructor.
     CallSuper,
     CallSuperWithArgumentList,
-    /// Set a property through the current method's super base.
+    /// Set a captured super Reference. Stack:
+    /// `[value, base, receiver, key] -> []`.
     SetSuperProp,
-    /// Read a property through the current method's super base.
+    /// Read a captured super Reference. Stack:
+    /// `[base, receiver, key] -> [value]`. The converted key is written back to
+    /// local slot `operand`, so a following `SetSuperProp` reuses it.
     GetSuperProp,
-    /// Compound super read (`super[p] op= ...`, `super[p]++`, `super[p] &&= ...`):
-    /// pop the key, ToPropertyKey it ONCE (writing the converted key back into
-    /// the local slot named by the operand), then read through the super base.
-    /// A later `SetSuperProp` reuses that converted key (ToPropertyKey is
-    /// idempotent on an already-converted key), so the user conversion runs
-    /// exactly once across the get+set — mirroring `GetMemberRef` for ordinary
-    /// members, which the 2026 Reference Record contract requires.
-    GetSuperMemberRef,
     /// Pop object + key, push the property.
     GetProp,
     /// Pop value + key + object.
@@ -312,6 +310,13 @@ pub enum Opcode {
     DefineDataProperty,
     /// Define a public class method (`enumerable: false`).
     DefineMethod,
+    /// Define an object-literal method (`enumerable: true`) and install its
+    /// `[[HomeObject]]` for `super` property references.
+    DefineObjectMethod,
+    /// Object-literal ProtoSetterDefinition: stack `[target, proto] -> []`.
+    /// The compiler retains the literal result below `target`. Object/null
+    /// values replace `[[Prototype]]`; primitives are ignored.
+    SetObjectPrototype,
     /// Define an accessor. Stack input is `[function, object, key]`.
     DefineGetter,
     DefineSetter,
@@ -478,7 +483,7 @@ impl Opcode {
             | Opcode::DefinePrivateSetterTemplate
             | Opcode::PrivateIn => Constant,
             Opcode::LdaLocal | Opcode::StaLocal | Opcode::InitLocal => Local,
-            Opcode::GetMemberRef | Opcode::PrepareMemberRef | Opcode::GetSuperMemberRef => Local,
+            Opcode::GetMemberRef | Opcode::PrepareMemberRef | Opcode::GetSuperProp => Local,
             Opcode::LdaUpvalue | Opcode::StaUpvalue | Opcode::InitUpvalue => Upvalue,
             Opcode::LdaFunction => Function,
             Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue | Opcode::JumpIfNullish => {
