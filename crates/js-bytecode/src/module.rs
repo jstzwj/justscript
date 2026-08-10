@@ -23,6 +23,26 @@ pub struct UpvalueSpec {
     pub index: u16,
 }
 
+/// One binding visible at a particular direct-eval call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalBinding {
+    pub name: String,
+    pub source: EvalBindingSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalBindingSource {
+    Local(u16),
+    Upvalue(u16),
+}
+
+/// The lexical environment snapshot associated with a direct-eval opcode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalEnvironmentSite {
+    pub pc: u32,
+    pub bindings: Vec<EvalBinding>,
+}
+
 /// One compiled function: its instructions, locals, constants and metadata.
 #[derive(Debug, Default)]
 pub struct BytecodeFunction {
@@ -47,6 +67,10 @@ pub struct BytecodeFunction {
     /// Source binding name for each upvalue. Retained for direct eval's
     /// environment-record bridge and debugger inspection.
     pub upvalue_names: Vec<String>,
+    /// Scope-accurate binding maps for direct eval, keyed by call-instruction
+    /// pc. A function's final local-name table cannot represent shadowing at
+    /// multiple source positions, so eval sites retain their own views.
+    pub eval_environments: Vec<EvalEnvironmentSite>,
     /// True for arrow functions, which capture `this` lexically.
     pub is_arrow: bool,
     /// True for `function*`: calling it produces a generator object instead of
@@ -127,6 +151,7 @@ impl BytecodeFunction {
             locals: LocalTable::new(param_count),
             upvalues: Vec::new(),
             upvalue_names: Vec::new(),
+            eval_environments: Vec::new(),
             is_arrow: false,
             is_generator: false,
             is_async: false,

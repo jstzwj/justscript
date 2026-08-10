@@ -5,12 +5,12 @@
 //! checked once before execution. Semantic JavaScript errors never belong in
 //! this layer; a verification failure is always an engine/compiler fault.
 
-use crate::{BytecodeFunction, BytecodeModule, OperandKind};
+use crate::{BytecodeFunction, BytecodeModule, Opcode, OperandKind};
 use std::fmt;
 
 /// Version of the in-memory bytecode contract. This is intentionally separate
 /// from any future serialized file-format version.
-pub const BYTECODE_FORMAT_VERSION: u32 = 14;
+pub const BYTECODE_FORMAT_VERSION: u32 = 15;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifyError {
@@ -80,6 +80,41 @@ fn verify_function(
                 function.upvalue_names.len()
             ),
         });
+    }
+    for site in &function.eval_environments {
+        let instruction = function.code.get(site.pc as usize);
+        if !instruction.is_some_and(|instruction| {
+            matches!(
+                instruction.op,
+                Opcode::CallDirectEval | Opcode::CallDirectEvalWithArgumentList
+            )
+        }) {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: Some(site.pc as usize),
+                message: "direct-eval environment does not point at a direct-eval opcode".into(),
+            });
+        }
+        for binding in &site.bindings {
+            let valid = match binding.source {
+                crate::module::EvalBindingSource::Local(slot) => {
+                    usize::from(slot) < function.locals.slot_count() as usize
+                }
+                crate::module::EvalBindingSource::Upvalue(slot) => {
+                    usize::from(slot) < function.upvalues.len()
+                }
+            };
+            if !valid {
+                errors.push(VerifyError {
+                    function: function_id,
+                    pc: Some(site.pc as usize),
+                    message: format!(
+                        "direct-eval binding `{}` refers outside its frame",
+                        binding.name
+                    ),
+                });
+            }
+        }
     }
 
     for (pc, instruction) in function.code.iter().enumerate() {

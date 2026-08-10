@@ -721,7 +721,7 @@ impl NativeFn for Builtin {
             EVAL => {
                 let value = args.into_iter().next().unwrap_or_else(Value::undefined);
                 return interp
-                    .eval_value(module, value, false)
+                    .eval_value(module, value, false, None)
                     .map(NativeResult::Value);
             }
             OBJECT_HAS_OWN | OBJECT_PROP_ENUM => {

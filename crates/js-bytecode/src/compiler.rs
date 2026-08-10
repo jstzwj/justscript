@@ -11,7 +11,9 @@
 //! declarations.
 
 use crate::constant::ConstantPool;
-use crate::module::{BytecodeFunction, BytecodeModule};
+use crate::module::{
+    BytecodeFunction, BytecodeModule, EvalBinding, EvalBindingSource, EvalEnvironmentSite,
+};
 use crate::opcode::{Instruction, Opcode};
 use js_diagnostics::{DiagResult, Diagnostic};
 use js_syntax::ast::expr::{
@@ -367,7 +369,7 @@ fn compile_stmt_with_labels(
             collect_scope_lexical(&items, &mut lexical);
             ctx.enter_block_in_func(func, &lexical);
             compile_block(&items, func, ctx, false);
-            ctx.leave_block();
+            ctx.leave_block(func);
         }
         Stmt::Expr { expr, .. } => {
             compile_expr(expr, func, ctx);
@@ -550,7 +552,7 @@ fn compile_stmt_with_labels(
                     finally_pc: Some(dispose_pc as u16),
                 };
             }
-            ctx.leave_block();
+            ctx.leave_block(func);
         }
         Stmt::Switch { disc, cases, .. } => {
             // ECMA-262: a `switch` evaluates the discriminant in the OUTER
@@ -616,7 +618,7 @@ fn compile_stmt_with_labels(
                 default_idx.map(|i| body_starts[i]).unwrap_or(end),
             );
             ctx.pop_loop(func, end, end);
-            ctx.leave_block();
+            ctx.leave_block(func);
         }
         Stmt::Break { label, .. } => {
             if !ctx.emit_break(func, label.as_deref()) {
@@ -791,28 +793,21 @@ fn compile_decl(
         }
         Decl::Function(f) => compile_function_decl(f, func, ctx, module_level),
         Decl::Class(c) => {
-            // Declare the class-name binding BEFORE compiling the body, so the
-            // constructor/methods resolve `name` (as an upvalue to the enclosing
-            // function/<main> slot). Declaring AFTER `compile_class_value` (the
-            // old order) left the body compiling with no `name` slot in scope,
-            // so it resolved `name` to the global — for a top-level Script class
-            // that is the still-TDZ `global_lexical` cell, throwing "cannot
-            // access before initialization" from the constructor.
             let global_lex = ctx.lexical_target_is_global && ctx.scopes.len() == 1;
             let name_slot = if global_lex {
                 None
             } else {
                 c.name.as_ref().map(|name| ctx.declare_lexical(func, name))
             };
-            let class = compile_class_value(
+            compile_class_definition(
                 c.span,
+                c.name.as_deref(),
                 c.name.as_deref(),
                 &c.body,
                 c.superclass.as_deref(),
                 func,
                 ctx,
             );
-            emit_class_value(class, c.superclass.as_deref(), func, ctx);
             if let Some(name) = &c.name {
                 // Class bindings are lexical (`let`-like: TDZ until evaluation).
                 // A top-level Script class lives in the realm's `global_lexical`
@@ -874,15 +869,15 @@ fn compile_default_decl(
             }
         }
         Decl::Class(class) if class.name.is_none() => {
-            let compiled = compile_class_value(
+            compile_class_definition(
                 class.span,
+                None,
                 Some("default"),
                 &class.body,
                 class.superclass.as_deref(),
                 func,
                 ctx,
             );
-            emit_class_value(compiled, class.superclass.as_deref(), func, ctx);
             let slot = ctx.declare_lexical(func, crate::module::DEFAULT_EXPORT_LOCAL);
             func.emit(Instruction::new(Opcode::InitLocal, slot));
         }
@@ -1230,6 +1225,38 @@ struct CompiledClass {
     static_initializer: Option<u32>,
     computed_keys: Vec<Expr>,
     private_scope: std::collections::HashMap<String, u32>,
+}
+
+/// Compile and emit ClassDefinitionEvaluation while the class's immutable name
+/// environment is active. `binding_name` is the source-level BindingIdentifier;
+/// `display_name` also includes inferred names for anonymous class expressions.
+fn compile_class_definition(
+    span: js_syntax::Span,
+    binding_name: Option<&str>,
+    display_name: Option<&str>,
+    members: &[js_syntax::ast::expr::ClassMember],
+    superclass: Option<&Expr>,
+    func: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+) {
+    let inner_name_slot = binding_name.map(|name| {
+        ctx.enter_block_in_func(
+            func,
+            &[(name.to_string(), crate::local::BindingKind::Const)],
+        );
+        ctx.declare_lexical_with_kind(func, name, crate::local::BindingKind::Const)
+    });
+
+    let class = compile_class_value(span, display_name, members, superclass, func, ctx);
+    emit_class_value(class, superclass, func, ctx);
+
+    if let Some(slot) = inner_name_slot {
+        // InitializeBinding consumes its operand. Keep the class value on the
+        // stack for the surrounding expression/declaration binding.
+        func.emit_bare(Opcode::Dup);
+        func.emit(Instruction::new(Opcode::InitLocal, slot));
+        ctx.leave_block(func);
+    }
 }
 
 /// Compile a class into its constructor and hidden element initializers.
@@ -2288,6 +2315,9 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                         } else {
                             Opcode::CallWithArgumentList
                         };
+                        if opcode == Opcode::CallDirectEvalWithArgumentList {
+                            record_direct_eval_environment(func, ctx);
+                        }
                         func.emit_bare(opcode);
                         func.annotate_since(start_pc, expr.span());
                         return;
@@ -2314,6 +2344,9 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                     } else {
                         Opcode::Call
                     };
+                    if opcode == Opcode::CallDirectEval {
+                        record_direct_eval_environment(func, ctx);
+                    }
                     func.emit(Instruction::new(opcode, count));
                 }
             }
@@ -2343,15 +2376,15 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
         }
         Expr::Class(c) => {
-            let class = compile_class_value(
+            compile_class_definition(
                 c.span,
+                c.name.as_deref(),
                 c.name.as_deref(),
                 &c.body,
                 c.superclass.as_deref(),
                 func,
                 ctx,
             );
-            emit_class_value(class, c.superclass.as_deref(), func, ctx);
         }
         Expr::This { .. } => func.emit_bare(Opcode::LdaThis),
         Expr::NewTarget(_) => func.emit_bare(Opcode::LdaNewTarget),
@@ -2532,15 +2565,15 @@ fn compile_named_evaluation(
             func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
         }
         Expr::Class(class) if class.name.is_none() => {
-            let compiled = compile_class_value(
+            compile_class_definition(
                 class.span,
+                None,
                 Some(inferred_name),
                 &class.body,
                 class.superclass.as_deref(),
                 func,
                 ctx,
             );
-            emit_class_value(compiled, class.superclass.as_deref(), func, ctx);
         }
         _ => compile_expr(expr, func, ctx),
     }
@@ -2863,7 +2896,7 @@ fn compile_try(
     compile_block(&items, func, ctx, false);
     func.emit_bare(Opcode::TryEnd); // normal try exit → pop handler
     let jmp_past_catch = emit_placeholder(func, Opcode::Jump);
-    ctx.leave_block();
+    ctx.leave_block(func);
 
     // Catch clause.
     let catch_pc = if handler.is_some() {
@@ -2902,7 +2935,7 @@ fn compile_try(
             if finalizer.is_some() {
                 func.emit_bare(Opcode::TryEnd);
             }
-            ctx.leave_block();
+            ctx.leave_block(func);
         }
         Some(pc)
     } else {
@@ -2922,7 +2955,7 @@ fn compile_try(
         ctx.enter_block_in_func(func, &fin_lexical);
         compile_block(&items, func, ctx, false);
         func.emit_bare(Opcode::FinallyEnd);
-        ctx.leave_block();
+        ctx.leave_block(func);
     }
     let end = func.here();
 
@@ -3170,7 +3203,7 @@ fn compile_for_of(
             finally_pc: Some(finally_pc),
         };
         ctx.dispose_depth -= 1;
-        ctx.leave_block();
+        ctx.leave_block(func);
         return;
     }
 
@@ -3234,7 +3267,7 @@ fn compile_for_of(
     };
 
     // On normal/done exit the iterator is already exhausted, so no extra close.
-    ctx.leave_block();
+    ctx.leave_block(func);
 }
 
 /// Lower `for (target in obj) body` over object/array string keys.
@@ -3337,7 +3370,7 @@ fn compile_for_in(
             finally_pc: Some(finally_pc),
         };
         ctx.dispose_depth -= 1;
-        ctx.leave_block();
+        ctx.leave_block(func);
         return;
     }
 
@@ -3354,7 +3387,7 @@ fn compile_for_in(
     let end = func.here();
     ctx.pop_loop(func, end, update_target);
     patch(func, jmp_end, end);
-    ctx.leave_block();
+    ctx.leave_block(func);
 }
 
 /// Declare every identifier in a binding pattern, tagging the allocated slot
@@ -5014,6 +5047,11 @@ struct Scope {
     /// enclosing binding.
     is_with: bool,
     locals: std::collections::HashMap<String, u16>,
+    /// Previous `LocalTable::by_name` entries displaced by this block's fresh
+    /// lexical slots. Runtime slot indices remain allocated after block exit,
+    /// but external name-to-slot consumers (notably module linking) must see
+    /// the enclosing binding again.
+    prior_local_mappings: Vec<(String, Option<u16>)>,
     upvalues: Vec<UpvalueBinding>,
 }
 
@@ -5087,6 +5125,38 @@ fn capture_visible_environment(ctx: &mut CompilerCtx) {
             let _ = ctx.resolve_var(&name);
         }
     }
+}
+
+/// Record the lexical bindings visible at the next direct-eval instruction.
+/// This is source-position-sensitive: a function-wide final name table cannot
+/// distinguish an inner block's `x` from the enclosing `x` after that block.
+fn record_direct_eval_environment(func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for scope in ctx.scopes.iter().rev() {
+        for name in scope.locals.keys() {
+            if seen.insert(name.clone()) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names.sort();
+
+    let bindings = names
+        .into_iter()
+        .filter_map(|name| {
+            let source = match ctx.resolve_var(&name) {
+                VarRef::Local { slot, .. } => EvalBindingSource::Local(slot),
+                VarRef::Upvalue(slot) => EvalBindingSource::Upvalue(slot),
+                VarRef::GlobalLexical | VarRef::Global => return None,
+            };
+            Some(EvalBinding { name, source })
+        })
+        .collect();
+    func.eval_environments.push(EvalEnvironmentSite {
+        pc: func.code.len() as u32,
+        bindings,
+    });
 }
 
 impl CompilerCtx {
@@ -5244,8 +5314,12 @@ impl CompilerCtx {
         let mut renewed: Vec<(u16, crate::local::BindingKind)> = Vec::new();
         for (name, kind) in lexical {
             if !self.scopes[top].locals.contains_key(name) {
+                let prior = func.locals.get(name);
                 let slot = func.locals.alloc_fresh(name);
                 self.scopes[top].locals.insert(name.clone(), slot);
+                self.scopes[top]
+                    .prior_local_mappings
+                    .push((name.clone(), prior));
                 func.locals.set_kind(slot, *kind);
                 renewed.push((slot, *kind));
             }
@@ -5271,10 +5345,11 @@ impl CompilerCtx {
     /// via the upvalue it registered). Guarded so a stray `leave_block` at
     /// function exit (where a function frame is on top) does not corrupt the
     /// chain.
-    fn leave_block(&mut self) {
-        if let Some(top) = self.scopes.last() {
-            if !top.is_function {
-                self.scopes.pop();
+    fn leave_block(&mut self, func: &mut BytecodeFunction) {
+        if self.scopes.last().is_some_and(|top| !top.is_function) {
+            let scope = self.scopes.pop().unwrap();
+            for (name, prior) in scope.prior_local_mappings.into_iter().rev() {
+                func.locals.restore_prior(&name, prior);
             }
         }
     }

@@ -3160,7 +3160,8 @@ impl Interpreter {
                         .is_some_and(|function| function.native == Some(crate::builtins::id::EVAL));
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
-                    let value = self.eval_value(modules, input, true)?;
+                    let site_pc = self.top().pc.saturating_sub(1) as u32;
+                    let value = self.eval_value(modules, input, true, Some(site_pc))?;
                     self.top().stack.push(value);
                 } else {
                     self.invoke(modules, callee, args, Value::undefined(), false, None)?;
@@ -3173,7 +3174,8 @@ impl Interpreter {
                     .is_some_and(|function| function.native == Some(crate::builtins::id::EVAL));
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
-                    let value = self.eval_value(modules, input, true)?;
+                    let site_pc = self.top().pc.saturating_sub(1) as u32;
+                    let value = self.eval_value(modules, input, true, Some(site_pc))?;
                     self.top().stack.push(value);
                 } else {
                     self.invoke(modules, callee, args, Value::undefined(), false, None)?;
@@ -7918,6 +7920,7 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         input: Value,
         direct: bool,
+        direct_site_pc: Option<u32>,
     ) -> Result<Value, InterpError> {
         let source_text = match input.data() {
             ValueData::String(value) => value.as_str().to_string(),
@@ -7950,15 +7953,34 @@ impl Interpreter {
                 let function = func_ref(module, frame.func_index);
                 caller_strict = function.is_strict;
                 function_name = function.name.clone();
-                for (name, slot) in function.locals.entries() {
-                    if let Some(cell) = frame.locals.get(slot as usize) {
-                        outer_bindings.insert(name.to_string(), cell.clone());
+                let site_pc = direct_site_pc.ok_or_else(|| {
+                    InterpError::Internal("direct eval is missing its call-site pc".into())
+                })?;
+                let site = function
+                    .eval_environments
+                    .iter()
+                    .find(|site| site.pc == site_pc)
+                    .ok_or_else(|| {
+                        InterpError::Internal(format!(
+                            "direct eval call site {site_pc} has no lexical environment metadata"
+                        ))
+                    })?;
+                for binding in &site.bindings {
+                    let cell = match binding.source {
+                        js_bytecode::module::EvalBindingSource::Local(slot) => {
+                            frame.locals.get(slot as usize)
+                        }
+                        js_bytecode::module::EvalBindingSource::Upvalue(slot) => {
+                            frame.upvalues.get(slot as usize)
+                        }
                     }
-                }
-                for (name, cell) in function.upvalue_names.iter().zip(&frame.upvalues) {
-                    outer_bindings
-                        .entry(name.clone())
-                        .or_insert_with(|| cell.clone());
+                    .ok_or_else(|| {
+                        InterpError::Internal(format!(
+                            "direct eval binding `{}` refers to a missing cell",
+                            binding.name
+                        ))
+                    })?;
+                    outer_bindings.insert(binding.name.clone(), cell.clone());
                 }
                 for constant in module.constants.items() {
                     let ValueData::String(encoded) = constant.data() else {
