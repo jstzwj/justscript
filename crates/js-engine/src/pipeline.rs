@@ -3,9 +3,9 @@
 use crate::config::{EngineConfig, ExecutionMode};
 use crate::module::{
     analyze_module, fresh_module_environment, synthetic_text_module_source, CompiledModule,
-    DynamicResolution, ExportEntry, ImportedName, ModuleError, ModuleEvaluationState, ModuleGraph,
-    ModuleIdentity, ModuleLoadState, ModuleLoader, ModuleStatus, ModuleType, RequestEntry,
-    RuntimeModule, SYNTHETIC_JSON_MODULE_SOURCE,
+    DynamicDeferredWaiter, DynamicResolution, ExportEntry, ImportedName, ModuleError,
+    ModuleEvaluationState, ModuleGraph, ModuleIdentity, ModuleLoadState, ModuleLoader,
+    ModuleStatus, ModuleType, RequestEntry, RuntimeModule, SYNTHETIC_JSON_MODULE_SOURCE,
 };
 use js_diagnostics::DiagnosticReport;
 use js_runtime::context::RealmContext;
@@ -235,17 +235,69 @@ impl Engine {
             .run_module_report(compiled.bytecode.clone())
             .map_err(EngineError::from)?;
         let mut pending = interpreter.take_dynamic_import_requests();
-        for request in &mut pending {
+        self.resolve_dynamic_import_requests(Some(&name), loader, &mut graph, &mut pending);
+        let (mut owners, mut code_ids, mut module_instance_ids) =
+            self.prepare_module_graph(&mut graph, &mut interpreter, None)?;
+        loop {
+            interpreter.enqueue_dynamic_import_requests(pending);
+            let needs_host = {
+                let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
+                ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
+                    .evaluate_script_imports()?
+            };
+            if !needs_host {
+                break;
+            }
+            pending = interpreter.take_dynamic_import_requests();
+            self.resolve_dynamic_import_requests(Some(&name), loader, &mut graph, &mut pending);
+            self.extend_prepared_module_graph(
+                &mut graph,
+                &mut interpreter,
+                &mut owners,
+                &mut code_ids,
+                &mut module_instance_ids,
+            )?;
+        }
+        Ok(RunResult {
+            value,
+            mode: self.config.mode,
+        })
+    }
+
+    fn resolve_dynamic_import_requests(
+        &self,
+        script_referrer: Option<&str>,
+        loader: &dyn ModuleLoader,
+        graph: &mut ModuleGraph,
+        requests: &mut [js_vm::DynamicImportRequest],
+    ) {
+        for request in requests {
             if request.resolution.is_none() {
+                let referrer = request
+                    .referrer
+                    .and_then(|slot| graph.modules.get(slot))
+                    .map(|module| module.key.clone())
+                    .or_else(|| script_referrer.map(str::to_string));
+                let entry = RequestEntry {
+                    specifier: request.specifier.clone(),
+                    phase: request.phase,
+                    attributes: request.attributes.clone(),
+                };
                 request.resolution = Some(
-                    loader
-                        .resolve(Some(&name), &request.specifier)
+                    entry
+                        .resolve_module_type()
                         .map_err(js_vm::DynamicImportError::Type)
-                        .and_then(|resolved| {
+                        .and_then(|module_type| {
+                            loader
+                                .resolve(referrer.as_deref(), &request.specifier)
+                                .map(|resolved| (resolved, module_type))
+                                .map_err(js_vm::DynamicImportError::Type)
+                        })
+                        .and_then(|(resolved, module_type)| {
                             self.load_module_graph(
                                 loader,
-                                &ModuleIdentity::new(resolved, ModuleType::JavaScript),
-                                &mut graph,
+                                &ModuleIdentity::new(resolved, module_type),
+                                graph,
                             )
                             .map_err(dynamic_import_error)
                         }),
@@ -254,20 +306,18 @@ impl Engine {
             let Some(Ok(target)) = request.resolution.clone() else {
                 continue;
             };
-            if let Err(error) = link_module(&mut graph, target) {
+            if let Err(error) = link_module(graph, target) {
                 request.resolution =
                     Some(Err(js_vm::DynamicImportError::Syntax(error.to_string())));
             }
         }
-        let (owners, code_ids) = self.prepare_module_graph(&mut graph, &mut interpreter, None)?;
-        interpreter.enqueue_dynamic_import_requests(pending);
-        let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
-        ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
-            .evaluate_script_imports()?;
-        Ok(RunResult {
-            value,
-            mode: self.config.mode,
-        })
+        for index in 0..graph.modules.len() {
+            if graph.status(index) == ModuleStatus::Unlinked
+                && matches!(graph.modules[index].load_state, ModuleLoadState::Loaded)
+            {
+                let _ = link_module(graph, index);
+            }
+        }
     }
 
     /// Resolve, load, link, instantiate and execute an ECMAScript module graph.
@@ -303,11 +353,37 @@ impl Engine {
             js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
         let mut graph = ModuleGraph::default();
         let entry_index = self.load_module_graph(loader, &entry_identity, &mut graph)?;
-        let (owners, code_ids) =
+        let (mut owners, mut code_ids, mut module_instance_ids) =
             self.prepare_module_graph(&mut graph, &mut interpreter, Some(entry_index))?;
-        let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
-        let value = ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
-            .evaluate(entry_index)?;
+        {
+            let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
+            ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
+                .inner_evaluation(entry_index)?;
+        }
+        loop {
+            let needs_host = {
+                let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
+                ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
+                    .drive_until_idle(Some(entry_index))?
+            };
+            if !needs_host {
+                break;
+            }
+            let mut pending = interpreter.take_dynamic_import_requests();
+            self.resolve_dynamic_import_requests(None, loader, &mut graph, &mut pending);
+            self.extend_prepared_module_graph(
+                &mut graph,
+                &mut interpreter,
+                &mut owners,
+                &mut code_ids,
+                &mut module_instance_ids,
+            )?;
+            interpreter.enqueue_dynamic_import_requests(pending);
+        }
+        let value = graph.modules[entry_index]
+            .evaluation_value
+            .clone()
+            .unwrap_or_else(Value::undefined);
         Ok(RunResult {
             value,
             mode: self.config.mode,
@@ -323,7 +399,14 @@ impl Engine {
         graph: &mut ModuleGraph,
         interpreter: &mut js_vm::Interpreter,
         required_entry: Option<usize>,
-    ) -> Result<(Vec<Rc<CompiledModule>>, Vec<js_runtime::code::CodeId>), EngineError> {
+    ) -> Result<
+        (
+            Vec<Rc<CompiledModule>>,
+            Vec<js_runtime::code::CodeId>,
+            Vec<js_runtime::code::ModuleInstanceId>,
+        ),
+        EngineError,
+    > {
         if let Some(entry) = required_entry {
             link_module(graph, entry).map_err(EngineError::Module)?;
         }
@@ -342,55 +425,62 @@ impl Engine {
                 let _ = link_module(graph, index);
             }
         }
-        // Register every module's bytecode into the engine code store ONCE
-        // (constraint: per-graph single registration). The returned CodeId
-        // (index == module_index) is carried by the module's top-level frame,
-        // its functions, generators and async continuations, so they resolve
-        // their bytecode from the store instead of the graph-local
-        // `module_index` fallback — and a function defined by one graph remains
-        // callable after that graph is gone. This runs after link (bytecode is
-        // final) and before instantiate (functions need their CodeId).
-        let code_ids: Vec<js_runtime::code::CodeId> = graph
-            .modules
-            .iter()
-            .map(|module| interpreter.register_code(module.compiled.bytecode.clone()))
-            .collect::<Result<_, _>>()
-            .map_err(|e| {
-                EngineError::Module(ModuleError::Link {
-                    module: "<module graph>".into(),
-                    message: format!("code store registration failed: {e}"),
-                })
-            })?;
-        // Allocate a fresh ModuleInstanceId per module in the graph. Each module
-        // gets a distinct id per `run_module`, so two instantiations of the same
-        // entry bytecode get distinct ids (their Environment Records / import.meta
-        // are isolated). The ids parallel `code_ids` (index == module_index);
-        // they are installed as the per-execution id↔slot mapping on the
-        // interpreter before any module frame runs (so start_module_in_graph
-        // can resolve the top-level frame's module_instance from its slot).
-        let module_instance_ids: Vec<js_runtime::code::ModuleInstanceId> = (0..graph.modules.len())
-            .map(|_| interpreter.allocate_module_instance())
-            .collect::<Result<_, _>>()
-            .map_err(|e| {
-                EngineError::Module(ModuleError::Link {
-                    module: "<module graph>".into(),
-                    message: format!("module instance id exhausted: {e}"),
-                })
-            })?;
-        interpreter.configure_module_instances(module_instance_ids.clone());
-        // Import bindings must exist before hoisted functions close over the
-        // module environment. This is ModuleDeclarationInstantiation order,
-        // and matters for functions that reference an imported binding.
-        instantiate_module_functions(interpreter, graph, &code_ids, &module_instance_ids)?;
-        materialize_namespaces(graph)?;
+        let mut owners = Vec::new();
+        let mut code_ids = Vec::new();
+        let mut module_instance_ids = Vec::new();
+        self.extend_prepared_module_graph(
+            graph,
+            interpreter,
+            &mut owners,
+            &mut code_ids,
+            &mut module_instance_ids,
+        )?;
+        Ok((owners, code_ids, module_instance_ids))
+    }
 
-        // Keep bytecode owners separate from mutable graph state while the VM
-        // dispatches functions across module boundaries.
-        let owners: Vec<Rc<CompiledModule>> = graph
-            .modules
-            .iter()
-            .map(|module| module.compiled.clone())
-            .collect();
+    /// Append newly loaded Module Records to an already-running graph without
+    /// changing any existing CodeId, ModuleInstanceId, environment cell, or
+    /// namespace identity.
+    fn extend_prepared_module_graph(
+        &self,
+        graph: &mut ModuleGraph,
+        interpreter: &mut js_vm::Interpreter,
+        owners: &mut Vec<Rc<CompiledModule>>,
+        code_ids: &mut Vec<js_runtime::code::CodeId>,
+        module_instance_ids: &mut Vec<js_runtime::code::ModuleInstanceId>,
+    ) -> Result<(), EngineError> {
+        let first_new = owners.len();
+        debug_assert_eq!(first_new, code_ids.len());
+        debug_assert_eq!(first_new, module_instance_ids.len());
+        for module in &graph.modules[first_new..] {
+            owners.push(module.compiled.clone());
+            code_ids.push(
+                interpreter
+                    .register_code(module.compiled.bytecode.clone())
+                    .map_err(|error| {
+                        EngineError::Module(ModuleError::Link {
+                            module: module.key.clone(),
+                            message: format!("code store registration failed: {error}"),
+                        })
+                    })?,
+            );
+            module_instance_ids.push(interpreter.allocate_module_instance().map_err(|error| {
+                EngineError::Module(ModuleError::Link {
+                    module: module.key.clone(),
+                    message: format!("module instance id exhausted: {error}"),
+                })
+            })?);
+        }
+        interpreter.configure_module_instances(module_instance_ids.clone());
+        instantiate_module_functions_from(
+            interpreter,
+            graph,
+            code_ids,
+            module_instance_ids,
+            first_new,
+        )?;
+        materialize_namespaces_from(graph, first_new)?;
+
         let module_locals = graph
             .modules
             .iter()
@@ -463,7 +553,7 @@ impl Engine {
             })
             .collect();
         interpreter.configure_dynamic_imports(dynamic_imports);
-        Ok((owners, code_ids))
+        Ok(())
     }
 
     fn load_module_graph(
@@ -582,6 +672,7 @@ impl Engine {
                 ),
                 false,
             ),
+            module_source_available: loader.module_source_available(key),
             deferred_namespace: None,
             load_state: ModuleLoadState::Loading,
             // (Evaluation state lives on `ModuleGraph.evaluation_status`,
@@ -813,13 +904,14 @@ impl Engine {
     }
 }
 
-fn instantiate_module_functions(
+fn instantiate_module_functions_from(
     interpreter: &js_vm::Interpreter,
     graph: &mut ModuleGraph,
     code_ids: &[js_runtime::code::CodeId],
     module_instance_ids: &[js_runtime::code::ModuleInstanceId],
+    first: usize,
 ) -> Result<(), EngineError> {
-    for module_index in 0..graph.modules.len() {
+    for module_index in first..graph.modules.len() {
         if graph.status(module_index) != ModuleStatus::Linked {
             continue;
         }
@@ -1075,12 +1167,11 @@ fn module_namespace_deferred(graph: &mut ModuleGraph, index: usize) -> Result<Va
     if let Some(namespace) = &graph.modules[index].deferred_namespace {
         return Ok(namespace.clone());
     }
-    let namespace = Value::object(
-        js_runtime::object::ObjectData::module_namespace_with_deferred(
-            BTreeMap::new(),
-            Some(index),
-        ),
-    );
+    // Static defer bindings create their namespace shell before the graph-wide
+    // materialization pass. A dynamic `import.defer()` may create it after that
+    // pass, so build the live export map immediately instead of returning a
+    // permanently-empty late shell.
+    let namespace = build_module_namespace(graph, index, Some(index))?;
     graph.modules[index].deferred_namespace = Some(namespace.clone());
     Ok(namespace)
 }
@@ -1107,8 +1198,8 @@ fn build_module_namespace(
     ))
 }
 
-fn materialize_namespaces(graph: &mut ModuleGraph) -> Result<(), EngineError> {
-    for index in 0..graph.modules.len() {
+fn materialize_namespaces_from(graph: &mut ModuleGraph, first: usize) -> Result<(), EngineError> {
+    for index in first..graph.modules.len() {
         if graph.status(index) != ModuleStatus::Linked {
             continue;
         }
@@ -1175,35 +1266,38 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         code_ids: &'b [js_runtime::code::CodeId],
         interpreter: &'a mut js_vm::Interpreter,
     ) -> Self {
+        let next_async_order = graph
+            .modules
+            .iter()
+            .filter_map(|module| module.async_evaluation_order)
+            .max()
+            .map_or(0, |order| order + 1);
         Self {
             graph,
             bytecodes,
             code_ids,
             interpreter,
-            next_async_order: 0,
+            next_async_order,
         }
-    }
-
-    fn evaluate(&mut self, entry: usize) -> Result<Value, EngineError> {
-        self.inner_evaluation(entry)?;
-        self.drive_until_idle(Some(entry))?;
-        Ok(self.graph.modules[entry]
-            .evaluation_value
-            .clone()
-            .unwrap_or_else(Value::undefined))
     }
 
     /// Drive host dynamic-import requests emitted by a classic Script. The
     /// imported modules use the same evaluator and PromiseJob queue as module
     /// entries; the only difference is that no graph module is the entry whose
     /// completion value must be returned.
-    fn evaluate_script_imports(&mut self) -> Result<(), EngineError> {
+    fn evaluate_script_imports(&mut self) -> Result<bool, EngineError> {
         self.drive_until_idle(None)
     }
 
-    fn drive_until_idle(&mut self, entry: Option<usize>) -> Result<(), EngineError> {
+    /// Returns true when a Script emitted a runtime-specifier request that the
+    /// outer host must resolve and append to the graph before driving resumes.
+    fn drive_until_idle(&mut self, entry: Option<usize>) -> Result<bool, EngineError> {
         loop {
+            if self.interpreter.has_unresolved_dynamic_import_requests() {
+                return Ok(true);
+            }
             let mut progressed = self.process_dynamic_imports()?;
+            progressed |= self.process_dynamic_deferred_waiters()?;
             progressed |= self.interpreter.has_promise_jobs();
             self.interpreter
                 .run_promise_jobs_report(self.bytecodes, entry.unwrap_or(0))
@@ -1250,8 +1344,9 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                     .modules
                     .iter()
                     .any(|module| !module.dynamic_import_waiters.is_empty())
+                && self.graph.dynamic_deferred_waiters.is_empty()
             {
-                return Ok(());
+                return Ok(false);
             }
 
             if !progressed {
@@ -1287,6 +1382,62 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                     continue;
                 }
             };
+            match request.phase {
+                js_syntax::ImportPhase::Source => {
+                    if !self.graph.modules[target].module_source_available {
+                        let reason = js_vm::builtins::error_ctor(
+                            &Value::undefined(),
+                            &[Value::string("module source is not available")],
+                            "SyntaxError",
+                        );
+                        self.interpreter
+                            .reject_host_promise(request.promise, reason);
+                        continue;
+                    }
+                    let source = self.graph.modules[target]
+                        .module_source_cell
+                        .get()
+                        .map_err(|error| {
+                            EngineError::Module(ModuleError::Link {
+                                module: self.graph.modules[target].key.clone(),
+                                message: format!("module source cell is unavailable: {error:?}"),
+                            })
+                        })?;
+                    self.interpreter
+                        .resolve_host_promise_report(
+                            self.bytecodes,
+                            target,
+                            request.promise,
+                            source,
+                        )
+                        .map_err(EngineError::from)?;
+                    continue;
+                }
+                js_syntax::ImportPhase::Defer => {
+                    let mut dependencies = Vec::new();
+                    self.gather_async_transitive_deps(
+                        target,
+                        &mut dependencies,
+                        &mut HashSet::new(),
+                    )?;
+                    self.graph
+                        .dynamic_deferred_waiters
+                        .push(DynamicDeferredWaiter {
+                            target,
+                            dependencies: dependencies.clone(),
+                            promise: request.promise,
+                        });
+                    for dependency in dependencies {
+                        if self.graph.status(dependency) == ModuleStatus::Linked {
+                            if let Err(error) = self.inner_evaluation(dependency) {
+                                self.fail_module(dependency, error)?;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                js_syntax::ImportPhase::Eval => {}
+            }
             match self.graph.status(target) {
                 ModuleStatus::Evaluated => {
                     let namespace = self.graph.modules[target]
@@ -1328,6 +1479,43 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         Ok(progressed)
     }
 
+    fn process_dynamic_deferred_waiters(&mut self) -> Result<bool, EngineError> {
+        let mut progressed = false;
+        let mut pending = Vec::new();
+        for waiter in std::mem::take(&mut self.graph.dynamic_deferred_waiters) {
+            if let Some(reason) = waiter
+                .dependencies
+                .iter()
+                .find_map(|&index| self.graph.cached_error(index))
+            {
+                self.interpreter.reject_host_promise(waiter.promise, reason);
+                progressed = true;
+                continue;
+            }
+            if waiter
+                .dependencies
+                .iter()
+                .all(|&index| self.graph.status(index) == ModuleStatus::Evaluated)
+            {
+                let namespace = module_namespace_deferred(self.graph, waiter.target)
+                    .map_err(EngineError::Module)?;
+                self.interpreter
+                    .resolve_host_promise_report(
+                        self.bytecodes,
+                        waiter.target,
+                        waiter.promise,
+                        namespace,
+                    )
+                    .map_err(EngineError::from)?;
+                progressed = true;
+            } else {
+                pending.push(waiter);
+            }
+        }
+        self.graph.dynamic_deferred_waiters = pending;
+        Ok(progressed)
+    }
+
     fn fail_module(&mut self, index: usize, error: EngineError) -> Result<(), EngineError> {
         let reason = match error {
             EngineError::Exception(exception) => exception.value,
@@ -1335,7 +1523,12 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         };
         self.graph.set_errored(index, reason.clone());
         let waiters = std::mem::take(&mut self.graph.modules[index].dynamic_import_waiters);
-        if waiters.is_empty() {
+        let awaited_by_defer = self
+            .graph
+            .dynamic_deferred_waiters
+            .iter()
+            .any(|waiter| waiter.dependencies.contains(&index));
+        if waiters.is_empty() && !awaited_by_defer {
             return Err(EngineError::Exception(js_vm::JsException {
                 value: reason,
                 source: self.graph.modules[index].compiled.source.clone().into(),

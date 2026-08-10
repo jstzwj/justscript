@@ -341,11 +341,10 @@ pub fn is_preamble_include(include: &str) -> bool {
 /// The Test262 host-only specifier convention documented in
 /// `test262/INTERPRETING.md`: implementers resolve `<module source>` to a
 /// module that provides a valid Module Source (e.g. a WebAssembly module).
-/// JustScript exposes the host `%AbstractModuleSource%` object as every
-/// Module Record's `module_source_cell`, so loading this sentinel as an empty
-/// JavaScript module is sufficient — the source-phase import binds to that
-/// cell. The sentinel is intentionally NOT handled by the generic
-/// `FileModuleLoader`; it lives here in the Test262 host wrapper.
+/// The Test262 host opts this one synthetic Module Record into providing an
+/// `%AbstractModuleSource%`. Ordinary Source Text Modules do not provide one
+/// and dynamic `import.source()` rejects with SyntaxError. The sentinel is
+/// intentionally NOT handled by the generic `FileModuleLoader`.
 const MODULE_SOURCE_SENTINEL: &str = "<module source>";
 
 /// A Test262-specific module host: delegates ordinary specifiers to the
@@ -383,12 +382,15 @@ impl js_engine::ModuleLoader for Test262ModuleLoader {
 
     fn load(&self, key: &str) -> Result<std::sync::Arc<str>, String> {
         if key == MODULE_SOURCE_SENTINEL {
-            // An empty JavaScript module. Its `module_source_cell` (populated
-            // by the engine for every Module Record) is what source-phase
-            // imports bind to; the body is never observed.
+            // An empty host-backed module. `module_source_available` below
+            // opts this stable record into exposing its Module Source value.
             return Ok(std::sync::Arc::<str>::from(""));
         }
         self.fs.load(key)
+    }
+
+    fn module_source_available(&self, key: &str) -> bool {
+        key == MODULE_SOURCE_SENTINEL
     }
 }
 

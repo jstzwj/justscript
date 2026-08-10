@@ -2546,25 +2546,35 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             let request_index = match source.as_ref() {
                 Expr::Lit(Lit::String(_, specifier, _)) => {
                     let attributes = extract_literal_import_attributes(options.as_deref());
-                    let request = crate::module::DynamicModuleRequest {
-                        specifier: specifier.clone(),
-                        phase: *phase,
-                        attributes: attributes.unwrap_or_default(),
-                    };
-                    ctx.intern_dynamic_import_request(request)
+                    if options.is_none() || attributes.is_some() {
+                        let request = crate::module::DynamicModuleRequest {
+                            specifier: specifier.clone(),
+                            phase: *phase,
+                            attributes: attributes.unwrap_or_default(),
+                        };
+                        ctx.intern_dynamic_import_request(request)
+                    } else {
+                        u16::MAX
+                    }
                 }
                 _ => u16::MAX,
             };
-            // Evaluate `source`, then `options` for side effects in source
-            // order; the options value is discarded. The opcode retains the
-            // runtime specifier for host resolution when no static request was
-            // interned.
+            // Evaluate both expressions in source order. The opcode performs
+            // ToString(specifier) and then validates/reads the already-evaluated
+            // options object, so every abrupt after promise creation rejects
+            // that Promise rather than throwing synchronously.
             compile_expr(source, func, ctx);
             if let Some(opts) = options.as_deref() {
                 compile_expr(opts, func, ctx);
-                func.emit_bare(Opcode::Pop);
+            } else {
+                func.emit_bare(Opcode::LdaUndefined);
             }
-            func.emit(Instruction::new(Opcode::DynamicImport, request_index));
+            let opcode = match phase {
+                js_syntax::ImportPhase::Eval => Opcode::DynamicImport,
+                js_syntax::ImportPhase::Source => Opcode::DynamicImportSource,
+                js_syntax::ImportPhase::Defer => Opcode::DynamicImportDefer,
+            };
+            func.emit(Instruction::new(opcode, request_index));
         }
         Expr::ImportMeta(_) => func.emit_bare(Opcode::GetImportMeta),
         Expr::Regex { pattern, flags, .. } => {

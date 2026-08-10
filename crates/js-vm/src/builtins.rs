@@ -275,7 +275,11 @@ pub mod id {
     /// `%FunctionPrototype%`.
     pub const FUNCTION_CTOR: u16 = 166;
     pub const FUNCTION_PROTO_CALL: u16 = 167;
-    pub const COUNT: u16 = 168;
+    pub const URI_ERROR_CTOR: u16 = 168;
+    pub const EVAL_ERROR_CTOR: u16 = 169;
+    pub const DATE_CTOR: u16 = 170;
+    pub const DATE_NOW: u16 = 171;
+    pub const COUNT: u16 = 172;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -371,11 +375,6 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
         ValueData::Object(o) if o.borrow().class == "RegExp" => Some(match name {
             "test" => REGEX_TEST,
             "exec" => REGEX_EXEC,
-            _ => return None,
-        }),
-        ValueData::Object(o) if o.borrow().class == "Promise" => Some(match name {
-            "then" => PROMISE_THEN,
-            "catch" => PROMISE_CATCH,
             _ => return None,
         }),
         ValueData::Object(o)
@@ -872,6 +871,18 @@ impl NativeFn for Builtin {
                     "ReferenceError",
                 )))
             }
+            URI_ERROR_CTOR => return Ok(NativeResult::Value(error_ctor(&this, &args, "URIError"))),
+            EVAL_ERROR_CTOR => {
+                return Ok(NativeResult::Value(error_ctor(&this, &args, "EvalError")))
+            }
+            DATE_CTOR => Value::string("Invalid Date"),
+            DATE_NOW => {
+                let millis = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                Value::number(millis)
+            }
             JSON_PARSE => {
                 return json_parse(&args, interp.array_prototype(), interp.object_prototype())
             }
@@ -1027,12 +1038,9 @@ pub(crate) fn make_throw_type_error() -> Value {
 
 /// Construct a fresh Promise belonging to the CURRENT realm: its
 /// `[[Prototype]]` is that realm's `%PromisePrototype%`
-/// (`Interpreter::promise_prototype_value`), so `promise.constructor` resolves
-/// to the realm's own `%Promise%` — never a foreign realm's. Methods
-/// (`.then`/`.catch`) are dispatched by the `Promise` class brand, not the
-/// prototype chain, so the per-realm prototype only governs the
-/// `constructor`/`Promise.prototype` lookups `PromiseResolve`'s species check
-/// observes.
+/// (`Interpreter::promise_prototype_value`), so `promise.constructor` and the
+/// real `.then`/`.catch` methods resolve through the realm's own prototype —
+/// never through per-access virtual method objects or a foreign realm.
 fn new_promise(interp: &Interpreter) -> JsObject {
     let promise = js_runtime::object::ObjectData::promise();
     {
@@ -1075,17 +1083,21 @@ pub(crate) fn wire_promise_constructor(realm: &mut js_runtime::Realm) {
         realm.promise_proto = Some(proto);
     }
     if let Some(proto) = realm.promise_proto.as_ref() {
-        proto.borrow_mut().properties.insert(
-            "constructor".to_string(),
-            PropertyDescriptor::Data {
-                value: promise_ctor.clone(),
-                attr: Attribute {
-                    writable: true,
-                    enumerable: false,
-                    configurable: true,
-                },
-            },
-        );
+        let attr = Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        let mut proto = proto.borrow_mut();
+        for (name, value) in [
+            ("constructor", promise_ctor.clone()),
+            ("then", native_fn("then", id::PROMISE_THEN)),
+            ("catch", native_fn("catch", id::PROMISE_CATCH)),
+        ] {
+            proto
+                .properties
+                .insert(name.to_string(), PropertyDescriptor::Data { value, attr });
+        }
     }
     realm.promise_ctor = Some(promise_ctor);
 }
@@ -3688,6 +3700,9 @@ fn native_has_construct(id: u16) -> bool {
             | RANGE_ERROR_CTOR
             | SYNTAX_ERROR_CTOR
             | REF_ERROR_CTOR
+            | URI_ERROR_CTOR
+            | EVAL_ERROR_CTOR
+            | DATE_CTOR
             | TEST262_ERROR_CTOR
             | PROMISE_CTOR
             | ARRAY_CTOR
@@ -3992,6 +4007,14 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("Boolean".to_string(), native_fn("Boolean", BOOLEAN_FN));
     globals.insert("Promise".to_string(), native_fn("Promise", PROMISE_CTOR));
     globals.insert("Proxy".to_string(), native_fn("Proxy", PROXY_CTOR));
+    let date_ctor = native_fn("Date", DATE_CTOR);
+    if let Some(function) = date_ctor.as_function() {
+        function.object.borrow_mut().properties.insert(
+            "now".into(),
+            js_runtime::object::PropertyDescriptor::data(native_fn("now", DATE_NOW)),
+        );
+    }
+    globals.insert("Date".to_string(), date_ctor);
     // Error constructors. Each constructor gets its `prototype.constructor`
     // back-link so `err.constructor === TypeError` resolves through the
     // prototype chain (ECMA-262 sec-error.prototype.constructor).
@@ -4001,6 +4024,8 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         ("RangeError", RANGE_ERROR_CTOR),
         ("SyntaxError", SYNTAX_ERROR_CTOR),
         ("ReferenceError", REF_ERROR_CTOR),
+        ("URIError", URI_ERROR_CTOR),
+        ("EvalError", EVAL_ERROR_CTOR),
         ("SuppressedError", SUPPRESSED_ERROR_CTOR),
     ];
     for (name, ctor_id) in error_ctors {
@@ -5185,6 +5210,8 @@ pub fn instanceof_check(a: &Value, b: &Value) -> bool {
         Some(RANGE_ERROR_CTOR) => Some("RangeError"),
         Some(SYNTAX_ERROR_CTOR) => Some("SyntaxError"),
         Some(REF_ERROR_CTOR) => Some("ReferenceError"),
+        Some(URI_ERROR_CTOR) => Some("URIError"),
+        Some(EVAL_ERROR_CTOR) => Some("EvalError"),
         _ => return false,
     };
     if !matches!(a.data(), ValueData::Object(_)) {

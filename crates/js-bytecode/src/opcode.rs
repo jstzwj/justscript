@@ -398,8 +398,12 @@ pub enum Opcode {
     PutGlobalRef,
     TypeofName,
     DeleteName,
-    /// Pop a module specifier and push the host's dynamic-import Promise.
+    /// Pop import options and a module specifier, then push the host's
+    /// dynamic-import Promise. The three opcodes preserve the ModuleRequest
+    /// phase for both literal and runtime specifiers.
     DynamicImport,
+    DynamicImportSource,
+    DynamicImportDefer,
 
     // --- bookkeeping ----------------------------------------------------
     /// No-op / padding.
@@ -503,7 +507,9 @@ impl Opcode {
             | Opcode::New
             | Opcode::CallSuper
             | Opcode::NewArray
-            | Opcode::DynamicImport => ArgumentCount,
+            | Opcode::DynamicImport
+            | Opcode::DynamicImportSource
+            | Opcode::DynamicImportDefer => ArgumentCount,
             Opcode::TryBegin => Handler,
             Opcode::LoadClassFieldKey => ClassField,
             Opcode::GetTemplateObject => TemplateSite,

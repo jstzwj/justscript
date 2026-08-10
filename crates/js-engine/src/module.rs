@@ -50,6 +50,13 @@ pub trait ModuleLoader {
     /// Load the source text identified by a canonical key returned by
     /// [`Self::resolve`].
     fn load(&self, key: &str) -> Result<Arc<str>, String>;
+
+    /// Whether this host module provides a source-phase Module Source value.
+    /// Source Text Modules return false; hosts may opt specific synthetic
+    /// module records in.
+    fn module_source_available(&self, _key: &str) -> bool {
+        false
+    }
 }
 
 /// Deterministic in-memory host used by embedders and module unit tests.
@@ -383,6 +390,7 @@ pub(crate) struct RuntimeModule {
     pub namespace_cell: Cell,
     /// Per-Module-Record identity exposed by source-phase imports.
     pub module_source_cell: Cell,
+    pub module_source_available: bool,
     pub deferred_namespace: Option<Value>,
     /// Transactional load state — see [`ModuleLoadState`]. Replaces a bare
     /// `loaded: bool`, which could not distinguish "loading" (cycle reuse) from
@@ -409,6 +417,12 @@ pub(crate) struct RuntimeModule {
     /// the linker, evaluator, and namespace builder can specialize them
     /// without re-deriving from attributes.
     pub module_type: ModuleType,
+}
+
+pub(crate) struct DynamicDeferredWaiter {
+    pub target: usize,
+    pub dependencies: Vec<usize>,
+    pub promise: js_runtime::object::JsObject,
 }
 
 /// Slot-backed Module Environment Record.
@@ -466,6 +480,7 @@ pub(crate) struct ModuleGraph {
     /// / [`set_errored`](Self::set_errored) so the `RefCell` borrow never
     /// crosses a VM-dispatch boundary.
     pub evaluation_status: Rc<RefCell<Vec<ModuleEvaluationState>>>,
+    pub dynamic_deferred_waiters: Vec<DynamicDeferredWaiter>,
 }
 
 impl ModuleGraph {

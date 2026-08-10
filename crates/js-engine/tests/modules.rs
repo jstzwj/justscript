@@ -940,6 +940,38 @@ fn dynamic_import_with_attributes_resolves_a_typed_module() {
 }
 
 #[test]
+fn module_entry_resolves_a_runtime_dynamic_import() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("app/dep.js", "export const value = 42;");
+    loader.insert(
+        "app/main.js",
+        "const specifier = './dep.js'; const ns = await import(specifier); ns.value;",
+    );
+
+    let mut engine = Engine::default_interpreter();
+    let result = engine.run_module("app/main.js", &loader).unwrap();
+    assert_eq!(integer(&result.value), 42);
+}
+
+#[test]
+fn runtime_dynamic_import_uses_the_active_module_as_referrer() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("app/pkg/second.js", "export const value = 42;");
+    loader.insert(
+        "app/pkg/first.js",
+        "const specifier = './second.js'; export const result = (await import(specifier)).value;",
+    );
+    loader.insert(
+        "app/main.js",
+        "const ns = await import('./pkg/first.js'); ns.result;",
+    );
+
+    let mut engine = Engine::default_interpreter();
+    let result = engine.run_module("app/main.js", &loader).unwrap();
+    assert_eq!(integer(&result.value), 42);
+}
+
+#[test]
 fn multiple_engines_keep_their_own_realm_prototypes() {
     // Regression for the thread-local prototype bug (fix #1): per-realm
     // prototypes must not leak across engines on the same thread. Creating

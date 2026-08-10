@@ -86,6 +86,11 @@ pub struct DynamicImportRequest {
     /// pre-resolved literal request (success or cached host failure).
     pub resolution: Option<Result<usize, DynamicImportError>>,
     pub specifier: String,
+    pub phase: js_syntax::ImportPhase,
+    pub attributes: Vec<(String, String)>,
+    /// Active module graph slot, or `None` for a classic Script. The host uses
+    /// this to resolve runtime specifiers relative to the actual referrer.
+    pub referrer: Option<usize>,
     pub promise: js_runtime::object::JsObject,
 }
 
@@ -1008,6 +1013,12 @@ impl Interpreter {
 
     pub fn has_dynamic_import_requests(&self) -> bool {
         !self.dynamic_import_requests.is_empty()
+    }
+
+    pub fn has_unresolved_dynamic_import_requests(&self) -> bool {
+        self.dynamic_import_requests
+            .iter()
+            .any(|request| request.resolution.is_none())
     }
 
     pub fn has_promise_jobs(&self) -> bool {
@@ -3942,7 +3953,7 @@ impl Interpreter {
                 let value = self.construct_value(modules, callee.clone(), args, callee)?;
                 self.top().stack.push(value);
             }
-            Opcode::DynamicImport => {
+            Opcode::DynamicImport | Opcode::DynamicImportSource | Opcode::DynamicImportDefer => {
                 // The source expression was evaluated for side effects; its
                 // value (the runtime specifier) is popped only to keep the stack
                 // balanced. Resolution uses the request INDEX carried by the
@@ -3951,7 +3962,36 @@ impl Interpreter {
                 // with different attributes resolve to distinct records. A
                 // sentinel index (`u16::MAX`, non-literal source) or an index
                 // with no host resolution yields "unresolved".
-                let specifier = to_string(&self.top().stack.pop());
+                let options = self.top().stack.pop();
+                let source = self.top().stack.pop();
+                let promise = crate::builtins::promise_pending(self);
+                let specifier = match self
+                    .to_primitive(modules, source, ToPrimitiveHint::String)
+                    .and_then(|primitive| to_string_of_primitive(&primitive))
+                {
+                    Ok(specifier) => specifier,
+                    Err(InterpError::Throw(reason)) => {
+                        crate::builtins::reject_promise(self, promise.clone(), reason);
+                        self.top().stack.push(Value::object(promise));
+                        return Ok(Step::More);
+                    }
+                    Err(error @ InterpError::Internal(_)) => return Err(error),
+                };
+                let attributes = match self.dynamic_import_attributes(modules, options) {
+                    Ok(attributes) => attributes,
+                    Err(InterpError::Throw(reason)) => {
+                        crate::builtins::reject_promise(self, promise.clone(), reason);
+                        self.top().stack.push(Value::object(promise));
+                        return Ok(Step::More);
+                    }
+                    Err(error @ InterpError::Internal(_)) => return Err(error),
+                };
+                let phase = match ins.op {
+                    Opcode::DynamicImport => js_syntax::ImportPhase::Eval,
+                    Opcode::DynamicImportSource => js_syntax::ImportPhase::Source,
+                    Opcode::DynamicImportDefer => js_syntax::ImportPhase::Defer,
+                    _ => unreachable!(),
+                };
                 let request_index = ins.operand as usize;
                 // Dynamic import needs the active host graph to look up the
                 // request's resolution. A frame with `graph_slot = None`
@@ -3976,11 +4016,14 @@ impl Interpreter {
                         .map(Some)
                         .unwrap_or(None),
                 };
-                let promise = crate::builtins::promise_pending(self);
+                let referrer = self.top().graph_slot;
                 self.dynamic_import_requests
                     .push_back(DynamicImportRequest {
                         resolution,
                         specifier,
+                        phase,
+                        attributes,
+                        referrer,
                         promise: promise.clone(),
                     });
                 self.top().stack.push(Value::object(promise));
@@ -5979,6 +6022,63 @@ impl Interpreter {
             };
             Ok(keys)
         }
+    }
+
+    /// Evaluate the already-computed second argument of `import(specifier,
+    /// options)` into the normalized import-attributes list. All reflective
+    /// operations are observable and any abrupt is returned to the opcode,
+    /// which applies IfAbruptRejectPromise.
+    fn dynamic_import_attributes(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        options: Value,
+    ) -> Result<Vec<(String, String)>, InterpError> {
+        if options.is_undefined() {
+            return Ok(Vec::new());
+        }
+        if obj_as_object(&options).is_none() {
+            return Err(InterpError::Throw(type_error(
+                "dynamic import options must be an object",
+            )));
+        }
+        let attributes =
+            self.get_property_value(modules, &options, &Value::string("with"), &options)?;
+        if attributes.is_undefined() {
+            return Ok(Vec::new());
+        }
+        if obj_as_object(&attributes).is_none() {
+            return Err(InterpError::Throw(type_error(
+                "dynamic import attributes must be an object",
+            )));
+        }
+
+        let mut normalized = Vec::new();
+        for key in self.own_property_keys(modules, &attributes)? {
+            let js_runtime::object::PropertyKey::String(name) = key else {
+                continue;
+            };
+            let key = js_runtime::object::PropertyKey::String(name.clone());
+            let Some(descriptor) = self.get_own_property(modules, &attributes, &key)? else {
+                continue;
+            };
+            if !descriptor.enumerable() {
+                continue;
+            }
+            let value = self.get_property_value(
+                modules,
+                &attributes,
+                &Value::string(name.clone()),
+                &attributes,
+            )?;
+            let ValueData::String(value) = value.data() else {
+                return Err(InterpError::Throw(type_error(
+                    "dynamic import attribute values must be strings",
+                )));
+            };
+            normalized.push((name, value.as_str().to_string()));
+        }
+        normalized.sort();
+        Ok(normalized)
     }
 
     /// `[[GetOwnProperty]]` — observable. For a Proxy exotic object the

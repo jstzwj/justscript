@@ -3,10 +3,11 @@ use js_engine::{Engine, ExecutionOutcome, MemoryModuleLoader};
 fn run_async(source: &str, loader: &MemoryModuleLoader) -> Engine {
     let mut engine = Engine::default_interpreter();
     engine.install_test262_harness();
-    assert!(matches!(
-        engine.execute_script_with_loader("main.js", source, loader),
-        ExecutionOutcome::Completed(_)
-    ));
+    let outcome = engine.execute_script_with_loader("main.js", source, loader);
+    assert!(
+        matches!(outcome, ExecutionOutcome::Completed(_)),
+        "script failed: {outcome:?}"
+    );
     assert!(engine.test262_done_called());
     if let Some(error) = engine.test262_done_error() {
         panic!(
@@ -56,6 +57,145 @@ let suffix = 'dep.js';
 import('./' + suffix)
   .then(ns => assert.sameValue(ns.value, 17))
   .then($DONE, $DONE);
+"#,
+        &loader,
+    );
+}
+
+#[test]
+fn runtime_specifier_uses_observable_to_string() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("dep.js", "export const value = 23;");
+    run_async(
+        r#"
+let calls = 0;
+let specifier = { toString() { calls++; return './dep.js'; } };
+import(specifier)
+  .then(ns => {
+    assert.sameValue(ns.value, 23);
+    assert.sameValue(calls, 1);
+  })
+  .then($DONE, $DONE);
+"#,
+        &loader,
+    );
+}
+
+#[test]
+fn abrupt_runtime_specifier_coercion_rejects_instead_of_throwing() {
+    let loader = MemoryModuleLoader::new();
+    run_async(
+        r#"
+let original = new TypeError('specifier');
+let promise;
+try {
+  promise = import({ toString() { throw original; } });
+} catch (error) {
+  throw new Test262Error('import threw synchronously');
+}
+promise.then(
+  () => { throw new Test262Error('import unexpectedly fulfilled'); },
+  error => assert.sameValue(error, original)
+).then($DONE, $DONE);
+"#,
+        &loader,
+    );
+}
+
+#[test]
+fn async_function_can_resolve_sequential_runtime_specifiers() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("first.js", "export const value = 1;");
+    loader.insert("second.js", "export const value = 2;");
+    run_async(
+        r#"
+async function run() {
+  let firstName = './first.js';
+  let secondName = './second.js';
+  let first = await import(firstName);
+  let second = await import(secondName);
+  assert.sameValue(first.value, 1);
+  assert.sameValue(second.value, 2);
+}
+run().then($DONE, $DONE);
+"#,
+        &loader,
+    );
+}
+
+#[test]
+fn runtime_import_attributes_are_observed_and_select_module_type() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("value.json", "41");
+    run_async(
+        r#"
+let gets = 0;
+let options = {
+  get with() {
+    gets++;
+    return { type: 'json' };
+  }
+};
+import('./value.json', options)
+  .then(ns => {
+    assert.sameValue(ns.default, 41);
+    assert.sameValue(gets, 1);
+  })
+  .then($DONE, $DONE);
+"#,
+        &loader,
+    );
+}
+
+#[test]
+fn source_phase_of_source_text_module_rejects_syntax_error() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("dep.js", "export const value = 1;");
+    run_async(
+        r#"
+import.source('./dep.js').then(
+  () => { throw new Test262Error('source phase unexpectedly fulfilled'); },
+  error => assert.sameValue(error.constructor, SyntaxError)
+).then($DONE, $DONE);
+"#,
+        &loader,
+    );
+}
+
+#[test]
+fn dynamic_import_defer_keeps_sync_module_lazy_until_namespace_get() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "dep.js",
+        "globalThis.dynamicDeferLog.push('evaluated'); export const value = 7;",
+    );
+    run_async(
+        r#"
+globalThis.dynamicDeferLog = [];
+import.defer('./dep.js').then(ns => {
+  assert.sameValue(dynamicDeferLog.length, 0);
+  assert.sameValue(ns.value, 7);
+  assert.sameValue(dynamicDeferLog.length, 1);
+}).then($DONE, $DONE);
+"#,
+        &loader,
+    );
+}
+
+#[test]
+fn dynamic_import_promise_methods_have_prototype_identity() {
+    let loader = MemoryModuleLoader::new();
+    run_async(
+        r#"
+let promise = import('missing.js');
+with (promise) {
+  assert.sameValue(then, Promise.prototype.then);
+  assert.sameValue(constructor, Promise);
+}
+promise.then(
+  () => { throw new Test262Error('missing import unexpectedly fulfilled'); },
+  () => undefined
+).then($DONE, $DONE);
 "#,
         &loader,
     );
