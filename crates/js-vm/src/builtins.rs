@@ -6,8 +6,8 @@
 //! (`map`/`filter`/`forEach`) are deferred — they need native→JS sub-dispatch.
 
 use crate::interp::{
-    array_get, array_len, eq_strict, make_array, to_string, BytecodeGraph, InterpError,
-    Interpreter, NativeFn, NativeResult,
+    array_get, array_len, make_array, to_string, BytecodeGraph, InterpError, Interpreter, NativeFn,
+    NativeResult,
 };
 use js_runtime::object::{
     Attribute, JsObject, PromiseData, PromiseReaction, PromiseState, PropertyDescriptor,
@@ -279,7 +279,12 @@ pub mod id {
     pub const EVAL_ERROR_CTOR: u16 = 169;
     pub const DATE_CTOR: u16 = 170;
     pub const DATE_NOW: u16 = 171;
-    pub const COUNT: u16 = 172;
+    /// `%FunctionPrototype%.apply` — invokes the callable receiver with a
+    /// `CreateListFromArrayLike` argument list.
+    pub const FUNCTION_APPLY: u16 = 172;
+    /// `Object.is` — ECMA-262 SameValue comparison.
+    pub const OBJECT_IS: u16 = 173;
+    pub const COUNT: u16 = 174;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -341,6 +346,7 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
     match this.data() {
         ValueData::Function(_) => Some(match name {
             "call" => FUNCTION_CALL,
+            "apply" => FUNCTION_APPLY,
             "bind" => FUNCTION_BIND,
             _ => return None,
         }),
@@ -721,6 +727,23 @@ impl NativeFn for Builtin {
                     .call_value(module, this, args.into_iter().skip(1).collect(), receiver)
                     .map(NativeResult::Value);
             }
+            FUNCTION_APPLY => {
+                if !this.is_function() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Function.prototype.apply receiver is not callable",
+                    )));
+                }
+                let receiver = args.first().cloned().unwrap_or_else(Value::undefined);
+                let arguments = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let values = if arguments.is_nullish() {
+                    Vec::new()
+                } else {
+                    interp.create_list_from_array_like(module, arguments)?
+                };
+                return interp
+                    .call_value(module, this, values, receiver)
+                    .map(NativeResult::Value);
+            }
             FUNCTION_BIND => return bind_function(&this, args),
             FUNCTION_CTOR => {
                 return dynamic_function(interp, module, args).map(NativeResult::Value)
@@ -774,6 +797,10 @@ impl NativeFn for Builtin {
                 Value::object(o)
             }
             OBJECT_GET_PROTO => object_get_prototype(&args),
+            OBJECT_IS => Value::boolean(same_value(
+                args.first().unwrap_or(&Value::undefined()),
+                args.get(1).unwrap_or(&Value::undefined()),
+            )),
             OBJECT_SET_PROTO => return object_set_prototype(&args),
             OBJECT_IS_EXTENSIBLE => Value::boolean(object_is_extensible(&args)),
             OBJECT_PREVENT_EXTENSIONS => return object_prevent_extensions(&args, false),
@@ -1165,6 +1192,28 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
                 },
             );
         }
+    }
+    let method_attr = Attribute {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    };
+    for (name, id, length) in [
+        ("apply", id::FUNCTION_APPLY, 2),
+        ("bind", id::FUNCTION_BIND, 1),
+        ("call", id::FUNCTION_CALL, 1),
+    ] {
+        let method = native_fn_with_length(name, id, length);
+        if let Some(function) = method.as_function() {
+            function.object.borrow_mut().proto = Some(prototype_value.clone());
+        }
+        prototype.object.borrow_mut().insert_string_property(
+            name.into(),
+            PropertyDescriptor::Data {
+                value: method,
+                attr: method_attr,
+            },
+        );
     }
     realm.globals.insert("Function".into(), constructor);
     realm.function_proto = Some(prototype_value);
@@ -3687,6 +3736,16 @@ fn native_fn(name: &str, id: u16) -> Value {
     Value::function(f)
 }
 
+fn native_fn_with_length(name: &str, id: u16, length: u16) -> Value {
+    let mut f = JsFunction::new_with_length(name, 0, length, length);
+    f.native = Some(id);
+    f.is_constructor = native_has_construct(id);
+    if !f.is_constructor {
+        f.object.borrow_mut().remove_string_property("prototype");
+    }
+    Value::function(f)
+}
+
 fn native_has_construct(id: u16) -> bool {
     use self::id::*;
     matches!(
@@ -3871,6 +3930,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("values", native_fn("values", OBJECT_VALUES)),
             ("entries", native_fn("entries", OBJECT_ENTRIES)),
             ("assign", native_fn("assign", OBJECT_ASSIGN)),
+            ("is", native_fn_with_length("is", OBJECT_IS, 2)),
             ("create", native_fn("create", OBJECT_CREATE)),
             ("prototype", object_prototype.clone()),
             (
@@ -4689,21 +4749,7 @@ fn test262_error(msg: &str) -> Value {
 /// `Object.is` semantics (NaN equals NaN; -0 differs from +0) — what test262's
 /// `assert.sameValue` checks. Numbers are normalized through `f64`.
 fn same_value(a: &Value, b: &Value) -> bool {
-    let na = arg_f64(std::slice::from_ref(a), 0);
-    let nb = arg_f64(std::slice::from_ref(b), 0);
-    match (na, nb) {
-        // Both numeric (covers Integer and Number): use SameValue rules.
-        (Some(x), Some(y)) => {
-            if x.is_nan() && y.is_nan() {
-                true
-            } else if x == 0.0 && y == 0.0 {
-                x.is_sign_positive() == y.is_sign_positive()
-            } else {
-                x == y
-            }
-        }
-        _ => eq_strict(a.clone(), b.clone()),
-    }
+    crate::interp::same_value_runtime(a, b)
 }
 
 /// `assert.sameValue` / `assert.notSameValue`. `negate` selects the latter.

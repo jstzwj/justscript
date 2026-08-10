@@ -11528,12 +11528,26 @@ pub(crate) fn obj_as_object(v: &Value) -> Option<&js_runtime::object::JsObject> 
     }
 }
 
-fn same_value_runtime(left: &Value, right: &Value) -> bool {
-    match (left.data(), right.data()) {
-        (ValueData::Number(left), ValueData::Number(right)) => {
-            (left.is_nan() && right.is_nan()) || left.to_bits() == right.to_bits()
+pub(crate) fn same_value_runtime(left: &Value, right: &Value) -> bool {
+    let left_number = match left.data() {
+        ValueData::Integer(value) => Some(*value as f64),
+        ValueData::Number(value) => Some(*value),
+        _ => None,
+    };
+    let right_number = match right.data() {
+        ValueData::Integer(value) => Some(*value as f64),
+        ValueData::Number(value) => Some(*value),
+        _ => None,
+    };
+    match (left_number, right_number) {
+        (Some(left), Some(right)) => {
+            (left.is_nan() && right.is_nan())
+                || (left == right
+                    && (left != 0.0 || left.is_sign_positive() == right.is_sign_positive()))
         }
-        _ => eq_strict(left.clone(), right.clone()),
+        (None, None) => eq_strict(left.clone(), right.clone()),
+        // SameValue never coerces across ECMAScript types.
+        _ => false,
     }
 }
 
