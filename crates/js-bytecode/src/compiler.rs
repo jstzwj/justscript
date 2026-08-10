@@ -1312,13 +1312,9 @@ fn compile_class_definition(
     });
 
     let class = compile_class_value(span, display_name, members, superclass, func, ctx);
-    emit_class_value(class, superclass, func, ctx);
+    emit_class_value(class, superclass, inner_name_slot, func, ctx);
 
-    if let Some(slot) = inner_name_slot {
-        // InitializeBinding consumes its operand. Keep the class value on the
-        // stack for the surrounding expression/declaration binding.
-        func.emit_bare(Opcode::Dup);
-        func.emit(Instruction::new(Opcode::InitLocal, slot));
+    if inner_name_slot.is_some() {
         ctx.leave_block(func);
     }
 }
@@ -1548,55 +1544,45 @@ fn compile_class_value(
         ctx.scopes.push(Scope::function());
         ctx.function_dispose_bases.push(ctx.dispose_depth);
 
-        // Pre-pass: hoist `var`/function bindings from all static blocks into
-        // the static-initializer function scope, and pre-allocate their direct
-        // lexical bindings into the same scope (preserving the prior flattened
-        // model — static-block lexical isolation is not changed by this round).
-        let mut hoisted = Vec::new();
-        let mut lexical = Vec::new();
-        for member in members {
-            if let ClassMemberValue::StaticBlock(body) = &member.value {
-                collect_hoisted(body, &mut hoisted);
-                let items: Vec<js_syntax::ast::ProgramItem> = body
-                    .iter()
-                    .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
-                    .collect();
-                collect_scope_lexical(&items, &mut lexical);
-            }
-        }
-        for n in &hoisted {
-            ctx.declare_local(&mut initializer, n);
-        }
-        for (n, kind) in &lexical {
-            ctx.declare_lexical_with_kind(&mut initializer, n, *kind);
-        }
         capture_visible_environment(ctx);
 
         let mut class_methods = Vec::new();
+        let mut static_blocks = vec![None; members.len()];
         for (member_index, member) in members.iter().enumerate() {
             if !member.static_ && matches!(member.kind, ClassMemberKind::Constructor) {
                 continue;
             }
-            if let ClassMemberValue::Method(method) = &member.value {
-                let method_name = match &member.key {
-                    js_syntax::ast::pat::PropKey::Ident(name)
-                    | js_syntax::ast::pat::PropKey::String(name) => Some(name.clone()),
-                    js_syntax::ast::pat::PropKey::Private(name) => Some(format!("#{name}")),
-                    _ => None,
-                };
-                let method_id = compile_function_value(
-                    method.span,
-                    method_name.as_deref(),
-                    &method.params,
-                    FunctionBody::Block(&method.body),
-                    false,
-                    method.is_async,
-                    method.is_generator,
-                    &mut initializer,
-                    ctx,
-                );
-                ctx.functions[method_id as usize - 1].is_method = true;
-                class_methods.push((member, computed_indices[member_index], method_id));
+            match &member.value {
+                ClassMemberValue::Method(method) => {
+                    let method_name = match &member.key {
+                        js_syntax::ast::pat::PropKey::Ident(name)
+                        | js_syntax::ast::pat::PropKey::String(name) => Some(name.clone()),
+                        js_syntax::ast::pat::PropKey::Private(name) => Some(format!("#{name}")),
+                        _ => None,
+                    };
+                    let method_id = compile_function_value(
+                        method.span,
+                        method_name.as_deref(),
+                        &method.params,
+                        FunctionBody::Block(&method.body),
+                        false,
+                        method.is_async,
+                        method.is_generator,
+                        &mut initializer,
+                        ctx,
+                    );
+                    ctx.functions[method_id as usize - 1].is_method = true;
+                    class_methods.push((member, computed_indices[member_index], method_id));
+                }
+                ClassMemberValue::StaticBlock(body) => {
+                    static_blocks[member_index] = Some(compile_class_static_block(
+                        member.span,
+                        body,
+                        &mut initializer,
+                        ctx,
+                    ));
+                }
+                _ => {}
             }
         }
         for (member, computed_key, method_id) in class_methods {
@@ -1627,8 +1613,13 @@ fn compile_class_value(
                         false,
                     );
                 }
-                ClassMemberValue::StaticBlock(body) => {
-                    compile_stmt_list_body(body, &mut initializer, ctx)
+                ClassMemberValue::StaticBlock(_) => {
+                    let block_id = static_blocks[member_index]
+                        .expect("every static block has a compiled body");
+                    initializer.emit_bare(Opcode::LdaThis);
+                    initializer.emit(Instruction::new(Opcode::LdaFunction, block_id as u16));
+                    initializer.emit(Instruction::new(Opcode::CallMethod, 0));
+                    initializer.emit_bare(Opcode::Pop);
                 }
                 _ => {}
             }
@@ -1775,6 +1766,7 @@ fn emit_class_element_key(
 fn emit_class_value(
     class: CompiledClass,
     superclass: Option<&Expr>,
+    inner_name_slot: Option<u16>,
     func: &mut BytecodeFunction,
     ctx: &mut CompilerCtx,
 ) {
@@ -1807,6 +1799,14 @@ fn emit_class_value(
         func.emit_bare(Opcode::DefineClassFieldKey);
     }
     ctx.private_scopes.pop();
+    if let Some(slot) = inner_name_slot {
+        // ClassDefinitionEvaluation initializes the immutable inner name only
+        // after heritage and computed keys have been evaluated, but before
+        // static fields and blocks run. Keep the class on the stack for both
+        // the static initializer and the surrounding declaration/expression.
+        func.emit_bare(Opcode::Dup);
+        func.emit(Instruction::new(Opcode::InitLocal, slot));
+    }
     if let Some(initializer) = class.static_initializer {
         func.emit_bare(Opcode::Dup);
         func.emit(Instruction::new(Opcode::LdaFunction, initializer as u16));
@@ -1814,6 +1814,57 @@ fn emit_class_value(
         func.emit_bare(Opcode::Pop);
     }
     func.emit_bare(Opcode::DeactivateClassPrivateEnvironment);
+}
+
+/// Compile one class static block as its own strict, method-like function.
+/// Each block needs independent Variable and Lexical Environments; the hidden
+/// class static initializer only sequences their calls with static fields.
+fn compile_class_static_block(
+    span: js_syntax::Span,
+    body: &[Stmt],
+    _parent: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+) -> u32 {
+    let id = (ctx.functions.len() + 1) as u32;
+    ctx.functions.push(BytecodeFunction::default());
+    let mut block = BytecodeFunction::new(span, "<class-static-block>", 0);
+    block.is_strict = true;
+    block.is_method = true;
+
+    ctx.scopes.push(Scope::function());
+    ctx.strict_stack.push(true);
+    ctx.function_with_bases.push(ctx.with_depth);
+    ctx.function_dispose_bases.push(ctx.dispose_depth);
+    preallocate_function_body_bindings(body, &mut block, ctx, false);
+    capture_visible_environment(ctx);
+
+    compile_stmt_list_body(body, &mut block, ctx);
+    block.emit_bare_at(Opcode::LdaUndefined, span);
+    block.emit_bare_at(Opcode::Return, span);
+    block.annotate_since(0, span);
+    block.upvalues = ctx
+        .scopes
+        .last()
+        .unwrap()
+        .upvalues
+        .iter()
+        .map(|binding| binding.spec)
+        .collect();
+    block.upvalue_names = ctx
+        .scopes
+        .last()
+        .unwrap()
+        .upvalues
+        .iter()
+        .map(|binding| binding.name.clone())
+        .collect();
+
+    ctx.scopes.pop();
+    ctx.strict_stack.pop();
+    ctx.function_with_bases.pop();
+    ctx.function_dispose_bases.pop();
+    ctx.functions[id as usize - 1] = block;
+    id
 }
 
 /// Compile a function body (a `Vec<Stmt>`).

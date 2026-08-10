@@ -83,6 +83,91 @@ assert.sameValue(second.probe(), second);
 }
 
 #[test]
+fn static_elements_observe_the_initialized_inner_class_name() {
+    assert!(sync_pass(
+        r#"
+var outer = 'outer';
+var cls = class C {
+  static field = C;
+  static { this.block = C; }
+};
+assert.sameValue(outer, 'outer');
+assert.sameValue(cls.field, cls);
+assert.sameValue(cls.block, cls);
+"#,
+    ));
+}
+
+#[test]
+fn computed_class_keys_observe_the_inner_name_tdz() {
+    assert!(sync_pass(
+        r#"
+assert.throws(ReferenceError, () => class C { [C]() {} });
+assert.throws(ReferenceError, () => class C { static [C] = 1; });
+"#,
+    ));
+}
+
+#[test]
+fn static_private_field_checks_extensibility_after_class_name_binding() {
+    assert!(sync_pass(
+        r#"
+assert.throws(TypeError, () => {
+  class C {
+    static #field = (Object.preventExtensions(C), 1);
+  }
+});
+"#,
+    ));
+}
+
+#[test]
+fn sibling_static_blocks_have_independent_var_and_lexical_environments() {
+    assert!(sync_pass(
+        r#"
+var outer = 'outer';
+class C {
+  static {
+    var outer = 'first-var';
+    let lexical = 'first-let';
+    this.first = () => outer + ':' + lexical;
+  }
+  static {
+    var outer = 'second-var';
+    let lexical = 'second-let';
+    this.second = () => outer + ':' + lexical;
+  }
+  static { this.observedOuter = outer; }
+}
+assert.sameValue(C.first(), 'first-var:first-let');
+assert.sameValue(C.second(), 'second-var:second-let');
+assert.sameValue(C.observedOuter, 'outer');
+assert.sameValue(outer, 'outer');
+"#,
+    ));
+}
+
+#[test]
+fn static_block_keeps_class_this_super_and_private_environment() {
+    assert!(sync_pass(
+        r#"
+class Base { static inherited = 3; }
+class C extends Base {
+  static #value = 4;
+  static {
+    this.receiver = this;
+    this.superValue = super.inherited;
+    this.privateValue = C.#value;
+  }
+}
+assert.sameValue(C.receiver, C);
+assert.sameValue(C.superValue, 3);
+assert.sameValue(C.privateValue, 4);
+"#,
+    ));
+}
+
+#[test]
 fn direct_eval_uses_the_binding_map_at_its_call_site() {
     assert!(sync_pass(
         r#"

@@ -3288,7 +3288,10 @@ impl Interpreter {
                         }
                         target.class_field_keys = receiver.class_field_keys.clone();
                         target.superclass = receiver.superclass.clone();
-                        if target.name == "<class-static-initializer>" {
+                        if matches!(
+                            target.name.as_str(),
+                            "<class-static-initializer>" | "<class-static-block>"
+                        ) {
                             target.home_object = Some(Box::new(this.clone()));
                         }
                     }
