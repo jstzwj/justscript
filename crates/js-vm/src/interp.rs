@@ -82,8 +82,26 @@ pub enum ModuleExecution {
 }
 
 pub struct DynamicImportRequest {
-    pub resolution: Result<usize, String>,
+    /// `None` asks the host to resolve the runtime specifier. `Some` is a
+    /// pre-resolved literal request (success or cached host failure).
+    pub resolution: Option<Result<usize, DynamicImportError>>,
+    pub specifier: String,
     pub promise: js_runtime::object::JsObject,
+}
+
+#[derive(Clone, Debug)]
+pub enum DynamicImportError {
+    Type(String),
+    Syntax(String),
+}
+
+impl DynamicImportError {
+    pub fn into_parts(self) -> (&'static str, String) {
+        match self {
+            DynamicImportError::Type(message) => ("TypeError", message),
+            DynamicImportError::Syntax(message) => ("SyntaxError", message),
+        }
+    }
 }
 
 struct SuspendedModule {
@@ -471,7 +489,12 @@ pub struct Interpreter {
     /// PromiseJobs run FIFO at explicit microtask checkpoints.
     jobs: VecDeque<PromiseJob>,
     suspended_modules: HashMap<js_runtime::code::ModuleInstanceId, SuspendedModule>,
-    dynamic_imports: Option<Vec<Vec<Result<usize, String>>>>,
+    dynamic_imports: Option<Vec<Vec<Result<usize, DynamicImportError>>>>,
+    /// Host resolutions for a classic Script's dynamic-import request table.
+    /// Script/eval frames have no graph slot, so they cannot address the
+    /// per-module rows in `dynamic_imports`; a host-backed Script installs this
+    /// one execution-wide row instead.
+    script_dynamic_imports: Option<Vec<Result<usize, DynamicImportError>>>,
     dynamic_import_requests: VecDeque<DynamicImportRequest>,
     deferred_modules: Option<DeferredModuleGraph>,
     /// Per-execution `ModuleInstanceId` ↔ graph-slot mapping (transient:
@@ -523,6 +546,7 @@ impl Interpreter {
             jobs: VecDeque::new(),
             suspended_modules: HashMap::new(),
             dynamic_imports: None,
+            script_dynamic_imports: None,
             dynamic_import_requests: VecDeque::new(),
             deferred_modules: None,
             module_instances: None,
@@ -944,8 +968,18 @@ impl Interpreter {
         });
     }
 
-    pub fn configure_dynamic_imports(&mut self, resolutions: Vec<Vec<Result<usize, String>>>) {
+    pub fn configure_dynamic_imports(
+        &mut self,
+        resolutions: Vec<Vec<Result<usize, DynamicImportError>>>,
+    ) {
         self.dynamic_imports = Some(resolutions);
+    }
+
+    pub fn configure_script_dynamic_imports(
+        &mut self,
+        resolutions: Vec<Result<usize, DynamicImportError>>,
+    ) {
+        self.script_dynamic_imports = Some(resolutions);
     }
 
     /// Install the shared module-evaluation-state table (the same
@@ -963,6 +997,13 @@ impl Interpreter {
 
     pub fn take_dynamic_import_requests(&mut self) -> Vec<DynamicImportRequest> {
         self.dynamic_import_requests.drain(..).collect()
+    }
+
+    pub fn enqueue_dynamic_import_requests(
+        &mut self,
+        requests: impl IntoIterator<Item = DynamicImportRequest>,
+    ) {
+        self.dynamic_import_requests.extend(requests);
     }
 
     pub fn has_dynamic_import_requests(&self) -> bool {
@@ -1569,16 +1610,25 @@ impl Interpreter {
         self.error_trace.clear();
         self.steps = 0;
         self.frames.clear();
-        let mut frame = CallFrame::with_locals(Some(module_index), 0, locals, module.main.span);
+        let mut frame = CallFrame::with_locals(
+            module.is_module.then_some(module_index),
+            0,
+            locals,
+            module.main.span,
+        );
         // Set the top-level module frame's Module Record identity from the
         // current graph's forward mapping (`Some` for module frames; absent for
         // Script/eval runs, where module_instances is None → identity stays
         // `None`). Identity is what import.meta / suspension state keys on;
         // graph_slot is addressing only.
-        frame.module_instance = self
-            .module_instances
-            .as_ref()
-            .and_then(|m| m.forward.get(module_index).copied());
+        frame.module_instance = module
+            .is_module
+            .then(|| {
+                self.module_instances
+                    .as_ref()
+                    .and_then(|m| m.forward.get(module_index).copied())
+            })
+            .flatten();
         if !code_id.is_null() {
             // Script/eval frame: attach the registered bytecode so dispatch
             // resolves it without a per-instruction store lookup. A non-null id
@@ -3901,7 +3951,7 @@ impl Interpreter {
                 // with different attributes resolve to distinct records. A
                 // sentinel index (`u16::MAX`, non-literal source) or an index
                 // with no host resolution yields "unresolved".
-                let _specifier = to_string(&self.top().stack.pop());
+                let specifier = to_string(&self.top().stack.pop());
                 let request_index = ins.operand as usize;
                 // Dynamic import needs the active host graph to look up the
                 // request's resolution. A frame with `graph_slot = None`
@@ -3916,18 +3966,21 @@ impl Interpreter {
                         .and_then(|modules| modules.get(module_index))
                         .and_then(|requests| requests.get(request_index))
                         .cloned()
-                        .unwrap_or_else(|| {
-                            Err("dynamic import was not resolved by the module host".to_string())
-                        }),
-                    None => Err(
-                        "dynamic import is not available outside an active module graph"
-                            .to_string(),
-                    ),
+                        .map(Some)
+                        .unwrap_or(None),
+                    None => self
+                        .script_dynamic_imports
+                        .as_ref()
+                        .and_then(|requests| requests.get(request_index))
+                        .cloned()
+                        .map(Some)
+                        .unwrap_or(None),
                 };
                 let promise = crate::builtins::promise_pending(self);
                 self.dynamic_import_requests
                     .push_back(DynamicImportRequest {
                         resolution,
+                        specifier,
                         promise: promise.clone(),
                     });
                 self.top().stack.push(Value::object(promise));

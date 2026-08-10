@@ -287,9 +287,8 @@ pub struct BytecodeModule {
 ///
 /// The phase and attributes come from the `import(source, options)` syntax
 /// when both `source` and `options` are literal enough to read at compile
-/// time. Non-literal dynamic imports are still executed; they simply are not
-/// preloaded by the host (the runtime specifier will not be found, matching
-/// the existing limitation for non-literal dynamic imports).
+/// time. Non-literal dynamic imports are resolved from the runtime specifier by
+/// a host-backed Script/module execution instead of appearing in this table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DynamicModuleRequest {
     pub specifier: String,

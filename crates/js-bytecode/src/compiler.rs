@@ -2541,8 +2541,8 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             // carries the request INDEX (not the specifier) so two imports of the
             // same specifier with different attributes resolve to distinct Module
             // Records — the full ModuleRequest is the identity (TC39). A
-            // non-literal source has no static request and resolves as
-            // "unresolved" at runtime (sentinel index `u16::MAX`).
+            // non-literal source has no static request; the sentinel index
+            // `u16::MAX` asks the host to resolve its runtime string value.
             let request_index = match source.as_ref() {
                 Expr::Lit(Lit::String(_, specifier, _)) => {
                     let attributes = extract_literal_import_attributes(options.as_deref());
@@ -2556,8 +2556,9 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                 _ => u16::MAX,
             };
             // Evaluate `source`, then `options` for side effects in source
-            // order; the options value is discarded. The runtime specifier is
-            // popped by the opcode (only the index matters for resolution).
+            // order; the options value is discarded. The opcode retains the
+            // runtime specifier for host resolution when no static request was
+            // interned.
             compile_expr(source, func, ctx);
             if let Some(opts) = options.as_deref() {
                 compile_expr(opts, func, ctx);

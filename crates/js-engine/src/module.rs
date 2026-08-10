@@ -365,7 +365,7 @@ pub(crate) struct ModuleMetadata {
 #[derive(Clone)]
 pub(crate) enum DynamicResolution {
     Resolved(usize),
-    Unresolved(String),
+    Unresolved(js_vm::DynamicImportError),
 }
 
 pub(crate) struct RuntimeModule {

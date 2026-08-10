@@ -679,14 +679,18 @@ pub fn execute_test_file(
                 return Err(format!("harness include failed: {err}"));
             }
         }
+        let loader = Test262ModuleLoader::new();
         let execution = if variant == Variant::Module {
-            let loader = Test262ModuleLoader::new();
             match engine.run_module(&path.display().to_string(), &loader) {
                 Ok(result) => js_engine::ExecutionOutcome::Completed(result.value),
                 Err(error) => js_engine::ExecutionOutcome::Failed(error),
             }
         } else {
-            engine.execute(&variant.source(src))
+            engine.execute_script_with_loader(
+                path.display().to_string(),
+                &variant.source(src),
+                &loader,
+            )
         };
         Ok((
             execution,
