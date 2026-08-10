@@ -1269,7 +1269,7 @@ impl Interpreter {
             let can_declare = {
                 let data = global_handle.borrow();
                 match data.properties.get(name) {
-                    None => true,
+                    None => !data.non_extensible,
                     Some(PropertyDescriptor::Data { attr, .. }) => {
                         attr.configurable || (attr.writable && attr.enumerable)
                     }
@@ -1287,7 +1287,28 @@ impl Interpreter {
             }
         }
 
-        // 3. Install Declarative sub-record TDZ cells.
+        // 3. CanDeclareGlobalVar: an existing own property is always a valid
+        // var binding target; otherwise the Object Record must be extensible.
+        // Perform every check before creating lexical/function/var bindings so
+        // a rejected declaration instantiation leaves the global environment
+        // unchanged.
+        for name in &decls.var_names {
+            let can_declare = {
+                let data = global_handle.borrow();
+                data.properties.contains_key(name) || !data.non_extensible
+            };
+            if !can_declare {
+                return Err(InterpError::Throw(crate::builtins::error_ctor(
+                    &Value::undefined(),
+                    &[Value::string(format!(
+                        "Cannot declare global variable '{name}'"
+                    ))],
+                    "TypeError",
+                )));
+            }
+        }
+
+        // 4. Install Declarative sub-record TDZ cells.
         {
             let realm = self.ctx.realm.borrow();
             let mut lex = realm.global_lexical.borrow_mut();
@@ -1300,7 +1321,7 @@ impl Interpreter {
             }
         }
 
-        // 4. Pre-instantiate top-level functions and define them on the global
+        // 5. Pre-instantiate top-level functions and define them on the global
         //    object (CreateGlobalFunctionBinding: configurable+writable+
         //    enumerable; overwrites any var placeholder from step 5/earlier).
         let locals = build_locals(&module.main, &[]);
@@ -1359,7 +1380,7 @@ impl Interpreter {
             );
         }
 
-        // 5. CreateGlobalVarBinding: a `var` name becomes an undefined
+        // 6. CreateGlobalVarBinding: a `var` name becomes an undefined
         //    configurable+writable+enumerable property ONLY when no own data
         //    property exists yet (never overwrites an existing binding).
         for name in &decls.var_names {
@@ -2711,6 +2732,11 @@ impl Interpreter {
                 // (`global_lexical`, top-level let/const/class) shadows the
                 // Object sub-record (global object properties) and the intrinsics
                 // cache. A TDZ cell here surfaces ReferenceError via `Cell::get`.
+                if let Some(cell) = self.dynamic_binding_cell(&name) {
+                    let value = cell.get().map_err(binding_error_value)?;
+                    self.top().stack.push(value);
+                    return Ok(Step::More);
+                }
                 let (lexical_cell, binding, global_object) = {
                     let realm = self.ctx.realm.borrow();
                     let lexical_cell = realm.global_lexical.borrow().get(&name).cloned();
@@ -2756,6 +2782,11 @@ impl Interpreter {
                 // `typeof` suppresses ReferenceError only for an UNRESOLVABLE
                 // reference, not a TDZ one). Only a name absent from BOTH
                 // sub-records yields "undefined".
+                if let Some(cell) = self.dynamic_binding_cell(name) {
+                    let value = cell.get().map_err(binding_error_value)?;
+                    self.top().stack.push(typeof_(value));
+                    return Ok(Step::More);
+                }
                 let (lexical_cell, intrinsic, global_object) = {
                     let realm = self.ctx.realm.borrow();
                     let lexical_cell = realm.global_lexical.borrow().get(name).cloned();
@@ -2791,6 +2822,10 @@ impl Interpreter {
                 // to a Script-top-level `let`/`const`. Only when the name is NOT
                 // a global lexical does the assignment target the global object
                 // property (a `var`, or a sloppy implicit global).
+                if let Some(cell) = self.dynamic_binding_cell(&name) {
+                    cell.set_mutable(v).map_err(binding_error_value)?;
+                    return Ok(Step::More);
+                }
                 let lexical_cell = self
                     .ctx
                     .realm
@@ -2966,6 +3001,10 @@ impl Interpreter {
                 // object properties: a declared `var`/`function`, or a prior
                 // sloppy implicit global). Runs BEFORE the RHS, so the RHS
                 // cannot retroactively resolve the reference.
+                if self.dynamic_binding_cell(&name).is_some() {
+                    self.top().stack.push(Value::boolean(true));
+                    return Ok(Step::More);
+                }
                 let (lexical_hit, global_object) = {
                     let realm = self.ctx.realm.borrow();
                     let lexical_hit = realm.global_lexical.borrow().get(name.as_str()).is_some();
@@ -2997,6 +3036,12 @@ impl Interpreter {
                 // rules. Only when the name is NOT a global lexical does the
                 // assignment target the global object property (a `var`, or a
                 // sloppy implicit global).
+                if let Some(cell) = self.dynamic_binding_cell(&name) {
+                    cell.set_mutable(value.clone())
+                        .map_err(binding_error_value)?;
+                    self.top().stack.push(value);
+                    return Ok(Step::More);
+                }
                 let lexical_cell = self
                     .ctx
                     .realm
@@ -3063,6 +3108,10 @@ impl Interpreter {
                     ValueData::String(s) => s.as_str().to_string(),
                     _ => String::new(),
                 };
+                if let Some(deleted) = self.delete_dynamic_binding(&name) {
+                    self.top().stack.push(Value::boolean(deleted));
+                    return Ok(Step::More);
+                }
                 let removed = self.ctx.realm.borrow_mut().globals.remove(&name).is_some();
                 let global = Value::object(self.ctx.realm.borrow().global_object.clone());
                 let deleted = delete_property(&global, &Value::string(name.as_str()));
@@ -4414,6 +4463,8 @@ impl Interpreter {
         state.locals = frame.locals;
         state.stack = Vec::new();
         state.upvalues = frame.upvalues;
+        state.dynamic_environment = frame.dynamic_environment;
+        state.outer_dynamic_environments = frame.outer_dynamic_environments;
         state.with_environments = frame.with_environments;
         state.private_brands = frame.private_brands;
         state.private_environment_stack = frame.private_environment_stack;
@@ -4441,6 +4492,8 @@ impl Interpreter {
             locals,
             stack,
             upvalues,
+            dynamic_environment,
+            outer_dynamic_environments,
             with_environments,
             private_brands,
             private_environment_stack,
@@ -4466,6 +4519,8 @@ impl Interpreter {
                 std::mem::take(&mut frame.locals),
                 stack,
                 std::mem::take(&mut frame.upvalues),
+                frame.dynamic_environment.clone(),
+                std::mem::take(&mut frame.outer_dynamic_environments),
                 std::mem::take(&mut frame.with_environments),
                 std::mem::take(&mut frame.private_brands),
                 std::mem::take(&mut frame.private_environment_stack),
@@ -4483,6 +4538,8 @@ impl Interpreter {
             state.locals = locals;
             state.stack = stack;
             state.upvalues = upvalues;
+            state.dynamic_environment = dynamic_environment;
+            state.outer_dynamic_environments = outer_dynamic_environments;
             state.with_environments = with_environments;
             state.private_brands = private_brands;
             state.private_environment_stack = private_environment_stack;
@@ -6035,6 +6092,44 @@ impl Interpreter {
         Ok(None)
     }
 
+    /// Resolve a runtime-created declarative binding on the active lexical
+    /// chain. Each frame owns its VariableEnvironment; captured records are
+    /// ordered innermost first.
+    fn dynamic_binding_cell(&self, name: &str) -> Option<js_runtime::value::Cell> {
+        let frame = self.frames.last()?;
+        if let Some(binding) = frame.dynamic_environment.borrow().get(name).cloned() {
+            return Some(binding.cell);
+        }
+        frame
+            .outer_dynamic_environments
+            .iter()
+            .find_map(|environment| {
+                environment
+                    .borrow()
+                    .get(name)
+                    .map(|binding| binding.cell.clone())
+            })
+    }
+
+    fn delete_dynamic_binding(&self, name: &str) -> Option<bool> {
+        let frame = self.frames.last()?;
+        for environment in std::iter::once(&frame.dynamic_environment)
+            .chain(frame.outer_dynamic_environments.iter())
+        {
+            let deletable = environment
+                .borrow()
+                .get(name)
+                .map(|binding| binding.deletable);
+            if let Some(deletable) = deletable {
+                if deletable {
+                    environment.borrow_mut().remove(name);
+                }
+                return Some(deletable);
+            }
+        }
+        None
+    }
+
     fn static_name_value(&self, module: &BytecodeModule, name: &str) -> Result<Value, InterpError> {
         let frame = self.frames.last().expect("active frame");
         let function = func_ref(module, frame.func_index);
@@ -6049,6 +6144,9 @@ impl Interpreter {
             .position(|candidate| candidate == name)
         {
             return frame.upvalues[index].get().map_err(binding_error_value);
+        }
+        if let Some(cell) = self.dynamic_binding_cell(name) {
+            return cell.get().map_err(binding_error_value);
         }
         // GlobalEnvironmentRecord.HasBinding: a top-level `let`/`const`/`class`
         // (global_lexical) shadows the intrinsics cache and the global object.
@@ -6105,6 +6203,9 @@ impl Interpreter {
             return self.top().upvalues[index]
                 .set_mutable(value)
                 .map_err(binding_error_value);
+        }
+        if let Some(cell) = self.dynamic_binding_cell(name) {
+            return cell.set_mutable(value).map_err(binding_error_value);
         }
         // A top-level lexical binding (`global_lexical`) takes the assignment
         // through its cell: `let` accepts, `const` rejects (TypeError), TDZ
@@ -6166,6 +6267,9 @@ impl Interpreter {
                 .any(|candidate| candidate == name)
         {
             return false;
+        }
+        if let Some(deleted) = self.delete_dynamic_binding(name) {
+            return deleted;
         }
         // A top-level `let`/`const`/`class` binding is non-configurable and
         // cannot be deleted.
@@ -7045,6 +7149,8 @@ impl Interpreter {
             locals,
             stack,
             upvalues,
+            dynamic_environment,
+            outer_dynamic_environments,
             with_environments,
             private_brands,
             private_environment_stack,
@@ -7064,6 +7170,8 @@ impl Interpreter {
                 std::mem::take(&mut s.locals),
                 std::mem::take(&mut s.stack),
                 std::mem::take(&mut s.upvalues),
+                s.dynamic_environment.clone(),
+                std::mem::take(&mut s.outer_dynamic_environments),
                 std::mem::take(&mut s.with_environments),
                 std::mem::take(&mut s.private_brands),
                 std::mem::take(&mut s.private_environment_stack),
@@ -7090,6 +7198,8 @@ impl Interpreter {
         frame.pc = pc;
         frame.locals = locals;
         frame.upvalues = upvalues;
+        frame.dynamic_environment = dynamic_environment;
+        frame.outer_dynamic_environments = outer_dynamic_environments;
         frame.with_environments = with_environments;
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;
@@ -7586,6 +7696,15 @@ impl Interpreter {
             .map(|frame| frame.code_id())
             .unwrap_or(js_runtime::code::CodeId::NULL);
         f.upvalues = upvalues;
+        f.dynamic_environments = self
+            .frames
+            .last()
+            .map(|frame| {
+                std::iter::once(frame.dynamic_environment.clone())
+                    .chain(frame.outer_dynamic_environments.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
         f.with_environments = self
             .frames
             .last()
@@ -8028,13 +8147,20 @@ impl Interpreter {
         // eval overwrites this with the caller's `this` below.
         let mut this_value = Value::object(self.ctx.realm.borrow().global_object.clone());
         let mut superclass = None;
+        let mut home_object = None;
+        let mut eval_new_target = None;
+        let mut allow_eval_new_target = false;
+        let mut outer_has_with = false;
         let mut function_name = "<main>".to_string();
         let mut outer_bindings: HashMap<String, js_runtime::value::Cell> = HashMap::new();
+        let mut site_local_names = std::collections::HashSet::new();
         // Direct eval inherits the caller's strictness for early-error
         // classification: a `"use strict"` directive in the calling function
         // makes the eval'ed code strict too (ECMA-262 18.2.1.3 PerformEval /
         // the eval ParseText step consults the calling context's strict flag).
         let mut caller_strict = false;
+        let mut site_reject_var_arguments = false;
+        let mut site_var_conflicts = std::collections::HashSet::new();
         if direct {
             let frame = self.frames.last().ok_or_else(|| {
                 InterpError::Internal("direct eval has no active execution context".into())
@@ -8042,8 +8168,12 @@ impl Interpreter {
             inherited_brands = frame.private_brands.clone();
             this_value = self.current_this()?;
             superclass = frame.superclass.clone();
+            home_object = frame.home_object.clone();
+            eval_new_target = frame.new_target.clone();
+            outer_has_with = !frame.with_environments.is_empty();
             if let Some(module) = Self::frame_module_ref(modules, frame) {
                 let function = func_ref(module, frame.func_index);
+                allow_eval_new_target = frame.func_index != 0 && !function.is_arrow;
                 caller_strict = function.is_strict;
                 function_name = function.name.clone();
                 let site_pc = direct_site_pc.ok_or_else(|| {
@@ -8058,9 +8188,12 @@ impl Interpreter {
                             "direct eval call site {site_pc} has no lexical environment metadata"
                         ))
                     })?;
+                site_reject_var_arguments = site.reject_var_arguments;
+                site_var_conflicts.extend(site.var_conflicts.iter().cloned());
                 for binding in &site.bindings {
                     let cell = match binding.source {
                         js_bytecode::module::EvalBindingSource::Local(slot) => {
+                            site_local_names.insert(binding.name.clone());
                             frame.locals.get(slot as usize)
                         }
                         js_bytecode::module::EvalBindingSource::Upvalue(slot) => {
@@ -8105,15 +8238,17 @@ impl Interpreter {
         let parse_context = js_parser::early_errors::EvalContext {
             strict: caller_strict || (direct && !private_names.is_empty()),
             private_names: private_names.keys().cloned().collect(),
-            allow_super_property: direct && superclass.is_some(),
+            allow_super_property: direct && (home_object.is_some() || superclass.is_some()),
             allow_super_call: false,
-            allow_new_target: direct,
+            allow_new_target: direct && allow_eval_new_target,
             reject_arguments: direct
                 && (inside_initializer
                     || self
                         .frames
                         .last()
                         .is_some_and(|frame| frame.reject_eval_arguments)),
+            reject_var_arguments: direct && site_reject_var_arguments,
+            var_declared_name_conflicts: site_var_conflicts,
         };
         let source = std::sync::Arc::new(js_syntax::SourceFile::new(
             "<eval>",
@@ -8151,6 +8286,47 @@ impl Interpreter {
         // ignores the caller (`direct` is false) — its own `is_global_body`
         // decides whether it runs in the global scope.
         let caller_is_global = direct && self.frames.last().is_some_and(|f| f.runs_in_global_scope);
+        let eval_has_use_strict = program
+            .body
+            .iter()
+            .map_while(|item| match item {
+                js_syntax::ast::ProgramItem::Stmt(js_syntax::ast::Stmt::Expr { expr, .. }) => {
+                    match expr.as_ref() {
+                        js_syntax::ast::Expr::Lit(js_syntax::ast::Lit::String(_, value, _)) => {
+                            Some(value.as_str())
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .any(|directive| directive == "use strict");
+        let var_target_is_outer =
+            direct && !caller_is_global && !caller_strict && !eval_has_use_strict;
+        if var_target_is_outer {
+            let frame = self.frames.last_mut().ok_or_else(|| {
+                InterpError::Internal("direct eval has no caller VariableEnvironment".into())
+            })?;
+            // EvalDeclarationInstantiation creates new var bindings in THIS
+            // VariableEnvironment. An existing local belongs to the same
+            // record and is reused. Runtime-created bindings deliberately stay
+            // OUT of `outer_bindings`: compiling them as static upvalues would
+            // let a closure retain a deleted cell. They resolve dynamically
+            // through the captured Environment Record instead.
+            for name in js_bytecode::eval_var_declared_names(&program) {
+                if site_local_names.contains(&name) {
+                    continue;
+                }
+                frame
+                    .dynamic_environment
+                    .borrow_mut()
+                    .entry(name)
+                    .or_insert_with(|| js_runtime::value::DynamicBinding {
+                        cell: js_runtime::value::Cell::mutable(Value::undefined()),
+                        deletable: true,
+                    });
+            }
+        }
         let bytecode = js_bytecode::compile_eval_program_with_source(
             &program,
             source,
@@ -8163,6 +8339,8 @@ impl Interpreter {
             direct,
             caller_is_global,
             caller_strict,
+            var_target_is_outer,
+            outer_has_with,
         )
         .map_err(|errors| {
             let message = errors
@@ -8199,7 +8377,10 @@ impl Interpreter {
             this_value,
             inherited_brands,
             superclass,
+            home_object,
+            eval_new_target,
             outer_cells,
+            direct,
         )
     }
 
@@ -8211,7 +8392,10 @@ impl Interpreter {
         this_value: Value,
         private_brands: HashMap<u32, u64>,
         superclass: Option<Value>,
+        home_object: Option<Value>,
+        new_target: Option<Value>,
         outer_cells: Vec<js_runtime::value::Cell>,
+        capture_caller_environment: bool,
     ) -> Result<Value, InterpError> {
         js_bytecode::verify_module(&eval_bytecode).map_err(|errors| {
             InterpError::Internal(format!("invalid eval bytecode: {}", errors[0]))
@@ -8237,6 +8421,17 @@ impl Interpreter {
         frame.this_binding = js_runtime::value::Cell::mutable(this_value);
         frame.private_brands = private_brands;
         frame.superclass = superclass;
+        frame.home_object = home_object;
+        frame.new_target = new_target;
+        if capture_caller_environment {
+            let caller = self.frames.last().ok_or_else(|| {
+                InterpError::Internal("direct eval lost its caller environment".into())
+            })?;
+            frame.outer_dynamic_environments = std::iter::once(caller.dynamic_environment.clone())
+                .chain(caller.outer_dynamic_environments.iter().cloned())
+                .collect();
+            frame.with_environments = caller.with_environments.clone();
+        }
         frame.upvalues = eval_bytecode
             .main
             .upvalues
@@ -8259,6 +8454,22 @@ impl Interpreter {
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.frames.push(frame);
+        // EvalDeclarationInstantiation hoists function declarations into the
+        // caller's VariableEnvironment. Instantiate them only after the eval
+        // frame is active so `function_value` captures the eval lexical cells
+        // and synthetic outer upvalues from that exact environment.
+        let mut seen = std::collections::HashSet::new();
+        let mut initializers = Vec::new();
+        for (name, function_id) in eval_bytecode.eval_function_initializers.iter().rev() {
+            if seen.insert(name.as_str()) {
+                initializers.push((name.clone(), *function_id));
+            }
+        }
+        initializers.reverse();
+        for (name, function_id) in initializers {
+            let function = self.function_value(&eval_bytecode, None, function_id)?;
+            self.set_static_name(&eval_bytecode, &name, Value::function(function))?;
+        }
         while self.frames.len() > caller_depth {
             match self.step(enclosing_modules) {
                 Ok(Step::More) => {}
@@ -8536,6 +8747,7 @@ impl Interpreter {
         // declarator's `InitLocal` runs.
         nf.locals = build_locals(func, &args);
         nf.upvalues = f.upvalues.clone();
+        nf.outer_dynamic_environments = f.dynamic_environments.clone();
         nf.with_environments = f.with_environments.clone();
         if func.is_async {
             nf.async_promise = Some(crate::builtins::promise_pending(self));
@@ -8806,6 +9018,8 @@ impl Interpreter {
             stack: Vec::new(),
             arguments: args.clone(),
             upvalues: f.upvalues.clone(),
+            dynamic_environment: js_runtime::value::new_dynamic_environment(),
+            outer_dynamic_environments: f.dynamic_environments.clone(),
             with_environments: f.with_environments.clone(),
             private_brands: f.private_brands.clone(),
             private_environment_stack: Vec::new(),
@@ -8848,6 +9062,8 @@ impl Interpreter {
             locals,
             stack,
             upvalues,
+            dynamic_environment,
+            outer_dynamic_environments,
             with_environments,
             private_brands,
             private_environment_stack,
@@ -8879,6 +9095,8 @@ impl Interpreter {
                 std::mem::take(&mut s.locals),
                 std::mem::take(&mut s.stack),
                 std::mem::take(&mut s.upvalues),
+                s.dynamic_environment.clone(),
+                std::mem::take(&mut s.outer_dynamic_environments),
                 std::mem::take(&mut s.with_environments),
                 std::mem::take(&mut s.private_brands),
                 std::mem::take(&mut s.private_environment_stack),
@@ -8907,6 +9125,8 @@ impl Interpreter {
         frame.pc = pc;
         frame.locals = locals;
         frame.upvalues = upvalues;
+        frame.dynamic_environment = dynamic_environment;
+        frame.outer_dynamic_environments = outer_dynamic_environments;
         frame.with_environments = with_environments;
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;

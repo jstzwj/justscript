@@ -38,6 +38,8 @@ pub fn compile_program(program: &Program) -> DiagResult<BytecodeModule> {
         false,
         true,
         false,
+        false,
+        false,
     )
 }
 
@@ -55,6 +57,8 @@ pub fn compile_program_with_source(
         false,
         true,
         false,
+        false,
+        false,
     )
 }
 
@@ -69,6 +73,8 @@ pub fn compile_eval_program_with_source(
     direct_eval: bool,
     caller_is_global: bool,
     caller_strict: bool,
+    var_target_is_outer: bool,
+    outer_has_with: bool,
 ) -> DiagResult<BytecodeModule> {
     let private_scopes = if private_names.is_empty() {
         Vec::new()
@@ -84,6 +90,8 @@ pub fn compile_eval_program_with_source(
         true,
         caller_is_global,
         caller_strict,
+        var_target_is_outer,
+        outer_has_with,
     )
 }
 
@@ -96,6 +104,8 @@ fn compile_program_inner(
     is_eval: bool,
     caller_is_global: bool,
     caller_strict: bool,
+    var_target_is_outer: bool,
+    outer_has_with: bool,
 ) -> DiagResult<BytecodeModule> {
     let is_module = program.kind == js_syntax::ast::ProgramKind::Module;
     // `<main>` strictness: module code; a `"use strict"` directive in the body;
@@ -119,7 +129,7 @@ fn compile_program_inner(
         errors: Vec::new(),
         loops: Vec::new(),
         labels: Vec::new(),
-        with_depth: 0,
+        with_depth: usize::from(outer_has_with),
         function_with_bases: vec![0],
         scopes: Vec::new(),
         private_scopes,
@@ -155,25 +165,31 @@ fn compile_program_inner(
         lexical_target_is_global: !is_module && !is_eval,
         global_declarations: crate::module::GlobalDeclarations::default(),
         module_function_initializers: Vec::new(),
+        eval_function_initializers: Vec::new(),
         dynamic_import_requests: Vec::new(),
         strict_stack: Vec::new(),
         dispose_depth: 0,
         function_dispose_bases: vec![0],
+        in_parameter_initializer: false,
+        eval_outer_var_names: std::collections::HashSet::new(),
     };
     // Direct eval has a synthetic outer scope whose slot indices correspond to
     // the caller-provided binding cells. It is marked `is_function` so that, on
     // the unified scope chain, the eval `<main>` frame treats it as an enclosing
     // function whose locals it may capture as upvalues (a sloppy `eval`'s
     // `arguments = 10` must resolve to the caller's `arguments` cell). New
-    // `var`/hoisted-function declarations in the eval body still bind into the
-    // eval `<main>` frame — the nearest enclosing function scope ON TOP of the
-    // outer frame — not the caller's frame. Ordinary programs start at <main>.
+    // Strict eval declarations still bind into the eval `<main>` frame. Sloppy
+    // direct eval declarations targeting the caller are omitted from this
+    // static map and resolve through its runtime Environment Record.
     if !outer_bindings.is_empty() {
         let mut outer = Scope::function();
         for (index, name) in outer_bindings.into_iter().enumerate() {
             outer.locals.insert(name, index as u16);
         }
         ctx.scopes.push(outer);
+    }
+    if outer_has_with {
+        ctx.scopes.push(Scope::with_marker());
     }
     ctx.scopes.push(Scope::function());
     ctx.scopes.last_mut().unwrap().is_main = true;
@@ -203,6 +219,8 @@ fn compile_program_inner(
         for n in &hoisted {
             if ctx.is_global_body {
                 ctx.global_declarations.var_names.push(n.clone());
+            } else if var_target_is_outer {
+                ctx.eval_outer_var_names.insert(n.clone());
             } else {
                 ctx.declare_local(&mut main, n);
             }
@@ -254,11 +272,32 @@ fn compile_program_inner(
         main,
         functions: ctx.functions,
         module_function_initializers: ctx.module_function_initializers,
+        eval_function_initializers: ctx.eval_function_initializers,
         dynamic_import_requests: ctx.dynamic_import_requests,
         global_declarations: ctx.global_declarations,
         is_module: program.kind == js_syntax::ast::ProgramKind::Module,
         is_global_body: ctx.is_global_body,
     })
+}
+
+/// VarDeclaredNames for an eval ScriptBody, including nested statement forms
+/// but not nested functions. The VM uses this before compilation to perform
+/// EvalDeclarationInstantiation in the caller's VariableEnvironment.
+pub fn eval_var_declared_names(program: &Program) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in &program.body {
+        match item {
+            js_syntax::ast::ProgramItem::Stmt(statement) => {
+                collect_stmt_hoisted(statement, &mut names)
+            }
+            js_syntax::ast::ProgramItem::Decl(declaration) => {
+                collect_decl_hoisted(declaration, &mut names)
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Compile a sequence of [`ProgramItem`]s. When `top_level` is true (only the
@@ -933,6 +972,14 @@ fn compile_function_decl(
             ctx.global_declarations.functions.push((name.clone(), id));
             return;
         }
+        if ctx.var_target_is_eval_outer() {
+            // EvalDeclarationInstantiation creates hoisted functions before
+            // the eval body starts. Emitting this assignment at the source
+            // declaration would make forward references fail and would
+            // recreate a binding after `delete f` earlier in the body.
+            ctx.eval_function_initializers.push((name.clone(), id));
+            return;
+        }
         let slot = ctx.declare_local(parent, name);
         if module_level && ctx.is_module {
             ctx.module_function_initializers.push((slot, id));
@@ -1032,6 +1079,12 @@ fn compile_function_value(
             _ => unreachable!("simple parameter list contains a pattern"),
         }
     }
+    for parameter in params {
+        collect_pattern_binding_names(
+            parameter,
+            &mut ctx.scopes.last_mut().unwrap().parameter_names,
+        );
+    }
     nested.param_count = params.len() as u16;
 
     let has_parameter_expressions = params.iter().any(parameter_has_expressions);
@@ -1064,10 +1117,17 @@ fn compile_function_value(
 
     // Destructure pattern parameters at function entry: each scratch slot
     // holds the passed argument; spread its contents into the inner bindings.
+    let previous_parameter_initializer = ctx.in_parameter_initializer;
+    let parameter_binds_arguments = ctx
+        .scopes
+        .last()
+        .is_some_and(|scope| scope.parameter_names.contains("arguments"));
+    ctx.in_parameter_initializer = !is_arrow || parameter_binds_arguments;
     for (scratch, pat) in &pattern_params {
         nested.emit(Instruction::new(Opcode::LdaLocal, *scratch));
         lower_pattern(pat, PatternMode::InitializeBinding, &mut nested, ctx);
     }
+    ctx.in_parameter_initializer = previous_parameter_initializer;
     // A parameter expression closes over the parameter Environment Record,
     // outside the function body's var/lexical environments. Install body
     // bindings only after compiling those expressions, using fresh slots when
@@ -1354,6 +1414,12 @@ fn compile_class_value(
             _ => unreachable!("simple constructor parameter list contains a pattern"),
         }
     }
+    for parameter in &ctor_params {
+        collect_pattern_binding_names(
+            parameter,
+            &mut ctx.scopes.last_mut().unwrap().parameter_names,
+        );
+    }
     ctor.param_count = ctor_params.len() as u16;
     let ctor_has_parameter_expressions = ctor_params.iter().any(parameter_has_expressions);
     if !ctor_has_parameter_expressions {
@@ -1372,10 +1438,13 @@ fn compile_class_value(
     // `compile_function_value`. Each scratch slot holds the passed argument;
     // the shared walker spreads it into the inner bindings via
     // IteratorBindingInitialization (array patterns) / object property reads.
+    let previous_parameter_initializer = ctx.in_parameter_initializer;
+    ctx.in_parameter_initializer = true;
     for (scratch, pat) in &ctor_pattern_params {
         ctor.emit(Instruction::new(Opcode::LdaLocal, *scratch));
         lower_pattern(pat, PatternMode::InitializeBinding, &mut ctor, ctx);
     }
+    ctx.in_parameter_initializer = previous_parameter_initializer;
     if ctor_has_parameter_expressions {
         preallocate_function_body_bindings(&ctor_body, &mut ctor, ctx, true);
     }
@@ -2586,6 +2655,10 @@ fn compile_named_evaluation(
 /// `typeof` is the one identifier operation that does not call GetValue for an
 /// unresolvable reference. Encode that distinction directly in bytecode.
 fn compile_typeof(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    if let Expr::Paren { expr, .. } = arg {
+        compile_typeof(expr, func, ctx);
+        return;
+    }
     if let Expr::Ident { name, .. } = arg {
         let reference = ctx.resolve_var(name);
         if ctx.uses_dynamic_name(&reference) {
@@ -2824,6 +2897,10 @@ fn compile_delete(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx
             }
         }
         Expr::Ident { name, .. } => match ctx.resolve_var(name) {
+            _ if ctx.var_target_is_eval_outer() && ctx.eval_outer_var_names.contains(name) => {
+                let name = ctx.constants.intern_str(name);
+                func.emit(Instruction::new(Opcode::DeleteGlobal, name));
+            }
             reference if ctx.uses_dynamic_name(&reference) => {
                 let name = ctx.constants.intern_str(name);
                 func.emit(Instruction::new(Opcode::DeleteName, name));
@@ -3431,6 +3508,9 @@ fn declare_pattern_names_kind(
             if matches!(kind, crate::local::BindingKind::Var) && ctx.var_target_is_script_global() {
                 return;
             }
+            if matches!(kind, crate::local::BindingKind::Var) && ctx.var_target_is_eval_outer() {
+                return;
+            }
             // Lexical bindings (let/const/using/await-using/class) ARE block-
             // scoped. One DIRECTLY at the global-body Script top level belongs to
             // `global_lexical` (Declarative sub-record) — skip the slot so
@@ -3478,6 +3558,37 @@ fn declare_pattern_names_kind(
         // cell flavor and the runtime's TDZ/immutability enforcement.
         Pat::Assignment { left, .. } => declare_pattern_names_kind(left, func, ctx, kind),
         // A member target (`[a.b] = x`) introduces no binding names.
+        Pat::Member(_) => {}
+    }
+}
+
+fn collect_pattern_binding_names(pattern: &Pat, names: &mut std::collections::HashSet<String>) {
+    match pattern {
+        Pat::Ident { name, .. } => {
+            names.insert(name.clone());
+        }
+        Pat::Array { elements, .. } => {
+            for element in elements.iter().flatten() {
+                if let js_syntax::ast::pat::ArrayPatElement::Pat(pattern) = element {
+                    collect_pattern_binding_names(pattern, names);
+                }
+            }
+        }
+        Pat::Object { properties, .. } => {
+            for property in properties {
+                match property {
+                    js_syntax::ast::pat::ObjectPatProp::KeyValue { value, .. } => {
+                        collect_pattern_binding_names(value, names)
+                    }
+                    js_syntax::ast::pat::ObjectPatProp::Rest { arg, .. } => {
+                        collect_pattern_binding_names(arg, names)
+                    }
+                }
+            }
+        }
+        Pat::Rest { arg, .. } | Pat::Assignment { left: arg, .. } => {
+            collect_pattern_binding_names(arg, names)
+        }
         Pat::Member(_) => {}
     }
 }
@@ -4830,7 +4941,13 @@ fn store_binding_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut Compil
                 }
             }
         }
-        VarRef::Upvalue(idx) => func.emit(Instruction::new(Opcode::InitUpvalue, idx)),
+        VarRef::Upvalue(idx) => {
+            if ctx.var_target_is_eval_outer() && ctx.eval_outer_var_names.contains(name) {
+                func.emit(Instruction::new(Opcode::StaUpvalue, idx));
+            } else {
+                func.emit(Instruction::new(Opcode::InitUpvalue, idx));
+            }
+        }
         VarRef::GlobalLexical => {
             let idx = ctx.constants.intern_str(name);
             func.emit(Instruction::new(Opcode::InitGlobalLexical, idx));
@@ -4965,6 +5082,7 @@ struct CompilerCtx {
     /// for non-global bodies.
     global_declarations: crate::module::GlobalDeclarations,
     module_function_initializers: Vec<(u16, u32)>,
+    eval_function_initializers: Vec<(String, u32)>,
     dynamic_import_requests: Vec<crate::module::DynamicModuleRequest>,
     errors: Vec<Diagnostic>,
     /// Strict-mode state per enclosing function (one entry per active scope,
@@ -5008,6 +5126,12 @@ struct CompilerCtx {
     /// `emit_break`/`emit_continue` never unwinds scopes owned by an enclosing
     /// function (those scopes are not live on the nested frame).
     function_dispose_bases: Vec<usize>,
+    /// Whether expressions currently compile inside a non-arrow parameter
+    /// initializer. Direct-eval sites snapshot this state.
+    in_parameter_initializer: bool,
+    /// Hoisted `var`/function names whose binding cells were instantiated in
+    /// the caller's VariableEnvironment before compiling sloppy direct eval.
+    eval_outer_var_names: std::collections::HashSet<String>,
 }
 
 /// One compile-time lexical scope frame on the unified chain of function and
@@ -5051,6 +5175,8 @@ struct Scope {
     /// enclosing binding.
     is_with: bool,
     locals: std::collections::HashMap<String, u16>,
+    lexical_names: std::collections::HashSet<String>,
+    parameter_names: std::collections::HashSet<String>,
     /// Previous `LocalTable::by_name` entries displaced by this block's fresh
     /// lexical slots. Runtime slot indices remain allocated after block exit,
     /// but external name-to-slot consumers (notably module linking) must see
@@ -5146,6 +5272,23 @@ fn record_direct_eval_environment(func: &mut BytecodeFunction, ctx: &mut Compile
     }
     names.sort();
 
+    let current_function = ctx.current_function_scope_idx();
+    let mut var_conflicts = std::collections::HashSet::new();
+    for scope in ctx.scopes.iter().skip(current_function) {
+        if scope.is_function {
+            var_conflicts.extend(
+                scope
+                    .lexical_names
+                    .difference(&scope.parameter_names)
+                    .cloned(),
+            );
+        } else {
+            var_conflicts.extend(scope.locals.keys().cloned());
+        }
+    }
+    let mut var_conflicts: Vec<_> = var_conflicts.into_iter().collect();
+    var_conflicts.sort();
+
     let bindings = names
         .into_iter()
         .filter_map(|name| {
@@ -5160,6 +5303,8 @@ fn record_direct_eval_environment(func: &mut BytecodeFunction, ctx: &mut Compile
     func.eval_environments.push(EvalEnvironmentSite {
         pc: func.code.len() as u32,
         bindings,
+        reject_var_arguments: ctx.in_parameter_initializer,
+        var_conflicts,
     });
 }
 
@@ -5225,6 +5370,14 @@ impl CompilerCtx {
                 .is_some_and(|s| s.is_main)
     }
 
+    fn var_target_is_eval_outer(&self) -> bool {
+        !self.eval_outer_var_names.is_empty()
+            && self
+                .scopes
+                .get(self.current_function_scope_idx())
+                .is_some_and(|scope| scope.is_main)
+    }
+
     /// Register a function-scoped binding (`var`, hoisted function, parameter)
     /// in the nearest enclosing FUNCTION scope frame, allocating a slot in
     /// `func.locals` if the name is not already bound there. Returns the slot.
@@ -5276,6 +5429,7 @@ impl CompilerCtx {
             }
         };
         func.locals.set_kind(slot, kind);
+        self.scopes[top].lexical_names.insert(name.to_string());
         slot
     }
 

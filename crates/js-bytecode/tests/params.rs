@@ -118,6 +118,28 @@ fn duplicate_param_in_method_is_a_parser_early_error() {
 }
 
 #[test]
+fn direct_eval_sites_record_parameter_initializer_context() {
+    let program = js_parser::parse(
+        "function ordinary(value = eval('var arguments')) {}\
+         var arrow = (value = eval('var arguments')) => {};",
+    )
+    .expect("parse");
+    let module = compile_program(&program).expect("compile");
+    let ordinary = module
+        .functions
+        .iter()
+        .find(|function| function.name == "ordinary")
+        .expect("ordinary function");
+    let arrow = module
+        .functions
+        .iter()
+        .find(|function| function.is_arrow)
+        .expect("arrow function");
+    assert!(ordinary.eval_environments[0].reject_var_arguments);
+    assert!(!arrow.eval_environments[0].reject_var_arguments);
+}
+
+#[test]
 fn duplicate_param_in_closure_observes_last_argument() {
     // The duplicate binding must survive closure capture: an inner function
     // reading the enclosing `a` sees the last argument.

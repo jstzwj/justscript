@@ -10,7 +10,7 @@ use std::fmt;
 
 /// Version of the in-memory bytecode contract. This is intentionally separate
 /// from any future serialized file-format version.
-pub const BYTECODE_FORMAT_VERSION: u32 = 16;
+pub const BYTECODE_FORMAT_VERSION: u32 = 17;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifyError {

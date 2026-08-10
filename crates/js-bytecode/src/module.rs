@@ -41,6 +41,14 @@ pub enum EvalBindingSource {
 pub struct EvalEnvironmentSite {
     pub pc: u32,
     pub bindings: Vec<EvalBinding>,
+    /// True when this direct-eval call site is in a parameter environment where
+    /// EvalDeclarationInstantiation rejects `var arguments` (an ordinary
+    /// parameter initializer, or an arrow whose parameters bind `arguments`).
+    pub reject_var_arguments: bool,
+    /// Lexical bindings between the call site's LexicalEnvironment and the
+    /// function VariableEnvironment. EDI rejects a like-named `var` crossing
+    /// any of these records.
+    pub var_conflicts: Vec<String>,
 }
 
 /// One compiled function: its instructions, locals, constants and metadata.
@@ -244,6 +252,11 @@ pub struct BytecodeModule {
     /// Top-level function declarations initialized during ModuleDeclaration-
     /// Instantiation, before any module body starts evaluating.
     pub module_function_initializers: Vec<(u16, u32)>,
+    /// Function declarations created by EvalDeclarationInstantiation in the
+    /// caller's VariableEnvironment before an eval body starts executing.
+    /// Unlike module initializers, the binding is addressed by name because
+    /// sloppy direct eval may extend a runtime-created environment record.
+    pub eval_function_initializers: Vec<(String, u32)>,
     /// Literal dynamic-import requests discovered during lowering. The host
     /// preloads these module records without evaluating them. Each entry
     /// carries the import phase and the attributes parsed from a literal
@@ -292,6 +305,7 @@ impl BytecodeModule {
             main,
             functions: Vec::new(),
             module_function_initializers: Vec::new(),
+            eval_function_initializers: Vec::new(),
             dynamic_import_requests: Vec::new(),
             global_declarations: GlobalDeclarations::default(),
             is_module: false,

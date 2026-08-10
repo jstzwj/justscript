@@ -37,7 +37,13 @@ pub struct EvalContext {
     pub allow_super_property: bool,
     pub allow_super_call: bool,
     pub allow_new_target: bool,
+    /// Class field/static initializers reject an eval ScriptBody whose
+    /// ContainsArguments result is true.
     pub reject_arguments: bool,
+    /// EvalDeclarationInstantiation rejects a `var arguments` declaration
+    /// while a non-arrow function's parameter environment is active.
+    pub reject_var_arguments: bool,
+    pub var_declared_name_conflicts: std::collections::HashSet<String>,
 }
 
 /// Run all early-error checks against a parsed [`Program`].
@@ -104,6 +110,55 @@ fn check_with_eval_context(
                     );
                 }
             }
+        }
+    }
+    if eval_context.is_some_and(|context| {
+        context.reject_var_arguments || !context.var_declared_name_conflicts.is_empty()
+    }) {
+        let mut declared_names = std::collections::HashSet::new();
+        for item in &program.body {
+            match item {
+                ProgramItem::Stmt(statement) => {
+                    declared_names.extend(var_declared_names(statement));
+                }
+                ProgramItem::Decl(Decl::Var {
+                    kind: js_syntax::ast::stmt::VarKind::Var,
+                    declarations,
+                    ..
+                }) => {
+                    for declaration in declarations {
+                        declared_names.extend(bound_names(&declaration.name));
+                    }
+                }
+                ProgramItem::Decl(Decl::Function(function)) => {
+                    if let Some(name) = &function.name {
+                        declared_names.insert(name.clone());
+                    }
+                }
+                ProgramItem::Decl(_) => {}
+            }
+        }
+        if eval_context.is_some_and(|context| context.reject_var_arguments)
+            && declared_names.contains("arguments")
+        {
+            c.err(
+                program.span,
+                "direct eval cannot declare `arguments` while initializing parameters",
+            );
+        }
+        if let Some(name) = (!c.strict)
+            .then(|| eval_context)
+            .flatten()
+            .and_then(|context| {
+                declared_names
+                    .iter()
+                    .find(|name| context.var_declared_name_conflicts.contains(*name))
+            })
+        {
+            c.err(
+                program.span,
+                format!("direct eval var declaration `{name}` conflicts with a lexical binding"),
+            );
         }
     }
     c.errors

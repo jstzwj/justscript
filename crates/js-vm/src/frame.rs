@@ -10,8 +10,8 @@ use crate::stack::OperandStack;
 use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId};
 use js_runtime::value::{
-    Cell, Completion, DisposableScope, DisposeContinuation, GeneratorResumeKind, PendingControl,
-    Value,
+    new_dynamic_environment, Cell, Completion, DisposableScope, DisposeContinuation,
+    DynamicEnvironment, GeneratorResumeKind, PendingControl, Value,
 };
 use js_syntax::Span;
 use std::cell::RefCell;
@@ -89,6 +89,10 @@ pub struct CallFrame {
     pub arguments: Vec<Value>,
     /// Cells captured from the enclosing environment (closures).
     pub upvalues: Vec<Cell>,
+    /// Extensible VariableEnvironment for sloppy direct eval declarations.
+    pub dynamic_environment: DynamicEnvironment,
+    /// Captured outer declarative environments, innermost first.
+    pub outer_dynamic_environments: Vec<DynamicEnvironment>,
     /// Active object Environment Records, outermost first.
     pub with_environments: Vec<Value>,
     /// The `this` binding for this frame (ordinary functions / `new`).
@@ -203,6 +207,8 @@ impl CallFrame {
                 .collect(),
             arguments: Vec::new(),
             upvalues: Vec::new(),
+            dynamic_environment: new_dynamic_environment(),
+            outer_dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
             this: Value::undefined(),
             this_binding: Cell::mutable(Value::undefined()),

@@ -21,6 +21,21 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub struct Cell(Rc<BindingCell>);
 
+/// A declarative Environment Record whose bindings may be introduced at
+/// runtime by sloppy direct eval. The record is shared by frames and closures
+/// so bindings created after a closure is instantiated are still visible.
+#[derive(Clone, Debug)]
+pub struct DynamicBinding {
+    pub cell: Cell,
+    pub deletable: bool,
+}
+
+pub type DynamicEnvironment = Rc<RefCell<HashMap<String, DynamicBinding>>>;
+
+pub fn new_dynamic_environment() -> DynamicEnvironment {
+    Rc::new(RefCell::new(HashMap::new()))
+}
+
 enum BindingCell {
     Direct(RefCell<BindingState>),
     Indirect(Cell),
@@ -374,6 +389,10 @@ pub struct GeneratorState {
     /// itself serialised across suspension).
     pub arguments: Vec<Value>,
     pub upvalues: Vec<Cell>,
+    /// This invocation's extensible VariableEnvironment plus the captured
+    /// outer chain, innermost first. Sloppy direct eval adds bindings here.
+    pub dynamic_environment: DynamicEnvironment,
+    pub outer_dynamic_environments: Vec<DynamicEnvironment>,
     /// Object Environment Records captured at generator creation.
     pub with_environments: Vec<Value>,
     pub private_brands: HashMap<u32, u64>,
@@ -626,6 +645,9 @@ pub struct JsFunction {
     pub id: u32,
     pub param_count: u16,
     pub upvalues: Vec<Cell>,
+    /// Declarative Environment Records visible at function creation,
+    /// innermost first. A fresh own record is created for each invocation.
+    pub dynamic_environments: Vec<DynamicEnvironment>,
     /// Object Environment Records captured at function creation.
     pub with_environments: Vec<Value>,
     /// For arrow functions: the lexically captured `this`. `None` for ordinary
@@ -732,6 +754,7 @@ impl JsFunction {
             id,
             param_count,
             upvalues: Vec::new(),
+            dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
             this_cell: None,
             lexical_new_target: None,
