@@ -253,7 +253,7 @@ impl Engine {
         // Import bindings must exist before hoisted functions close over the
         // module environment. This is ModuleDeclarationInstantiation order,
         // and matters for functions that reference an imported binding.
-        instantiate_module_functions(&mut graph, &code_ids, &module_instance_ids)?;
+        instantiate_module_functions(&interpreter, &mut graph, &code_ids, &module_instance_ids)?;
         materialize_namespaces(&mut graph)?;
 
         // Keep bytecode owners separate from mutable graph state while the VM
@@ -677,26 +677,28 @@ impl Engine {
 }
 
 fn instantiate_module_functions(
+    interpreter: &js_vm::Interpreter,
     graph: &mut ModuleGraph,
     code_ids: &[js_runtime::code::CodeId],
     module_instance_ids: &[js_runtime::code::ModuleInstanceId],
 ) -> Result<(), EngineError> {
     for (module_index, module) in graph.modules.iter_mut().enumerate() {
         for &(slot, function_id) in &module.compiled.bytecode.module_function_initializers {
-            let value = js_vm::Interpreter::instantiate_module_function(
-                &module.compiled.bytecode,
-                module_index,
-                function_id,
-                module.environment.cells(),
-                code_ids[module_index],
-                Some(module_instance_ids[module_index]),
-            )
-            .map_err(|message| {
-                EngineError::Module(ModuleError::Link {
-                    module: module.key.clone(),
-                    message,
-                })
-            })?;
+            let value = interpreter
+                .instantiate_module_function(
+                    &module.compiled.bytecode,
+                    module_index,
+                    function_id,
+                    module.environment.cells(),
+                    code_ids[module_index],
+                    Some(module_instance_ids[module_index]),
+                )
+                .map_err(|message| {
+                    EngineError::Module(ModuleError::Link {
+                        module: module.key.clone(),
+                        message,
+                    })
+                })?;
             // Hoisted module-level NAMED function declarations are `var`-flavored
             // slots (already-initialized mutable cells): assign via SetMutable.
             // A `*default*` export of an anonymous function/class is a

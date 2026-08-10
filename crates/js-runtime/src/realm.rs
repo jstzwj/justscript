@@ -39,7 +39,10 @@ pub struct Realm {
     /// `%ObjectPrototype%`.
     pub object_proto: Option<JsObject>,
     /// `%FunctionPrototype%`.
-    pub function_proto: Option<JsObject>,
+    pub function_proto: Option<Value>,
+    /// `%GeneratorFunctionPrototype%`, shared by synchronous generator
+    /// functions in this realm and inheriting from FunctionPrototype.
+    pub generator_function_proto: Option<JsObject>,
     /// `%ArrayPrototype%`.
     pub array_proto: Option<JsObject>,
     /// `%StringPrototype%`.
@@ -131,6 +134,7 @@ impl Realm {
             global_lexical: RefCell::new(GlobalLexicalRecord::default()),
             object_proto: None,
             function_proto: None,
+            generator_function_proto: None,
             array_proto: None,
             string_proto: None,
             number_proto: None,

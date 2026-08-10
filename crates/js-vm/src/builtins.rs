@@ -15,6 +15,7 @@ use js_runtime::object::{
 };
 use js_runtime::value::{JsFunction, Value, ValueData};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 /// Builtin method ids (must follow the generator ids 0..=2 in `default_natives`).
@@ -270,7 +271,11 @@ pub mod id {
     /// One-past-the-last id (for registering the dispatch table).
     /// `Reflect.construct(target, argumentsList[, newTarget])`.
     pub const REFLECT_CONSTRUCT: u16 = 165;
-    pub const COUNT: u16 = 166;
+    /// `%Function%` and the callable (but non-constructable)
+    /// `%FunctionPrototype%`.
+    pub const FUNCTION_CTOR: u16 = 166;
+    pub const FUNCTION_PROTO_CALL: u16 = 167;
+    pub const COUNT: u16 = 168;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -718,6 +723,10 @@ impl NativeFn for Builtin {
                     .map(NativeResult::Value);
             }
             FUNCTION_BIND => return bind_function(&this, args),
+            FUNCTION_CTOR => {
+                return dynamic_function(interp, module, args).map(NativeResult::Value)
+            }
+            FUNCTION_PROTO_CALL => Value::undefined(),
             EVAL => {
                 let value = args.into_iter().next().unwrap_or_else(Value::undefined);
                 return interp
@@ -1074,6 +1083,111 @@ pub(crate) fn wire_promise_constructor(realm: &mut js_runtime::Realm) {
         );
     }
     realm.promise_ctor = Some(promise_ctor);
+}
+
+/// Create the realm's callable `%FunctionPrototype%` and connect `%Function%`
+/// to it. Every ECMAScript and native function object uses this handle as its
+/// `[[Prototype]]`; methods differ only by lacking `[[Construct]]` and an own
+/// `prototype` property.
+pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
+    let mut prototype = JsFunction::new("", 0, 0);
+    prototype.native = Some(id::FUNCTION_PROTO_CALL);
+    prototype.is_constructor = false;
+    prototype
+        .object
+        .borrow_mut()
+        .remove_string_property("prototype");
+    prototype.object.borrow_mut().proto = realm.object_proto.clone().map(Value::object);
+
+    let prototype_value = Value::function(prototype.clone());
+    let mut visited = HashSet::new();
+    let roots: Vec<Value> = realm.globals.values().cloned().collect();
+    for value in roots {
+        wire_function_objects(&value, &prototype_value, &mut visited);
+    }
+    let Some(mut constructor) = realm.globals.get("Function").cloned() else {
+        return;
+    };
+    if let Some(function) = constructor.as_function_mut() {
+        function.object.borrow_mut().proto = Some(prototype_value.clone());
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: prototype_value.clone(),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    prototype.object.borrow_mut().insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Data {
+            value: constructor.clone(),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    if let Some(thrower) = realm.throw_type_error.clone() {
+        for name in ["caller", "arguments"] {
+            prototype.object.borrow_mut().insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(thrower.clone()),
+                    set: Some(thrower.clone()),
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: false,
+                    },
+                },
+            );
+        }
+    }
+    realm.globals.insert("Function".into(), constructor);
+    realm.function_proto = Some(prototype_value);
+    let generator_function_prototype = js_runtime::object::ObjectData::new_handle();
+    generator_function_prototype.borrow_mut().proto = realm.function_proto.clone();
+    realm.generator_function_proto = Some(generator_function_prototype);
+}
+
+fn wire_function_objects(value: &Value, function_prototype: &Value, visited: &mut HashSet<usize>) {
+    let Some(object) = crate::interp::obj_as_object(value).cloned() else {
+        return;
+    };
+    let identity = Rc::as_ptr(&object) as usize;
+    if !visited.insert(identity) {
+        return;
+    }
+
+    if let Some(function) = value.as_function() {
+        object.borrow_mut().proto = Some(function_prototype.clone());
+        if !function.is_constructor {
+            object.borrow_mut().remove_string_property("prototype");
+        }
+    }
+
+    let children: Vec<Value> = {
+        let data = object.borrow();
+        data.properties
+            .values()
+            .chain(data.symbol_properties.values())
+            .flat_map(|descriptor| match descriptor {
+                PropertyDescriptor::Data { value, .. } => vec![value.clone()],
+                PropertyDescriptor::Accessor { get, set, .. } => {
+                    get.iter().chain(set.iter()).cloned().collect()
+                }
+            })
+            .collect()
+    };
+    for child in children {
+        wire_function_objects(&child, function_prototype, visited);
+    }
 }
 
 /// Mint the realm's `%AsyncIteratorPrototype%` (ECMA-262 27.1.4): a fresh
@@ -2090,6 +2204,7 @@ pub(crate) fn construct_builtin(
         ARRAY_CTOR => return Ok(Some(crate::interp::make_array(args.to_vec(), array_proto))),
         MAP_CTOR => return Ok(Some(collection_object("Map"))),
         SET_CTOR => return Ok(Some(collection_object("Set"))),
+        FUNCTION_CTOR => return dynamic_function(interp, modules, args.to_vec()).map(Some),
         _ => return Ok(None),
     };
     // Borrow the realm ONLY here, after the user-code coercion above (which may
@@ -2600,15 +2715,18 @@ fn object_own_keys(args: &[Value], kind: OwnKeyKind, array_proto: Option<Value>)
     let Some(object) = args.first().and_then(crate::interp::obj_as_object) else {
         return crate::interp::make_array(Vec::new(), array_proto);
     };
-    let object = object.borrow();
+    let mut object = object.borrow_mut();
     let mut keys = Vec::new();
     if matches!(kind, OwnKeyKind::Strings | OwnKeyKind::All) {
         if let Some(namespace) = &object.module_namespace {
             keys.extend(namespace.keys().cloned().map(Value::string));
         } else {
-            let mut names: Vec<_> = object.properties.keys().cloned().collect();
-            names.sort();
-            keys.extend(names.into_iter().map(Value::string));
+            keys.extend(object.own_property_keys_ordered().into_iter().filter_map(
+                |key| match key {
+                    PropertyKey::String(name) => Some(Value::string(name)),
+                    PropertyKey::Symbol(_) => None,
+                },
+            ));
         }
     }
     if matches!(kind, OwnKeyKind::Symbols | OwnKeyKind::All) {
@@ -3570,6 +3688,9 @@ fn native_fn(name: &str, id: u16) -> Value {
     let mut f = JsFunction::new(name, 0, 0);
     f.native = Some(id);
     f.is_constructor = native_has_construct(id);
+    if !f.is_constructor {
+        f.object.borrow_mut().remove_string_property("prototype");
+    }
     Value::function(f)
 }
 
@@ -3592,6 +3713,7 @@ fn native_has_construct(id: u16) -> bool {
             | MAP_CTOR
             | SET_CTOR
             | OBJECT_CTOR
+            | FUNCTION_CTOR
             | PROXY_CTOR
             | ABSTRACT_MODULE_SOURCE_CTOR
             | SUPPRESSED_ERROR_CTOR
@@ -3612,7 +3734,13 @@ fn bind_function(this: &Value, mut args: Vec<Value>) -> Result<NativeResult, Int
     let mut bound = target.clone();
     let fresh = JsFunction::new(format!("bound {}", target.name), target.id, 0);
     bound.object = fresh.object;
+    bound
+        .object
+        .borrow_mut()
+        .remove_string_property("prototype");
+    bound.object.borrow_mut().proto = target.object.borrow().proto.clone();
     bound.name = format!("bound {}", target.name);
+    bound.bound_target = Some(Box::new(this.clone()));
     // Binding an already-bound function cannot replace its original receiver.
     // Bound arguments, however, are concatenated in binding order.
     bound.bound_this = target
@@ -3623,6 +3751,27 @@ fn bind_function(this: &Value, mut args: Vec<Value>) -> Result<NativeResult, Int
     bound_args.extend(args);
     bound.bound_args = bound_args;
     Ok(NativeResult::Value(Value::function(bound)))
+}
+
+fn dynamic_function(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: Vec<Value>,
+) -> Result<Value, InterpError> {
+    let mut strings = Vec::with_capacity(args.len());
+    for value in args {
+        let primitive =
+            interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+        strings.push(crate::interp::to_string_of_primitive(&primitive)?);
+    }
+    let body = strings.pop().unwrap_or_default();
+    let parameters = strings.join(",");
+    // CreateDynamicFunction parses the parameters and body as one function,
+    // but never closes over the caller. Indirect eval supplies exactly that
+    // global environment and registers the resulting bytecode in CodeStore,
+    // so the returned function remains callable across later executions.
+    let source = format!("(function anonymous({parameters}) {{\n{body}\n}})");
+    interp.eval_value(module, Value::string(source), false, None)
 }
 
 /// Construct a namespace object (Math/console/Object/...) with given properties.
@@ -3663,6 +3812,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("NaN".to_string(), Value::number(f64::NAN));
     globals.insert("Infinity".to_string(), Value::number(f64::INFINITY));
     globals.insert("eval".to_string(), native_fn("eval", EVAL));
+    globals.insert("Function".to_string(), native_fn("Function", FUNCTION_CTOR));
 
     globals.insert(
         "console".to_string(),
@@ -5012,16 +5162,23 @@ pub fn new_module_source(proto: Option<Value>) -> Value {
 /// performs the callable/prototype validation and raises the TypeError) when
 /// `C` is not callable or `C.prototype` is not an object.
 ///
-/// Bound functions delegate naturally: a bound function is a clone of its
-/// target, so `get_property(bound, "prototype")` yields the target's
-/// prototype and the chain walk matches the original constructor.
+/// Bound functions have no own `prototype`; follow their explicit
+/// `[[BoundTargetFunction]]` chain before performing OrdinaryHasInstance.
 pub fn instanceof_check(a: &Value, b: &Value) -> bool {
     use id::*;
     let Some(_) = b.as_function() else {
         return false;
     };
+    let mut target = b.clone();
+    while let Some(bound_target) = target
+        .as_function()
+        .and_then(|function| function.bound_target.as_deref())
+        .cloned()
+    {
+        target = bound_target;
+    }
     // C.prototype must be an object.
-    let c_proto = crate::interp::get_property(b, &Value::string("prototype"));
+    let c_proto = crate::interp::get_property(&target, &Value::string("prototype"));
     let Some(target_handle) = crate::interp::obj_as_object(&c_proto).cloned() else {
         return false;
     };
@@ -5041,7 +5198,7 @@ pub fn instanceof_check(a: &Value, b: &Value) -> bool {
     }
     // Error objects created without the ordinary constructor path retain the
     // historical name-based check until Error prototypes are materialized.
-    let target = match b.as_function().and_then(|f| f.native) {
+    let target = match target.as_function().and_then(|f| f.native) {
         Some(ERROR_CTOR) => None, // base — matches any "*Error"
         Some(TYPE_ERROR_CTOR) => Some("TypeError"),
         Some(RANGE_ERROR_CTOR) => Some("RangeError"),

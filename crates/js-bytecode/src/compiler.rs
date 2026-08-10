@@ -765,7 +765,11 @@ fn compile_decl(
                         0u16
                     };
                 if let Some(init) = &d.init {
-                    compile_expr(init, func, ctx); // [value]
+                    if let Pat::Ident { name, .. } = &d.name {
+                        compile_named_evaluation(init, name, func, ctx);
+                    } else {
+                        compile_expr(init, func, ctx);
+                    } // [value]
                     if is_using {
                         func.emit(Instruction::new(
                             Opcode::AddDisposableResource,
@@ -2059,8 +2063,8 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                         func.emit_bare(Opcode::Swap);
                         compile_prop_key_push(&p.key, p.computed, func, ctx);
                         let opcode = match p.kind {
-                            js_syntax::ast::expr::ObjectPropKind::Get => Opcode::DefineGetter,
-                            js_syntax::ast::expr::ObjectPropKind::Set => Opcode::DefineSetter,
+                            js_syntax::ast::expr::ObjectPropKind::Get => Opcode::DefineObjectGetter,
+                            js_syntax::ast::expr::ObjectPropKind::Set => Opcode::DefineObjectSetter,
                             js_syntax::ast::expr::ObjectPropKind::Init => {
                                 Opcode::DefineObjectMethod
                             }

@@ -593,6 +593,7 @@ impl Interpreter {
                     .get("Object")
                     .map(|ctor| get_property(ctor, &Value::string("prototype")));
                 realm.object_proto = object_proto_value.as_ref().and_then(obj_as_object).cloned();
+                crate::builtins::wire_function_constructor(&mut realm);
                 // `%ArrayPrototype%` is a fresh ordinary object whose
                 // `[[Prototype]]` is `%ObjectPrototype%`
                 // (sec-properties-of-the-array-prototype-object), so
@@ -1008,6 +1009,20 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    /// The current realm's callable `%FunctionPrototype%` object.
+    pub fn function_prototype(&self) -> Option<Value> {
+        self.ctx.realm.borrow().function_proto.clone()
+    }
+
+    pub fn generator_function_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .generator_function_proto
+            .as_ref()
+            .map(|prototype| Value::object(prototype.clone()))
+    }
+
     /// The current realm's `%Promise%` constructor, cached at bootstrap so
     /// `PromiseResolve(%Promise%, x)` can do the spec's species identity check
     /// `SameValue(Get(x, "constructor"), %Promise%)` without a global lookup on
@@ -1095,6 +1110,7 @@ impl Interpreter {
     /// module environment. This is used during module linking, before any body
     /// evaluation, as required by ModuleDeclarationInstantiation.
     pub fn instantiate_module_function(
+        &self,
         module: &BytecodeModule,
         module_index: usize,
         function_id: u32,
@@ -1135,6 +1151,49 @@ impl Interpreter {
                 && !function.is_async
                 && !function.is_generator
                 && !function.is_method);
+        value.object.borrow_mut().proto = if function.is_generator && !function.is_async {
+            self.generator_function_prototype()
+        } else {
+            self.function_prototype()
+        };
+        if !value.is_constructor && !function.is_generator {
+            value
+                .object
+                .borrow_mut()
+                .remove_string_property("prototype");
+        } else if let Some(PropertyDescriptor::Data {
+            value: prototype, ..
+        }) = value.object.borrow().properties.get("prototype").cloned()
+        {
+            if let Some(prototype) = obj_as_object(&prototype) {
+                prototype.borrow_mut().proto = self.object_prototype();
+                prototype.borrow_mut().properties.insert(
+                    "constructor".into(),
+                    PropertyDescriptor::Data {
+                        value: Value::function(value.clone()),
+                        attr: js_runtime::object::Attribute {
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    },
+                );
+            }
+        }
+        if !function.is_strict
+            && !function.is_arrow
+            && !function.is_generator
+            && !function.is_async
+            && !function.is_method
+        {
+            value.object.borrow_mut().insert_string_property(
+                "caller".into(),
+                PropertyDescriptor::Data {
+                    value: Value::undefined(),
+                    attr: js_runtime::object::Attribute::read_only(),
+                },
+            );
+        }
         Ok(Value::function(value))
     }
 
@@ -1245,9 +1304,9 @@ impl Interpreter {
         //    object (CreateGlobalFunctionBinding: configurable+writable+
         //    enumerable; overwrites any var placeholder from step 5/earlier).
         let locals = build_locals(&module.main, &[]);
-        let object_proto = self.ctx.realm.borrow().object_proto.clone();
         for (name, fid) in &decls.functions {
-            let value = Self::instantiate_module_function(module, 0, *fid, &locals, code_id, None)
+            let value = self
+                .instantiate_module_function(module, 0, *fid, &locals, code_id, None)
                 .map_err(|message| {
                     InterpError::Throw(crate::builtins::error_ctor(
                         &Value::undefined(),
@@ -1255,38 +1314,6 @@ impl Interpreter {
                         "Error",
                     ))
                 })?;
-            // A function declaration's prototype must mirror a function
-            // expression's: `prototype.proto = %ObjectPrototype%` and
-            // `prototype.constructor = the function` (so `F.prototype.constructor
-            // === F`). `instantiate_module_function` only does `JsFunction::new`
-            // (constructor unset, prototype.proto null), so finish it here.
-            if let Some(f_obj) = obj_as_object(&value).cloned() {
-                let prototype_obj =
-                    f_obj
-                        .borrow()
-                        .properties
-                        .get("prototype")
-                        .and_then(|d| match d {
-                            PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
-                            _ => None,
-                        });
-                if let Some(prototype_obj) = prototype_obj {
-                    if let Some(op) = &object_proto {
-                        prototype_obj.borrow_mut().proto = Some(Value::object(op.clone()));
-                    }
-                    prototype_obj.borrow_mut().properties.insert(
-                        "constructor".into(),
-                        PropertyDescriptor::Data {
-                            value: value.clone(),
-                            attr: js_runtime::object::Attribute {
-                                writable: true,
-                                enumerable: false,
-                                configurable: true,
-                            },
-                        },
-                    );
-                }
-            }
             // CreateGlobalFunctionBinding (ECMA-262 9.1.1.2): if the existing
             // own property is absent OR configurable, define with the full
             // descriptor whose `configurable` is `D` (= `deletable`). Otherwise
@@ -2344,7 +2371,7 @@ impl Interpreter {
                 let mut value = self.top().stack.pop();
                 if let Some(function) = value.as_function_mut() {
                     function.name = name.clone();
-                    function.object.borrow_mut().properties.insert(
+                    function.object.borrow_mut().insert_string_property(
                         "name".into(),
                         PropertyDescriptor::Data {
                             value: Value::string(name),
@@ -2468,10 +2495,30 @@ impl Interpreter {
                         "class extends value is not a constructor or null",
                     )));
                 }
-                if let (Some(class_object), Some(_super_object)) =
-                    (obj_as_object(&class), obj_as_object(&superclass))
-                {
-                    class_object.borrow_mut().proto = Some(superclass.clone());
+                let super_prototype = if superclass.is_null() {
+                    Value::null()
+                } else {
+                    let value = self.get_property_value(
+                        modules,
+                        &superclass,
+                        &Value::string("prototype"),
+                        &superclass,
+                    )?;
+                    if !value.is_null() && !value.is_object() {
+                        return Err(InterpError::Throw(type_error(
+                            "superclass prototype is not an object or null",
+                        )));
+                    }
+                    value
+                };
+                if let Some(class_object) = obj_as_object(&class) {
+                    // A null heritage changes only the instance prototype
+                    // chain. The constructor itself still inherits from
+                    // %FunctionPrototype%; an object heritage becomes the
+                    // constructor's [[Prototype]].
+                    if obj_as_object(&superclass).is_some() {
+                        class_object.borrow_mut().proto = Some(superclass.clone());
+                    }
                     let class_prototype = class_object
                         .borrow()
                         .properties
@@ -2481,23 +2528,9 @@ impl Interpreter {
                             PropertyDescriptor::Accessor { .. } => None,
                         })
                         .cloned();
-                    // Resolve the superclass's `prototype` through the full
-                    // property pipeline (`get_property`), not the raw own-
-                    // property map: a native constructor like Promise exposes
-                    // `prototype` via `native_static_value` rather than a real
-                    // own data property, so the raw lookup fetched the wrong
-                    // object and broke `SubPromise instanceof Promise`.
-                    let super_proto_value = get_property(&superclass, &Value::string("prototype"));
-                    let super_prototype = if super_proto_value.is_object() {
-                        Some(super_proto_value)
-                    } else {
-                        None
-                    };
-                    if let (Some(class_prototype), Some(super_prototype)) =
-                        (class_prototype, super_prototype)
-                    {
+                    if let Some(class_prototype) = class_prototype {
                         if let Some(class_prototype) = obj_as_object(&class_prototype) {
-                            class_prototype.borrow_mut().proto = Some(super_prototype);
+                            class_prototype.borrow_mut().proto = Some(super_prototype.clone());
                         }
                     }
                 }
@@ -2619,7 +2652,15 @@ impl Interpreter {
                         "right-hand side of 'instanceof' is not callable",
                     )));
                 }
-                let c_proto = get_property(&b, &Value::string("prototype"));
+                let mut target = b.clone();
+                while let Some(bound_target) = target
+                    .as_function()
+                    .and_then(|function| function.bound_target.as_deref())
+                    .cloned()
+                {
+                    target = bound_target;
+                }
+                let c_proto = get_property(&target, &Value::string("prototype"));
                 if obj_as_object(&c_proto).is_none() {
                     return Err(InterpError::Throw(type_error(
                         "Function has non-object prototype 'undefined' in instanceof check",
@@ -3594,7 +3635,10 @@ impl Interpreter {
                     handle.borrow_mut().proto = Some(prototype);
                 }
             }
-            Opcode::DefineGetter | Opcode::DefineSetter => {
+            Opcode::DefineGetter
+            | Opcode::DefineSetter
+            | Opcode::DefineObjectGetter
+            | Opcode::DefineObjectSetter => {
                 let key = self.top().stack.pop();
                 let key = self.to_property_key_value(modules, key)?;
                 let object = self.top().stack.pop();
@@ -3602,7 +3646,16 @@ impl Interpreter {
                 if let Some(callable) = function.as_function_mut() {
                     callable.home_object = Some(Box::new(object.clone()));
                 }
-                define_accessor(&object, &key, function, ins.op == Opcode::DefineGetter);
+                let getter = matches!(ins.op, Opcode::DefineGetter | Opcode::DefineObjectGetter);
+                let enumerable = matches!(
+                    ins.op,
+                    Opcode::DefineObjectGetter | Opcode::DefineObjectSetter
+                );
+                if !define_accessor(&object, &key, function, getter, enumerable) {
+                    return Err(InterpError::Throw(type_error(
+                        "accessor property cannot be defined",
+                    )));
+                }
             }
             Opcode::GetPrivate => {
                 let object = self.top().stack.pop();
@@ -6281,6 +6334,25 @@ impl Interpreter {
             return Err(InterpError::Throw(type_error("value is not a constructor")));
         }
 
+        // BoundFunctionExoticObject.[[Construct]] delegates to its target,
+        // prepending bound arguments. When the bound function itself is the
+        // newTarget, replace it with the target so allocation consults the
+        // target's `prototype` (bound functions deliberately have no own one).
+        if let Some(bound_target) = target_function.bound_target.as_deref().cloned() {
+            let mut combined = target_function.bound_args.clone();
+            combined.extend(args);
+            let same_new_target = match (obj_as_object(&target), obj_as_object(&new_target)) {
+                (Some(target), Some(new_target)) => Rc::ptr_eq(target, new_target),
+                _ => false,
+            };
+            let effective_new_target = if same_new_target {
+                bound_target.clone()
+            } else {
+                new_target
+            };
+            return self.construct_value(modules, bound_target, combined, effective_new_target);
+        }
+
         let prototype = self.get_property_value(
             modules,
             &new_target,
@@ -7437,15 +7509,39 @@ impl Interpreter {
             func.param_count,
             func.function_length,
         );
-        let object_prototype = self
-            .ctx
-            .realm
-            .borrow()
-            .globals
-            .get("Object")
-            .map(|object| get_property(object, &Value::string("prototype")));
+        f.is_generator = func.is_generator;
+        f.is_constructor = func.is_class_constructor
+            || (!func.is_arrow && !func.is_async && !func.is_generator && !func.is_method);
+        if !f.is_constructor && !func.is_generator {
+            f.object.borrow_mut().remove_string_property("prototype");
+        } else if func.is_class_constructor {
+            if let Some(PropertyDescriptor::Data { attr, .. }) =
+                f.object.borrow_mut().properties.get_mut("prototype")
+            {
+                attr.writable = false;
+            }
+        }
+        f.object.borrow_mut().proto = if func.is_generator && !func.is_async {
+            self.generator_function_prototype()
+        } else {
+            self.function_prototype()
+        };
+        if !func.is_strict
+            && !func.is_arrow
+            && !func.is_generator
+            && !func.is_async
+            && !func.is_method
+        {
+            f.object.borrow_mut().insert_string_property(
+                "caller".into(),
+                PropertyDescriptor::Data {
+                    value: Value::undefined(),
+                    attr: js_runtime::object::Attribute::read_only(),
+                },
+            );
+        }
+        let object_prototype = self.object_prototype();
         if let Some(object_prototype) = object_prototype {
-            f.object.borrow_mut().proto = Some(object_prototype.clone());
             let function_prototype = f.object.borrow().properties.get("prototype").and_then(
                 |descriptor| match descriptor {
                     PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
@@ -7512,9 +7608,6 @@ impl Interpreter {
                     .map(Box::new)
             })
             .flatten();
-        f.is_generator = func.is_generator;
-        f.is_constructor = func.is_class_constructor
-            || (!func.is_arrow && !func.is_async && !func.is_generator && !func.is_method);
         if is_arrow {
             f.superclass = self
                 .frames
@@ -10115,28 +10208,39 @@ pub(crate) fn set_property(obj: &Value, key: &Value, value: Value) {
     let _ = set_property_checked(obj, key, value);
 }
 
-fn define_accessor(object: &Value, key: &Value, function: Value, getter: bool) {
+fn define_accessor(
+    object: &Value,
+    key: &Value,
+    function: Value,
+    getter: bool,
+    enumerable: bool,
+) -> bool {
     let Some(handle) = obj_as_object(object) else {
-        return;
+        return false;
     };
-    let mut data = handle.borrow_mut();
+    let data = handle.borrow();
     let (mut get, mut set) = if let ValueData::Symbol(symbol) = key.data() {
         // Symbol-keyed accessors live in `symbol_properties`; a string key
         // (incl. a numeric index) lives in `properties`. Coalescing a getter
         // and setter for the same symbol/name requires consulting the right
         // table.
-        let (get, set) = match data.symbol_properties.remove(&symbol.id) {
-            Some(js_runtime::object::PropertyDescriptor::Accessor { get, set, .. }) => (get, set),
+        let (get, set) = match data.symbol_properties.get(&symbol.id) {
+            Some(js_runtime::object::PropertyDescriptor::Accessor { get, set, .. }) => {
+                (get.clone(), set.clone())
+            }
             _ => (None, None),
         };
         (get, set)
     } else {
         let name = prop_name(key);
-        match data.properties.remove(&name) {
-            Some(js_runtime::object::PropertyDescriptor::Accessor { get, set, .. }) => (get, set),
+        match data.properties.get(&name) {
+            Some(js_runtime::object::PropertyDescriptor::Accessor { get, set, .. }) => {
+                (get.clone(), set.clone())
+            }
             _ => (None, None),
         }
     };
+    drop(data);
     if getter {
         get = Some(function);
     } else {
@@ -10145,13 +10249,13 @@ fn define_accessor(object: &Value, key: &Value, function: Value, getter: bool) {
     let descriptor = js_runtime::object::PropertyDescriptor::Accessor {
         get,
         set,
-        attr: js_runtime::object::Attribute::writable(),
+        attr: js_runtime::object::Attribute {
+            writable: false,
+            enumerable,
+            configurable: true,
+        },
     };
-    if let ValueData::Symbol(symbol) = key.data() {
-        data.insert_symbol_property(symbol.id, descriptor);
-    } else {
-        data.insert_string_property(prop_name(key), descriptor);
-    }
+    define_own_property(handle, key, descriptor)
 }
 
 fn define_private_element(
@@ -10360,7 +10464,7 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
             PropertyDescriptor::Data { .. } | PropertyDescriptor::Accessor { .. } => return false,
         }
     } else {
-        b.properties.insert(
+        b.insert_string_property(
             name.clone(),
             js_runtime::object::PropertyDescriptor::data(value),
         );
@@ -10380,7 +10484,7 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
             })
             .unwrap_or(0);
         if idx >= cur {
-            b.properties.insert(
+            b.insert_string_property(
                 "length".to_string(),
                 js_runtime::object::PropertyDescriptor::data(Value::integer((idx + 1) as i32)),
             );
@@ -10443,10 +10547,10 @@ fn define_own_property(
     }
     match key.data() {
         ValueData::Symbol(symbol) => {
-            data.symbol_properties.insert(symbol.id, descriptor);
+            data.insert_symbol_property(symbol.id, descriptor);
         }
         _ => {
-            data.properties.insert(prop_name(key), descriptor);
+            data.insert_string_property(prop_name(key), descriptor);
         }
     }
     true

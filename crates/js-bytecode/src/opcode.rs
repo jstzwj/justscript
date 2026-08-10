@@ -326,6 +326,8 @@ pub enum Opcode {
     /// Define an accessor. Stack input is `[function, object, key]`.
     DefineGetter,
     DefineSetter,
+    DefineObjectGetter,
+    DefineObjectSetter,
     /// Private element operations. `operand` identifies a class-local private
     /// name whose runtime brand is captured by the executing closure.
     GetPrivate,

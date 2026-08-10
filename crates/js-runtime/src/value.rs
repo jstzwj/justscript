@@ -648,6 +648,7 @@ pub struct JsFunction {
     /// (currently Promise resolving functions).
     pub bound_object: Option<JsObject>,
     /// Bound-function internal slots.
+    pub bound_target: Option<Box<Value>>,
     pub bound_this: Option<Box<Value>>,
     pub bound_args: Vec<Value>,
     /// Constructor referenced by `extends`, evaluated when the class is defined.
@@ -689,18 +690,7 @@ impl JsFunction {
             let mut data = object.borrow_mut();
             data.class = "Function";
             data.callable = true;
-            data.properties.insert(
-                "name".into(),
-                PropertyDescriptor::Data {
-                    value: Value::string(name.clone()),
-                    attr: Attribute {
-                        writable: false,
-                        enumerable: false,
-                        configurable: true,
-                    },
-                },
-            );
-            data.properties.insert(
+            data.insert_string_property(
                 "length".into(),
                 PropertyDescriptor::Data {
                     value: Value::integer(i32::from(function_length)),
@@ -711,7 +701,18 @@ impl JsFunction {
                     },
                 },
             );
-            data.properties.insert(
+            data.insert_string_property(
+                "name".into(),
+                PropertyDescriptor::Data {
+                    value: Value::string(name.clone()),
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+            data.insert_string_property(
                 "prototype".into(),
                 PropertyDescriptor::Data {
                     value: Value::object(ObjectData::new_handle()),
@@ -738,6 +739,7 @@ impl JsFunction {
             native: None,
             bound_generator: None,
             bound_object: None,
+            bound_target: None,
             bound_this: None,
             bound_args: Vec::new(),
             superclass: None,
