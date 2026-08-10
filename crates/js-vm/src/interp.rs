@@ -1120,7 +1120,12 @@ impl Interpreter {
             })?;
             upvalues.push(cell);
         }
-        let mut value = JsFunction::new(function.name.clone(), function_id, function.param_count);
+        let mut value = JsFunction::new_with_length(
+            function.name.clone(),
+            function_id,
+            function.param_count,
+            function.function_length,
+        );
         value.module_instance = module_instance;
         value.code = code_id;
         value.upvalues = upvalues;
@@ -7424,7 +7429,12 @@ impl Interpreter {
         } else {
             None
         };
-        let mut f = JsFunction::new(func.name.clone(), id, func.param_count);
+        let mut f = JsFunction::new_with_length(
+            func.name.clone(),
+            id,
+            func.param_count,
+            func.function_length,
+        );
         let object_prototype = self
             .ctx
             .realm

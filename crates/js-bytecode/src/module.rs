@@ -32,6 +32,10 @@ pub struct BytecodeFunction {
     pub name: String,
     /// Parameter count.
     pub param_count: u16,
+    /// Number of leading parameters before the first default initializer or
+    /// rest parameter. This is the function object's `length`, independent
+    /// from `param_count`, which reserves all positional argument slots.
+    pub function_length: u16,
     /// The flat instruction list. Jump operands are indices into this vec.
     pub code: Vec<Instruction>,
     /// Source span for each instruction in [`Self::code`].
@@ -117,6 +121,7 @@ impl BytecodeFunction {
             span,
             name: name.into(),
             param_count,
+            function_length: param_count,
             code: Vec::new(),
             source_map: Vec::new(),
             locals: LocalTable::new(param_count),

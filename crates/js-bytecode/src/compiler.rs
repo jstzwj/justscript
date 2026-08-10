@@ -978,6 +978,7 @@ fn compile_function_value(
     ctx.functions.push(BytecodeFunction::default());
     let fname = name.unwrap_or("<anonymous>").to_string();
     let mut nested = BytecodeFunction::new(span, fname.clone(), params.len() as u16);
+    nested.function_length = expected_argument_count(params);
     nested.is_arrow = is_arrow;
     nested.is_async = is_async;
     nested.is_generator = is_generator;
@@ -1010,6 +1011,16 @@ fn compile_function_value(
     let mut pattern_params: Vec<(u16, &Pat)> = Vec::new();
     for (i, p) in params.iter().enumerate() {
         match p {
+            _ if !nested.is_simple_params => {
+                // In a non-simple FormalParameters list every binding is
+                // created uninitialized up front and initialized from its
+                // positional argument in source order. Even a plain `y` that
+                // follows `x = y` must therefore remain TDZ while x's default
+                // runs. Slots [0, param_count) are argument scratches only.
+                let scratch = i as u16;
+                declare_pattern_names_kind(p, &mut nested, ctx, crate::local::BindingKind::Let);
+                pattern_params.push((scratch, p));
+            }
             Pat::Ident { name, .. } => {
                 let slot = i as u16;
                 nested.locals.bind_parameter(name, slot);
@@ -1019,33 +1030,15 @@ fn compile_function_value(
                     .locals
                     .insert(name.clone(), slot);
             }
-            _ => {
-                let scratch = i as u16;
-                declare_pattern_names(p, &mut nested, ctx);
-                pattern_params.push((scratch, p));
-            }
+            _ => unreachable!("simple parameter list contains a pattern"),
         }
     }
     nested.param_count = params.len() as u16;
 
-    // Pre-pass: hoist `var`/function bindings to the function scope, then
-    // pre-allocate the function's direct top-level lexical bindings into the
-    // same scope (forward-capture TDZ). Both run BEFORE the body compiles so
-    // nested functions can capture textually-later bindings.
-    if let FunctionBody::Block(stmts) = &body {
-        let mut hoisted = Vec::new();
-        collect_hoisted(stmts, &mut hoisted);
-        for n in &hoisted {
-            ctx.declare_local(&mut nested, n);
-        }
-        let items: Vec<js_syntax::ast::ProgramItem> = stmts
-            .iter()
-            .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
-            .collect();
-        let mut lexical = Vec::new();
-        collect_scope_lexical(&items, &mut lexical);
-        for (n, kind) in &lexical {
-            ctx.declare_lexical_with_kind(&mut nested, n, *kind);
+    let has_parameter_expressions = params.iter().any(parameter_has_expressions);
+    if !has_parameter_expressions {
+        if let FunctionBody::Block(stmts) = &body {
+            preallocate_function_body_bindings(stmts, &mut nested, ctx, false);
         }
     }
     // Reserve an `arguments` local slot for non-arrow functions. The slot is
@@ -1075,6 +1068,15 @@ fn compile_function_value(
     for (scratch, pat) in &pattern_params {
         nested.emit(Instruction::new(Opcode::LdaLocal, *scratch));
         lower_pattern(pat, PatternMode::InitializeBinding, &mut nested, ctx);
+    }
+    // A parameter expression closes over the parameter Environment Record,
+    // outside the function body's var/lexical environments. Install body
+    // bindings only after compiling those expressions, using fresh slots when
+    // a body `var` shadows a parameter binding.
+    if has_parameter_expressions {
+        if let FunctionBody::Block(stmts) = &body {
+            preallocate_function_body_bindings(stmts, &mut nested, ctx, true);
+        }
     }
     // Mark the end of the parameter prologue for generators: a `function*` call
     // runs `[0, prologue_end)` synchronously (parameter destructuring / defaults
@@ -1138,6 +1140,87 @@ fn declare_arguments_binding(
     if !is_arrow && !param_shadows_arguments {
         let slot = ctx.declare_local(function, "arguments");
         function.arguments_object_slot = Some(slot);
+    }
+}
+
+/// `SetFunctionLength`: count leading parameters until the first initializer
+/// or rest parameter. Destructuring without a top-level default still counts
+/// as one formal parameter.
+fn expected_argument_count(params: &[Pat]) -> u16 {
+    params
+        .iter()
+        .take_while(|param| !matches!(param, Pat::Assignment { .. } | Pat::Rest { .. }))
+        .count() as u16
+}
+
+/// Static-semantics HasParameterExpressions. A default initializer or a
+/// computed object-binding key executes code while the parameter Environment
+/// Record is active; nested patterns propagate that fact.
+fn parameter_has_expressions(param: &Pat) -> bool {
+    match param {
+        Pat::Assignment { .. } => true,
+        Pat::Array { elements, .. } => elements.iter().flatten().any(|element| match element {
+            js_syntax::ast::pat::ArrayPatElement::Pat(pattern) => {
+                parameter_has_expressions(pattern)
+            }
+            js_syntax::ast::pat::ArrayPatElement::Hole(_) => false,
+        }),
+        Pat::Object { properties, .. } => properties.iter().any(|property| match property {
+            js_syntax::ast::pat::ObjectPatProp::KeyValue { key, value, .. } => {
+                matches!(key, js_syntax::ast::pat::PropKey::Computed(_))
+                    || parameter_has_expressions(value)
+            }
+            js_syntax::ast::pat::ObjectPatProp::Rest { arg, .. } => parameter_has_expressions(arg),
+        }),
+        Pat::Rest { arg, .. } => parameter_has_expressions(arg),
+        Pat::Ident { .. } | Pat::Member(_) => false,
+    }
+}
+
+/// Preallocate a function body's var/function and direct lexical bindings. For
+/// functions with parameter expressions, body `var` bindings live in a fresh
+/// declarative environment nested inside the parameter environment; distinct
+/// frame slots model those records while retaining O(1) local access.
+fn preallocate_function_body_bindings(
+    body: &[Stmt],
+    function: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+    separate_from_parameters: bool,
+) {
+    let mut hoisted = Vec::new();
+    collect_hoisted(body, &mut hoisted);
+    let mut seen = std::collections::HashSet::new();
+    for name in hoisted {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if separate_from_parameters {
+            let function_scope = ctx.current_function_scope_idx();
+            let parameter_slot = ctx.scopes[function_scope].locals.get(&name).copied();
+            let body_slot = function.locals.alloc_fresh(name.clone());
+            function
+                .locals
+                .set_kind(body_slot, crate::local::BindingKind::Var);
+            ctx.scopes[function_scope].locals.insert(name, body_slot);
+            // FunctionDeclarationInstantiation copies a same-named parameter
+            // value into the fresh body var binding before evaluating the body.
+            if let Some(parameter_slot) = parameter_slot {
+                function.emit(Instruction::new(Opcode::LdaLocal, parameter_slot));
+                function.emit(Instruction::new(Opcode::StaLocal, body_slot));
+            }
+        } else {
+            ctx.declare_local(function, &name);
+        }
+    }
+
+    let items: Vec<js_syntax::ast::ProgramItem> = body
+        .iter()
+        .map(|statement| js_syntax::ast::ProgramItem::Stmt(statement.clone()))
+        .collect();
+    let mut lexical = Vec::new();
+    collect_scope_lexical(&items, &mut lexical);
+    for (name, kind) in lexical {
+        ctx.declare_lexical_with_kind(function, &name, kind);
     }
 }
 
@@ -1211,6 +1294,7 @@ fn compile_class_value(
     ctx.strict_stack.push(true);
     let fname = name.unwrap_or("<class>").to_string();
     let mut ctor = BytecodeFunction::new(span, fname, ctor_params.len() as u16);
+    ctor.function_length = expected_argument_count(&ctor_params);
     // A class constructor (user-written or the implicit default) is only
     // invocable via `new`; §9.2.1 [[Call]] step 1 throws TypeError otherwise,
     // and a class body always executes in strict mode.
@@ -1222,6 +1306,11 @@ fn compile_class_value(
     let mut ctor_pattern_params: Vec<(u16, &Pat)> = Vec::new();
     for (i, p) in ctor_params.iter().enumerate() {
         match p {
+            _ if !ctor.is_simple_params => {
+                let scratch = i as u16;
+                declare_pattern_names_kind(p, &mut ctor, ctx, crate::local::BindingKind::Let);
+                ctor_pattern_params.push((scratch, p));
+            }
             Pat::Ident { name, .. } => {
                 let slot = i as u16;
                 ctor.locals.bind_parameter(name, slot);
@@ -1231,34 +1320,13 @@ fn compile_class_value(
                     .locals
                     .insert(name.clone(), slot);
             }
-            _ => {
-                // Non-simple parameter: reserve the positional slot and
-                // declare inner bindings, then destructure at entry below
-                // (same walker used by ordinary/generator/async-generator
-                // params, declarations, catch, and assignment expressions).
-                let scratch = i as u16;
-                declare_pattern_names(p, &mut ctor, ctx);
-                ctor_pattern_params.push((scratch, p));
-            }
+            _ => unreachable!("simple constructor parameter list contains a pattern"),
         }
     }
     ctor.param_count = ctor_params.len() as u16;
-    // Pre-pass: hoist + pre-allocate the constructor body's bindings.
-    {
-        let mut hoisted = Vec::new();
-        collect_hoisted(&ctor_body, &mut hoisted);
-        for n in &hoisted {
-            ctx.declare_local(&mut ctor, n);
-        }
-        let items: Vec<js_syntax::ast::ProgramItem> = ctor_body
-            .iter()
-            .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
-            .collect();
-        let mut lexical = Vec::new();
-        collect_scope_lexical(&items, &mut lexical);
-        for (n, kind) in &lexical {
-            ctx.declare_lexical_with_kind(&mut ctor, n, *kind);
-        }
+    let ctor_has_parameter_expressions = ctor_params.iter().any(parameter_has_expressions);
+    if !ctor_has_parameter_expressions {
+        preallocate_function_body_bindings(&ctor_body, &mut ctor, ctx, false);
     }
     declare_arguments_binding(&mut ctor, false, ctx);
     capture_visible_environment(ctx);
@@ -1276,6 +1344,9 @@ fn compile_class_value(
     for (scratch, pat) in &ctor_pattern_params {
         ctor.emit(Instruction::new(Opcode::LdaLocal, *scratch));
         lower_pattern(pat, PatternMode::InitializeBinding, &mut ctor, ctx);
+    }
+    if ctor_has_parameter_expressions {
+        preallocate_function_body_bindings(&ctor_body, &mut ctor, ctx, true);
     }
 
     // User constructor body.
@@ -3284,12 +3355,6 @@ fn compile_for_in(
     ctx.pop_loop(func, end, update_target);
     patch(func, jmp_end, end);
     ctx.leave_block();
-}
-
-/// Declare every binding name introduced by a pattern (recursing into nested
-/// array/object patterns) into the current scope. Idempotent.
-fn declare_pattern_names(pat: &Pat, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
-    declare_pattern_names_kind(pat, func, ctx, crate::local::BindingKind::Var);
 }
 
 /// Declare every identifier in a binding pattern, tagging the allocated slot

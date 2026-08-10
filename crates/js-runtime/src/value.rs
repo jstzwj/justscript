@@ -674,6 +674,15 @@ pub struct JsFunction {
 
 impl JsFunction {
     pub fn new(name: impl Into<String>, id: u32, param_count: u16) -> JsFunction {
+        Self::new_with_length(name, id, param_count, param_count)
+    }
+
+    pub fn new_with_length(
+        name: impl Into<String>,
+        id: u32,
+        param_count: u16,
+        function_length: u16,
+    ) -> JsFunction {
         let name = name.into();
         let object = ObjectData::new_handle();
         {
@@ -694,7 +703,7 @@ impl JsFunction {
             data.properties.insert(
                 "length".into(),
                 PropertyDescriptor::Data {
-                    value: Value::integer(i32::from(param_count)),
+                    value: Value::integer(i32::from(function_length)),
                     attr: Attribute {
                         writable: false,
                         enumerable: false,
