@@ -920,7 +920,12 @@ impl NativeFn for Builtin {
                     args.into_iter().next().unwrap_or_else(Value::undefined),
                 )))
             }
-            PROMISE_ALL => return promise_all(interp, &args, interp.array_prototype()),
+            PROMISE_ALL => {
+                let iterable = args.into_iter().next().unwrap_or_else(Value::undefined);
+                return Ok(NativeResult::Value(
+                    interp.perform_promise_all(module, iterable)?,
+                ));
+            }
             PROXY_CTOR => return proxy_constructor(&args),
             // Test262 `%AbstractModuleSource%` host constructor. Returns a fresh
             // ModuleSource object tagged with this constructor identity so the
@@ -1575,6 +1580,7 @@ pub(crate) fn resolve_promise(
             on_rejected: None,
             result: promise,
             await_id: None,
+            promise_all: None,
         };
         let state = {
             let mut source = source.borrow_mut();
@@ -1683,6 +1689,7 @@ pub(crate) fn register_await_reaction(
         on_rejected: None,
         result: new_promise(interp),
         await_id: Some(await_id),
+        promise_all: None,
     };
     let state = {
         let mut object = promise.borrow_mut();
@@ -1720,33 +1727,6 @@ fn promise_resolve(
     // species-aware path so the observable `constructor` lookup and abrupt
     // propagation match `await` and the Async-from-Sync continuation exactly.
     promise_resolved(interp, modules, value)
-}
-
-fn promise_all(
-    interp: &Interpreter,
-    args: &[Value],
-    array_proto: Option<Value>,
-) -> Result<NativeResult, InterpError> {
-    let iterable = args.first().cloned().unwrap_or_else(Value::undefined);
-    let length = crate::interp::array_len(&iterable);
-    let mut values = Vec::with_capacity(length);
-    for index in 0..length {
-        let value = crate::interp::array_get(&iterable, index);
-        match promise_result(&value) {
-            Some(AwaitedPromise::Fulfilled(value)) => values.push(value),
-            Some(AwaitedPromise::Rejected(reason)) => {
-                return Ok(NativeResult::Value(promise_rejected(interp, reason)))
-            }
-            Some(AwaitedPromise::Pending) => {
-                return Ok(NativeResult::Value(Value::object(promise_pending(interp))))
-            }
-            None => values.push(value),
-        }
-    }
-    let promise = new_promise(interp);
-    promise.borrow_mut().promise.as_mut().unwrap().state =
-        PromiseState::Fulfilled(crate::interp::make_array(values, array_proto));
-    Ok(NativeResult::Value(Value::object(promise)))
 }
 
 fn proxy_constructor(args: &[Value]) -> Result<NativeResult, InterpError> {
@@ -1824,6 +1804,7 @@ fn promise_then(
         on_rejected: callable(args.get(1)),
         result: new_promise(interp),
         await_id: None,
+        promise_all: None,
     };
     let state = {
         let mut object = promise.borrow_mut();

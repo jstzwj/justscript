@@ -5055,6 +5055,131 @@ impl Interpreter {
         })
     }
 
+    /// ECMA-262 PerformPromiseAll for the intrinsic `%Promise%` constructor.
+    /// Iteration, PromiseResolve and reaction registration are interleaved in
+    /// source order; any abrupt completion after iterator acquisition closes
+    /// the iterator and rejects the already-created result capability.
+    pub(crate) fn perform_promise_all(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        iterable: Value,
+    ) -> Result<Value, InterpError> {
+        use js_runtime::object::{
+            PromiseAllElement, PromiseAllState, PromiseReaction, PromiseState,
+        };
+
+        let result = crate::builtins::promise_pending(self);
+        let result_value = Value::object(result.clone());
+        let iterator = match self.get_iterator_record(modules, iterable, false) {
+            Ok(iterator) => iterator_record_value(iterator),
+            Err(InterpError::Throw(reason)) => {
+                crate::builtins::reject_promise(self, result, reason);
+                return Ok(result_value);
+            }
+            Err(error) => return Err(error),
+        };
+        // The initial sentinel prevents an already-fulfilled input from
+        // completing the result before iteration itself reaches done.
+        let aggregate = Rc::new(RefCell::new(PromiseAllState {
+            values: Vec::new(),
+            already_called: Vec::new(),
+            remaining: 1,
+            result: result.clone(),
+        }));
+
+        loop {
+            let next = match self.iterator_step(modules, &iterator) {
+                Ok(next) => next,
+                Err(InterpError::Throw(reason)) => {
+                    self.iterator_close_on_abrupt(modules, &iterator);
+                    crate::builtins::reject_promise(self, result, reason);
+                    return Ok(result_value);
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(next) = next else {
+                let completed = {
+                    let mut state = aggregate.borrow_mut();
+                    state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                        InterpError::Internal("Promise.all remaining count underflowed".into())
+                    })?;
+                    (state.remaining == 0).then(|| state.values.clone())
+                };
+                if let Some(values) = completed {
+                    let array = make_array(values, self.array_prototype());
+                    crate::builtins::fulfill_promise(self, result, array);
+                }
+                return Ok(result_value);
+            };
+            let value = match self.iterator_value(modules, &next) {
+                Ok(value) => value,
+                Err(InterpError::Throw(reason)) => {
+                    self.iterator_close_on_abrupt(modules, &iterator);
+                    crate::builtins::reject_promise(self, result, reason);
+                    return Ok(result_value);
+                }
+                Err(error) => return Err(error),
+            };
+            let next_promise = match crate::builtins::promise_resolved(self, modules, value) {
+                Ok(promise) => promise,
+                Err(InterpError::Throw(reason)) => {
+                    self.iterator_close_on_abrupt(modules, &iterator);
+                    crate::builtins::reject_promise(self, result, reason);
+                    return Ok(result_value);
+                }
+                Err(error) => return Err(error),
+            };
+            let index = {
+                let mut state = aggregate.borrow_mut();
+                let index = state.values.len();
+                state.values.push(Value::undefined());
+                state.already_called.push(false);
+                state.remaining = state.remaining.checked_add(1).ok_or_else(|| {
+                    InterpError::Internal("Promise.all remaining count overflowed".into())
+                })?;
+                index
+            };
+            let promise = crate::builtins::promise_object(&next_promise).ok_or_else(|| {
+                InterpError::Internal("PromiseResolve returned a non-Promise".into())
+            })?;
+            let reaction = PromiseReaction {
+                on_fulfilled: None,
+                on_rejected: None,
+                result: crate::builtins::promise_pending(self),
+                await_id: None,
+                promise_all: Some(PromiseAllElement {
+                    state: aggregate.clone(),
+                    index,
+                }),
+            };
+            let settled = {
+                let mut object = promise.borrow_mut();
+                let data = object.promise.as_mut().ok_or_else(|| {
+                    InterpError::Internal("PromiseResolve result has no Promise data".into())
+                })?;
+                match &data.state {
+                    PromiseState::Pending => {
+                        data.reactions.push(reaction.clone());
+                        None
+                    }
+                    state => Some(state.clone()),
+                }
+            };
+            if let Some(settled) = settled {
+                let (argument, rejected) = match settled {
+                    PromiseState::Fulfilled(value) => (value, false),
+                    PromiseState::Rejected(reason) => (reason, true),
+                    PromiseState::Pending => unreachable!(),
+                };
+                self.enqueue_promise_job(PromiseJob::Reaction {
+                    reaction,
+                    argument,
+                    rejected,
+                });
+            }
+        }
+    }
+
     /// Wrap a sync `IteratorRecord` (the `Symbol.iterator` fallback of a `for
     /// await` iterable, or a sync generator iterated by `for await`) into an
     /// Async-from-Sync iterator so the loop body observes a uniform async
@@ -6727,6 +6852,35 @@ impl Interpreter {
                 } => {
                     if let Some(await_id) = reaction.await_id {
                         self.resume_async_continuation(modules, await_id, argument, rejected)?;
+                        continue;
+                    }
+                    if let Some(element) = reaction.promise_all {
+                        if rejected {
+                            let result = element.state.borrow().result.clone();
+                            crate::builtins::reject_promise(self, result, argument);
+                            continue;
+                        }
+                        let completed = {
+                            let mut state = element.state.borrow_mut();
+                            if state.already_called[element.index] {
+                                None
+                            } else {
+                                state.already_called[element.index] = true;
+                                state.values[element.index] = argument;
+                                state.remaining =
+                                    state.remaining.checked_sub(1).ok_or_else(|| {
+                                        InterpError::Internal(
+                                            "Promise.all remaining count underflowed".into(),
+                                        )
+                                    })?;
+                                (state.remaining == 0)
+                                    .then(|| (state.result.clone(), state.values.clone()))
+                            }
+                        };
+                        if let Some((result, values)) = completed {
+                            let array = make_array(values, self.array_prototype());
+                            crate::builtins::fulfill_promise(self, result, array);
+                        }
                         continue;
                     }
                     let handler = if rejected {

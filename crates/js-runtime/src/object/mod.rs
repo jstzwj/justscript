@@ -62,6 +62,24 @@ pub struct PromiseReaction {
     /// VM continuation resumed by this reaction instead of invoking a JS
     /// handler. `None` for ordinary `.then` reactions.
     pub await_id: Option<u64>,
+    /// Internal PerformPromiseAll resolve-element continuation. Unlike a JS
+    /// handler this updates the shared indexed values list directly; the
+    /// reaction job still provides the required asynchronous turn.
+    pub promise_all: Option<PromiseAllElement>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PromiseAllElement {
+    pub state: Rc<RefCell<PromiseAllState>>,
+    pub index: usize,
+}
+
+#[derive(Debug)]
+pub struct PromiseAllState {
+    pub values: Vec<Value>,
+    pub already_called: Vec<bool>,
+    pub remaining: usize,
+    pub result: JsObject,
 }
 
 #[derive(Clone, Debug)]
