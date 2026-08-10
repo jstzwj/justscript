@@ -16,7 +16,7 @@ use js_runtime::context::RealmContext;
 use js_runtime::object::PropertyDescriptor;
 use js_runtime::value::{
     Completion, DisposeContinuation, GeneratorResumeKind, GeneratorState, GeneratorTryState,
-    IteratorRecord, JsFunction, Value, ValueData,
+    IteratorRecord, JsBigInt, JsFunction, Value, ValueData,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -616,6 +616,9 @@ impl Interpreter {
                 // current frame's handler) rather than escaping a native call.
                 let array_iterator_fn =
                     crate::builtins::install_iterator_builtins(&array_proto, &string_proto);
+                // `%ArrayPrototype%.toString` (join ",") — a real method so it
+                // shadows `%ObjectPrototype%.toString` under ToPrimitive.
+                crate::builtins::install_array_prototype_to_string(&array_proto);
                 // Wire `%PromisePrototype%.constructor = %Promise%` and cache
                 // the realm's `%Promise%` for `PromiseResolve`'s species check.
                 crate::builtins::wire_promise_constructor(&mut realm);
@@ -2546,27 +2549,30 @@ impl Interpreter {
                 self.top().private_brands = previous;
             }
 
-            // ---- arithmetic / binary ----
-            Opcode::Add => self.binop(add),
-            Opcode::Sub => self.binop(sub),
-            Opcode::Mul => self.binop(mul),
-            Opcode::Div => self.binop(div),
-            Opcode::Mod => self.binop(rem),
-            Opcode::Exp => self.binop(pow),
-            Opcode::BitAnd => self.binop(bitand),
-            Opcode::BitOr => self.binop(bitor),
-            Opcode::BitXor => self.binop(bitxor),
-            Opcode::Shl => self.binop(shl),
-            Opcode::Shr => self.binop(shr),
-            Opcode::Ushr => self.binop(ushr),
+            // ---- arithmetic / binary (all route through shared ToPrimitive) ----
+            Opcode::Add => self.op_add(modules)?,
+            Opcode::Sub => self.op_numeric_binary(modules, NumericBinOp::Sub)?,
+            Opcode::ToNumeric => self.op_to_numeric(modules)?,
+            Opcode::Inc => self.op_update(modules, true)?,
+            Opcode::Dec => self.op_update(modules, false)?,
+            Opcode::Mul => self.op_numeric_binary(modules, NumericBinOp::Mul)?,
+            Opcode::Div => self.op_numeric_binary(modules, NumericBinOp::Div)?,
+            Opcode::Mod => self.op_numeric_binary(modules, NumericBinOp::Mod)?,
+            Opcode::Exp => self.op_numeric_binary(modules, NumericBinOp::Exp)?,
+            Opcode::BitAnd => self.op_numeric_binary(modules, NumericBinOp::BitAnd)?,
+            Opcode::BitOr => self.op_numeric_binary(modules, NumericBinOp::BitOr)?,
+            Opcode::BitXor => self.op_numeric_binary(modules, NumericBinOp::BitXor)?,
+            Opcode::Shl => self.op_numeric_binary(modules, NumericBinOp::Shl)?,
+            Opcode::Shr => self.op_numeric_binary(modules, NumericBinOp::Shr)?,
+            Opcode::Ushr => self.op_numeric_binary(modules, NumericBinOp::Ushr)?,
 
             // ---- comparison ----
-            Opcode::Eq => self.cmp(eq_loose),
+            Opcode::Eq => self.op_eq_loose(modules)?,
             Opcode::StrictEq => self.cmp(eq_strict),
-            Opcode::Lt => self.cmp(cmp_lt),
-            Opcode::Le => self.cmp(cmp_le),
-            Opcode::Gt => self.cmp(cmp_gt),
-            Opcode::Ge => self.cmp(cmp_ge),
+            Opcode::Lt => self.op_compare(modules, OrdDir::Lt)?,
+            Opcode::Le => self.op_compare(modules, OrdDir::Le)?,
+            Opcode::Gt => self.op_compare(modules, OrdDir::Gt)?,
+            Opcode::Ge => self.op_compare(modules, OrdDir::Ge)?,
             Opcode::Instanceof => {
                 let b = self.top().stack.pop();
                 let a = self.top().stack.pop();
@@ -2596,19 +2602,22 @@ impl Interpreter {
                         "right-hand side of 'in' is not an object",
                     )));
                 }
+                // ToPropertyKey runs as part of HasProperty, i.e. AFTER the
+                // right-hand side is type-checked (§13.10.2).
+                let key = self.to_property_key_value(modules, key)?;
                 self.top()
                     .stack
                     .push(Value::boolean(has_property(&object, &key)));
             }
 
             // ---- unary ----
-            Opcode::Neg => self.unary(neg),
-            Opcode::Pos => self.unary(pos),
+            Opcode::Neg => self.op_numeric_unary(modules, UnaryOp::Neg)?,
+            Opcode::Pos => self.op_numeric_unary(modules, UnaryOp::Pos)?,
             Opcode::Not => {
                 let b = is_falsy(&self.top().stack.pop());
                 self.top().stack.push(Value::boolean(b));
             }
-            Opcode::BitNot => self.unary(bitnot),
+            Opcode::BitNot => self.op_numeric_unary(modules, UnaryOp::BitNot)?,
             Opcode::Typeof => self.unary(typeof_),
             Opcode::Void => {
                 self.top().stack.pop();
@@ -3224,13 +3233,31 @@ impl Interpreter {
             }
             Opcode::SetSuperProp => {
                 let key = self.top().stack.pop();
+                let key = self.to_property_key_value(modules, key)?;
                 let value = self.top().stack.pop();
                 self.set_super_property(modules, &key, value)?;
             }
             Opcode::GetSuperProp => {
                 let key = self.top().stack.pop();
+                let key = self.to_property_key_value(modules, key)?;
                 let (base, receiver) = self.super_property_base()?;
                 let value = self.get_property_value(modules, &base, &key, &receiver)?;
+                self.top().stack.push(value);
+            }
+            Opcode::GetSuperMemberRef => {
+                // Compound super read (`super[p] op= ...`, `super[p]++`,
+                // `super[p] &&= ...`): ToPropertyKey the key ONCE (stashing the
+                // converted key back into the operand local), then read through
+                // the super base. The matching `SetSuperProp` reloads this key;
+                // ToPropertyKey is idempotent on an already-converted key, so the
+                // user conversion runs exactly once — mirroring `GetMemberRef`.
+                let key = self.top().stack.pop();
+                let converted = self.to_property_key_value(modules, key)?;
+                let (base, receiver) = self.super_property_base()?;
+                let value = self.get_property_value(modules, &base, &converted, &receiver)?;
+                self.top().locals[ins.operand as usize]
+                    .set_mutable(converted)
+                    .map_err(binding_error_value)?;
                 self.top().stack.push(value);
             }
             Opcode::NewObject => {
@@ -3358,6 +3385,16 @@ impl Interpreter {
                 let key = self.top().stack.pop();
                 let obj = self.top().stack.pop();
                 self.ensure_deferred_namespace(modules, &obj)?;
+                // A null/undefined base raises TypeError BEFORE ToPropertyKey
+                // (the member-access ToObject check precedes property-key
+                // conversion), so `null[{ toString(){ throw 'x' } }]` throws
+                // TypeError, not the conversion throw.
+                if obj.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot read properties of null or undefined (reading property)",
+                    )));
+                }
+                let key = self.to_property_key_value(modules, key)?;
                 let value = self.get_property_value(modules, &obj, &key, &obj)?;
                 self.top().stack.push(value);
             }
@@ -3369,6 +3406,16 @@ impl Interpreter {
                 let obj = self.top().stack.pop();
                 let value = self.top().stack.pop();
                 self.ensure_deferred_namespace(modules, &obj)?;
+                // A null/undefined base throws TypeError BEFORE ToPropertyKey
+                // (the reference's null-base check precedes key conversion), so
+                // `null[k] = v` throws regardless of strictness and never
+                // observes the key's conversion.
+                if obj.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot set properties of null or undefined (setting property)",
+                    )));
+                }
+                let key = self.to_property_key_value(modules, key)?;
                 // A failed property write throws TypeError ONLY in strict mode;
                 // sloppy assignment silently no-ops (ECMA-262 6.2.4.5 PutValue:
                 // strict → [[Set]] false throws, sloppy → returns false).
@@ -3381,8 +3428,50 @@ impl Interpreter {
                     return Err(InterpError::Throw(type_error("property assignment failed")));
                 }
             }
+            Opcode::GetMemberRef => {
+                // Compound member read: null-check the base, ToPropertyKey the
+                // key ONCE (stashing the converted key back into the operand
+                // local), then read. The matching write is a later `SetProp`
+                // that reloads this key; ToPropertyKey is idempotent on an
+                // already-converted key, so the user conversion runs once.
+                let key = self.top().stack.pop();
+                let obj = self.top().stack.pop();
+                self.ensure_deferred_namespace(modules, &obj)?;
+                if obj.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot read properties of null or undefined (reading property)",
+                    )));
+                }
+                let converted = self.to_property_key_value(modules, key)?;
+                let value = self.get_property_value(modules, &obj, &converted, &obj)?;
+                self.top().locals[ins.operand as usize]
+                    .set_mutable(converted)
+                    .map_err(binding_error_value)?;
+                self.top().stack.push(value);
+            }
+            Opcode::PrepareMemberRef => {
+                // Resolve a member Reference's key ahead of a later Get/Set:
+                // pop the key, null-check the base (left on the stack below it),
+                // ToPropertyKey the key ONCE into the operand local. The base
+                // stays on the stack; a later `SetProp` reuses the stashed key
+                // (ToPropertyKey is idempotent on an already-converted key, so
+                // the user conversion runs exactly once, here).
+                let key = self.top().stack.pop();
+                let base = self.top().stack.peek().clone();
+                self.ensure_deferred_namespace(modules, &base)?;
+                if base.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot read properties of null or undefined (preparing property key)",
+                    )));
+                }
+                let converted = self.to_property_key_value(modules, key)?;
+                self.top().locals[ins.operand as usize]
+                    .set_mutable(converted)
+                    .map_err(binding_error_value)?;
+            }
             Opcode::DefineDataProperty | Opcode::DefineMethod => {
                 let key = self.top().stack.pop();
+                let key = self.to_property_key_value(modules, key)?;
                 let object = self.top().stack.pop();
                 let mut value = self.top().stack.pop();
                 let handle = obj_as_object(&object).cloned().ok_or_else(|| {
@@ -3438,6 +3527,7 @@ impl Interpreter {
             }
             Opcode::DefineGetter | Opcode::DefineSetter => {
                 let key = self.top().stack.pop();
+                let key = self.to_property_key_value(modules, key)?;
                 let object = self.top().stack.pop();
                 let mut function = self.top().stack.pop();
                 if let Some(callable) = function.as_function_mut() {
@@ -3572,6 +3662,15 @@ impl Interpreter {
                 let key = self.top().stack.pop();
                 let object = self.top().stack.pop();
                 self.ensure_deferred_namespace(modules, &object)?;
+                // A null/undefined base throws TypeError BEFORE ToPropertyKey
+                // (the reference's null-base check precedes key conversion), so
+                // `delete null[k]` throws and never converts the key.
+                if object.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot delete properties of null or undefined (deleting property)",
+                    )));
+                }
+                let key = self.to_property_key_value(modules, key)?;
                 // Strict delete semantics are driven by the CURRENT function's
                 // strictness (a `"use strict"` directive may appear in a sloppy
                 // module's function body), not by the module's strictness alone.
@@ -3602,12 +3701,15 @@ impl Interpreter {
                     pop_args(self, ins.operand)
                 };
                 let realm = self.ctx.realm.clone();
+                let array_proto = self.array_prototype();
                 if let Some(value) = crate::builtins::construct_builtin(
+                    self,
+                    modules,
                     &callee,
                     &args,
-                    self.array_prototype(),
-                    &realm.borrow(),
-                ) {
+                    array_proto,
+                    &realm,
+                )? {
                     set_constructor_chain(&value, &callee);
                     self.top().stack.push(value);
                     return Ok(Step::More);
@@ -5394,20 +5496,27 @@ impl Interpreter {
         // Objects whose `[[Prototype]]` is None — notably primitive wrappers
         // produced by `ToObject`, which carry no explicit proto — still resolve
         // inherited properties (the `Symbol.iterator` builtin lives here) by
-        // consulting Object.prototype as the chain root.
-        if let Some(op) = self
-            .object_prototype()
-            .as_ref()
-            .and_then(obj_as_object)
-            .cloned()
-        {
-            let desc = if let ValueData::Symbol(sym) = key.data() {
-                op.borrow().symbol_properties.get(&sym.id).cloned()
-            } else {
-                op.borrow().properties.get(&prop_name(key)).cloned()
-            };
-            if let Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) = desc {
-                return Ok(value);
+        // consulting Object.prototype as the chain root. A DELIBERATE
+        // null-proto object (`Object.create(null)`, `explicit_null_prototype`)
+        // is exempt: it has no inherited properties, so its ToPrimitive must
+        // throw rather than find `Object.prototype.valueOf`/`toString` here.
+        let exempt_null_proto =
+            obj_as_object(object).is_some_and(|o| o.borrow().explicit_null_prototype);
+        if !exempt_null_proto {
+            if let Some(op) = self
+                .object_prototype()
+                .as_ref()
+                .and_then(obj_as_object)
+                .cloned()
+            {
+                let desc = if let ValueData::Symbol(sym) = key.data() {
+                    op.borrow().symbol_properties.get(&sym.id).cloned()
+                } else {
+                    op.borrow().properties.get(&prop_name(key)).cloned()
+                };
+                if let Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) = desc {
+                    return Ok(value);
+                }
             }
         }
         get_property_checked(object, key).map_err(binding_error_value)
@@ -7105,13 +7214,7 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Pop `b`, then `a`, apply `f`, push the result.
-    fn binop<F: Fn(Value, Value) -> Value>(&mut self, f: F) {
-        let b = self.top().stack.pop();
-        let a = self.top().stack.pop();
-        self.top().stack.push(f(a, b));
-    }
-
+    /// Pop `b`, then `a`, apply `f`, push a boolean.
     fn cmp<F: Fn(Value, Value) -> bool>(&mut self, f: F) {
         let b = self.top().stack.pop();
         let a = self.top().stack.pop();
@@ -7273,71 +7376,360 @@ impl Interpreter {
         frame.this_binding.get().map_err(binding_error_value)
     }
 
-    /// ECMAScript ToPropertyKey with the String hint. Class computed names use
-    /// this at definition time, so user conversion code and abrupt completion
-    /// cannot be deferred until an instance is created.
-    fn to_property_key_value(
+    /// ECMA-262 §7.1.1 ToPrimitive(input, hint). Primitives — including Symbol
+    /// and BigInt — are returned unchanged; only objects invoke user conversion
+    /// (`@@toPrimitive`, else OrdinaryToPrimitive). Every abrupt (a getter, a
+    /// Proxy trap, a thrown conversion) propagates as `Throw`. This is the
+    /// SINGLE conversion trunk shared by every operator and ToPropertyKey.
+    pub(crate) fn to_primitive(
         &mut self,
         modules: &BytecodeGraph<'_>,
-        value: Value,
+        input: Value,
+        hint: ToPrimitiveHint,
     ) -> Result<Value, InterpError> {
-        match value.data() {
-            ValueData::Symbol(_) => return Ok(value),
-            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => {}
-            _ => return Ok(Value::string(to_string(&value))),
+        if !is_object_like(input.data()) {
+            return Ok(input);
         }
-
-        let object = obj_as_object(&value).cloned();
+        // Generator objects in this engine carry no prototype chain (their
+        // `GeneratorState` is pure execution data), so they cannot resolve
+        // `%ObjectPrototype%` methods. Their only primitive conversion is the
+        // `Object.prototype.toString` tag they would inherit ("[object
+        // Generator]" / "[object AsyncGenerator]").
+        if let ValueData::Generator(g) = input.data() {
+            let tag = if g.borrow().is_async {
+                "AsyncGenerator"
+            } else {
+                "Generator"
+            };
+            return Ok(Value::string(format!("[object {tag}]")));
+        }
         let exotic_key = Value::symbol(js_runtime::value::JsSymbol::to_primitive());
-        let exotic = self.get_property_value(modules, &value, &exotic_key, &value)?;
+        let exotic = self.get_property_value(modules, &input, &exotic_key, &input)?;
         if !exotic.is_nullish() {
             if !exotic.is_function() {
                 return Err(InterpError::Throw(type_error(
                     "@@toPrimitive is not callable",
                 )));
             }
-            let primitive = self.call_value(
+            let result = self.call_value(
                 modules,
                 exotic,
-                vec![Value::string("string")],
-                value.clone(),
+                vec![Value::string(hint.as_str())],
+                input.clone(),
             )?;
-            return match primitive.data() {
-                ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => Err(
-                    InterpError::Throw(type_error("@@toPrimitive returned an object")),
-                ),
-                ValueData::Symbol(_) => Ok(primitive),
-                _ => Ok(Value::string(to_string(&primitive))),
-            };
+            if is_object_like(result.data()) {
+                return Err(InterpError::Throw(type_error(
+                    "cannot convert object to primitive value",
+                )));
+            }
+            return Ok(result);
         }
-        let explicit_null_prototype = object
-            .as_ref()
-            .is_some_and(|object| object.borrow().explicit_null_prototype);
-        let mut had_explicit_conversion = false;
-        for name in ["toString", "valueOf"] {
-            let has_own = object
-                .as_ref()
-                .is_some_and(|object| object.borrow().properties.contains_key(name));
-            had_explicit_conversion |= has_own;
-            let method = self.get_property_value(modules, &value, &Value::string(name), &value)?;
+        self.ordinary_to_primitive(modules, input, hint)
+    }
+
+    /// ECMA-262 §7.1.1.1 OrdinaryToPrimitive(O, hint). Trials the hint's method
+    /// order on the prototype chain (observable); returns the first primitive
+    /// result. After the loop, throws TypeError unconditionally — exactly the
+    /// spec contract. Plain ordinary objects convert because `%ObjectPrototype%`
+    /// now provides real non-enumerable `valueOf`/`toString`; an object whose
+    /// chain has neither callable method (e.g. `Object.create(null)`, or
+    /// `%ObjectPrototype%` overwritten with non-functions) genuinely has no
+    /// primitive conversion and throws, as the spec requires.
+    fn ordinary_to_primitive(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        input: Value,
+        hint: ToPrimitiveHint,
+    ) -> Result<Value, InterpError> {
+        for name in hint.methods() {
+            let method = self.get_property_value(modules, &input, &Value::string(name), &input)?;
             if method.as_function().is_none() {
                 continue;
             }
-            let primitive = self.call_value(modules, method, Vec::new(), value.clone())?;
-            match primitive.data() {
-                ValueData::Symbol(_) => return Ok(primitive),
-                ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => {}
-                _ => return Ok(Value::string(to_string(&primitive))),
+            let result = self.call_value(modules, method, Vec::new(), input.clone())?;
+            if !is_object_like(result.data()) {
+                return Ok(result);
             }
         }
-        if explicit_null_prototype || had_explicit_conversion {
-            Err(InterpError::Throw(type_error(
-                "cannot convert object to property key",
-            )))
+        Err(InterpError::Throw(type_error(
+            "cannot convert object to primitive value",
+        )))
+    }
+
+    /// ECMA-262 §7.1.3 ToNumeric(value) for an engine without a BigInt numeric
+    /// type. Runs ToPrimitive(hint=number); BigInt is preserved as numeric,
+    /// otherwise ToNumber the primitive (Symbol → TypeError). The `Number()`
+    /// builtin routes through this so `Number({valueOf(){return 7}})` runs the
+    /// user conversion and `Number(Object(1n))` reaches the BigInt.
+    pub(crate) fn to_numeric(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: Value,
+    ) -> Result<Value, InterpError> {
+        let prim = self.to_primitive(modules, value, ToPrimitiveHint::Number)?;
+        match prim.data() {
+            ValueData::BigInt(_) => Ok(prim),
+            _ => to_number_of_primitive(&prim),
+        }
+    }
+
+    /// ECMAScript ToPropertyKey (§7.1.2): Symbol keys are kept; everything else
+    /// is ToPrimitive(hint=string) then ToString. Class computed names use this
+    /// at definition time, so user conversion and abrupt completion cannot be
+    /// deferred. Implemented on the shared `to_primitive` — no second semantics.
+    pub(crate) fn to_property_key_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: Value,
+    ) -> Result<Value, InterpError> {
+        if let ValueData::Symbol(_) = value.data() {
+            return Ok(value);
+        }
+        let prim = self.to_primitive(modules, value, ToPrimitiveHint::String)?;
+        if let ValueData::Symbol(_) = prim.data() {
+            return Ok(prim);
+        }
+        Ok(Value::string(to_string_of_primitive(&prim)?))
+    }
+
+    // ---- operator implementations (all route through shared ToPrimitive) ----
+
+    /// `+` (ECMA-262 §13.16.3): ToPrimitive(default) left then right; if either
+    /// result is a String → ToString concat; else numeric — BigInt+BigInt adds,
+    /// a BigInt/Number mix throws TypeError, otherwise ToNumber both and add.
+    /// String-vs-numeric is decided AFTER both conversions, so the observable
+    /// conversion order is strictly left→right.
+    fn op_add(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
+        let b = self.top().stack.pop();
+        let a = self.top().stack.pop();
+        let lp = self.to_primitive(modules, a, ToPrimitiveHint::Default)?;
+        let rp = self.to_primitive(modules, b, ToPrimitiveHint::Default)?;
+        let result = if matches!(lp.data(), ValueData::String(_))
+            || matches!(rp.data(), ValueData::String(_))
+        {
+            let ls = to_string_of_primitive(&lp)?;
+            let rs = to_string_of_primitive(&rp)?;
+            Value::string(ls + &rs)
         } else {
-            // Ordinary Object.prototype.toString is represented as a VM
-            // fallback until intrinsic prototype objects are fully wired.
-            Ok(Value::string(to_string(&value)))
+            match (lp.data(), rp.data()) {
+                (ValueData::BigInt(x), ValueData::BigInt(y)) => Value::bigint(x.add(y)),
+                (ValueData::BigInt(_), _) | (_, ValueData::BigInt(_)) => {
+                    return Err(InterpError::Throw(type_error(
+                        "cannot mix BigInt and other types",
+                    )));
+                }
+                _ => numeric_add(to_number_of_primitive(&lp)?, to_number_of_primitive(&rp)?),
+            }
+        };
+        self.top().stack.push(result);
+        Ok(())
+    }
+
+    /// Numeric binary ops (Sub/Mul/Div/Mod/Exp/BitAnd/Or/Xor/Shl/Shr/Ushr):
+    /// ToNumeric both (Symbol → TypeError). BigInt+BigInt computes via the
+    /// matching BigInt method; a BigInt/Number mix throws TypeError; otherwise
+    /// the pure Number/Integer leaf.
+    fn op_numeric_binary(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        op: NumericBinOp,
+    ) -> Result<(), InterpError> {
+        let b = self.top().stack.pop();
+        let a = self.top().stack.pop();
+        let an = self.to_numeric(modules, a)?;
+        let bn = self.to_numeric(modules, b)?;
+        let result = match (an.data(), bn.data()) {
+            (ValueData::BigInt(x), ValueData::BigInt(y)) => bigint_binop(op, x, y)?,
+            (ValueData::BigInt(_), _) | (_, ValueData::BigInt(_)) => {
+                return Err(InterpError::Throw(type_error(
+                    "cannot mix BigInt and other types",
+                )));
+            }
+            _ => op.leaf()(an, bn),
+        };
+        self.top().stack.push(result);
+        Ok(())
+    }
+
+    /// Numeric unary (Neg/Pos/BitNot): ToNumeric (Symbol → TypeError). BigInt
+    /// negates / bitwise-nots in-kind; `+bigint` is ToNumber(bigint) → TypeError.
+    fn op_numeric_unary(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        op: UnaryOp,
+    ) -> Result<(), InterpError> {
+        let a = self.top().stack.pop();
+        let n = self.to_numeric(modules, a)?;
+        let result = match n.data() {
+            ValueData::BigInt(b) => match op {
+                UnaryOp::Neg => Value::bigint(b.negated()),
+                UnaryOp::BitNot => Value::bigint(b.bit_not()),
+                UnaryOp::Pos => {
+                    return Err(InterpError::Throw(type_error(
+                        "cannot convert a BigInt to a number",
+                    )))
+                }
+            },
+            _ => op.leaf()(n),
+        };
+        self.top().stack.push(result);
+        Ok(())
+    }
+
+    /// `ToNumeric` opcode (§7.1.3): pop, run `to_numeric`, push. This is the
+    /// SOLE conversion point for `++`/`--` — `compile_update` emits it right
+    /// after the target load, so valueOf runs exactly once, here, and the
+    /// postfix `Dup` that follows copies the converted primitive (1n) rather
+    /// than the raw object. `Inc`/`Dec` then delta the value without
+    /// re-converting.
+    fn op_to_numeric(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
+        let a = self.top().stack.pop();
+        let n = self.to_numeric(modules, a)?;
+        self.top().stack.push(n);
+        Ok(())
+    }
+
+    /// `++`/`--` delta (§13.4.3 prefix / §13.4.4 postfix). The operand is
+    /// ALREADY `ToNumeric`'d by the preceding `ToNumeric` opcode emitted by
+    /// `compile_update` after the target load — so valueOf already ran exactly
+    /// once there. This is a pure ±1/±1n step: it must NOT re-run `to_numeric`,
+    /// which (for an object operand that reached here without the preceding
+    /// `ToNumeric`) would call valueOf a *second* time. The BigInt unit is 1n;
+    /// Number/Integer reuse `numeric_add`/`numeric_sub` so the Integer fast-path
+    /// is identical to `n + 1`.
+    fn op_update(&mut self, _modules: &BytecodeGraph<'_>, inc: bool) -> Result<(), InterpError> {
+        let n = self.top().stack.pop();
+        let result = match n.data() {
+            ValueData::BigInt(b) => {
+                let one = JsBigInt::from_i64(1);
+                Value::bigint(if inc { b.add(&one) } else { b.sub(&one) })
+            }
+            _ => {
+                if inc {
+                    numeric_add(n, Value::integer(1))
+                } else {
+                    numeric_sub(n, Value::integer(1))
+                }
+            }
+        };
+        self.top().stack.push(result);
+        Ok(())
+    }
+
+    /// Relational comparison (Lt/Le/Gt/Ge) — §13.10.1 Abstract Relational
+    /// Comparison (LeftFirst = true). ToPrimitive(number) left then right; if
+    /// both results are String → lexicographic; else the numeric comparison.
+    /// If either operand is a BigInt the comparison is BigInt-flavoured: a
+    /// String on the other side is parsed by `StringToBigInt` (a failed parse
+    /// is "incomparable" → `undefined` → false for all four directions, so
+    /// `1n > "0e0"` is false), and a Number is compared by exact mathematical
+    /// value (ℝ), so `1n < 2` is true. With no BigInt, both sides coerce to
+    /// Number and compare as f64 (NaN → false).
+    fn op_compare(&mut self, modules: &BytecodeGraph<'_>, dir: OrdDir) -> Result<(), InterpError> {
+        let b = self.top().stack.pop();
+        let a = self.top().stack.pop();
+        let lp = self.to_primitive(modules, a, ToPrimitiveHint::Number)?;
+        let rp = self.to_primitive(modules, b, ToPrimitiveHint::Number)?;
+        let result = if matches!(lp.data(), ValueData::String(_))
+            && matches!(rp.data(), ValueData::String(_))
+        {
+            let ls = to_string_of_primitive(&lp)?;
+            let rs = to_string_of_primitive(&rp)?;
+            ord_apply(ls.as_str().cmp(rs.as_str()), dir)
+        } else {
+            let big_mode = matches!(lp.data(), ValueData::BigInt(_))
+                || matches!(rp.data(), ValueData::BigInt(_));
+            let nx = cmp_num(&lp, big_mode)?;
+            let ny = cmp_num(&rp, big_mode)?;
+            ord_cmp(&nx, &ny, dir)
+        };
+        self.top().stack.push(Value::boolean(result));
+        Ok(())
+    }
+
+    /// `==` — §7.2.14 Abstract Equality Comparison. Object-vs-primitive uses the
+    /// `default` hint (so `Date` may differ from a plain number). Does NOT throw
+    /// for Symbol-vs-other-type (→ false); throws only if a user conversion does.
+    fn op_eq_loose(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
+        let b = self.top().stack.pop();
+        let a = self.top().stack.pop();
+        let r = self.abstract_eq(modules, a, b)?;
+        self.top().stack.push(Value::boolean(r));
+        Ok(())
+    }
+
+    /// Recursive §7.2.14. Each branch strictly reduces object-ness or type
+    /// count, so it always terminates.
+    fn abstract_eq(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        a: Value,
+        b: Value,
+    ) -> Result<bool, InterpError> {
+        let (ta, tb) = (type_tag(a.data()), type_tag(b.data()));
+        if ta == tb {
+            return Ok(eq_strict(a, b));
+        }
+        if matches!(
+            (ta, tb),
+            (TypeTag::Null, TypeTag::Undefined) | (TypeTag::Undefined, TypeTag::Null)
+        ) {
+            return Ok(true);
+        }
+        match (ta, tb) {
+            // BigInt vs Number: exact mathematical-value compare (a finite
+            // integer Number reduces to its exact BigInt, so 2n**53n+1n ==
+            // 2**53 is false; NaN/Infinity/non-integer → not equal).
+            (TypeTag::BigInt, TypeTag::Number) => Ok(bigint_eq_number(&a, num_f64(&b))),
+            (TypeTag::Number, TypeTag::BigInt) => Ok(bigint_eq_number(&b, num_f64(&a))),
+            // BigInt vs String: §7.2.14 — `bigint == StringToBigInt(string)`.
+            // A failed parse is NaN, so the comparison is false (1n == "1e0"
+            // is false; 1n == "1" is true via the BigInt-BigInt recursion).
+            (TypeTag::BigInt, TypeTag::String) => {
+                if let ValueData::String(s) = b.data() {
+                    match JsBigInt::parse(s.as_str()) {
+                        Some(sb) => self.abstract_eq(modules, a, Value::bigint(sb)),
+                        None => Ok(false),
+                    }
+                } else {
+                    Ok(false)
+                }
+            }
+            (TypeTag::String, TypeTag::BigInt) => {
+                if let ValueData::String(s) = a.data() {
+                    match JsBigInt::parse(s.as_str()) {
+                        Some(sa) => self.abstract_eq(modules, Value::bigint(sa), b),
+                        None => Ok(false),
+                    }
+                } else {
+                    Ok(false)
+                }
+            }
+            // BigInt vs Boolean: ToNumber the boolean, recurse BigInt-Number.
+            (TypeTag::BigInt, TypeTag::Boolean) => {
+                self.abstract_eq(modules, a, to_number_of_primitive(&b)?)
+            }
+            (TypeTag::Boolean, TypeTag::BigInt) => {
+                self.abstract_eq(modules, to_number_of_primitive(&a)?, b)
+            }
+            (TypeTag::Number, TypeTag::String) => {
+                self.abstract_eq(modules, a, to_number_of_primitive(&b)?)
+            }
+            (TypeTag::String, TypeTag::Number) => {
+                self.abstract_eq(modules, to_number_of_primitive(&a)?, b)
+            }
+            (TypeTag::Boolean, _) => self.abstract_eq(modules, to_number_of_primitive(&a)?, b),
+            (_, TypeTag::Boolean) => self.abstract_eq(modules, a, to_number_of_primitive(&b)?),
+            (TypeTag::Object, _) if is_primitive_tag(tb) => {
+                let ap = self.to_primitive(modules, a, ToPrimitiveHint::Default)?;
+                self.abstract_eq(modules, ap, b)
+            }
+            (_, TypeTag::Object) if is_primitive_tag(ta) => {
+                let bp = self.to_primitive(modules, b, ToPrimitiveHint::Default)?;
+                self.abstract_eq(modules, a, bp)
+            }
+            // Symbol-vs-other-type, etc. → false (no throw).
+            _ => Ok(false),
         }
     }
 
@@ -7359,7 +7751,11 @@ impl Interpreter {
 
         let mut private_names = HashMap::new();
         let mut inherited_brands = HashMap::new();
-        let mut this_value = Value::undefined();
+        // Indirect eval (the `EVAL` native path, `direct == false`) runs in the
+        // global scope, so its `this` binding is the realm's global object
+        // regardless of any `"use strict"` directive in the eval text. A direct
+        // eval overwrites this with the caller's `this` below.
+        let mut this_value = Value::object(self.ctx.realm.borrow().global_object.clone());
         let mut superclass = None;
         let mut function_name = "<main>".to_string();
         let mut outer_bindings: HashMap<String, js_runtime::value::Cell> = HashMap::new();
@@ -7626,6 +8022,21 @@ impl Interpreter {
         })
     }
 
+    /// §9.2.1.2 OrdinaryCallBindThis for sloppy (non-strict) non-arrow ordinary
+    /// functions: a null/undefined `this` is replaced with the current realm's
+    /// global object, a primitive is wrapped via ToObject, and an object is kept
+    /// unchanged. Strict functions, arrows, native calls and `new` invocations
+    /// each bind `this` through their own path and never reach here.
+    fn ordinary_call_bind_this(&self, this: Value) -> Result<Value, InterpError> {
+        match this.data() {
+            ValueData::Null | ValueData::Undefined => {
+                Ok(Value::object(self.ctx.realm.borrow().global_object.clone()))
+            }
+            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => Ok(this),
+            _ => self.to_object(&this),
+        }
+    }
+
     /// Push a new frame for `callee` with the given `this` binding and args.
     /// `is_construct` marks a `new` invocation, which keeps the fresh object as
     /// the result unless the constructor explicitly returns an object.
@@ -7736,6 +8147,26 @@ impl Interpreter {
         };
         let id = f.id as usize;
         let func = func_ref(module, id);
+        // §9.2.1 [[Call]] step 1: a class constructor invoked without `new`
+        // throws TypeError before any parameter or body logic runs (so a stray
+        // `Derived()` never reaches `super()` / instance initialization).
+        if func.is_class_constructor && !is_construct {
+            return Err(InterpError::Throw(type_error(
+                "class constructor cannot be invoked without 'new'",
+            )));
+        }
+        // §9.2.1.2 OrdinaryCallBindThis: a sloppy (non-strict) non-arrow
+        // ordinary function wraps a null/undefined `this` to the realm's global
+        // object and a primitive via ToObject. Strict functions and arrows keep
+        // their own `this`; native calls returned above; `new` binds the fresh
+        // object. Applied before the generator state / frame is created so both
+        // paths observe the bound value (and so a sloppy `function*` also binds
+        // the global object).
+        let this = if !is_construct && !func.is_strict && !func.is_arrow {
+            self.ordinary_call_bind_this(this)?
+        } else {
+            this
+        };
         // Calling a `function*` creates a generator object (it does not run).
         if func.is_generator && !is_construct {
             let prologue_end = func.prologue_end;
@@ -8326,6 +8757,149 @@ fn build_locals(func: &BytecodeFunction, args: &[Value]) -> Vec<js_runtime::valu
 
 // ---- value semantics (milestone subset) ----------------------------------
 
+/// The ToPrimitive hint (ECMA-262 §7.1.1): drives OrdinaryToPrimitive's method
+/// trial order and the argument passed to `@@toPrimitive`. `Default` only
+/// arises for `==` and `+` (where Date overrides it to behave as String).
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum ToPrimitiveHint {
+    Number,
+    String,
+    Default,
+}
+
+impl ToPrimitiveHint {
+    fn as_str(self) -> &'static str {
+        match self {
+            ToPrimitiveHint::Number => "number",
+            ToPrimitiveHint::String => "string",
+            ToPrimitiveHint::Default => "default",
+        }
+    }
+    /// OrdinaryToPrimitive method trial order (§7.1.1.1 Table 1).
+    fn methods(self) -> [&'static str; 2] {
+        match self {
+            ToPrimitiveHint::String => ["toString", "valueOf"],
+            ToPrimitiveHint::Number | ToPrimitiveHint::Default => ["valueOf", "toString"],
+        }
+    }
+}
+
+/// A non-primitive value (object/function/generator) — one ToPrimitive must
+/// actually convert via user code.
+fn is_object_like(v: &ValueData) -> bool {
+    matches!(
+        v,
+        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_)
+    )
+}
+
+/// ECMA-262 §7.1.4 ToNumber restricted to a PRIMITIVE value (the caller has
+/// already run ToPrimitive). Symbol/BigInt → TypeError (BigInt-to-Number is
+/// forbidden; Symbol-to-Number throws). String parses via `parse_str_to_number`.
+pub(crate) fn to_number_of_primitive(prim: &Value) -> Result<Value, InterpError> {
+    Ok(match prim.data() {
+        ValueData::Integer(_) | ValueData::Number(_) => prim.clone(),
+        ValueData::Boolean(b) => Value::integer(if *b { 1 } else { 0 }),
+        ValueData::Null => Value::integer(0),
+        ValueData::Undefined => Value::number(f64::NAN),
+        ValueData::String(_) => parse_str_to_number(prim),
+        ValueData::Symbol(_) => {
+            return Err(InterpError::Throw(type_error(
+                "cannot convert a Symbol to a number",
+            )))
+        }
+        ValueData::BigInt(_) => {
+            return Err(InterpError::Throw(type_error(
+                "cannot convert a BigInt to a number",
+            )))
+        }
+        // Unreachable: ToPrimitive always yields a primitive before this runs.
+        _ => Value::number(f64::NAN),
+    })
+}
+
+/// ECMA-262 §7.1.12 ToString restricted to a PRIMITIVE value. Symbol →
+/// TypeError (the reachable gate); other primitives use the pure `to_string`.
+pub(crate) fn to_string_of_primitive(prim: &Value) -> Result<String, InterpError> {
+    match prim.data() {
+        ValueData::Symbol(_) => Err(InterpError::Throw(type_error(
+            "cannot convert a Symbol to a string",
+        ))),
+        _ => Ok(to_string(prim)),
+    }
+}
+
+/// Shared String→Number parse (ECMA-262 §7.1.4.1 StringToNumber): trim; `""`→0;
+/// optional sign; `Infinity`/`±Infinity`; HexInteger (`0x`), OctalInteger (`0o`),
+/// BinaryInteger (`0b`); else StrDecimalLiteral (`f64::parse`). A radix literal
+/// is accumulated into an `f64` digit-by-digit so it has no integer-width cap
+/// (huge values lose precision to the nearest double, matching `ToNumber` on a
+/// Number type). Favouring an Integer result when integral keeps the `Integer`
+/// fast-path. Used by ToNumber AND the `Number()` builtin so the two never
+/// diverge.
+pub(crate) fn parse_str_to_number(v: &Value) -> Value {
+    let ValueData::String(s) = v.data() else {
+        return Value::number(f64::NAN);
+    };
+    // StringToNumber trims §11.2 `StrWhiteSpace` (WhiteSpace ∪
+    // LineTerminator). Rust's `str::trim` both over-accepts (it admits U+0085,
+    // which is NOT an ECMAScript whitespace char → `Number("\u{0085}")` must be
+    // NaN) and under-accepts (it leaves U+FEFF / BOM, which IS one). The shared
+    // precise predicate matches the lexer exactly. An empty result is `+0`.
+    let t = s.trim_matches(js_runtime::value::is_str_white_space);
+    if t.is_empty() {
+        return Value::integer(0);
+    }
+    // StringToNumber's `StringNumericLiteral` carries NO leading sign outside
+    // `StrDecimalLiteral`, so the sign belongs only to the decimal/Infinity
+    // forms — `"-0x10"` is NaN. The radix prefixes therefore match only a bare
+    // (sign-less) body; a signed body ("-0x10", "+Infinity") falls through to
+    // `f64` parsing, which rejects the radix form as NaN and accepts signed
+    // Infinity/decimal literals directly.
+    let n = if let Some(digits) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        match parse_radix_digits(digits, 16) {
+            Some(n) => n,
+            None => return Value::number(f64::NAN),
+        }
+    } else if let Some(digits) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
+        match parse_radix_digits(digits, 8) {
+            Some(n) => n,
+            None => return Value::number(f64::NAN),
+        }
+    } else if let Some(digits) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        match parse_radix_digits(digits, 2) {
+            Some(n) => n,
+            None => return Value::number(f64::NAN),
+        }
+    } else {
+        match t.parse::<f64>() {
+            Ok(n) => n,
+            Err(_) => return Value::number(f64::NAN),
+        }
+    };
+    if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 {
+        Value::integer(n as i32)
+    } else {
+        Value::number(n)
+    }
+}
+
+/// Accumulate `digits` (in the given `radix`) into an `f64` with no integer cap;
+/// returns `None` on any digit outside the radix or an empty body (the literal
+/// grammar requires at least one digit after the prefix).
+fn parse_radix_digits(digits: &str, radix: u32) -> Option<f64> {
+    if digits.is_empty() {
+        return None;
+    }
+    let radix_f = radix as f64;
+    let mut acc = 0.0_f64;
+    for c in digits.chars() {
+        let d = c.to_digit(radix)?;
+        acc = acc * radix_f + d as f64;
+    }
+    Some(acc)
+}
+
 fn as_f64(v: &ValueData) -> Option<f64> {
     match v {
         ValueData::Number(n) => Some(*n),
@@ -8351,20 +8925,19 @@ fn num_value(v: Value) -> Value {
     }
 }
 
-fn add(a: Value, b: Value) -> Value {
-    use ValueData::*;
-    match (a.data().clone(), b.data().clone()) {
-        // String concatenation: if either side is a string, coerce both to string.
-        (String(_), _) | (_, String(_)) => Value::string(to_string(&a) + &to_string(&b)),
-        (Integer(x), Integer(y)) => match x.checked_add(y) {
-            Some(z) => Value::integer(z),
-            None => Value::number(x as f64 + y as f64),
-        },
-        _ => Value::number(num_f64(&a) + num_f64(&b)),
+/// Numeric `+` leaf: operates on already-coerced Number/Integer inputs (the
+/// string-vs-numeric decision is made in `op_add`, which calls this only on the
+/// numeric branch). Integer fast-path, else f64 add.
+fn numeric_add(a: Value, b: Value) -> Value {
+    if let (Some(x), Some(y)) = (as_int(&a), as_int(&b)) {
+        if let Some(z) = x.checked_add(y) {
+            return Value::integer(z);
+        }
     }
+    Value::number(num_f64(&a) + num_f64(&b))
 }
 
-fn sub(a: Value, b: Value) -> Value {
+fn numeric_sub(a: Value, b: Value) -> Value {
     if let (Some(x), Some(y)) = (as_int(&a), as_int(&b)) {
         if let Some(z) = x.checked_sub(y) {
             return Value::integer(z);
@@ -8373,7 +8946,7 @@ fn sub(a: Value, b: Value) -> Value {
     Value::number(num_f64(&a) - num_f64(&b))
 }
 
-fn mul(a: Value, b: Value) -> Value {
+fn numeric_mul(a: Value, b: Value) -> Value {
     if let (Some(x), Some(y)) = (as_int(&a), as_int(&b)) {
         if let Some(z) = x.checked_mul(y) {
             return Value::integer(z);
@@ -8382,15 +8955,15 @@ fn mul(a: Value, b: Value) -> Value {
     Value::number(num_f64(&a) * num_f64(&b))
 }
 
-fn div(a: Value, b: Value) -> Value {
+fn numeric_div(a: Value, b: Value) -> Value {
     Value::number(num_f64(&a) / num_f64(&b))
 }
 
-fn rem(a: Value, b: Value) -> Value {
+fn numeric_rem(a: Value, b: Value) -> Value {
     Value::number(num_f64(&a) % num_f64(&b))
 }
 
-fn pow(a: Value, b: Value) -> Value {
+fn numeric_pow(a: Value, b: Value) -> Value {
     Value::number(num_f64(&a).powf(num_f64(&b)))
 }
 
@@ -8495,37 +9068,301 @@ pub(crate) fn eq_strict(a: Value, b: Value) -> bool {
     }
 }
 
-fn eq_loose(a: Value, b: Value) -> bool {
+/// Direction for `op_compare` (Lt/Le/Gt/Ge). One body owns the both-String +
+/// NaN semantics for all four relational operators.
+#[derive(Copy, Clone)]
+enum OrdDir {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// The ECMAScript "Type" of a value for the abstract equality/relational
+/// algorithms (Integer and Number collapse to Number).
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum TypeTag {
+    Undefined,
+    Null,
+    Boolean,
+    Number,
+    String,
+    Symbol,
+    BigInt,
+    Object,
+}
+
+fn type_tag(v: &ValueData) -> TypeTag {
     use ValueData::*;
-    match (a.data(), b.data()) {
-        (Undefined, Null) | (Null, Undefined) => true,
-        // Same type → fall back to strict equality.
-        _ if std::mem::discriminant(a.data()) == std::mem::discriminant(b.data()) => {
-            eq_strict(a, b)
-        }
-        // Otherwise: loose numeric coercion for the milestone subset.
-        _ => {
-            let na = as_f64(a.data());
-            let nb = as_f64(b.data());
-            match (na, nb) {
-                (Some(x), Some(y)) => x == y,
-                _ => false,
-            }
+    match v {
+        Undefined => TypeTag::Undefined,
+        Null => TypeTag::Null,
+        Boolean(_) => TypeTag::Boolean,
+        Integer(_) | Number(_) => TypeTag::Number,
+        String(_) => TypeTag::String,
+        Symbol(_) => TypeTag::Symbol,
+        BigInt(_) => TypeTag::BigInt,
+        Object(_) | Function(_) | Generator(_) => TypeTag::Object,
+    }
+}
+
+/// Whether a TypeTag is a "primitive other than null/undefined/boolean/object"
+/// — the set an object operand of `==` is converted against.
+fn is_primitive_tag(t: TypeTag) -> bool {
+    matches!(
+        t,
+        TypeTag::Number | TypeTag::String | TypeTag::Symbol | TypeTag::BigInt
+    )
+}
+
+/// Which numeric binary operator an opcode selects. Drives both the pure
+/// Number/Integer leaf and the matching BigInt method, so `op_numeric_binary`
+/// handles both numeric types in one dispatch.
+#[derive(Copy, Clone)]
+enum NumericBinOp {
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Exp,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Ushr,
+}
+
+impl NumericBinOp {
+    /// The pure Number/Integer leaf (caller has already ensured neither operand
+    /// is a BigInt).
+    fn leaf(self) -> fn(Value, Value) -> Value {
+        use NumericBinOp::*;
+        match self {
+            Sub => numeric_sub,
+            Mul => numeric_mul,
+            Div => numeric_div,
+            Mod => numeric_rem,
+            Exp => numeric_pow,
+            BitAnd => bitand,
+            BitOr => bitor,
+            BitXor => bitxor,
+            Shl => shl,
+            Shr => shr,
+            Ushr => ushr,
         }
     }
 }
 
-fn cmp_lt(a: Value, b: Value) -> bool {
-    num_f64(&a) < num_f64(&b)
+/// Which unary numeric operator (Neg/Pos/BitNot). `op_numeric_unary` uses the
+/// pure Number/Integer leaf for non-BigInt operands and the matching BigInt
+/// method (Pos → TypeError) otherwise.
+#[derive(Copy, Clone)]
+enum UnaryOp {
+    Neg,
+    Pos,
+    BitNot,
 }
-fn cmp_le(a: Value, b: Value) -> bool {
-    num_f64(&a) <= num_f64(&b)
+
+impl UnaryOp {
+    fn leaf(self) -> fn(Value) -> Value {
+        use UnaryOp::*;
+        match self {
+            Neg => neg,
+            Pos => pos,
+            BitNot => bitnot,
+        }
+    }
 }
-fn cmp_gt(a: Value, b: Value) -> bool {
-    num_f64(&a) > num_f64(&b)
+
+/// Apply a binary op to two BigInts, raising the spec error for the
+/// out-of-range cases: division by zero → RangeError, `>>>` → TypeError.
+fn bigint_binop(op: NumericBinOp, x: &JsBigInt, y: &JsBigInt) -> Result<Value, InterpError> {
+    use NumericBinOp::*;
+    let result = match op {
+        Sub => x.sub(y),
+        Mul => x.mul(y),
+        Exp => x
+            .pow(y)
+            .ok_or_else(|| InterpError::Throw(range_error("exponent must be non-negative")))?,
+        BitAnd => x.bit_and(y),
+        BitOr => x.bit_or(y),
+        BitXor => x.bit_xor(y),
+        Shl => x
+            .shl(y)
+            .ok_or_else(|| InterpError::Throw(range_error("shift amount out of range")))?,
+        Shr => x
+            .shr(y)
+            .ok_or_else(|| InterpError::Throw(range_error("shift amount out of range")))?,
+        Ushr => {
+            return Err(InterpError::Throw(type_error(
+                "BigInts have no unsigned right shift; use '>>' instead",
+            )))
+        }
+        Div => x
+            .div_rem(y)
+            .map(|(q, _)| q)
+            .ok_or_else(|| InterpError::Throw(range_error("division by zero")))?,
+        Mod => x
+            .div_rem(y)
+            .map(|(_, r)| r)
+            .ok_or_else(|| InterpError::Throw(range_error("division by zero")))?,
+    };
+    Ok(Value::bigint(result))
 }
-fn cmp_ge(a: Value, b: Value) -> bool {
-    num_f64(&a) >= num_f64(&b)
+
+/// `bigint == y` where `y` is an f64 Number. The Number is reduced to its
+/// EXACT integer value (mantissa × 2^exponent) and compared against the BigInt,
+/// so `2n**53n + 1n == 2**53` is correctly `false` (no f64 rounding). NaN /
+/// ±Infinity / non-integer Numbers are never equal to a BigInt.
+fn bigint_eq_number(bigint_value: &Value, y: f64) -> bool {
+    let ValueData::BigInt(b) = bigint_value.data() else {
+        return false;
+    };
+    if y.is_nan() || y.is_infinite() || y.fract() != 0.0 {
+        return false;
+    }
+    if y == 0.0 {
+        return b.is_zero();
+    }
+    b == &integer_f64_to_bigint(y)
+}
+
+/// Reduce a finite, integer-valued f64 to its EXACT BigInt value by decomposing
+/// it into `mantissa * 2^exponent` (the IEEE-754 fields). The exponent shift is
+/// bounded by the f64 range, so this never overflows — EXCEPT `±0`, whose
+/// all-zero bit pattern has `exp_raw = -1023` (so `1 << -e` would be `1 <<
+/// 1075`); reduce zero directly.
+fn integer_f64_to_bigint(y: f64) -> JsBigInt {
+    if y == 0.0 {
+        return JsBigInt::zero();
+    }
+    let neg = y.is_sign_negative();
+    let bits = y.to_bits();
+    let exp_raw = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mant = (bits & 0xffff_ffff_fffff) as i64 | (1i64 << 52); // value = mant * 2^(exp_raw - 52)
+    let e = exp_raw - 52;
+    let m = JsBigInt::from_i64(mant);
+    let val = if e >= 0 {
+        m.shl(&JsBigInt(e.to_string())).unwrap_or(m)
+    } else {
+        // |self| divisible by 2^-e for an integer-valued f64, so the quotient is exact.
+        let divisor = JsBigInt::from_i64(1i64 << -e);
+        m.div_rem(&divisor).map(|(q, _)| q).unwrap_or(m)
+    };
+    if neg {
+        val.negated()
+    } else {
+        val
+    }
+}
+
+/// Map a lexicographic `Ordering` to a relational boolean per `OrdDir`.
+fn ord_apply(o: std::cmp::Ordering, dir: OrdDir) -> bool {
+    use std::cmp::Ordering::*;
+    match dir {
+        OrdDir::Lt => o == Less,
+        OrdDir::Le => o != Greater,
+        OrdDir::Gt => o == Greater,
+        OrdDir::Ge => o != Less,
+    }
+}
+
+/// Map an f64 comparison to a relational boolean per `OrdDir` (NaN makes all
+/// four return false — exactly the spec's `undefined` outcome).
+fn ord_apply_f64(x: f64, y: f64, dir: OrdDir) -> bool {
+    match dir {
+        OrdDir::Lt => x < y,
+        OrdDir::Le => x <= y,
+        OrdDir::Gt => x > y,
+        OrdDir::Ge => x >= y,
+    }
+}
+
+/// A post-`ToPrimitive` operand reduced to its relational-comparison value.
+/// `Incomparable` is the spec's `undefined` outcome (a `StringToBigInt` parse
+/// failure): it makes every direction of the comparison `false`.
+enum CmpNum {
+    Big(JsBigInt),
+    Num(f64),
+    Incomparable,
+}
+
+/// Coerce a (already-`ToPrimitive`) operand to its `CmpNum`. In `big_mode` a
+/// String parses via `StringToBigInt` (`JsBigInt::parse`); a failed parse yields
+/// `Incomparable`. Without a BigInt in play, Strings and Booleans coerce via
+/// ToNumber; a Symbol throws (it is never a valid numeric operand).
+fn cmp_num(v: &Value, big_mode: bool) -> Result<CmpNum, InterpError> {
+    Ok(match v.data() {
+        ValueData::BigInt(b) => CmpNum::Big(b.clone()),
+        ValueData::Number(n) => CmpNum::Num(*n),
+        ValueData::Integer(i) => CmpNum::Num(*i as f64),
+        ValueData::String(s) => {
+            if big_mode {
+                match JsBigInt::parse(s.as_str()) {
+                    Some(b) => CmpNum::Big(b),
+                    None => CmpNum::Incomparable,
+                }
+            } else {
+                CmpNum::Num(num_f64(&parse_str_to_number(v)))
+            }
+        }
+        ValueData::Boolean(b) => CmpNum::Num(if *b { 1.0 } else { 0.0 }),
+        ValueData::Null => CmpNum::Num(0.0),
+        ValueData::Undefined => CmpNum::Num(f64::NAN),
+        ValueData::Symbol(_) => {
+            return Err(InterpError::Throw(type_error(
+                "cannot convert a Symbol to a number",
+            )))
+        }
+        _ => CmpNum::Num(f64::NAN),
+    })
+}
+
+/// Reduce a relational comparison of two `CmpNum`s to the operator's boolean.
+/// `Incomparable`/`NaN` → false (the spec `undefined`) for all four directions;
+/// BigInt-vs-Number compares by exact mathematical value (ℝ) via
+/// `cmp_big_number`.
+fn ord_cmp(x: &CmpNum, y: &CmpNum, dir: OrdDir) -> bool {
+    match (x, y) {
+        (CmpNum::Incomparable, _) | (_, CmpNum::Incomparable) => false,
+        (CmpNum::Big(a), CmpNum::Big(b)) => ord_apply(a.cmp_signed(b), dir),
+        (CmpNum::Num(a), CmpNum::Num(b)) => ord_apply_f64(*a, *b, dir),
+        (CmpNum::Big(a), CmpNum::Num(b)) => ord_apply_opt(cmp_big_number(a, *b), dir),
+        (CmpNum::Num(a), CmpNum::Big(b)) => {
+            ord_apply_opt(cmp_big_number(b, *a).map(|o| o.reverse()), dir)
+        }
+    }
+}
+
+/// Apply an `Option<Ordering>` (None = `undefined`, → false for every dir).
+fn ord_apply_opt(o: Option<std::cmp::Ordering>, dir: OrdDir) -> bool {
+    match o {
+        Some(ord) => ord_apply(ord, dir),
+        None => false,
+    }
+}
+
+/// Compare a BigInt against a Number by exact mathematical value (ℝ), the
+/// §13.10.1 mixed-type outcome. `NaN` → None (`undefined`). A finite integer
+/// Number reduces to its exact BigInt for a precise comparison (so
+/// `2n**53n+1n < 2**53` is false); a non-integer Number compares as f64 (a
+/// BigInt reduced to f64 — lossy only past 2^53, where a non-integer Number
+/// cannot land). ±∞ compare against the BigInt's sign as expected.
+fn cmp_big_number(b: &JsBigInt, n: f64) -> Option<std::cmp::Ordering> {
+    if n.is_nan() {
+        None
+    } else if n.is_infinite() {
+        Some(if n > 0.0 {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        })
+    } else if n.fract() == 0.0 {
+        Some(b.cmp_signed(&integer_f64_to_bigint(n)))
+    } else {
+        b.to_f64().partial_cmp(&n)
+    }
 }
 
 fn is_truthy(v: &Value) -> bool {
@@ -8548,6 +9385,15 @@ pub(crate) fn to_string(v: &Value) -> String {
             "Symbol({})",
             symbol.description.as_deref().unwrap_or_default()
         ),
+        ValueData::BigInt(b) => b.0.clone(),
+        ValueData::Generator(g) => {
+            let tag = if g.borrow().is_async {
+                "AsyncGenerator"
+            } else {
+                "Generator"
+            };
+            format!("[object {tag}]")
+        }
         ValueData::Object(o) => {
             let b = o.borrow();
             if b.is_exotic_array {
@@ -8644,7 +9490,16 @@ fn format_number(n: f64) -> String {
             scientific
         }
     } else if n.fract() == 0.0 && n.abs() < 1e21 {
-        format!("{}", n as i64)
+        // Whole numbers below 1e21: the full decimal expansion. Casting to
+        // `i64` saturates for `i64::MAX < n < 1e21` (so `String(1e20)` wrongly
+        // became `9223372036854775807`); Rust's f64 `Display` prints the
+        // shortest round-trip decimal for this range instead. `ToString(-0)`
+        // is `"0"`, not `"-0"`.
+        if n == 0.0 {
+            "0".to_string()
+        } else {
+            format!("{}", n)
+        }
     } else {
         format!("{}", n)
     }
@@ -8956,6 +9811,12 @@ pub(crate) fn delete_property(obj: &Value, key: &Value) -> bool {
 
 fn type_error(message: &str) -> Value {
     crate::builtins::error_ctor(&Value::undefined(), &[Value::string(message)], "TypeError")
+}
+
+/// A `RangeError` value (used by BigInt division-by-zero and out-of-range
+/// exponent/shift — ECMA-262 §13.5 et al. raise RangeError for these).
+fn range_error(message: &str) -> Value {
+    crate::builtins::error_ctor(&Value::undefined(), &[Value::string(message)], "RangeError")
 }
 
 fn constant_string(module: &BytecodeModule, index: u16) -> String {

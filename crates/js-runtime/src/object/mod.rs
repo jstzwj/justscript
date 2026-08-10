@@ -76,6 +76,34 @@ pub struct ProxyData {
     pub handler: Value,
 }
 
+/// Which primitive family owns a wrapper object's `primitive_value` internal
+/// slot (ECMA-262 §20.1–§21.1: `[[NumberData]]`, `[[StringData]]`,
+/// `[[BooleanData]]`, `[[SymbolData]]`, `[[BigIntData]]`). Each wrapper object
+/// carries exactly one such slot; a family's prototype methods consult it via
+/// the corresponding `ThisXxxValue` abstraction, which checks the brand so a
+/// method invoked on a receiver of the wrong family throws (e.g.
+/// `Number.prototype.valueOf.call(new Boolean(true))` → TypeError).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrimitiveBrand {
+    Number,
+    String,
+    Boolean,
+    Symbol,
+    BigInt,
+}
+
+/// A primitive wrapper object's non-reflectable `[[XxxData]]` internal slot.
+/// Unlike a property, this is invisible to `[[OwnPropertyKeys]]` /
+/// `getOwnPropertyNames` / `[]` access — it is observed only by the owning
+/// family's prototype methods. `brand` distinguishes the five spec-internal
+/// slots; `value` is the boxed primitive a correct `valueOf` / `toString`
+/// returns.
+#[derive(Clone, Debug)]
+pub struct PrimitiveSlot {
+    pub brand: PrimitiveBrand,
+    pub value: Value,
+}
+
 /// `Arguments Exotic Object` internal slots (ECMA-262 §10.4.4).
 ///
 /// When `mapped` is true (sloppy mode + simple parameter list) the numeric
@@ -183,6 +211,13 @@ pub struct ObjectData {
     /// VM-internal Iterator Record. The wrapper object is never exposed by a
     /// language operation; it lets bytecode locals retain the record fields.
     pub iterator_record: Option<crate::value::IteratorRecord>,
+    /// The non-reflectable primitive internal slot (`[[XxxData]]`) of a
+    /// primitive wrapper object, tagged by [`PrimitiveBrand`]. Invisible to
+    /// property enumeration and `[]` access (so
+    /// `Object.getOwnPropertyNames(new Number(1))` is empty); read only by the
+    /// family's prototype methods (`Number.prototype.valueOf` etc.) via the
+    /// brand-checked `ThisXxxValue` abstraction.
+    pub primitive_slot: Option<PrimitiveSlot>,
     /// `%AsyncFromSyncIterator%` internal slot: the SYNCHRONOUS `IteratorRecord`
     /// this async-from-sync iterator wrapper adapts (ECMA-262 25.1.4.2
     /// `CreateAsyncFromSyncIterator`). Present only on wrapper objects whose

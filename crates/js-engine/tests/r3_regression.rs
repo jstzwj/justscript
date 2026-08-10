@@ -1018,17 +1018,37 @@ fn wrapper_proto_constructor_points_back() {
 
 #[test]
 fn number_proto_value_of_on_proto_itself() {
-    // Calling valueOf on the bare prototype (no [[PrimitiveValue]] slot) must
-    // not throw: the native falls back to `this`, returning the proto object.
-    assert_str("typeof Number.prototype.valueOf()", "object");
+    // `%NumberPrototype%` is itself a Number wrapper carrying a Number
+    // `primitive_slot` (= 0), so `Number.prototype.valueOf()` is `0` (typeof
+    // "number"), not a throw and not the prototype object. (The incompatible-
+    // receiver throw — `Number.prototype.valueOf.call({})` — is gated in
+    // toprimitive.rs.)
+    assert_str("typeof Number.prototype.valueOf()", "number");
 }
 
 #[test]
 fn number_proto_to_string_tag() {
-    // @@toStringTag defaults to the spec name on each primitive prototype.
-    assert_str("Number.prototype[Symbol.toStringTag]", "Number");
-    assert_str("Boolean.prototype[Symbol.toStringTag]", "Boolean");
+    // Per §19.4.3 / §21.x only Symbol/BigInt prototypes OWN @@toStringTag;
+    // Number/Boolean/String do NOT (their wrappers classify via the builtin
+    // brand), so the property is undefined through the proto chain.
+    assert!(matches!(
+        ok_value("Number.prototype[Symbol.toStringTag]"),
+        ValueData::Undefined
+    ));
+    assert!(matches!(
+        ok_value("Boolean.prototype[Symbol.toStringTag]"),
+        ValueData::Undefined
+    ));
     assert_str("Symbol.prototype[Symbol.toStringTag]", "Symbol");
+    // The wrappers still classify via the builtin brand, not the tag property.
+    assert_str(
+        "Object.prototype.toString.call(new Number(1))",
+        "[object Number]",
+    );
+    assert_str(
+        "Object.prototype.toString.call(new Boolean(true))",
+        "[object Boolean]",
+    );
 }
 
 #[test]

@@ -14,6 +14,7 @@ use js_runtime::object::{
     PropertyKey,
 };
 use js_runtime::value::{JsFunction, Value, ValueData};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Builtin method ids (must follow the generator ids 0..=2 in `default_natives`).
@@ -170,14 +171,11 @@ pub mod id {
     /// `{value, done}` result, mirroring the indexing iterator protocol the
     /// engine's intrinsic path already used.
     pub const INDEX_ITERATOR_NEXT: u16 = 137;
-    /// `valueOf`/`toString` installed on `%NumberPrototype%` /
-    /// `%BooleanPrototype%` / `%SymbolPrototype%` / `%BigIntPrototype%`. Both
-    /// read `this.[[PrimitiveValue]]` (the slot `box_primitive` writes on every
-    /// primitive wrapper): `valueOf` returns the primitive verbatim, `toString`
-    /// coerces it to a string. They live on the prototype so
-    /// `Number.prototype.valueOf` / `.toString` are observable functions and
-    /// wrappers inherit them through the prototype chain once their
-    /// `[[Prototype]]` is wired to the matching `%XxxPrototype%`.
+    /// Legacy generic `valueOf`/`toString` ids (no longer installed on any
+    /// prototype — superseded by the per-family `*_PROTO_VALUE_OF` /
+    /// `*_PROTO_TO_STRING` natives, which carry the family brand). The dispatch
+    /// arms remain as correct generic readers (return the `primitive_slot` of a
+    /// wrapper receiver) in case a stale function object still references them.
     pub const WRAPPER_PROTO_VALUE_OF: u16 = 138;
     pub const WRAPPER_PROTO_TO_STRING: u16 = 139;
     /// `%ThrowTypeError%` — the shared accessor function used as both the getter
@@ -219,8 +217,58 @@ pub mod id {
     /// `%AsyncIteratorPrototype%[Symbol.asyncIterator]` — the identity method
     /// (returns `this`), ECMA-262 27.1.4.2.
     pub const ASYNC_ITERATOR_IDENTITY: u16 = 149;
+    /// `%ObjectPrototype%.valueOf` — ECMA-262 §19.1.3.7: returns `ToObject(this
+    /// value)` (for an object receiver, `this` itself). Installed as a REAL
+    /// non-enumerable method on `%ObjectPrototype%` so `OrdinaryToPrimitive` finds
+    /// a callable `valueOf` on every ordinary object through the prototype chain.
+    pub const OBJECT_PROTO_VALUE_OF: u16 = 150;
+    /// `%ObjectPrototype%.toString` — ECMA-262 §19.1.3.6: returns
+    /// `` `[object <tag>]` ``, where `<tag>` is an own `Symbol.toStringTag` (if a
+    /// String) else the object's `[[Class]]`. The string result is what lets a
+    /// plain object convert to a primitive via `OrdinaryToPrimitive`.
+    pub const OBJECT_PROTO_TO_STRING: u16 = 151;
+    /// `%ArrayPrototype%.toString` — ECMA-262 §23.1.3.30: joins the array with
+    /// `","`. Installed as a real non-enumerable method on `%ArrayPrototype%` so
+    /// it shadows the generic `%ObjectPrototype%.toString` and `String([1,2,3])`
+    /// / `` `${arr}` `` / `arr + ""` once again produce `"1,2,3"` (previously
+    /// this lived only in the now-removed `ordinary_to_primitive` fallback).
+    pub const ARRAY_PROTO_TO_STRING: u16 = 152;
+    /// `%ErrorPrototype%.toString` — ECMA-262 §20.5.3.1: `"name: message"`
+    /// (omitting the `: message` when the message is empty, and the `name:` when
+    /// the name is empty). Installed on every error prototype for the same reason
+    /// as `ARRAY_PROTO_TO_STRING`.
+    pub const ERROR_PROTO_TO_STRING: u16 = 153;
+    /// `%SymbolPrototype%[Symbol.toPrimitive]` — ECMA-262 §19.4.3.4.1:
+    /// `ThisSymbolValue(this)` returns the symbol for a Symbol primitive OR a
+    /// Symbol wrapper (it does NOT throw on a wrapper), so
+    /// `Object(s)[Symbol.toPrimitive]() === s`. The throw for
+    /// `String(Object(Symbol()))` therefore happens later, at `ToString(symbol)`
+    /// — not inside `@@toPrimitive`. (The bare `String(Symbol())` descriptive
+    /// special case stays allowed.)
+    pub const SYMBOL_TO_PRIMITIVE: u16 = 154;
+    /// Per-family `Xxx.prototype.valueOf` (§20.x.3.1): each performs the
+    /// brand-checked `ThisXxxValue` — a primitive of the family, or a wrapper
+    /// object carrying the family's `primitive_slot`, else TypeError — and
+    /// returns the primitive. The brand check makes cross-family calls throw
+    /// (`Number.prototype.valueOf.call(new Boolean(true))` → TypeError) and the
+    /// non-reflectable slot makes `Object.getOwnPropertyNames(new Number(1))`
+    /// empty.
+    pub const NUMBER_PROTO_VALUE_OF: u16 = 155;
+    pub const BOOLEAN_PROTO_VALUE_OF: u16 = 156;
+    pub const STRING_PROTO_VALUE_OF: u16 = 157;
+    pub const BIGINT_PROTO_VALUE_OF: u16 = 158;
+    pub const SYMBOL_PROTO_VALUE_OF: u16 = 159;
+    /// Per-family `Xxx.prototype.toString`: brand-checked `ThisXxxValue` then
+    /// `ToString` of the primitive (Number honours a `radix` argument;
+    /// String returns the string itself; Symbol yields the descriptive
+    /// `"Symbol(desc)"`). Cross-family calls throw.
+    pub const NUMBER_PROTO_TO_STRING: u16 = 160;
+    pub const BOOLEAN_PROTO_TO_STRING: u16 = 161;
+    pub const STRING_PROTO_TO_STRING: u16 = 162;
+    pub const BIGINT_PROTO_TO_STRING: u16 = 163;
+    pub const SYMBOL_PROTO_TO_STRING: u16 = 164;
     /// One-past-the-last id (for registering the dispatch table).
-    pub const COUNT: u16 = 150;
+    pub const COUNT: u16 = 165;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -287,6 +335,7 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
         }),
         ValueData::Symbol(_) => Some(match name {
             "toString" => SYMBOL_TO_STRING,
+            "valueOf" => SYMBOL_PROTO_VALUE_OF,
             _ => return None,
         }),
         ValueData::Object(o) if o.borrow().is_exotic_array => Some(match name {
@@ -322,14 +371,30 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
             "catch" => PROMISE_CATCH,
             _ => return None,
         }),
-        ValueData::Object(o) if matches!(o.borrow().class, "Number" | "String" | "Boolean") => {
-            Some(match name {
-                "valueOf" => WRAPPER_VALUE_OF,
+        ValueData::Object(o)
+            if name == "valueOf"
+                && matches!(
+                    o.borrow().class,
+                    "Number" | "String" | "Boolean" | "Symbol" | "BigInt"
+                ) =>
+        {
+            // A wrapper's own valueOf is the family's brand-checked native (the
+            // fast path fires only for a matching receiver, where the brand
+            // check trivially passes; cross-family `.call(...)` rejects via the
+            // prototype-installed native).
+            let class = o.borrow().class;
+            Some(match class {
+                "Number" => NUMBER_PROTO_VALUE_OF,
+                "Boolean" => BOOLEAN_PROTO_VALUE_OF,
+                "String" => STRING_PROTO_VALUE_OF,
+                "Symbol" => SYMBOL_PROTO_VALUE_OF,
+                "BigInt" => BIGINT_PROTO_VALUE_OF,
                 _ => return None,
             })
         }
         ValueData::String(_) => Some(match name {
             "toString" => SYMBOL_TO_STRING,
+            "valueOf" => STRING_PROTO_VALUE_OF,
             "charAt" => STR_CHAR_AT,
             "charCodeAt" => STR_CHAR_CODE_AT,
             "codePointAt" => STR_CODE_POINT_AT,
@@ -358,6 +423,17 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
         ValueData::Integer(_) | ValueData::Number(_) => Some(match name {
             "toFixed" => NUM_TO_FIXED,
             "toString" => NUM_TO_STRING,
+            "valueOf" => NUMBER_PROTO_VALUE_OF,
+            _ => return None,
+        }),
+        ValueData::Boolean(_) => Some(match name {
+            "valueOf" => BOOLEAN_PROTO_VALUE_OF,
+            "toString" => BOOLEAN_PROTO_TO_STRING,
+            _ => return None,
+        }),
+        ValueData::BigInt(_) => Some(match name {
+            "valueOf" => BIGINT_PROTO_VALUE_OF,
+            "toString" => BIGINT_PROTO_TO_STRING,
             _ => return None,
         }),
         _ => None,
@@ -469,35 +545,137 @@ impl NativeFn for Builtin {
             PARSE_FLOAT => parse_float(&args),
             IS_NAN => Value::boolean(arg_f64(&args, 0).unwrap_or(f64::NAN).is_nan()),
             IS_FINITE => Value::boolean(arg_f64(&args, 0).map(|n| n.is_finite()).unwrap_or(false)),
-            NUMBER_FN => to_number(&args),
-            STRING_FN => Value::string(args.get(0).map(to_string).unwrap_or_default()),
+            NUMBER_FN => {
+                // Number(value) — FULL ToNumber via the shared ToPrimitive trunk,
+                // so Number({valueOf(){return 7}}) === 7. A BigInt yields its
+                // Number value (Number(1n) === 1, no throw). Number() → +0.
+                let value = match args.into_iter().next() {
+                    Some(v) => number_coerce(interp, module, v)?,
+                    None => Value::integer(0),
+                };
+                return Ok(NativeResult::Value(value));
+            }
+            STRING_FN => {
+                // String(value) — ToPrimitive(string) + ToString, with the bare
+                // `String(Symbol())` descriptive-string special case (no throw).
+                // String() with no arg → "".
+                let value = match args.into_iter().next() {
+                    None => Value::string(String::new()),
+                    Some(v) => string_coerce(interp, module, v)?,
+                };
+                return Ok(NativeResult::Value(value));
+            }
             BOOLEAN_FN => Value::boolean(args.get(0).map(|v| is_truthy(v)).unwrap_or(false)),
             ARRAY_CTOR => crate::interp::make_array(args, interp.array_prototype()),
             MAP_CTOR => collection_object("Map"),
             SET_CTOR => collection_object("Set"),
-            WRAPPER_VALUE_OF => {
-                crate::interp::get_property(&this, &Value::string("[[PrimitiveValue]]"))
-            }
-            WRAPPER_PROTO_VALUE_OF => {
-                // `this.[[PrimitiveValue]]` — the slot box_primitive writes on
-                // every primitive wrapper. Falls back to `this` itself when the
-                // receiver has no slot (e.g. `Number.prototype.valueOf()`), so
-                // the method never throws on a bare prototype call.
-                let slot = crate::interp::get_property(&this, &Value::string("[[PrimitiveValue]]"));
-                if matches!(slot.data(), ValueData::Undefined) {
-                    this.clone()
-                } else {
-                    slot
+            WRAPPER_VALUE_OF | WRAPPER_PROTO_VALUE_OF => {
+                // Legacy generic valueOf (no longer installed on any prototype;
+                // the per-family *_PROTO_VALUE_OF natives below are). Kept
+                // correct for safety: returns the `primitive_slot` of a wrapper
+                // receiver (boxing a primitive first), else TypeError.
+                let receiver = interp.to_object(&this)?;
+                let v = match receiver.data() {
+                    ValueData::Object(o) => {
+                        o.borrow().primitive_slot.as_ref().map(|s| s.value.clone())
+                    }
+                    _ => None,
+                };
+                match v {
+                    Some(value) => value,
+                    None => {
+                        return Err(InterpError::Throw(type_error_value(
+                            "valueOf requires a wrapper receiver",
+                        )))
+                    }
                 }
             }
+            NUMBER_PROTO_VALUE_OF => {
+                return this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Number)
+                    .map(NativeResult::Value);
+            }
+            BOOLEAN_PROTO_VALUE_OF => {
+                return this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Boolean)
+                    .map(NativeResult::Value);
+            }
+            STRING_PROTO_VALUE_OF => {
+                return this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::String)
+                    .map(NativeResult::Value);
+            }
+            BIGINT_PROTO_VALUE_OF => {
+                return this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::BigInt)
+                    .map(NativeResult::Value);
+            }
+            SYMBOL_PROTO_VALUE_OF => {
+                return this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Symbol)
+                    .map(NativeResult::Value);
+            }
             WRAPPER_PROTO_TO_STRING => {
-                let slot = crate::interp::get_property(&this, &Value::string("[[PrimitiveValue]]"));
-                let primitive = if matches!(slot.data(), ValueData::Undefined) {
-                    &this
-                } else {
-                    &slot
+                // Legacy generic toString (no longer installed): ToString of the
+                // receiver's `primitive_slot` (boxing a primitive first).
+                let receiver = interp.to_object(&this)?;
+                let prim = match receiver.data() {
+                    ValueData::Object(o) => o
+                        .borrow()
+                        .primitive_slot
+                        .as_ref()
+                        .map(|s| s.value.clone())
+                        .unwrap_or(receiver.clone()),
+                    _ => receiver.clone(),
                 };
-                Value::string(to_string(primitive))
+                Value::string(to_string(&prim))
+            }
+            NUMBER_PROTO_TO_STRING => {
+                let n = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Number)?;
+                let radix = resolve_radix(interp, module, &args)?;
+                return num_to_string(&n, radix);
+            }
+            BOOLEAN_PROTO_TO_STRING => {
+                let b = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Boolean)?;
+                Value::string(to_string(&b))
+            }
+            STRING_PROTO_TO_STRING => {
+                let s = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::String)?;
+                Value::string(to_string(&s))
+            }
+            BIGINT_PROTO_TO_STRING => {
+                let b = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::BigInt)?;
+                let radix = resolve_radix(interp, module, &args)?;
+                let s = if let ValueData::BigInt(bi) = b.data() {
+                    // Base 10 is the stored canonical signed decimal; any other
+                    // base is pure-integer radix conversion (never via f64).
+                    if radix == 10 {
+                        bi.0.clone()
+                    } else {
+                        bi.to_radix(radix as u32)
+                    }
+                } else {
+                    unreachable!("this_wrapper_value(BigInt) yielded a non-BigInt")
+                };
+                return Ok(NativeResult::Value(Value::string(s)));
+            }
+            SYMBOL_PROTO_TO_STRING => {
+                let s = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Symbol)?;
+                Value::string(to_string(&s))
+            }
+            OBJECT_PROTO_VALUE_OF => {
+                // §20.1.3.7: ToObject(this) — a primitive receiver boxes to a
+                // wrapper object, so `typeof Object.prototype.valueOf.call(1)`
+                // is "object" (not "number").
+                return Ok(NativeResult::Value(interp.to_object(&this)?));
+            }
+            OBJECT_PROTO_TO_STRING => {
+                let tag = object_to_string_tag_value(interp, module, &this)?;
+                return Ok(NativeResult::Value(Value::string(format!(
+                    "[object {}]",
+                    tag
+                ))));
+            }
+            ARRAY_PROTO_TO_STRING => {
+                return array_to_string(interp, module, &this).map(NativeResult::Value);
+            }
+            ERROR_PROTO_TO_STRING => {
+                return error_proto_to_string(interp, module, &this).map(NativeResult::Value);
             }
             THROW_TYPE_ERROR => {
                 // `%ThrowTypeError%`: every invocation (as a function, a getter,
@@ -511,6 +689,16 @@ impl NativeFn for Builtin {
                 args.first().map(to_string),
             )),
             SYMBOL_TO_STRING => Value::string(to_string(&this)),
+            SYMBOL_TO_PRIMITIVE => {
+                // §19.4.3.4.1 `ThisSymbolValue`: a Symbol primitive OR a Symbol
+                // wrapper (object carrying the Symbol `primitive_slot`) returns
+                // the symbol; anything else throws. So `Object(s)[@@toPrimitive]()`
+                // returns the symbol (does NOT throw) — the throw for
+                // `String(Object(Symbol()))` happens later, at ToString(symbol),
+                // not here.
+                return this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Symbol)
+                    .map(NativeResult::Value);
+            }
             FUNCTION_CALL => {
                 let receiver = args.first().cloned().unwrap_or_else(Value::undefined);
                 return interp
@@ -527,8 +715,16 @@ impl NativeFn for Builtin {
             OBJECT_HAS_OWN | OBJECT_PROP_ENUM => {
                 return object_prototype_query(&this, &args, self.id == OBJECT_PROP_ENUM)
             }
-            OBJECT_LOOKUP_GETTER => object_lookup_getter(&this, &args),
-            OBJECT_LOOKUP_SETTER => object_lookup_accessor(&this, &args, false),
+            OBJECT_LOOKUP_GETTER => {
+                let key = to_property_key_arg(interp, module, args, 0)?;
+                return Ok(NativeResult::Value(object_lookup_getter(&this, &key)));
+            }
+            OBJECT_LOOKUP_SETTER => {
+                let key = to_property_key_arg(interp, module, args, 0)?;
+                return Ok(NativeResult::Value(object_lookup_accessor(
+                    &this, &key, false,
+                )));
+            }
             OBJECT_CTOR => {
                 // A constructor call (`new Object()` or `super()` in a derived
                 // class) must keep the instance the construct path prepared —
@@ -561,8 +757,15 @@ impl NativeFn for Builtin {
             OBJECT_SET_PROTO => return object_set_prototype(&args),
             OBJECT_IS_EXTENSIBLE => Value::boolean(object_is_extensible(&args)),
             OBJECT_PREVENT_EXTENSIONS => return object_prevent_extensions(&args, false),
-            OBJECT_GET_OWN_DESC => return object_get_own_descriptor(&args),
-            OBJECT_DEFINE_PROP => return object_define_property(&args, false),
+            OBJECT_GET_OWN_DESC => {
+                return object_get_own_descriptor(&to_property_key_arg(interp, module, args, 1)?)
+            }
+            OBJECT_DEFINE_PROP => {
+                return object_define_property(
+                    &to_property_key_arg(interp, module, args, 1)?,
+                    false,
+                )
+            }
             OBJECT_GET_OWN_NAMES => {
                 object_own_keys(&args, OwnKeyKind::Strings, interp.array_prototype())
             }
@@ -571,19 +774,37 @@ impl NativeFn for Builtin {
             }
             OBJECT_FREEZE => return object_freeze(&args),
             OBJECT_IS_FROZEN => Value::boolean(object_is_frozen(&args)),
-            REFLECT_DEFINE_PROP => return object_define_property(&args, true),
-            REFLECT_DELETE_PROP => Value::boolean(reflect_delete_property(&args)),
+            REFLECT_DEFINE_PROP => {
+                return object_define_property(&to_property_key_arg(interp, module, args, 1)?, true)
+            }
+            REFLECT_DELETE_PROP => {
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                reflect_require_object(&target)?;
+                Value::boolean(reflect_delete_property(&to_property_key_arg(
+                    interp, module, args, 1,
+                )?))
+            }
             REFLECT_GET => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                reflect_require_object(&target)?;
+                let args = to_property_key_arg(interp, module, args, 1)?;
                 let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
                 let receiver = args.get(2).cloned().unwrap_or_else(|| target.clone());
                 return interp
                     .get_property_value(module, &target, &key, &receiver)
                     .map(NativeResult::Value);
             }
-            REFLECT_HAS => Value::boolean(reflect_has(&args)),
+            REFLECT_HAS => {
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                reflect_require_object(&target)?;
+                Value::boolean(reflect_has(&to_property_key_arg(interp, module, args, 1)?))
+            }
             REFLECT_PREVENT_EXTENSIONS => return object_prevent_extensions(&args, true),
-            REFLECT_SET => Value::boolean(reflect_set(&args)),
+            REFLECT_SET => {
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                reflect_require_object(&target)?;
+                Value::boolean(reflect_set(&to_property_key_arg(interp, module, args, 1)?))
+            }
             REFLECT_OWN_KEYS => object_own_keys(&args, OwnKeyKind::All, interp.array_prototype()),
             ARRAY_IS_ARRAY => Value::boolean(
                 matches!(args.get(0).map(|v| v.data().clone()), Some(ValueData::Object(o)) if o.borrow().is_exotic_array),
@@ -612,7 +833,10 @@ impl NativeFn for Builtin {
                 return json_parse(&args, interp.array_prototype(), interp.object_prototype())
             }
             NUM_TO_FIXED => return num_to_fixed(&this, &args),
-            NUM_TO_STRING => return num_to_string(&this, &args),
+            NUM_TO_STRING => {
+                let radix = resolve_radix(interp, module, &args)?;
+                return num_to_string(&this, radix);
+            }
             NUM_IS_INTEGER => Value::boolean(num_is_integer(&args)),
             NUM_IS_FINITE => {
                 Value::boolean(arg_f64(&args, 0).map(|n| n.is_finite()).unwrap_or(false))
@@ -1496,6 +1720,59 @@ fn type_error_value(message: &str) -> Value {
     error_ctor(&Value::undefined(), &[Value::string(message)], "TypeError")
 }
 
+/// Construct a fresh `RangeError` value (a catchable JS error, used by
+/// `toString` radix validation in place of an `Internal` error which cannot be
+/// caught by user `try/catch`).
+fn range_error_value(message: &str) -> Value {
+    error_ctor(&Value::undefined(), &[Value::string(message)], "RangeError")
+}
+
+/// Shared radix resolution for `%NumberPrototype%.toString` and
+/// `%BigIntPrototype%.toString` (ECMA-262 §7.1.5 `ToIntegerOrInfinity` applied
+/// to the optional `radix` argument, then the [2,36] range check of §21.1.3.6 /
+/// §20.4.3.4). Both prototype methods route through this single entry so their
+/// radix semantics can never diverge.
+///   - `radix` absent / `undefined` → 10
+///   - otherwise `ToNumber(arg)`: a Symbol/BigInt → `TypeError`; an object runs
+///     its observable `ToPrimitive(number)`, so a throwing `valueOf` propagates
+///   - NaN / ±0 → 0; finite → truncate toward zero; ±Infinity preserved
+///   - not in [2,36] → a JS `RangeError` (catchable — never `Internal`)
+fn resolve_radix(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<i64, InterpError> {
+    let radix_mv: f64 = if args.is_empty() || matches!(args[0].data(), ValueData::Undefined) {
+        10.0
+    } else {
+        // §7.1.5 ToIntegerOrInfinity(args[0]).
+        let prim = interp.to_primitive(
+            module,
+            args[0].clone(),
+            crate::interp::ToPrimitiveHint::Number,
+        )?;
+        let num = crate::interp::to_number_of_primitive(&prim)?; // Symbol/BigInt → TypeError
+        let n = match num.data() {
+            ValueData::Integer(i) => *i as f64,
+            ValueData::Number(x) => *x,
+            _ => 0.0,
+        };
+        if n.is_nan() || n == 0.0 {
+            0.0
+        } else if n.is_infinite() {
+            n
+        } else {
+            n.trunc()
+        }
+    };
+    if !(2.0..=36.0).contains(&radix_mv) {
+        return Err(InterpError::Throw(range_error_value(
+            "radix must be an integer between 2 and 36",
+        )));
+    }
+    Ok(radix_mv as i64)
+}
+
 fn collection_object(class: &'static str) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
     object.borrow_mut().class = class;
@@ -1507,30 +1784,286 @@ fn collection_object(class: &'static str) -> Value {
     Value::object(object)
 }
 
+/// `%ObjectPrototype%.toString` tag (ECMA-262 §19.1.3.6): an own
+/// `Symbol.toStringTag` (the well-known id) that is a String wins; otherwise the
+/// tag is the spec `[[Class]]`-derived name (the object's `class` field, falling
+/// back to `"Object"`). Direct primitive receivers map to their builtin tag, so
+/// `Object.prototype.toString.call("x")` is `"[object String]"`.
+/// `%ObjectPrototype%.toString` tag (ECMA-262 §19.1.3.6). The
+/// `Symbol.toStringTag` of an object is read via **`[[Get]]`** (not a direct
+/// own-data lookup), so an inherited tag, an accessor getter, or a Proxy trap
+/// fires — and a throwing getter propagates. The tag must be a String, else
+/// the object's `[[Class]]` name is used. Direct primitive receivers map to
+/// their builtin tag, so `Object.prototype.toString.call("x")` is
+/// `"[object String]"`.
+/// `%ErrorPrototype%.toString` (ECMA-262 §20.5.3.1):
+/// 1. `O = this value`; if Type(O) is not Object → TypeError (so
+///    `Error.prototype.toString.call(1)` throws; unlike valueOf there is NO
+///    ToObject coercion).
+/// 2. `name = Get(O, "name")`; undefined → `"Error"`, else `ToString(name)`
+///    (a throwing `name.toString` propagates here).
+/// 3. `msg = Get(O, "message")`; undefined → `""`, else `ToString(msg)`.
+///
+/// The `Get` → `ToString` steps are INTERLEAVED per spec (not both-Get-then-
+/// both-ToString): a throwing `ToString(name)` aborts BEFORE the `message`
+/// getter runs. `Get` is observable (`get_property_value`) so accessors fire.
+fn error_proto_to_string(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<Value, InterpError> {
+    if !matches!(
+        this.data(),
+        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_)
+    ) {
+        return Err(InterpError::Throw(type_error_value(
+            "Error.prototype.toString requires an object receiver",
+        )));
+    }
+    let name_val = interp.get_property_value(module, this, &Value::string("name"), this)?;
+    let name = if matches!(name_val.data(), ValueData::Undefined) {
+        "Error".to_string()
+    } else {
+        crate::interp::to_string_of_primitive(&interp.to_primitive(
+            module,
+            name_val,
+            crate::interp::ToPrimitiveHint::String,
+        )?)?
+    };
+    let msg_val = interp.get_property_value(module, this, &Value::string("message"), this)?;
+    let message = if matches!(msg_val.data(), ValueData::Undefined) {
+        String::new()
+    } else {
+        crate::interp::to_string_of_primitive(&interp.to_primitive(
+            module,
+            msg_val,
+            crate::interp::ToPrimitiveHint::String,
+        )?)?
+    };
+    let value = if name.is_empty() {
+        message
+    } else if message.is_empty() {
+        name
+    } else {
+        format!("{name}: {message}")
+    };
+    Ok(Value::string(value))
+}
+
+fn object_to_string_tag_value(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<String, InterpError> {
+    Ok(match this.data() {
+        ValueData::Undefined => "Undefined".to_string(),
+        ValueData::Null => "Null".to_string(),
+        ValueData::Integer(_) | ValueData::Number(_) => "Number".to_string(),
+        ValueData::String(_) => "String".to_string(),
+        ValueData::Boolean(_) => "Boolean".to_string(),
+        ValueData::Symbol(_) => "Symbol".to_string(),
+        ValueData::BigInt(_) => "BigInt".to_string(),
+        ValueData::Function(_) => "Function".to_string(),
+        ValueData::Generator(_) => "Generator".to_string(),
+        ValueData::Object(o) => {
+            let tag = interp.get_property_value(
+                module,
+                this,
+                &Value::symbol(js_runtime::value::JsSymbol::to_string_tag()),
+                this,
+            )?;
+            if let ValueData::String(s) = tag.data() {
+                s.as_str().to_string()
+            } else {
+                let class = o.borrow().class;
+                if class.is_empty() {
+                    "Object".to_string()
+                } else {
+                    class.to_string()
+                }
+            }
+        }
+    })
+}
+
+/// `Array.prototype.toString` (ECMA-262 §23.1.3.30): ToObject(this), then
+/// `Get("join")`; if it is callable, Call it with no arguments (so a USER
+/// override of `join` wins, and the builtin `join` defaults its separator to
+/// `","`); otherwise fall back to `%ObjectPrototype%.toString` (which honours
+/// `@@toStringTag`).
+fn array_to_string(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<Value, InterpError> {
+    let obj = interp.to_object(this)?;
+    let join = interp.get_property_value(module, &obj, &Value::string("join"), &obj)?;
+    if join.as_function().is_some() {
+        interp.call_value(module, join, vec![], obj)
+    } else {
+        let tag = object_to_string_tag_value(interp, module, &obj)?;
+        Ok(Value::string(format!("[object {}]", tag)))
+    }
+}
+
+/// `String(value)` coercion (ECMA-262 §21.1.1.1): a directly-passed Symbol
+/// returns its descriptive string WITHOUT throwing (unlike ToString, which
+/// throws on a bare Symbol). Any other value goes through the shared
+/// ToPrimitive(string) + ToString-of-primitive trunk — a Symbol produced by the
+/// conversion still throws. Shared by the `String()` call form and `new String()`.
+fn string_coerce(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<Value, InterpError> {
+    if let ValueData::Symbol(sym) = value.data() {
+        return Ok(Value::string(format!(
+            "Symbol({})",
+            sym.description.as_deref().unwrap_or_default()
+        )));
+    }
+    let prim = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    Ok(Value::string(crate::interp::to_string_of_primitive(&prim)?))
+}
+
+/// Map a wrapper `[[Class]]` name to its primitive family brand.
+fn brand_for_class(class: &str) -> Option<js_runtime::object::PrimitiveBrand> {
+    use js_runtime::object::PrimitiveBrand;
+    Some(match class {
+        "Number" => PrimitiveBrand::Number,
+        "String" => PrimitiveBrand::String,
+        "Boolean" => PrimitiveBrand::Boolean,
+        "Symbol" => PrimitiveBrand::Symbol,
+        "BigInt" => PrimitiveBrand::BigInt,
+        _ => return None,
+    })
+}
+
+/// The brand-checked `ThisXxxValue` abstraction shared by every wrapper
+/// family's `valueOf`/`toString` (ECMA-262 §20.x.3): a primitive of `brand` is
+/// returned as-is; an object carrying the matching `primitive_slot` returns the
+/// slot's primitive; anything else throws TypeError. This is what makes
+/// cross-family calls (`Number.prototype.valueOf.call(new Boolean(true))`) and
+/// plain-object receivers (`Number.prototype.valueOf.call({})`) throw, while
+/// `(5).valueOf()` (unboxed primitive) and `new Number(5).valueOf()` succeed.
+fn this_wrapper_value(
+    this: &Value,
+    brand: js_runtime::object::PrimitiveBrand,
+) -> Result<Value, InterpError> {
+    use js_runtime::object::PrimitiveBrand;
+    match this.data() {
+        ValueData::Object(o) => {
+            let b = o.borrow();
+            match &b.primitive_slot {
+                Some(slot) if slot.brand == brand => Ok(slot.value.clone()),
+                _ => Err(InterpError::Throw(type_error_value(
+                    "Xxx.prototype method requires a compatible receiver",
+                ))),
+            }
+        }
+        ValueData::Integer(_) | ValueData::Number(_) if brand == PrimitiveBrand::Number => {
+            Ok(this.clone())
+        }
+        ValueData::String(_) if brand == PrimitiveBrand::String => Ok(this.clone()),
+        ValueData::Boolean(_) if brand == PrimitiveBrand::Boolean => Ok(this.clone()),
+        ValueData::Symbol(_) if brand == PrimitiveBrand::Symbol => Ok(this.clone()),
+        ValueData::BigInt(_) if brand == PrimitiveBrand::BigInt => Ok(this.clone()),
+        _ => Err(InterpError::Throw(type_error_value(
+            "Xxx.prototype method requires a compatible receiver",
+        ))),
+    }
+}
+
+/// `Number(value)` coercion (ECMA-262 §20.1.1.1): `ToNumeric(value)`, then a
+/// BigInt result yields its Number value (no throw), so `Number(1n) === 1` and
+/// `Number(Object(1n)) === 1` (the object's `valueOf` is consulted via
+/// `ToPrimitive` inside `ToNumeric`), while `+1n` (which uses `ToNumber`
+/// proper) throws. Shared by the call and construct paths so they never
+/// diverge.
+fn number_coerce(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<Value, InterpError> {
+    let numeric = interp.to_numeric(module, value)?;
+    match numeric.data() {
+        ValueData::BigInt(b) => Ok(Value::number(b.to_f64())),
+        _ => Ok(numeric),
+    }
+}
+
+/// ToPropertyKey the property-key argument (at `index`) of a builtin that
+/// receives `[..., key, ...]` (e.g. `Object.defineProperty(O, P, Desc)`), so the
+/// builtin runs user `toString`/`valueOf` exactly once via the shared trunk and
+/// every downstream `prop_name` site sees an already-converted String/Symbol key.
+/// Returns the args vec with the converted key in place.
+fn to_property_key_arg(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    mut args: Vec<Value>,
+    index: usize,
+) -> Result<Vec<Value>, InterpError> {
+    if args.len() > index {
+        let key = std::mem::replace(&mut args[index], Value::undefined());
+        args[index] = interp.to_property_key_value(module, key)?;
+    }
+    Ok(args)
+}
+
 pub(crate) fn construct_builtin(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
     callee: &Value,
     args: &[Value],
     array_proto: Option<Value>,
-    realm: &js_runtime::realm::Realm,
-) -> Option<Value> {
+    realm: &Rc<RefCell<js_runtime::realm::Realm>>,
+) -> Result<Option<Value>, InterpError> {
     use id::*;
-    let native = callee.as_function()?.native?;
+    let native = match callee.as_function().and_then(|f| f.native) {
+        Some(n) => n,
+        None => return Ok(None),
+    };
     let (class, primitive) = match native {
-        NUMBER_FN => ("Number", Some(to_number(args))),
-        STRING_FN => (
-            "String",
-            Some(Value::string(
-                args.first().map(to_string).unwrap_or_default(),
-            )),
-        ),
+        NUMBER_FN => {
+            let p = match args.first() {
+                Some(v) => number_coerce(interp, modules, v.clone())?,
+                None => Value::integer(0),
+            };
+            ("Number", Some(p))
+        }
+        STRING_FN => {
+            // Construct (`new String(value)`): ToString(value) directly — NO
+            // step-2a Symbol-descriptive shortcut (that applies only to the
+            // `String(value)` call form) — so `new String(Symbol())` throws
+            // TypeError.
+            let p = match args.first() {
+                Some(v) => {
+                    let prim = interp.to_primitive(
+                        modules,
+                        v.clone(),
+                        crate::interp::ToPrimitiveHint::String,
+                    )?;
+                    Value::string(crate::interp::to_string_of_primitive(&prim)?)
+                }
+                None => Value::string(String::new()),
+            };
+            ("String", Some(p))
+        }
         BOOLEAN_FN => (
             "Boolean",
             Some(Value::boolean(args.first().map(is_truthy).unwrap_or(false))),
         ),
-        ARRAY_CTOR => return Some(crate::interp::make_array(args.to_vec(), array_proto)),
-        MAP_CTOR => return Some(collection_object("Map")),
-        SET_CTOR => return Some(collection_object("Set")),
-        _ => return None,
+        ARRAY_CTOR => return Ok(Some(crate::interp::make_array(args.to_vec(), array_proto))),
+        MAP_CTOR => return Ok(Some(collection_object("Map"))),
+        SET_CTOR => return Ok(Some(collection_object("Set"))),
+        _ => return Ok(None),
+    };
+    // Borrow the realm ONLY here, after the user-code coercion above (which may
+    // itself re-borrow `interp.ctx.realm` through `object_prototype()`). Holding
+    // a `Ref` across the coercion would panic on that re-borrow.
+    let proto = {
+        let realm_guard = realm.borrow();
+        wrapper_proto(&realm_guard, class)
     };
     let object = js_runtime::object::ObjectData::new_handle();
     {
@@ -1539,15 +2072,14 @@ pub(crate) fn construct_builtin(
         // Link the wrapper to the matching intrinsic prototype so
         // `new Number(1) instanceof Number` walks the real chain (the
         // constructor's `.prototype` is the same handle by identity).
-        b.proto = wrapper_proto(realm, class);
+        b.proto = proto;
+        // The [[XxxData]] internal slot — non-reflectable, family-branded.
+        b.primitive_slot = Some(js_runtime::object::PrimitiveSlot {
+            brand: brand_for_class(class).expect("construct_builtin: known family"),
+            value: primitive.unwrap(),
+        });
     }
-    let value = Value::object(object);
-    crate::interp::set_property(
-        &value,
-        &Value::string("[[PrimitiveValue]]"),
-        primitive.unwrap(),
-    );
-    Some(value)
+    Ok(Some(Value::object(object)))
 }
 
 fn validate_namespace_bindings(value: &Value) -> Result<(), InterpError> {
@@ -2147,6 +2679,20 @@ fn reflect_set(args: &[Value]) -> bool {
     let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let value = args.get(2).cloned().unwrap_or_else(Value::undefined);
     crate::interp::set_property_checked(target, &key, value)
+}
+
+/// The Reflect operations (§27.1) throw TypeError if `target` is not an
+/// Object — and they do so BEFORE `ToPropertyKey(key)`, so a throwing key
+/// conversion is never observed for a bad target.
+fn reflect_require_object(target: &Value) -> Result<(), InterpError> {
+    if crate::interp::obj_as_object(target).is_none() {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string("Reflect: first argument must be an object")],
+            "TypeError",
+        )));
+    }
+    Ok(())
 }
 
 // ---- helpers --------------------------------------------------------------
@@ -3177,6 +3723,35 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         }
         _ => {}
     }
+    // `%ObjectPrototype%.valueOf` / `.toString` — REAL non-enumerable methods
+    // (ECMA-262 §19.1.3.7 / §19.1.3.6). They are writable, non-enumerable,
+    // configurable (the spec attributes for prototype methods). Installing them
+    // makes `OrdinaryToPrimitive` find a callable conversion method on every
+    // ordinary object through the prototype chain, so the previous
+    // `"[object Object]"` fallback in `ordinary_to_primitive` is no longer
+    // needed and has been removed.
+    if let js_runtime::value::ValueData::Object(proto_handle) = object_prototype.data() {
+        let mut proto = proto_handle.borrow_mut();
+        let attr = Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        proto.properties.insert(
+            "valueOf".to_string(),
+            js_runtime::object::PropertyDescriptor::Data {
+                value: native_fn("valueOf", OBJECT_PROTO_VALUE_OF),
+                attr,
+            },
+        );
+        proto.properties.insert(
+            "toString".to_string(),
+            js_runtime::object::PropertyDescriptor::Data {
+                value: native_fn("toString", OBJECT_PROTO_TO_STRING),
+                attr,
+            },
+        );
+    }
     globals.insert("Object".to_string(), object_constructor);
     globals.insert(
         "Reflect".to_string(),
@@ -3258,12 +3833,39 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                             },
                         },
                     );
-                    // `%SuppressedError.prototype%` carries the `name`
-                    // ("SuppressedError") and default `message` (""), and its
-                    // [[Prototype]] is `%Error.prototype%` (ECMA-262 Properties
-                    // of the SuppressedError Prototype Object). The instance
-                    // therefore exposes `name`/`message` through the prototype
-                    // chain rather than as own properties.
+                    if name == "Error" {
+                        // `%ErrorPrototype%.toString` ("name: message") — the
+                        // ONLY error toString. Subclass prototypes inherit it
+                        // through their [[Prototype]] → `%ErrorPrototype%`
+                        // chain, so `TypeError.prototype.toString ===
+                        // Error.prototype.toString` holds (a single method, not
+                        // a per-subclass clone).
+                        proto_handle.borrow_mut().properties.insert(
+                            "toString".to_string(),
+                            js_runtime::object::PropertyDescriptor::Data {
+                                value: native_fn("toString", ERROR_PROTO_TO_STRING),
+                                attr: Attribute {
+                                    writable: true,
+                                    enumerable: false,
+                                    configurable: true,
+                                },
+                            },
+                        );
+                    } else if let Some(error_ctor) = globals.get("Error") {
+                        // A subclass prototype's [[Prototype]] is
+                        // `%ErrorPrototype%` — toString/constructor resolve
+                        // through the chain instead of a cloned own method.
+                        let error_proto =
+                            crate::interp::get_property(error_ctor, &Value::string("prototype"));
+                        if error_proto.is_object() {
+                            proto_handle.borrow_mut().proto = Some(error_proto);
+                        }
+                    }
+                    // `%SuppressedError.prototype%` carries `name`
+                    // ("SuppressedError") and default `message` (""). Its
+                    // [[Prototype]] is `%Error.prototype%` (set by the else
+                    // branch above); the instance exposes `name`/`message`
+                    // through the prototype chain rather than as own properties.
                     if name == "SuppressedError" {
                         let mut proto_data = proto_handle.borrow_mut();
                         for (key, value) in [
@@ -3281,15 +3883,6 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                                     },
                                 },
                             );
-                        }
-                        if let Some(error_ctor) = globals.get("Error") {
-                            let error_proto = crate::interp::get_property(
-                                error_ctor,
-                                &Value::string("prototype"),
-                            );
-                            if error_proto.is_object() {
-                                proto_data.proto = Some(error_proto);
-                            }
                         }
                     }
                 }
@@ -3637,39 +4230,6 @@ fn parse_float(args: &[Value]) -> Value {
                 Value::number(f64::NAN)
             }
         }
-    }
-}
-
-fn to_number(args: &[Value]) -> Value {
-    if args.is_empty() {
-        return Value::integer(0);
-    }
-    let v = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    match v.data() {
-        ValueData::Integer(i) => Value::integer(*i),
-        ValueData::Number(n) => Value::number(*n),
-        ValueData::Boolean(b) => Value::integer(if *b { 1 } else { 0 }),
-        ValueData::Null => Value::integer(0),
-        ValueData::Undefined => Value::number(f64::NAN),
-        ValueData::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                Value::integer(0)
-            } else if let Ok(n) = t.parse::<f64>() {
-                if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 {
-                    Value::integer(n as i32)
-                } else {
-                    Value::number(n)
-                }
-            } else if t == "Infinity" || t == "+Infinity" {
-                Value::number(f64::INFINITY)
-            } else if t == "-Infinity" {
-                Value::number(f64::NEG_INFINITY)
-            } else {
-                Value::number(f64::NAN)
-            }
-        }
-        _ => Value::number(f64::NAN),
     }
 }
 
@@ -4657,16 +5217,17 @@ fn num_to_fixed(this: &Value, args: &[Value]) -> Result<NativeResult, InterpErro
     ))))
 }
 
-fn num_to_string(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
-    let n = arg_f64(&[this.clone()], 0).unwrap_or(f64::NAN);
-    let radix = arg_int(args, 0).unwrap_or(10);
+fn num_to_string(this: &Value, radix: i64) -> Result<NativeResult, InterpError> {
+    // `radix` is already validated to be in 2..=36 by the shared `resolve_radix`
+    // entry; an out-of-range value raises a catchable `RangeError` there (never
+    // an `Internal` error, which `try/catch` could not observe).
+    let n = match this.data() {
+        ValueData::Integer(i) => *i as f64,
+        ValueData::Number(x) => *x,
+        _ => f64::NAN,
+    };
     if radix == 10 {
         return Ok(NativeResult::Value(Value::string(format_number_simple(n))));
-    }
-    if !(2..=36).contains(&radix) {
-        return Err(InterpError::Internal(
-            "toString() radix must be 2..36".into(),
-        ));
     }
     let int_part = n.trunc() as i64;
     let frac = n - n.trunc();
@@ -4676,8 +5237,8 @@ fn num_to_string(this: &Value, args: &[Value]) -> Result<NativeResult, InterpErr
         let mut s = String::new();
         let mut v = int_part.abs();
         while v > 0 {
-            s.push(char::from_digit((v % radix as i64) as u32, radix as u32).unwrap());
-            v /= radix as i64;
+            s.push(char::from_digit((v % radix) as u32, radix as u32).unwrap());
+            v /= radix;
         }
         if int_part < 0 {
             s.push('-');
@@ -4889,19 +5450,20 @@ fn str_search(this: &Value, args: &[Value]) -> isize {
 ///
 /// - `null` / `undefined` → TypeError.
 /// - Objects (Object/Function/Generator) → returned unchanged.
-/// - Number/String/Boolean/Symbol primitives → boxed into a wrapper object
-///   carrying `[[PrimitiveValue]]` (a non-enumerable data property) and a
-///   `valueOf` native that returns it. String wrappers additionally expose
-///   indexed character data properties plus `length`, so `CopyDataProperties`
-///   and `[[OwnPropertyKeys]]` observe them exactly like a spec string exotic
-///   object.
+/// - Number/String/Boolean/Symbol/BigInt primitives → boxed into a wrapper
+///   object carrying the NON-REFLECTABLE `primitive_slot` internal slot (its
+///   value returned by the family's `valueOf`); `valueOf`/`toString` are
+///   inherited from the matching prototype. String wrappers additionally
+///   expose indexed character data properties plus `length` (real own
+///   enumerable properties), so `CopyDataProperties` and `[[OwnPropertyKeys]]`
+///   observe them exactly like a spec string exotic object.
 ///
 /// Wrapper `[[Prototype]]` resolves to the matching realm intrinsic
 /// (`%NumberPrototype%` / `%BooleanPrototype%` / `%SymbolPrototype%` /
 /// `%BigIntPrototype%` / `%StringPrototype%`) via [`wrapper_proto`], so
 /// `Object(1) instanceof Number` walks the real prototype chain. The
-/// `[[PrimitiveValue]]` slot remains the load-bearing field read by `valueOf`
-/// and boxing-aware algorithms.
+/// `primitive_slot` is the load-bearing field read by `valueOf`/`toString` and
+/// boxing-aware algorithms.
 pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Value, InterpError> {
     match value.data() {
         ValueData::Null | ValueData::Undefined => Err(InterpError::Throw(type_error_value(
@@ -4962,10 +5524,12 @@ pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Valu
 }
 
 /// Build a primitive wrapper object: `class` is the [[Class]], `primitive` is
-/// stored under the non-enumerable `[[PrimitiveValue]]` slot, and a `valueOf`
-/// native (`WRAPPER_VALUE_OF`) returns it. `indexed` pairs are installed as
-/// enumerable data properties (used by the String wrapper for `length` + char
-/// indices).
+/// stored in the NON-REFLECTABLE `primitive_slot` internal slot (invisible to
+/// `getOwnPropertyNames` / `[]` access; read only by the family's brand-checked
+/// `valueOf`/`toString`), and `[[Prototype]]` is wired to the matching realm
+/// intrinsic so the wrapper inherits those methods. `indexed` pairs are
+/// installed as ordinary own data properties (used by the String wrapper for
+/// `length` + char indices — those ARE real enumerable properties).
 fn box_primitive(
     class: &'static str,
     primitive: Value,
@@ -4977,32 +5541,11 @@ fn box_primitive(
         let mut b = handle.borrow_mut();
         b.class = class;
         b.proto = proto;
-        // [[PrimitiveValue]]: non-enumerable, non-writable, non-configurable —
-        // mirrors the spec's internal-slot posture (it is observed only by
-        // `valueOf` / boxing-aware internal algorithms, never by enumeration).
-        b.properties.insert(
-            "[[PrimitiveValue]]".to_string(),
-            PropertyDescriptor::Data {
-                value: primitive,
-                attr: Attribute::read_only(),
-            },
-        );
-        // `valueOf` resolves to the WRAPPER_VALUE_OF native. Installed as a
-        // non-enumerable method so enumeration (CopyDataProperties etc.) does
-        // not copy it.
-        let mut value_of = JsFunction::new("valueOf", 0, 0);
-        value_of.native = Some(id::WRAPPER_VALUE_OF);
-        b.properties.insert(
-            "valueOf".to_string(),
-            PropertyDescriptor::Data {
-                value: Value::function(value_of),
-                attr: Attribute {
-                    writable: true,
-                    enumerable: false,
-                    configurable: true,
-                },
-            },
-        );
+        // The [[XxxData]] internal slot — non-reflectable, family-branded.
+        b.primitive_slot = Some(js_runtime::object::PrimitiveSlot {
+            brand: brand_for_class(class).expect("box_primitive: known family"),
+            value: primitive,
+        });
         for (name, value) in indexed {
             b.properties.insert(name, PropertyDescriptor::data(value));
         }
@@ -5092,13 +5635,11 @@ fn string_proto_iterator(this: &Value) -> Result<NativeResult, InterpError> {
     let string_value = match this.data() {
         ValueData::String(_) => this.clone(),
         ValueData::Object(o) => {
-            // A String wrapper carries [[PrimitiveValue]].
+            // A String wrapper carries its string in the `primitive_slot`.
             let borrowed = o.borrow();
-            match borrowed.properties.get("[[PrimitiveValue]]") {
-                Some(PropertyDescriptor::Data { value, .. })
-                    if matches!(value.data(), ValueData::String(_)) =>
-                {
-                    value.clone()
+            match &borrowed.primitive_slot {
+                Some(slot) if slot.brand == js_runtime::object::PrimitiveBrand::String => {
+                    slot.value.clone()
                 }
                 _ => {
                     drop(borrowed);
@@ -5198,6 +5739,23 @@ fn step_index_iterator(it: &Value) -> Value {
 /// prototypes, `GetMethod(Symbol.iterator)` returns `undefined` for ordinary
 /// objects, so `get_iterator_record` raises the "not iterable" TypeError in VM
 /// code, which correctly enters the current frame's handler.
+/// Install a real non-enumerable `%ArrayPrototype%.toString` (join ",") on the
+/// realm's array prototype so it shadows the generic `%ObjectPrototype%.toString`
+/// during ToPrimitive. Called once from the realm bootstrap.
+pub fn install_array_prototype_to_string(array_proto: &JsObject) {
+    array_proto.borrow_mut().properties.insert(
+        "toString".to_string(),
+        PropertyDescriptor::Data {
+            value: native_fn("toString", id::ARRAY_PROTO_TO_STRING),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+}
+
 pub fn install_iterator_builtins(array_proto: &JsObject, string_proto: &JsObject) -> Value {
     let sym = js_runtime::value::JsSymbol::iterator();
     let mut array_iter = JsFunction::new("[Symbol.iterator]", 0, 0);
@@ -5246,9 +5804,10 @@ pub fn install_iterator_builtins(array_proto: &JsObject, string_proto: &JsObject
 /// interpreter bootstrap (which creates the proto handles and installs the
 /// Number/Boolean/Symbol globals).
 ///
-/// `valueOf` and `toString` resolve to the `WRAPPER_PROTO_VALUE_OF` /
-/// `WRAPPER_PROTO_TO_STRING` natives — both read `this.[[PrimitiveValue]]`,
-/// the slot `box_primitive` writes on every wrapper. They are installed as
+/// `valueOf` and `toString` resolve to the per-family `*_PROTO_VALUE_OF` /
+/// `*_PROTO_TO_STRING` natives — each performs the brand-checked
+/// `ThisXxxValue` against the receiver's non-reflectable `primitive_slot` (the
+/// slot `box_primitive` writes on every wrapper). They are installed as
 /// `{writable:true, enumerable:false, configurable:true}` data properties,
 /// mirroring `%ObjectPrototype%`'s own method posture.
 ///
@@ -5265,15 +5824,69 @@ pub fn install_iterator_builtins(array_proto: &JsObject, string_proto: &JsObject
 /// directly after creating the proto handles.
 pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
     use id::*;
-    // (proto handle, class name for @@toStringTag, global constructor name to
-    // rewire, optional) for each primitive family.
-    let entries: [(Option<&JsObject>, &'static str, Option<&'static str>); 5] = [
-        (realm.number_proto.as_ref(), "Number", Some("Number")),
-        (realm.boolean_proto.as_ref(), "Boolean", Some("Boolean")),
-        (realm.symbol_proto.as_ref(), "Symbol", Some("Symbol")),
-        (realm.string_proto.as_ref(), "String", Some("String")),
-        // BigInt has no global constructor yet; methods only.
-        (realm.bigint_proto.as_ref(), "BigInt", None),
+    use js_runtime::object::PrimitiveBrand;
+    // (proto handle, @@toStringTag, global ctor name to rewire, family brand,
+    //  per-family valueOf/toString native ids, and the family's zero primitive
+    //  installed as the proto's OWN `primitive_slot` so
+    //  `Number.prototype.valueOf()` is `0`, not a throw). Per spec
+    //  `%SymbolPrototype%` / `%BigIntPrototype%` are ORDINARY objects (no
+    //  internal slot), so their `valueOf`/`toString` throw on the proto itself —
+    //  they carry `None` for the zero.
+    #[allow(clippy::type_complexity)]
+    let entries: Vec<(
+        Option<JsObject>,
+        &'static str,
+        Option<&'static str>,
+        PrimitiveBrand,
+        u16,
+        u16,
+        Option<Value>,
+    )> = vec![
+        (
+            realm.number_proto.as_ref().cloned(),
+            "Number",
+            Some("Number"),
+            PrimitiveBrand::Number,
+            NUMBER_PROTO_VALUE_OF,
+            NUMBER_PROTO_TO_STRING,
+            Some(Value::integer(0)),
+        ),
+        (
+            realm.boolean_proto.as_ref().cloned(),
+            "Boolean",
+            Some("Boolean"),
+            PrimitiveBrand::Boolean,
+            BOOLEAN_PROTO_VALUE_OF,
+            BOOLEAN_PROTO_TO_STRING,
+            Some(Value::boolean(false)),
+        ),
+        (
+            realm.symbol_proto.as_ref().cloned(),
+            "Symbol",
+            Some("Symbol"),
+            PrimitiveBrand::Symbol,
+            SYMBOL_PROTO_VALUE_OF,
+            SYMBOL_PROTO_TO_STRING,
+            None,
+        ),
+        (
+            realm.string_proto.as_ref().cloned(),
+            "String",
+            Some("String"),
+            PrimitiveBrand::String,
+            STRING_PROTO_VALUE_OF,
+            STRING_PROTO_TO_STRING,
+            Some(Value::string("")),
+        ),
+        (
+            realm.bigint_proto.as_ref().cloned(),
+            "BigInt",
+            None,
+            PrimitiveBrand::BigInt,
+            BIGINT_PROTO_VALUE_OF,
+            BIGINT_PROTO_TO_STRING,
+            None,
+        ),
     ];
 
     let method_attr = Attribute {
@@ -5282,17 +5895,28 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
         configurable: true,
     };
 
-    for (proto, tag, ctor_global) in entries {
-        let Some(proto) = proto.cloned() else {
+    for (proto, tag, ctor_global, brand, value_of_id, to_string_id, proto_zero) in entries {
+        let Some(proto) = proto else {
             continue;
         };
-        // `valueOf` / `toString`: read `this.[[PrimitiveValue]]`.
+        // Per-family `valueOf` / `toString`: brand-checked `ThisXxxValue`.
+        // `Number.prototype.toString.length` is 1 (the `radix` argument); every
+        // other family's toString/valueOf is length 0.
+        let to_string_length: u16 = if brand == PrimitiveBrand::Number {
+            1
+        } else {
+            0
+        };
         let mut value_of = JsFunction::new("valueOf", 0, 0);
-        value_of.native = Some(WRAPPER_PROTO_VALUE_OF);
-        let mut to_string_fn = JsFunction::new("toString", 0, 0);
-        to_string_fn.native = Some(WRAPPER_PROTO_TO_STRING);
+        value_of.native = Some(value_of_id);
+        let mut to_string_fn = JsFunction::new("toString", 0, to_string_length);
+        to_string_fn.native = Some(to_string_id);
         {
             let mut b = proto.borrow_mut();
+            // The prototype's builtin `[[Class]]` name: `%ObjectPrototype%.toString`
+            // derives "[object Number]" / "[object Boolean]" / ... from this (NOT
+            // from an own @@toStringTag — only Symbol/BigInt carry one, below).
+            b.class = tag;
             b.properties.insert(
                 "valueOf".into(),
                 PropertyDescriptor::Data {
@@ -5307,15 +5931,34 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                     attr: method_attr,
                 },
             );
-            // `@@toStringTag` — defaults to the spec names ("Number" etc.).
-            let sym = js_runtime::value::JsSymbol::to_string_tag();
-            b.insert_symbol_property(
-                sym.id,
-                PropertyDescriptor::Data {
-                    value: Value::string(tag),
-                    attr: method_attr,
-                },
-            );
+            // `@@toStringTag` — ONLY `%SymbolPrototype%` / `%BigIntPrototype%`
+            // own it (§19.4.3 / §21.x), as a NON-writable, non-enumerable,
+            // CONFIGURABLE data property. Number/Boolean/String.prototype do
+            // NOT carry one: their wrappers classify via the builtin brand
+            // (`class` above), so a wrapper has no @@toStringTag property at
+            // all — `(new Number(1))[Symbol.toStringTag] === undefined`.
+            if matches!(brand, PrimitiveBrand::Symbol | PrimitiveBrand::BigInt) {
+                let sym = js_runtime::value::JsSymbol::to_string_tag();
+                b.insert_symbol_property(
+                    sym.id,
+                    PropertyDescriptor::Data {
+                        value: Value::string(tag),
+                        attr: Attribute {
+                            writable: false,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    },
+                );
+            }
+            // `%NumberPrototype%` / `%StringPrototype%` / `%BooleanPrototype%`
+            // ARE wrappers carrying the family's zero internal slot, so
+            // `Number.prototype.valueOf()` is `0` (not a throw). The slot is
+            // non-reflectable and brand-checked, so a plain `{}` receiver (no
+            // slot) does NOT inherit a value — its `valueOf()` throws.
+            if let Some(zero) = proto_zero {
+                b.primitive_slot = Some(js_runtime::object::PrimitiveSlot { brand, value: zero });
+            }
         }
 
         // Rewire the constructor's `prototype` property to this proto handle,
@@ -5364,6 +6007,29 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                 }
             }
         }
+    }
+
+    // `%SymbolPrototype%[Symbol.toPrimitive]` — present ONLY on
+    // Symbol.prototype (not the other wrapper protos). §19.4.3.4.1:
+    // `ThisSymbolValue` returns the symbol for a Symbol primitive OR a Symbol
+    // wrapper (it does NOT throw on a wrapper), so `Object(s)[@@toPrimitive]()`
+    // === s; `String(Object(Symbol()))` still throws, but at the later
+    // `ToString(symbol)` — not here. Installed length 1 (the `hint`),
+    // non-writable, non-enumerable, CONFIGURABLE.
+    if let Some(symbol_proto) = realm.symbol_proto.clone() {
+        let mut to_prim = JsFunction::new("[Symbol.toPrimitive]", 0, 1);
+        to_prim.native = Some(SYMBOL_TO_PRIMITIVE);
+        symbol_proto.borrow_mut().insert_symbol_property(
+            js_runtime::value::JsSymbol::to_primitive().id,
+            PropertyDescriptor::Data {
+                value: Value::function(to_prim),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
     }
 }
 
@@ -5777,16 +6443,14 @@ mod to_object_tests {
         };
         let b = handle.borrow();
         assert_eq!(b.class, "Number");
-        let pv = b
-            .properties
-            .get("[[PrimitiveValue]]")
-            .and_then(|d| match d {
-                PropertyDescriptor::Data { value, .. } => Some(value.clone()),
+        // The [[NumberData]] internal slot is NON-reflectable: not a property.
+        assert!(b.properties.get("[[PrimitiveValue]]").is_none());
+        let pv_int = b.primitive_slot.as_ref().map(|slot| {
+            assert_eq!(slot.brand, js_runtime::object::PrimitiveBrand::Number);
+            match slot.value.data() {
+                ValueData::Integer(i) => Some(*i),
                 _ => None,
-            });
-        let pv_int = pv.map(|v| match v.data() {
-            ValueData::Integer(i) => Some(*i),
-            _ => None,
+            }
         });
         assert_eq!(pv_int, Some(Some(42)));
     }

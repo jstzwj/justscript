@@ -107,6 +107,15 @@ pub enum Opcode {
     Div,
     Mod,
     Exp,
+    // `++`/`--` (§13.4.3 prefix / §13.4.4 postfix). `ToNumeric` converts the
+    // operand (object → valueOf, exactly once) and is emitted by `compile_update`
+    // right after the target load — BEFORE the postfix `Dup`, so the postfix
+    // "old value" is the converted primitive (1n), not the raw object. `Inc`/
+    // `Dec` are then a pure ±1/±1n delta (BigInt unit is 1n, §13.4.3/§13.4.4):
+    // they must NOT re-run ToNumeric, which would call valueOf a second time.
+    ToNumeric,
+    Inc,
+    Dec,
     // comparison
     Eq,
     StrictEq,
@@ -273,10 +282,32 @@ pub enum Opcode {
     SetSuperProp,
     /// Read a property through the current method's super base.
     GetSuperProp,
+    /// Compound super read (`super[p] op= ...`, `super[p]++`, `super[p] &&= ...`):
+    /// pop the key, ToPropertyKey it ONCE (writing the converted key back into
+    /// the local slot named by the operand), then read through the super base.
+    /// A later `SetSuperProp` reuses that converted key (ToPropertyKey is
+    /// idempotent on an already-converted key), so the user conversion runs
+    /// exactly once across the get+set — mirroring `GetMemberRef` for ordinary
+    /// members, which the 2026 Reference Record contract requires.
+    GetSuperMemberRef,
     /// Pop object + key, push the property.
     GetProp,
     /// Pop value + key + object.
     SetProp,
+    /// Compound member read (`a[p] op= ...`, `a[p]++`, `a[p] &&= ...`): pop
+    /// object + key, null-check the base, ToPropertyKey the key ONCE (writing
+    /// the converted key back into the local slot named by the operand), then
+    /// push the current property value. A later `SetProp` reuses that converted
+    /// key (ToPropertyKey is idempotent on an already-converted key), so user
+    /// conversion runs exactly once across the get+set.
+    GetMemberRef,
+    /// Resolve a member Reference's key without reading or writing: pop key,
+    /// null-check the base (still on the stack below it), ToPropertyKey the key
+    /// ONCE and stash the converted key into the operand local slot. The base is
+    /// left on the stack for a later `SetProp`/`GetProp` to consume. Used by
+    /// computed property names in object literals, where spec orders the key's
+    /// ToPropertyKey ahead of the value (§13.2.5.5).
+    PrepareMemberRef,
     /// Define a public class field (`enumerable: true`).
     DefineDataProperty,
     /// Define a public class method (`enumerable: false`).
@@ -447,6 +478,7 @@ impl Opcode {
             | Opcode::DefinePrivateSetterTemplate
             | Opcode::PrivateIn => Constant,
             Opcode::LdaLocal | Opcode::StaLocal | Opcode::InitLocal => Local,
+            Opcode::GetMemberRef | Opcode::PrepareMemberRef | Opcode::GetSuperMemberRef => Local,
             Opcode::LdaUpvalue | Opcode::StaUpvalue | Opcode::InitUpvalue => Upvalue,
             Opcode::LdaFunction => Function,
             Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue | Opcode::JumpIfNullish => {

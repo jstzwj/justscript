@@ -1195,8 +1195,21 @@ fn compile_class_value(
 
     // Build the user-visible constructor body. Instance fields execute through
     // a separate initializer at the base/derived construction boundary.
+    // A class is always strict mode code: push a strict context for the
+    // constructor, every method/accessor, and the instance/static initializers
+    // compiled below. `compile_function_value` reads `current_strict()` for the
+    // method/accessor BytecodeFunctions; the inline ctor and initializers set
+    // `is_strict` directly. (Heritage + computed-key expressions are compiled by
+    // the caller in the enclosing context, outside this push.)
+    let strict_depth_before_class = ctx.strict_stack.len();
+    ctx.strict_stack.push(true);
     let fname = name.unwrap_or("<class>").to_string();
     let mut ctor = BytecodeFunction::new(span, fname, ctor_params.len() as u16);
+    // A class constructor (user-written or the implicit default) is only
+    // invocable via `new`; §9.2.1 [[Call]] step 1 throws TypeError otherwise,
+    // and a class body always executes in strict mode.
+    ctor.is_class_constructor = true;
+    ctor.is_strict = true;
     ctx.scopes.push(Scope::function());
     ctx.function_dispose_bases.push(ctx.dispose_depth);
     let mut ctor_pattern_params: Vec<(u16, &Pat)> = Vec::new();
@@ -1290,6 +1303,7 @@ fn compile_class_value(
         let initializer_id = (ctx.functions.len() + 1) as u32;
         ctx.functions.push(BytecodeFunction::default());
         let mut initializer = BytecodeFunction::new(span, "<class-instance-initializer>", 0);
+        initializer.is_strict = true;
         ctx.scopes.push(Scope::function());
         ctx.function_dispose_bases.push(ctx.dispose_depth);
         capture_visible_environment(ctx);
@@ -1350,6 +1364,7 @@ fn compile_class_value(
         let initializer_id = (ctx.functions.len() + 1) as u32;
         ctx.functions.push(BytecodeFunction::default());
         let mut initializer = BytecodeFunction::new(span, "<class-static-initializer>", 0);
+        initializer.is_strict = true;
         ctx.scopes.push(Scope::function());
         ctx.function_dispose_bases.push(ctx.dispose_depth);
 
@@ -1462,6 +1477,9 @@ fn compile_class_value(
         initializer_id
     });
 
+    // Pop the class-body strict context pushed above the constructor.
+    ctx.strict_stack.pop();
+    debug_assert_eq!(ctx.strict_stack.len(), strict_depth_before_class);
     ctx.private_scopes.pop();
     let _ = parent;
     CompiledClass {
@@ -1866,11 +1884,31 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                         func.emit_bare(Opcode::CopyDataProperties); // [target]
                     }
                     ObjectPropValue::Expr(value) => {
-                        func.emit_bare(Opcode::Dup);
-                        compile_expr(value, func, ctx);
-                        func.emit_bare(Opcode::Swap);
-                        compile_prop_key_push(&p.key, p.computed, func, ctx);
-                        func.emit_bare(Opcode::SetProp);
+                        if p.computed {
+                            // KV order: a computed property name evaluates and
+                            // ToPropertyKeys the key BEFORE the value
+                            // (§13.2.5.5: ComputedPropertyName step 3 runs
+                            // ToPropertyKey, then the value is evaluated). Stash
+                            // the converted key in a temp via PrepareMemberRef,
+                            // then SetProp reuses it (ToPropertyKey is
+                            // idempotent, so the user conversion runs once).
+                            let key_slot = fresh_temp(func, "objlit-key");
+                            func.emit_bare(Opcode::Dup); // [obj, obj]
+                            compile_prop_key_push(&p.key, true, func, ctx); // [obj, obj, key]
+                            func.emit(Instruction::new(Opcode::PrepareMemberRef, key_slot));
+                            // [obj, obj]
+                            compile_expr(value, func, ctx); // [obj, obj, value]
+                            func.emit_bare(Opcode::Swap); // [obj, value, obj]
+                            func.emit(Instruction::new(Opcode::LdaLocal, key_slot));
+                            // [obj, value, obj, key]
+                            func.emit_bare(Opcode::SetProp); // [obj]
+                        } else {
+                            func.emit_bare(Opcode::Dup);
+                            compile_expr(value, func, ctx);
+                            func.emit_bare(Opcode::Swap);
+                            compile_prop_key_push(&p.key, false, func, ctx);
+                            func.emit_bare(Opcode::SetProp);
+                        }
                     }
                     ObjectPropValue::Method(method) => {
                         let name = match &p.key {
@@ -2016,23 +2054,20 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                     }
                 }
                 AssignTarget::Member(m) => {
-                    // SetProp order is [value, obj, key]; assignment result is
-                    // `value`, retained via a Dup.
                     if *op == AssignOp::Assign {
+                        // BKR: evaluate the Reference (object then key) BEFORE the
+                        // RHS, then PutValue. The prepared-target machinery
+                        // evaluates object/key into temporaries in spec order and
+                        // reloads them for the put, so side effects run
+                        // base → key(-expr) → RHS, with the base null-check and
+                        // the key's ToPropertyKey firing at PutValue (after the
+                        // RHS) — matching `a()[b()] = c()` ⇒ a,b,c,b.toString.
+                        let _ = m;
+                        let target = prepare_assign_target(left, func, ctx)
+                            .expect("member assignment target must prepare");
                         compile_expr(right, func, ctx); // [v]
                         func.emit_bare(Opcode::Dup); // [v, v]
-                        if matches!(m.object.as_ref(), Expr::Super(_)) {
-                            compile_member_key_push(&m.property, func, ctx);
-                            func.emit_bare(Opcode::SetSuperProp);
-                        } else if let MemberProp::Private(name) = &m.property {
-                            compile_expr(&m.object, func, ctx); // [v, v, obj]
-                            let private = ctx.private_name_constant(name, m.span);
-                            func.emit(Instruction::new(Opcode::SetPrivate, private));
-                        } else {
-                            compile_expr(&m.object, func, ctx); // [v, v, obj]
-                            compile_member_key_push(&m.property, func, ctx); // [v, v, obj, key]
-                            func.emit_bare(Opcode::SetProp); // [v]
-                        }
+                        put_prepared_assignment(target, func, ctx); // [v]
                     } else {
                         let target = prepare_assign_target(left, func, ctx)
                             .expect("member assignment target must prepare");
@@ -3523,6 +3558,13 @@ fn put_prepared_assignment(
             func.emit(Instruction::new(Opcode::SetPrivate, private_name));
         }
         PreparedAssignmentTarget::Property { object, key } => {
+            // `SetProp` pops `[value, object, key]`, null-checks the base and
+            // ToPropertyKeys the key. For a destructuring/assignment put the key
+            // temp holds the RAW property-key expression value, so this is the
+            // point at which the user conversion runs (PutValue timing). For a
+            // compound put the temp was already converted by the preceding
+            // `GetMemberRef`; ToPropertyKey is idempotent on a String/Symbol, so
+            // the user conversion still runs exactly once.
             func.emit(Instruction::new(Opcode::LdaLocal, object));
             func.emit(Instruction::new(Opcode::LdaLocal, key));
             func.emit_bare(Opcode::SetProp);
@@ -3565,11 +3607,16 @@ fn load_prepared_assignment(
         PreparedAssignmentTarget::Property { object, key } => {
             func.emit(Instruction::new(Opcode::LdaLocal, *object));
             func.emit(Instruction::new(Opcode::LdaLocal, *key));
-            func.emit_bare(Opcode::GetProp);
+            func.emit(Instruction::new(Opcode::GetMemberRef, *key));
         }
         PreparedAssignmentTarget::Super { key } => {
+            // Compound super read: ToPropertyKey the key ONCE and stash the
+            // converted key back into `key` (mirroring GetMemberRef), so the
+            // matching `SetSuperProp` reloads the already-converted key
+            // (ToPropertyKey idempotent → user conversion runs exactly once
+            // across the super get+set; the 2026 Reference Record contract).
             func.emit(Instruction::new(Opcode::LdaLocal, *key));
-            func.emit_bare(Opcode::GetSuperProp);
+            func.emit(Instruction::new(Opcode::GetSuperMemberRef, *key));
         }
     }
 }
@@ -4596,19 +4643,26 @@ fn compile_update(
     ctx: &mut CompilerCtx,
     span: js_syntax::Span,
 ) {
+    // `++`/`--` lower to a type-aware Inc/Dec opcode (NOT `Add`/`Sub` with a
+    // numeric literal 1): §13.4.3/§13.4.4 add/subtract 1n for a BigInt operand,
+    // so the runtime picks the unit by type (a plain `+ 1` would throw on a
+    // BigInt like `for (let i = 10n; …; i++)`).
     let arith = match op {
-        UpdateOp::Inc => Opcode::Add,
-        UpdateOp::Dec => Opcode::Sub,
+        UpdateOp::Inc => Opcode::Inc,
+        UpdateOp::Dec => Opcode::Dec,
     };
-    let one = ctx.constants.intern_int(1);
     let emit_delta = |func: &mut BytecodeFunction| {
-        func.emit(Instruction::new(Opcode::LdaConst, one));
         func.emit_bare(arith);
     };
     match arg {
         Expr::Paren { expr, .. } => compile_update(op, prefix, expr, func, ctx, span),
         Expr::Ident { name, .. } => {
             load_ident(name, func, ctx);
+            // §13.4.1.3 step 5 / §13.4.2.4 step 5: ToNumeric the operand ONCE
+            // here, before the postfix `Dup`, so the postfix "old value" is the
+            // converted primitive (1n), not the raw object. `Inc`/`Dec` then
+            // delta it without re-converting — valueOf runs exactly once, here.
+            func.emit_bare(Opcode::ToNumeric);
             if prefix {
                 emit_delta(func);
                 func.emit_bare(Opcode::Dup);
@@ -4623,6 +4677,10 @@ fn compile_update(
             let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
                 .expect("member update target must prepare");
             load_prepared_assignment(&target, func, ctx);
+            // Same as the identifier case: ToNumeric once, before the Dup, so
+            // `o.p++` yields the converted primitive and calls the getter's
+            // valueOf exactly once.
+            func.emit_bare(Opcode::ToNumeric);
             if prefix {
                 emit_delta(func);
                 func.emit_bare(Opcode::Dup);

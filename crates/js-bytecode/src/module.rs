@@ -62,6 +62,12 @@ pub struct BytecodeFunction {
     /// strict-only `arguments` mapping semantics, and matter for the
     /// generator parameter prologue.
     pub is_simple_params: bool,
+    /// True for a class constructor (the user-visible `constructor` method or
+    /// the implicit default constructor of `class X {}`/`class X extends Y {}`).
+    /// §9.2.1 [[Call]] step 1: invoking a class constructor WITHOUT `new`
+    /// throws a TypeError before any body runs. Ordinary functions and class
+    /// methods are freely callable, so this stays false for them.
+    pub is_class_constructor: bool,
     /// Exception-handler specs, indexed by `TryBegin`'s operand.
     pub handlers: Vec<HandlerSpec>,
     /// Parsed template sites used by tagged-template evaluation. Each source
@@ -118,6 +124,7 @@ impl BytecodeFunction {
             is_async: false,
             is_strict: false,
             is_simple_params: false,
+            is_class_constructor: false,
             handlers: Vec::new(),
             template_sites: Vec::new(),
             prologue_end: 0,
