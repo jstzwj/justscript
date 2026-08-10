@@ -7748,7 +7748,15 @@ impl Interpreter {
             .last()
             .map(|frame| frame.private_brands.clone())
             .unwrap_or_default();
-        if !f.private_brands.contains_key(&id) {
+        // A private brand belongs to a ClassDefinitionEvaluation, not to an
+        // arbitrary function-table entry.  Allocate it exactly when the class
+        // constructor value is materialized, and always replace a colliding
+        // inherited numeric id: eval bytecode has its own function table, so a
+        // local constructor id can legitimately equal an enclosing code id.
+        // `eval_value` remaps inherited private environments away from the
+        // local function-id range before compilation; the unconditional insert
+        // here is the final guard that every class evaluation is fresh.
+        if func.is_class_constructor {
             let brand = self.allocate_private_brand()?;
             f.private_brands.insert(id, brand);
         }
@@ -8223,6 +8231,34 @@ impl Interpreter {
                     }
                 }
             }
+        }
+
+        if direct && !private_names.is_empty() {
+            // Function-table ids are local to one BytecodeModule. Direct eval
+            // compiles a fresh module whose ids start at 1, while its Private
+            // Environment may refer to classes in the caller's module. Keeping
+            // both in the same `u32` key space lets an eval-local class id
+            // alias an enclosing class id. Reserve the high end for inherited
+            // bindings; bytecode function operands are u16, so locally
+            // compiled class ids can never enter this range.
+            let mut inherited: Vec<_> = private_names.into_iter().collect();
+            inherited.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut remapped_names = HashMap::with_capacity(inherited.len());
+            let mut remapped_brands = HashMap::with_capacity(inherited.len());
+            for (index, (description, original_id)) in inherited.into_iter().enumerate() {
+                let alias = u32::MAX.checked_sub(index as u32).ok_or_else(|| {
+                    InterpError::Internal("direct eval private environment is too large".into())
+                })?;
+                let brand = inherited_brands.get(&original_id).copied().ok_or_else(|| {
+                    InterpError::Internal(format!(
+                        "direct eval private name `#{description}` has no runtime brand"
+                    ))
+                })?;
+                remapped_names.insert(description, alias);
+                remapped_brands.insert(alias, brand);
+            }
+            private_names = remapped_names;
+            inherited_brands = remapped_brands;
         }
 
         let inside_initializer = function_name == "<class-instance-initializer>"

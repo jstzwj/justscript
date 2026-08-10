@@ -109,3 +109,47 @@ assert.sameValue(cls.probe(), cls);
 "#,
     ));
 }
+
+#[test]
+fn repeated_direct_eval_classes_get_distinct_private_brands() {
+    assert!(sync_pass(
+        r#"
+let source = `(class {
+  #value = 1;
+  read(other) { return other.#value; }
+})`;
+function make() { return new (eval(source))(); }
+let first = make();
+let second = make();
+assert.sameValue(first.read(first), 1);
+assert.sameValue(second.read(second), 1);
+assert.throws(TypeError, () => first.read(second));
+assert.throws(TypeError, () => second.read(first));
+"#,
+    ));
+}
+
+#[test]
+fn eval_local_class_keeps_enclosing_private_environment_distinct() {
+    assert!(sync_pass(
+        r#"
+class Outer {
+  #outer = 41;
+  makeReader() {
+    return eval(`(class {
+      #inner = 1;
+      readOuter(value) { return value.#outer; }
+      readInner(value) { return value.#inner; }
+    })`);
+  }
+}
+let outer = new Outer();
+let Reader = outer.makeReader();
+let reader = new Reader();
+assert.sameValue(reader.readOuter(outer), 41);
+assert.sameValue(reader.readInner(reader), 1);
+assert.throws(TypeError, () => reader.readOuter(reader));
+assert.throws(TypeError, () => reader.readInner(outer));
+"#,
+    ));
+}
