@@ -10,8 +10,8 @@ use crate::stack::OperandStack;
 use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId};
 use js_runtime::value::{
-    new_dynamic_environment, Cell, Completion, DisposableScope, DisposeContinuation,
-    DynamicEnvironment, GeneratorResumeKind, PendingControl, Value,
+    new_dynamic_environment, BindingReference, Cell, Completion, DisposableScope,
+    DisposeContinuation, DynamicEnvironment, GeneratorResumeKind, PendingControl, Value,
 };
 use js_syntax::Span;
 use std::cell::RefCell;
@@ -95,6 +95,10 @@ pub struct CallFrame {
     pub outer_dynamic_environments: Vec<DynamicEnvironment>,
     /// Active object Environment Records, outermost first.
     pub with_environments: Vec<Value>,
+    /// Prepared identifier References, keyed by compiler-allocated temporary
+    /// local. These are kept outside the JS operand stack so they cannot escape
+    /// into observable values.
+    pub binding_references: HashMap<u16, BindingReference>,
     /// The `this` binding for this frame (ordinary functions / `new`).
     pub this: Value,
     /// Environment-record this binding. It is uninitialized in a derived
@@ -210,6 +214,7 @@ impl CallFrame {
             dynamic_environment: new_dynamic_environment(),
             outer_dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
+            binding_references: HashMap::new(),
             this: Value::undefined(),
             this_binding: Cell::mutable(Value::undefined()),
             captured_this: None,

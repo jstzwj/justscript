@@ -204,6 +204,29 @@ fn string_numeric_subtraction_parses() {
     ));
 }
 
+#[test]
+fn unary_minus_preserves_negative_zero() {
+    assert!(sync_pass(
+        "assert.sameValue(-0, -0); assert.sameValue(1 / -0, -Infinity);"
+    ));
+}
+
+#[test]
+fn number_static_constants_have_standard_values_and_attributes() {
+    assert!(sync_pass(
+        r#"
+        assert.sameValue(Number.POSITIVE_INFINITY, Infinity);
+        assert.sameValue(Number.NEGATIVE_INFINITY, -Infinity);
+        assert.sameValue(Number.NaN !== Number.NaN, true);
+        assert.sameValue(Number.MIN_VALUE > 0, true);
+        var d = Object.getOwnPropertyDescriptor(Number, 'MAX_VALUE');
+        assert.sameValue(d.writable, false);
+        assert.sameValue(d.enumerable, false);
+        assert.sameValue(d.configurable, false);
+        "#,
+    ));
+}
+
 // ---- relational comparison --------------------------------------------
 
 #[test]

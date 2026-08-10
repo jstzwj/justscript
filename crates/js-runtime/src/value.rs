@@ -36,6 +36,26 @@ pub fn new_dynamic_environment() -> DynamicEnvironment {
     Rc::new(RefCell::new(HashMap::new()))
 }
 
+/// An ECMAScript identifier Reference retained across evaluation of its RHS.
+///
+/// This is VM-internal state, not a JavaScript value. Compound assignments,
+/// updates and destructuring must perform PutValue using the Environment Record
+/// selected when the left-hand side was evaluated, even if a getter or direct
+/// eval mutates the environment chain before the write occurs.
+#[derive(Clone, Debug)]
+pub enum BindingReference {
+    Declarative(Cell),
+    Object {
+        base: Value,
+        name: String,
+        strict: bool,
+    },
+    Unresolvable {
+        name: String,
+        strict: bool,
+    },
+}
+
 enum BindingCell {
     Direct(RefCell<BindingState>),
     Indirect(Cell),
@@ -395,6 +415,9 @@ pub struct GeneratorState {
     pub outer_dynamic_environments: Vec<DynamicEnvironment>,
     /// Object Environment Records captured at generator creation.
     pub with_environments: Vec<Value>,
+    /// Prepared identifier References that are live across a suspension in the
+    /// RHS of an assignment/update expression.
+    pub binding_references: HashMap<u16, BindingReference>,
     pub private_brands: HashMap<u32, u64>,
     pub private_environment_stack: Vec<HashMap<u32, u64>>,
     pub this: Value,

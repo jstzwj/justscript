@@ -15,8 +15,8 @@ use js_diagnostics::DiagResult;
 use js_runtime::context::RealmContext;
 use js_runtime::object::PropertyDescriptor;
 use js_runtime::value::{
-    Completion, DisposeContinuation, GeneratorResumeKind, GeneratorState, GeneratorTryState,
-    IteratorRecord, JsBigInt, JsFunction, Value, ValueData,
+    BindingReference, Completion, DisposeContinuation, GeneratorResumeKind, GeneratorState,
+    GeneratorTryState, IteratorRecord, JsBigInt, JsFunction, Value, ValueData,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -3050,110 +3050,40 @@ impl Interpreter {
                     self.set_static_name(module, &name, value)?;
                 }
             }
-            Opcode::ResolveGlobalRef => {
-                let name = constant_string(module, ins.operand);
-                // The compiler emits this only for a strict `VarRef::Global`
-                // (not local/upvalue/global_lexical), so resolvability is
-                // exactly "is the name bound in the Global Environment Record".
-                // That record spans TWO sub-records: the Declarative sub-record
-                // (`global_lexical` — a cross-Script top-level `let`/`const`/
-                // `class` that THIS Script cannot see at compile time, hence
-                // resolved to `Global`) and the Object sub-record (global
-                // object properties: a declared `var`/`function`, or a prior
-                // sloppy implicit global). Runs BEFORE the RHS, so the RHS
-                // cannot retroactively resolve the reference.
-                if self.dynamic_binding_cell(&name).is_some() {
-                    self.top().stack.push(Value::boolean(true));
-                    return Ok(Step::More);
-                }
-                let (lexical_hit, global_object) = {
-                    let realm = self.ctx.realm.borrow();
-                    let lexical_hit = realm.global_lexical.borrow().get(name.as_str()).is_some();
-                    let global_object = realm.global_object.clone();
-                    (lexical_hit, global_object)
-                };
-                let resolved = lexical_hit || {
-                    let global = Value::object(global_object);
-                    has_property(&global, &Value::string(name.as_str()))
-                };
-                self.top().stack.push(Value::boolean(resolved));
-            }
-            Opcode::PutGlobalRef => {
-                // Stack: [resolved_bool, value] → [value] (assignment result).
-                let value = self.top().stack.pop();
-                let name = constant_string(module, ins.operand);
-                let resolved = matches!(self.top().stack.pop().data(), ValueData::Boolean(true));
-                let strict = {
-                    let frame = self.top();
-                    let f = func_ref(module, frame.func_index);
-                    f.is_strict
-                } || module.is_module;
-                // SetMutableBinding on the Global Environment Record: the
-                // Declarative sub-record (`global_lexical`) takes precedence
-                // over the Object sub-record (global object property). A cross-
-                // Script top-level `let`/`const`/`class` that THIS Script cannot
-                // see at compile time resolves to `Global` and binds here —
-                // `let` accepts, `const`/TDZ reject through the cell's own
-                // rules. Only when the name is NOT a global lexical does the
-                // assignment target the global object property (a `var`, or a
-                // sloppy implicit global).
-                if let Some(cell) = self.dynamic_binding_cell(&name) {
-                    cell.set_mutable(value.clone())
-                        .map_err(binding_error_value)?;
-                    self.top().stack.push(value);
-                    return Ok(Step::More);
-                }
-                let lexical_cell = self
-                    .ctx
-                    .realm
-                    .borrow()
-                    .global_lexical
-                    .borrow()
-                    .get(name.as_str())
-                    .cloned();
-                if let Some(cell) = lexical_cell {
-                    cell.set_mutable(value.clone())
-                        .map_err(binding_error_value)?;
-                } else if resolved {
-                    // Resolvable Object-sub-record reference (resolved BEFORE
-                    // the RHS). PutValue re-checks HasProperty NOW — the rval
-                    // may have deleted the binding (`x = (delete global.x, 2)`
-                    // in strict mode must throw ReferenceError once the delete
-                    // ran). Absent + strict → ReferenceError; absent + sloppy →
-                    // create a legacy implicit global; present → [[Set]] (a
-                    // non-writable data property rejects, strict → TypeError).
-                    let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-                    let key = Value::string(name.as_str());
-                    if has_property(&global, &key) {
-                        let wrote = set_property_checked(&global, &key, value.clone());
-                        if !wrote && strict {
-                            let message = format!("Cannot assign to read only property '{name}'");
-                            return Err(InterpError::Throw(type_error(&message)));
-                        }
-                    } else if strict {
-                        return Err(InterpError::Throw(crate::builtins::error_ctor(
-                            &Value::undefined(),
-                            &[Value::string(format!("{name} is not defined"))],
-                            "ReferenceError",
-                        )));
-                    } else {
-                        set_property(&global, &key, value.clone());
+            Opcode::PrepareNameRef => {
+                let name = match self.top().stack.pop().data() {
+                    ValueData::String(name) => name.0.clone(),
+                    _ => {
+                        return Err(InterpError::Internal(
+                            "PrepareNameRef expected a string constant".into(),
+                        ))
                     }
-                } else if strict {
-                    // Unresolvable reference (was unresolvable BEFORE the RHS):
-                    // strict PutValue throws ReferenceError even if the RHS
-                    // later created the name (e.g. `undeclared = (this.undeclared = 5)`).
-                    return Err(InterpError::Throw(crate::builtins::error_ctor(
-                        &Value::undefined(),
-                        &[Value::string(format!("{name} is not defined"))],
-                        "ReferenceError",
-                    )));
-                } else {
-                    // Sloppy unresolvable: create a legacy implicit global.
-                    let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-                    set_property(&global, &Value::string(name.as_str()), value.clone());
-                }
+                };
+                let reference = self.resolve_binding_reference(modules, module, &name)?;
+                self.top().binding_references.insert(ins.operand, reference);
+            }
+            Opcode::GetNameRef => {
+                let reference = self
+                    .top()
+                    .binding_references
+                    .get(&ins.operand)
+                    .cloned()
+                    .ok_or_else(|| {
+                        InterpError::Internal("prepared identifier Reference is missing".into())
+                    })?;
+                let value = self.get_binding_reference_value(modules, &reference)?;
                 self.top().stack.push(value);
+            }
+            Opcode::PutNameRef => {
+                let value = self.top().stack.pop();
+                let reference = self
+                    .top()
+                    .binding_references
+                    .remove(&ins.operand)
+                    .ok_or_else(|| {
+                        InterpError::Internal("prepared identifier Reference is missing".into())
+                    })?;
+                self.put_binding_reference_value(modules, reference, value)?;
             }
             Opcode::DeleteName => {
                 let name = constant_string(module, ins.operand);
@@ -4579,6 +4509,7 @@ impl Interpreter {
         state.dynamic_environment = frame.dynamic_environment;
         state.outer_dynamic_environments = frame.outer_dynamic_environments;
         state.with_environments = frame.with_environments;
+        state.binding_references = frame.binding_references;
         state.private_brands = frame.private_brands;
         state.private_environment_stack = frame.private_environment_stack;
         state.this = frame.this;
@@ -4608,6 +4539,7 @@ impl Interpreter {
             dynamic_environment,
             outer_dynamic_environments,
             with_environments,
+            binding_references,
             private_brands,
             private_environment_stack,
             this,
@@ -4635,6 +4567,7 @@ impl Interpreter {
                 frame.dynamic_environment.clone(),
                 std::mem::take(&mut frame.outer_dynamic_environments),
                 std::mem::take(&mut frame.with_environments),
+                std::mem::take(&mut frame.binding_references),
                 std::mem::take(&mut frame.private_brands),
                 std::mem::take(&mut frame.private_environment_stack),
                 frame.this.clone(),
@@ -4654,6 +4587,7 @@ impl Interpreter {
             state.dynamic_environment = dynamic_environment;
             state.outer_dynamic_environments = outer_dynamic_environments;
             state.with_environments = with_environments;
+            state.binding_references = binding_references;
             state.private_brands = private_brands;
             state.private_environment_stack = private_environment_stack;
             state.this = this;
@@ -6387,14 +6321,165 @@ impl Interpreter {
         Ok(None)
     }
 
+    /// ResolveBinding for an identifier Reference whose base must survive RHS
+    /// evaluation. The returned record deliberately retains the selected cell
+    /// or object Environment Record instead of re-running name lookup later.
+    fn resolve_binding_reference(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        module: &BytecodeModule,
+        name: &str,
+    ) -> Result<BindingReference, InterpError> {
+        let strict = {
+            let frame = self.frames.last().expect("active frame");
+            func_ref(module, frame.func_index).is_strict || module.is_module
+        };
+        if let Some(base) = self.with_binding_object(modules, name)? {
+            return Ok(BindingReference::Object {
+                base,
+                name: name.to_string(),
+                strict,
+            });
+        }
+
+        let (local, upvalue) = {
+            let frame = self.frames.last().expect("active frame");
+            let function = func_ref(module, frame.func_index);
+            (
+                function
+                    .locals
+                    .get(name)
+                    .map(|slot| frame.locals[slot as usize].clone()),
+                function
+                    .upvalue_names
+                    .iter()
+                    .position(|candidate| candidate == name)
+                    .map(|index| frame.upvalues[index].clone()),
+            )
+        };
+        if let Some(cell) = local {
+            return Ok(BindingReference::Declarative(cell));
+        }
+        if let Some(cell) = self.current_dynamic_binding_cell(name) {
+            return Ok(BindingReference::Declarative(cell));
+        }
+        if let Some(cell) = upvalue {
+            return Ok(BindingReference::Declarative(cell));
+        }
+        if let Some(cell) = self.outer_dynamic_binding_cell(name) {
+            return Ok(BindingReference::Declarative(cell));
+        }
+        let lexical = self
+            .ctx
+            .realm
+            .borrow()
+            .global_lexical
+            .borrow()
+            .get(name)
+            .cloned();
+        if let Some(cell) = lexical {
+            return Ok(BindingReference::Declarative(cell));
+        }
+
+        let global = Value::object(self.ctx.realm.borrow().global_object.clone());
+        let key = Value::string(name);
+        if self.has_property_value(modules, &global, &key)?
+            || self.ctx.realm.borrow().globals.contains_key(name)
+        {
+            Ok(BindingReference::Object {
+                base: global,
+                name: name.to_string(),
+                strict,
+            })
+        } else {
+            Ok(BindingReference::Unresolvable {
+                name: name.to_string(),
+                strict,
+            })
+        }
+    }
+
+    fn get_binding_reference_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        reference: &BindingReference,
+    ) -> Result<Value, InterpError> {
+        match reference {
+            BindingReference::Declarative(cell) => cell.get().map_err(binding_error_value),
+            BindingReference::Object { base, name, .. } => {
+                self.get_property_value(modules, base, &Value::string(name.as_str()), base)
+            }
+            BindingReference::Unresolvable { name, .. } => {
+                Err(InterpError::Throw(crate::builtins::error_ctor(
+                    &Value::undefined(),
+                    &[Value::string(format!("{name} is not defined"))],
+                    "ReferenceError",
+                )))
+            }
+        }
+    }
+
+    fn put_binding_reference_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        reference: BindingReference,
+        value: Value,
+    ) -> Result<(), InterpError> {
+        match reference {
+            BindingReference::Declarative(cell) => {
+                cell.set_mutable(value).map_err(binding_error_value)
+            }
+            BindingReference::Object { base, name, strict } => {
+                let key = Value::string(name.as_str());
+                if strict && !self.has_property_value(modules, &base, &key)? {
+                    return Err(InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(format!("{name} is not defined"))],
+                        "ReferenceError",
+                    )));
+                }
+                let wrote = self.set_property_value(modules, &base, &key, value, &base)?;
+                if !wrote && strict {
+                    return Err(InterpError::Throw(type_error(&format!(
+                        "Cannot assign to read only property '{name}'"
+                    ))));
+                }
+                Ok(())
+            }
+            BindingReference::Unresolvable { name, strict } => {
+                if strict {
+                    return Err(InterpError::Throw(crate::builtins::error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(format!("{name} is not defined"))],
+                        "ReferenceError",
+                    )));
+                }
+                let global = Value::object(self.ctx.realm.borrow().global_object.clone());
+                self.set_property_value(modules, &global, &Value::string(name), value, &global)?;
+                Ok(())
+            }
+        }
+    }
+
     /// Resolve a runtime-created declarative binding on the active lexical
     /// chain. Each frame owns its VariableEnvironment; captured records are
     /// ordered innermost first.
     fn dynamic_binding_cell(&self, name: &str) -> Option<js_runtime::value::Cell> {
+        self.current_dynamic_binding_cell(name)
+            .or_else(|| self.outer_dynamic_binding_cell(name))
+    }
+
+    fn current_dynamic_binding_cell(&self, name: &str) -> Option<js_runtime::value::Cell> {
         let frame = self.frames.last()?;
-        if let Some(binding) = frame.dynamic_environment.borrow().get(name).cloned() {
-            return Some(binding.cell);
-        }
+        frame
+            .dynamic_environment
+            .borrow()
+            .get(name)
+            .map(|binding| binding.cell.clone())
+    }
+
+    fn outer_dynamic_binding_cell(&self, name: &str) -> Option<js_runtime::value::Cell> {
+        let frame = self.frames.last()?;
         frame
             .outer_dynamic_environments
             .iter()
@@ -6433,6 +6518,9 @@ impl Interpreter {
                 .get()
                 .map_err(binding_error_value);
         }
+        if let Some(cell) = self.current_dynamic_binding_cell(name) {
+            return cell.get().map_err(binding_error_value);
+        }
         if let Some(index) = function
             .upvalue_names
             .iter()
@@ -6440,7 +6528,7 @@ impl Interpreter {
         {
             return frame.upvalues[index].get().map_err(binding_error_value);
         }
-        if let Some(cell) = self.dynamic_binding_cell(name) {
+        if let Some(cell) = self.outer_dynamic_binding_cell(name) {
             return cell.get().map_err(binding_error_value);
         }
         // GlobalEnvironmentRecord.HasBinding: a top-level `let`/`const`/`class`
@@ -6494,12 +6582,15 @@ impl Interpreter {
                 .set_mutable(value)
                 .map_err(binding_error_value);
         }
+        if let Some(cell) = self.current_dynamic_binding_cell(name) {
+            return cell.set_mutable(value).map_err(binding_error_value);
+        }
         if let Some(index) = upvalue {
             return self.top().upvalues[index]
                 .set_mutable(value)
                 .map_err(binding_error_value);
         }
-        if let Some(cell) = self.dynamic_binding_cell(name) {
+        if let Some(cell) = self.outer_dynamic_binding_cell(name) {
             return cell.set_mutable(value).map_err(binding_error_value);
         }
         // A top-level lexical binding (`global_lexical`) takes the assignment
@@ -7476,6 +7567,7 @@ impl Interpreter {
             dynamic_environment,
             outer_dynamic_environments,
             with_environments,
+            binding_references,
             private_brands,
             private_environment_stack,
             this,
@@ -7497,6 +7589,7 @@ impl Interpreter {
                 s.dynamic_environment.clone(),
                 std::mem::take(&mut s.outer_dynamic_environments),
                 std::mem::take(&mut s.with_environments),
+                std::mem::take(&mut s.binding_references),
                 std::mem::take(&mut s.private_brands),
                 std::mem::take(&mut s.private_environment_stack),
                 s.this.clone(),
@@ -7525,6 +7618,7 @@ impl Interpreter {
         frame.dynamic_environment = dynamic_environment;
         frame.outer_dynamic_environments = outer_dynamic_environments;
         frame.with_environments = with_environments;
+        frame.binding_references = binding_references;
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;
         frame.this = this.clone();
@@ -8677,6 +8771,13 @@ impl Interpreter {
                 if site_local_names.contains(&name) {
                     continue;
                 }
+                // A like-named UPVALUE is not a binding in the caller's own
+                // VariableEnvironment. Sloppy eval creates a new binding in
+                // that nearer record, so the eval compiler must not retain the
+                // outer upvalue as its static target. The pre-eval Reference
+                // held by a compound assignment still points at that upvalue;
+                // subsequent name resolution sees this fresh dynamic cell.
+                outer_bindings.remove(&name);
                 frame
                     .dynamic_environment
                     .borrow_mut()
@@ -9381,6 +9482,7 @@ impl Interpreter {
             dynamic_environment: js_runtime::value::new_dynamic_environment(),
             outer_dynamic_environments: f.dynamic_environments.clone(),
             with_environments: f.with_environments.clone(),
+            binding_references: HashMap::new(),
             private_brands: f.private_brands.clone(),
             private_environment_stack: Vec::new(),
             this: if f.this_cell.is_some() {
@@ -9425,6 +9527,7 @@ impl Interpreter {
             dynamic_environment,
             outer_dynamic_environments,
             with_environments,
+            binding_references,
             private_brands,
             private_environment_stack,
             this,
@@ -9458,6 +9561,7 @@ impl Interpreter {
                 s.dynamic_environment.clone(),
                 std::mem::take(&mut s.outer_dynamic_environments),
                 std::mem::take(&mut s.with_environments),
+                std::mem::take(&mut s.binding_references),
                 std::mem::take(&mut s.private_brands),
                 std::mem::take(&mut s.private_environment_stack),
                 std::mem::replace(&mut s.this, Value::undefined()),
@@ -9488,6 +9592,7 @@ impl Interpreter {
         frame.dynamic_environment = dynamic_environment;
         frame.outer_dynamic_environments = outer_dynamic_environments;
         frame.with_environments = with_environments;
+        frame.binding_references = binding_references;
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;
         frame.this = this.clone();
@@ -9907,7 +10012,14 @@ fn to_uint32(v: &Value) -> u32 {
 
 fn neg(a: Value) -> Value {
     match a.data() {
-        ValueData::Integer(i) => Value::integer(i.wrapping_neg()),
+        // Unary minus of +0 is the observably distinct Number -0. The Integer
+        // representation cannot encode its sign, so leave the fast path for
+        // every other exactly-negatable i32 only.
+        ValueData::Integer(0) => Value::number(-0.0),
+        ValueData::Integer(i) => i
+            .checked_neg()
+            .map(Value::integer)
+            .unwrap_or_else(|| Value::number(-(*i as f64))),
         _ => Value::number(-num_f64(&a)),
     }
 }

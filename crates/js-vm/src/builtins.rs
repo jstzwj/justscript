@@ -6230,6 +6230,33 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                             attr: method_attr,
                         },
                     );
+                    if global_name == "Number" {
+                        let constant_attr = Attribute {
+                            writable: false,
+                            enumerable: false,
+                            configurable: false,
+                        };
+                        let constants = [
+                            ("EPSILON", f64::EPSILON),
+                            ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
+                            ("MAX_VALUE", f64::MAX),
+                            ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
+                            ("MIN_VALUE", f64::from_bits(1)),
+                            ("NaN", f64::NAN),
+                            ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+                            ("POSITIVE_INFINITY", f64::INFINITY),
+                        ];
+                        let mut constructor = ctor_obj.borrow_mut();
+                        for (name, number) in constants {
+                            constructor.properties.insert(
+                                name.into(),
+                                PropertyDescriptor::Data {
+                                    value: Value::number(number),
+                                    attr: constant_attr,
+                                },
+                            );
+                        }
+                    }
                 }
             }
         }

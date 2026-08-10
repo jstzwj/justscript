@@ -193,6 +193,8 @@ fn compile_program_inner(
     }
     ctx.scopes.push(Scope::function());
     ctx.scopes.last_mut().unwrap().is_main = true;
+    ctx.scopes.last_mut().unwrap().has_direct_eval =
+        program.body.iter().any(program_item_contains_direct_eval);
     // `<main>` strictness was computed above (before `is_global_body`, which
     // depends on it for the strict-eval var/function diversion).
     ctx.strict_stack.push(main_is_strict);
@@ -1044,7 +1046,14 @@ fn compile_function_value(
     nested.is_strict = this_strict;
     let _ = is_arrow;
 
-    ctx.scopes.push(Scope::function());
+    let has_direct_eval = params.iter().any(pattern_contains_direct_eval)
+        || match &body {
+            FunctionBody::Block(stmts) => stmts.iter().any(stmt_contains_direct_eval),
+            FunctionBody::Expr(expr) => expr_contains_direct_eval(expr),
+        };
+    let mut function_scope = Scope::function();
+    function_scope.has_direct_eval = has_direct_eval;
+    ctx.scopes.push(function_scope);
     ctx.strict_stack.push(this_strict);
     ctx.function_with_bases.push(ctx.with_depth);
     // A nested function starts with a fresh dispose baseline: disposable scopes
@@ -1791,10 +1800,9 @@ fn emit_class_value(
         // AND the class, sets the field on the class, then pushes the class
         // back. So we must NOT `Dup` the class here — a `Dup` would leak one
         // extra class copy per computed key, desynchronizing the operand stack.
-        // That leak was masked by `SetGlobal`/`SetName` (which consume a single
-        // value) but is exposed by `PutGlobalRef`'s `[resolved_bool, value]`
-        // contract (assignment to a strict global identifier), surfacing as a
-        // spurious "X is not defined" ReferenceError for `C = class { [k]... }`.
+        // That leak was masked by stores that consume a single value, but it
+        // desynchronizes any surrounding prepared Reference and can surface as
+        // a spurious assignment error for `C = class { [k]... }`.
         compile_expr(expression, func, ctx);
         func.emit_bare(Opcode::DefineClassFieldKey);
     }
@@ -2267,43 +2275,23 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                 return;
             }
             match left {
-                AssignTarget::Ident { name, .. } => {
+                AssignTarget::Ident { .. } => {
                     if *op == AssignOp::Assign {
-                        // A strict assignment to a global/unresolved identifier
-                        // must resolve the Reference BEFORE the RHS (PutValue
-                        // timing): a strict unresolvable reference throws
-                        // ReferenceError even if the RHS later creates the name
-                        // (e.g. `undeclared = (this.undeclared = 5)`). Only the
-                        // strict `VarRef::Global` case — the `SetName` path in
-                        // `store_ident` — needs the pre-resolve; locals/upvalues/
-                        // global-lexicals resolve at compile time and cannot be
-                        // made resolvable by a side effect.
-                        let needs_pre_resolve = {
-                            let reference = ctx.resolve_var(name);
-                            ctx.current_strict()
-                                && matches!(reference, VarRef::Global)
-                                && !ctx.uses_dynamic_name(&reference)
-                        };
-                        if needs_pre_resolve {
-                            let idx = ctx.constants.intern_str(name);
-                            func.emit(Instruction::new(Opcode::ResolveGlobalRef, idx));
-                            compile_expr(right, func, ctx);
-                            // PutGlobalRef consumes [resolved_bool, value] and
-                            // pushes the value back as the assignment result, so
-                            // no separate `Dup` is needed.
-                            func.emit(Instruction::new(Opcode::PutGlobalRef, idx));
-                        } else {
-                            compile_expr(right, func, ctx);
-                            func.emit_bare(Opcode::Dup);
-                            store_ident(name, func, ctx);
-                        }
+                        let target = prepare_assign_target(left, func, ctx)
+                            .expect("identifier assignment target must prepare");
+                        compile_expr(right, func, ctx);
+                        func.emit_bare(Opcode::Dup);
+                        put_prepared_assignment(target, func, ctx);
                     } else {
-                        // Compound: load, op=, store.
-                        load_ident(name, func, ctx);
+                        // Compound: resolve the Reference once, load, op=, then
+                        // write through the same Environment Record.
+                        let target = prepare_assign_target(left, func, ctx)
+                            .expect("identifier assignment target must prepare");
+                        load_prepared_assignment(&target, func, ctx);
                         compile_expr(right, func, ctx);
                         emit_binop(compound_to_binop(*op), func);
                         func.emit_bare(Opcode::Dup);
-                        store_ident(name, func, ctx);
+                        put_prepared_assignment(target, func, ctx);
                     }
                 }
                 AssignTarget::Member(m) => {
@@ -3801,6 +3789,9 @@ fn store_leaf_value(
 /// while PutValue happens afterwards.
 enum PreparedAssignmentTarget {
     Ident(String),
+    DynamicIdent {
+        reference: u16,
+    },
     Private {
         object: u16,
         private_name: u16,
@@ -3867,7 +3858,7 @@ fn prepare_assignment_target(
     ctx: &mut CompilerCtx,
 ) -> Option<PreparedAssignmentTarget> {
     match pat {
-        Pat::Ident { name, .. } => Some(PreparedAssignmentTarget::Ident(name.clone())),
+        Pat::Ident { name, .. } => Some(prepare_identifier_target(name, func, ctx)),
         Pat::Assignment { left, .. } | Pat::Rest { arg: left, .. } => {
             prepare_assignment_target(left, func, ctx)
         }
@@ -3919,10 +3910,13 @@ fn prepare_assignment_target(
 fn put_prepared_assignment(
     target: PreparedAssignmentTarget,
     func: &mut BytecodeFunction,
-    ctx: &mut CompilerCtx,
+    _ctx: &mut CompilerCtx,
 ) {
     match target {
-        PreparedAssignmentTarget::Ident(name) => store_ident(&name, func, ctx),
+        PreparedAssignmentTarget::Ident(name) => store_ident(&name, func, _ctx),
+        PreparedAssignmentTarget::DynamicIdent { reference } => {
+            func.emit(Instruction::new(Opcode::PutNameRef, reference));
+        }
         PreparedAssignmentTarget::Private {
             object,
             private_name,
@@ -3961,7 +3955,7 @@ fn prepare_assign_target(
     ctx: &mut CompilerCtx,
 ) -> Option<PreparedAssignmentTarget> {
     match target {
-        AssignTarget::Ident { name, .. } => Some(PreparedAssignmentTarget::Ident(name.clone())),
+        AssignTarget::Ident { name, .. } => Some(prepare_identifier_target(name, func, ctx)),
         AssignTarget::Member(member) => {
             prepare_assignment_target(&Pat::Member(member.clone()), func, ctx)
         }
@@ -3972,10 +3966,13 @@ fn prepare_assign_target(
 fn load_prepared_assignment(
     target: &PreparedAssignmentTarget,
     func: &mut BytecodeFunction,
-    ctx: &mut CompilerCtx,
+    _ctx: &mut CompilerCtx,
 ) {
     match target {
-        PreparedAssignmentTarget::Ident(name) => load_ident(name, func, ctx),
+        PreparedAssignmentTarget::Ident(name) => load_ident(name, func, _ctx),
+        PreparedAssignmentTarget::DynamicIdent { reference } => {
+            func.emit(Instruction::new(Opcode::GetNameRef, *reference));
+        }
         PreparedAssignmentTarget::Private {
             object,
             private_name,
@@ -3999,6 +3996,27 @@ fn load_prepared_assignment(
             func.emit(Instruction::new(Opcode::GetSuperProp, *key));
         }
     }
+}
+
+fn prepare_identifier_target(
+    name: &str,
+    func: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+) -> PreparedAssignmentTarget {
+    let resolved = ctx.resolve_var(name);
+    // A statically-known local/upvalue/global-lexical already encodes a stable
+    // declarative Reference in its bytecode operand. Runtime retention is only
+    // needed when an object/dynamic Environment Record participates, or for a
+    // Global Object Record whose property can disappear between GetValue and
+    // PutValue.
+    if !ctx.uses_dynamic_name(&resolved) && !matches!(resolved, VarRef::Global) {
+        return PreparedAssignmentTarget::Ident(name.to_string());
+    }
+    let reference = fresh_temp(func, "name-ref");
+    let name = ctx.constants.intern_str(name);
+    func.emit(Instruction::new(Opcode::LdaConst, name));
+    func.emit(Instruction::new(Opcode::PrepareNameRef, reference));
+    PreparedAssignmentTarget::DynamicIdent { reference }
 }
 
 fn assignment_target_name(target: &AssignTarget) -> Option<String> {
@@ -4932,6 +4950,241 @@ fn body_has_use_strict(stmts: &[Stmt]) -> bool {
         .any(|d| d == "use strict")
 }
 
+fn program_item_contains_direct_eval(item: &js_syntax::ast::ProgramItem) -> bool {
+    match item {
+        js_syntax::ast::ProgramItem::Stmt(stmt) => stmt_contains_direct_eval(stmt),
+        js_syntax::ast::ProgramItem::Decl(decl) => decl_contains_direct_eval(decl),
+    }
+}
+
+fn stmt_contains_direct_eval(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Block { body, .. } => body.iter().any(stmt_contains_direct_eval),
+        Stmt::Expr { expr, .. } | Stmt::Throw { arg: expr, .. } => expr_contains_direct_eval(expr),
+        Stmt::Decl(decl) => decl_contains_direct_eval(decl),
+        Stmt::If {
+            test, cons, alt, ..
+        } => {
+            expr_contains_direct_eval(test)
+                || stmt_contains_direct_eval(cons)
+                || alt.as_deref().is_some_and(stmt_contains_direct_eval)
+        }
+        Stmt::Switch { disc, cases, .. } => {
+            expr_contains_direct_eval(disc)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(expr_contains_direct_eval)
+                        || case.body.iter().any(stmt_contains_direct_eval)
+                })
+        }
+        Stmt::Return { arg, .. } => arg.as_deref().is_some_and(expr_contains_direct_eval),
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+            ..
+        } => {
+            block.body.iter().any(stmt_contains_direct_eval)
+                || handler.as_ref().is_some_and(|handler| {
+                    handler
+                        .param
+                        .as_ref()
+                        .is_some_and(pattern_contains_direct_eval)
+                        || handler.body.iter().any(stmt_contains_direct_eval)
+                })
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|body| body.iter().any(stmt_contains_direct_eval))
+        }
+        Stmt::While { test, body, .. } | Stmt::DoWhile { test, body, .. } => {
+            expr_contains_direct_eval(test) || stmt_contains_direct_eval(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+            ..
+        } => {
+            init.as_ref().is_some_and(|init| match init {
+                ForInit::Var(decl) => decl_contains_direct_eval(decl),
+                ForInit::Expr(expr) => expr_contains_direct_eval(expr),
+            }) || test.as_deref().is_some_and(expr_contains_direct_eval)
+                || update.as_deref().is_some_and(expr_contains_direct_eval)
+                || stmt_contains_direct_eval(body)
+        }
+        Stmt::ForIn {
+            left, right, body, ..
+        }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            let left_has_eval = match left {
+                ForTarget::Var(decl) => decl_contains_direct_eval(decl),
+                ForTarget::Pat(pattern) => pattern_contains_direct_eval(pattern),
+            };
+            left_has_eval || expr_contains_direct_eval(right) || stmt_contains_direct_eval(body)
+        }
+        Stmt::Labeled { body, .. } => stmt_contains_direct_eval(body),
+        Stmt::With { obj, body, .. } => {
+            expr_contains_direct_eval(obj) || stmt_contains_direct_eval(body)
+        }
+        Stmt::Empty(_) | Stmt::Debugger(_) | Stmt::Break { .. } | Stmt::Continue { .. } => false,
+    }
+}
+
+fn decl_contains_direct_eval(decl: &Decl) -> bool {
+    match decl {
+        Decl::Var { declarations, .. } => declarations.iter().any(|declaration| {
+            pattern_contains_direct_eval(&declaration.name)
+                || declaration
+                    .init
+                    .as_ref()
+                    .is_some_and(expr_contains_direct_eval)
+        }),
+        // Nested function bodies are scanned when their own function scope is
+        // compiled, not as part of the enclosing VariableEnvironment.
+        Decl::Function(_) | Decl::Import { .. } => false,
+        Decl::Class(class) => class_outer_contains_direct_eval(class),
+        Decl::Export { spec, .. } => match spec {
+            ExportSpec::Default(expr) => expr_contains_direct_eval(expr),
+            ExportSpec::DefaultDecl(decl) | ExportSpec::Decl(decl) => {
+                decl_contains_direct_eval(decl)
+            }
+            ExportSpec::Named { .. } | ExportSpec::All { .. } | ExportSpec::ReExport { .. } => {
+                false
+            }
+        },
+    }
+}
+
+fn class_outer_contains_direct_eval(class: &js_syntax::ast::expr::Class) -> bool {
+    class
+        .superclass
+        .as_deref()
+        .is_some_and(expr_contains_direct_eval)
+        || class.decorators.iter().any(expr_contains_direct_eval)
+        || class.body.iter().any(|member| {
+            member.decorators.iter().any(expr_contains_direct_eval)
+                || prop_key_contains_direct_eval(&member.key)
+        })
+}
+
+fn prop_key_contains_direct_eval(key: &js_syntax::ast::pat::PropKey) -> bool {
+    matches!(key, js_syntax::ast::pat::PropKey::Computed(expr) if expr_contains_direct_eval(expr))
+}
+
+fn pattern_contains_direct_eval(pattern: &Pat) -> bool {
+    match pattern {
+        Pat::Ident { .. } => false,
+        Pat::Array { elements, .. } => elements.iter().flatten().any(|element| match element {
+            js_syntax::ast::pat::ArrayPatElement::Pat(pattern) => {
+                pattern_contains_direct_eval(pattern)
+            }
+            js_syntax::ast::pat::ArrayPatElement::Hole(_) => false,
+        }),
+        Pat::Object { properties, .. } => properties.iter().any(|property| match property {
+            js_syntax::ast::pat::ObjectPatProp::KeyValue { key, value, .. } => {
+                prop_key_contains_direct_eval(key) || pattern_contains_direct_eval(value)
+            }
+            js_syntax::ast::pat::ObjectPatProp::Rest { arg, .. } => {
+                pattern_contains_direct_eval(arg)
+            }
+        }),
+        Pat::Rest { arg, .. } => pattern_contains_direct_eval(arg),
+        Pat::Assignment { left, right, .. } => {
+            pattern_contains_direct_eval(left) || expr_contains_direct_eval(right)
+        }
+        Pat::Member(member) => member_contains_direct_eval(member),
+    }
+}
+
+fn member_contains_direct_eval(member: &MemberExpr) -> bool {
+    expr_contains_direct_eval(&member.object)
+        || matches!(&member.property, MemberProp::Computed(expr) if expr_contains_direct_eval(expr))
+}
+
+fn assign_target_contains_direct_eval(target: &AssignTarget) -> bool {
+    match target {
+        AssignTarget::Ident { .. } => false,
+        AssignTarget::Member(member) => member_contains_direct_eval(member),
+        AssignTarget::Pat(pattern) => pattern_contains_direct_eval(pattern),
+    }
+}
+
+fn expr_contains_direct_eval(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(call) => {
+            matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
+                || expr_contains_direct_eval(&call.callee)
+                || call.args.iter().any(|arg| match arg {
+                    CallArg::Expr(expr) | CallArg::Spread(expr) => expr_contains_direct_eval(expr),
+                })
+        }
+        Expr::Paren { expr, .. }
+        | Expr::Unary { arg: expr, .. }
+        | Expr::Update { arg: expr, .. }
+        | Expr::Spread { arg: expr, .. }
+        | Expr::Await { arg: expr, .. }
+        | Expr::PrivateIn { right: expr, .. } => expr_contains_direct_eval(expr),
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_contains_direct_eval),
+        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
+            expr_contains_direct_eval(left) || expr_contains_direct_eval(right)
+        }
+        Expr::Conditional {
+            test, cons, alt, ..
+        } => {
+            expr_contains_direct_eval(test)
+                || expr_contains_direct_eval(cons)
+                || expr_contains_direct_eval(alt)
+        }
+        Expr::Assign { left, right, .. } => {
+            assign_target_contains_direct_eval(left) || expr_contains_direct_eval(right)
+        }
+        Expr::Sequence { exprs, .. } => exprs.iter().any(expr_contains_direct_eval),
+        Expr::Member(member) => member_contains_direct_eval(member),
+        Expr::New(new) => {
+            expr_contains_direct_eval(&new.callee)
+                || new.args.iter().any(|arg| match arg {
+                    CallArg::Expr(expr) | CallArg::Spread(expr) => expr_contains_direct_eval(expr),
+                })
+        }
+        Expr::TaggedTemplate { tag, template, .. } => {
+            expr_contains_direct_eval(tag) || expr_contains_direct_eval(template)
+        }
+        Expr::TemplateLit { expressions, .. } => expressions.iter().any(expr_contains_direct_eval),
+        Expr::Array { elements, .. } => elements.iter().flatten().any(|element| match element {
+            js_syntax::ast::expr::ArrayExprElement::Expr(expr)
+            | js_syntax::ast::expr::ArrayExprElement::Spread(expr) => {
+                expr_contains_direct_eval(expr)
+            }
+        }),
+        Expr::Object { props, .. } => props.iter().any(|property| {
+            prop_key_contains_direct_eval(&property.key)
+                || match &property.value {
+                    ObjectPropValue::Expr(expr) | ObjectPropValue::Spread(expr) => {
+                        expr_contains_direct_eval(expr)
+                    }
+                    ObjectPropValue::Method(_) => false,
+                }
+        }),
+        Expr::Class(class) => class_outer_contains_direct_eval(class),
+        Expr::ImportCall {
+            source, options, ..
+        } => {
+            expr_contains_direct_eval(source)
+                || options.as_deref().is_some_and(expr_contains_direct_eval)
+        }
+        Expr::Function(_) | Expr::Arrow(_) => false,
+        Expr::This(_)
+        | Expr::Super(_)
+        | Expr::NewTarget(_)
+        | Expr::Ident { .. }
+        | Expr::Lit(_)
+        | Expr::Regex { .. }
+        | Expr::ImportMeta(_) => false,
+    }
+}
+
 fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
     let reference = ctx.resolve_var(name);
     if ctx.uses_dynamic_name(&reference) {
@@ -5043,7 +5296,8 @@ fn compile_update(
     match arg {
         Expr::Paren { expr, .. } => compile_update(op, prefix, expr, func, ctx, span),
         Expr::Ident { name, .. } => {
-            load_ident(name, func, ctx);
+            let target = prepare_identifier_target(name, func, ctx);
+            load_prepared_assignment(&target, func, ctx);
             // §13.4.1.3 step 5 / §13.4.2.4 step 5: ToNumeric the operand ONCE
             // here, before the postfix `Dup`, so the postfix "old value" is the
             // converted primitive (1n), not the raw object. `Inc`/`Dec` then
@@ -5052,11 +5306,11 @@ fn compile_update(
             if prefix {
                 emit_delta(func);
                 func.emit_bare(Opcode::Dup);
-                store_ident(name, func, ctx);
+                put_prepared_assignment(target, func, ctx);
             } else {
                 func.emit_bare(Opcode::Dup);
                 emit_delta(func);
-                store_ident(name, func, ctx);
+                put_prepared_assignment(target, func, ctx);
             }
         }
         Expr::Member(m) => {
@@ -5236,6 +5490,10 @@ struct Scope {
     /// through it when the `with` is between the reference and the nearest
     /// enclosing binding.
     is_with: bool,
+    /// Whether this function contains a syntactic direct-eval call. Its
+    /// VariableEnvironment can gain bindings at runtime, so unresolved and
+    /// upvalue names must consult that record before the outer environment.
+    has_direct_eval: bool,
     locals: std::collections::HashMap<String, u16>,
     lexical_names: std::collections::HashSet<String>,
     parameter_names: std::collections::HashSet<String>,
@@ -5640,8 +5898,13 @@ impl CompilerCtx {
     }
 
     fn uses_dynamic_name(&self, reference: &VarRef) -> bool {
+        let current_has_direct_eval = self
+            .scopes
+            .get(self.current_function_scope_idx())
+            .is_some_and(|scope| scope.has_direct_eval);
         if self.with_depth == 0 {
-            return false;
+            return current_has_direct_eval
+                && matches!(reference, VarRef::Upvalue(_) | VarRef::Global);
         }
         // ECMA-262: a `with` object environment sits on the scope chain at the
         // `with`'s position. A reference is resolved THROUGH the object env

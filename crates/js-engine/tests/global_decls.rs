@@ -98,8 +98,8 @@ fn direct_eval_in_script_global_leaks_var_to_global() {
 /// must throw ReferenceError. The LHS reference is resolved BEFORE the RHS; even
 /// though the RHS creates a global property named `undeclared`, the LHS reference
 /// was unresolvable at resolution time, so PutValue on a strict unresolvable
-/// reference throws. The reference's resolvability is fixed by `ResolveGlobalRef`
-/// before the RHS runs and is NOT re-resolved afterwards.
+/// reference throws. The prepared BindingReference fixes resolvability before
+/// the RHS runs and is NOT re-resolved afterwards.
 #[test]
 fn strict_assignment_unresolvable_lhs_throws_after_rhs_creates_name() {
     let src = "'use strict'; var threw = false; \
@@ -118,7 +118,7 @@ fn sloppy_assignment_unresolvable_lhs_creates_global() {
 
 /// A strict assignment to a DECLARED global `var` resolves (resolvable) and
 /// writes normally — the pre-resolve path must not regress ordinary strict
-/// global writes (`ResolveGlobalRef` sees the GDI-created property → `true`).
+/// global writes (the prepared reference sees the GDI-created object binding).
 #[test]
 fn strict_assignment_to_declared_global_var_writes() {
     let src = "'use strict'; var gv = 1; gv = 2; String(gv)";

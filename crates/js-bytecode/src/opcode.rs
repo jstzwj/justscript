@@ -382,20 +382,13 @@ pub enum Opcode {
     /// the statically known local/upvalue/global fallback.
     GetName,
     SetName,
-    /// Resolve a strict global/unresolved identifier reference to a boolean
-    /// pushed on the stack: `true` if the name is an existing global object
-    /// property (a declared `var`/`function` global, or a prior sloppy implicit
-    /// global), `false` if it is unresolvable. Emitted BEFORE the RHS of a
-    /// strict simple assignment so a side-effecting RHS cannot retroactively
-    /// make an unresolvable reference resolvable. Paired with `PutGlobalRef`.
-    ResolveGlobalRef,
-    /// PutValue on a strict global/unresolved identifier reference whose
-    /// resolvability was fixed by the preceding `ResolveGlobalRef`. Stack:
-    /// `[resolved_bool, value]` → `[]`. If `resolved` is false the reference is
-    /// unresolvable — strict mode throws `ReferenceError`, sloppy mode creates a
-    /// legacy implicit global property. If `resolved` is true, `[[Set]]` applies
-    /// (a non-writable data property rejects; strict throws `TypeError`).
-    PutGlobalRef,
+    /// Resolve an identifier Reference once and retain its Environment Record
+    /// in the frame entry keyed by local `operand`. The identifier name is
+    /// popped from the stack. `GetNameRef` and `PutNameRef` reuse that exact
+    /// Reference across RHS side effects and suspension.
+    PrepareNameRef,
+    GetNameRef,
+    PutNameRef,
     TypeofName,
     DeleteName,
     /// Pop import options and a module specifier, then push the host's
@@ -480,8 +473,6 @@ impl Opcode {
             | Opcode::DeleteGlobal
             | Opcode::GetName
             | Opcode::SetName
-            | Opcode::ResolveGlobalRef
-            | Opcode::PutGlobalRef
             | Opcode::TypeofName
             | Opcode::DeleteName
             | Opcode::GetPrivate
@@ -495,7 +486,12 @@ impl Opcode {
             | Opcode::DefinePrivateSetterTemplate
             | Opcode::PrivateIn => Constant,
             Opcode::LdaLocal | Opcode::StaLocal | Opcode::InitLocal => Local,
-            Opcode::GetMemberRef | Opcode::PrepareMemberRef | Opcode::GetSuperProp => Local,
+            Opcode::GetMemberRef
+            | Opcode::PrepareMemberRef
+            | Opcode::GetSuperProp
+            | Opcode::PrepareNameRef
+            | Opcode::GetNameRef
+            | Opcode::PutNameRef => Local,
             Opcode::LdaUpvalue | Opcode::StaUpvalue | Opcode::InitUpvalue => Upvalue,
             Opcode::LdaFunction => Function,
             Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue | Opcode::JumpIfNullish => {
