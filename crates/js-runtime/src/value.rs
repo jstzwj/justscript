@@ -915,11 +915,17 @@ pub struct JsSymbol {
 impl JsSymbol {
     pub fn new(description: Option<String>) -> JsSymbol {
         use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(6);
+        // Keep dynamically allocated identities disjoint from the fixed
+        // well-known-symbol range below.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1 << 16);
         JsSymbol {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             description,
         }
+    }
+
+    pub fn registered(description: String) -> JsSymbol {
+        JsSymbol::new(Some(description))
     }
 
     pub fn to_string_tag() -> JsSymbol {
@@ -968,6 +974,13 @@ impl JsSymbol {
         JsSymbol {
             id: 7,
             description: Some("Symbol.asyncDispose".into()),
+        }
+    }
+
+    pub fn has_instance() -> JsSymbol {
+        JsSymbol {
+            id: 8,
+            description: Some("Symbol.hasInstance".into()),
         }
     }
 }

@@ -40,7 +40,7 @@
 
 use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId, RealmId};
-use js_runtime::value::Value;
+use js_runtime::value::{JsSymbol, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -156,6 +156,10 @@ pub struct PersistentVmState {
     /// `CodeId` are split by `RealmId`. The cache is engine-spanning (lives
     /// here, not on `Interpreter`) so it survives across executions.
     templates: HashMap<(RealmId, CodeId, u32, u16), Value>,
+    /// Agent-wide global symbol registry used by `Symbol.for` / `Symbol.keyFor`.
+    /// It lives across executions and realms; registered symbols are also
+    /// excluded by `CanBeHeldWeakly`.
+    global_symbols: HashMap<String, JsSymbol>,
 }
 
 impl PersistentVmState {
@@ -183,6 +187,23 @@ impl PersistentVmState {
     /// `(RealmId, CodeId, function_id, site)`.
     pub fn insert_template(&mut self, key: (RealmId, CodeId, u32, u16), value: Value) {
         self.templates.insert(key, value);
+    }
+
+    pub fn symbol_for(&mut self, key: String) -> JsSymbol {
+        self.global_symbols
+            .entry(key.clone())
+            .or_insert_with(|| JsSymbol::registered(key))
+            .clone()
+    }
+
+    pub fn symbol_key_for(&self, id: u64) -> Option<String> {
+        self.global_symbols
+            .iter()
+            .find_map(|(key, symbol)| (symbol.id == id).then(|| key.clone()))
+    }
+
+    pub fn is_registered_symbol(&self, id: u64) -> bool {
+        self.global_symbols.values().any(|symbol| symbol.id == id)
     }
 
     /// Allocate a fresh, engine-unique [`ModuleInstanceId`] for a newly
@@ -264,6 +285,20 @@ impl PersistentVmState {
 mod tests {
     use super::*;
     use js_runtime::value::ValueData;
+
+    #[test]
+    fn global_symbol_registry_preserves_identity_and_registration() {
+        let mut state = PersistentVmState::new();
+        let first = state.symbol_for("shared".into());
+        let second = state.symbol_for("shared".into());
+        let other = state.symbol_for("other".into());
+
+        assert_eq!(first.id, second.id);
+        assert_ne!(first.id, other.id);
+        assert_eq!(state.symbol_key_for(first.id).as_deref(), Some("shared"));
+        assert!(state.is_registered_symbol(first.id));
+        assert!(!state.is_registered_symbol(JsSymbol::new(None).id));
+    }
 
     /// Each allocation mints a distinct, non-zero id (uniqueness), and the
     /// counter is checked: saturating the 64-bit space returns `Err` rather

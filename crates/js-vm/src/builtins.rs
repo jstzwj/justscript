@@ -299,7 +299,20 @@ pub mod id {
     pub const SET_PROTO_ENTRIES: u16 = 193;
     pub const SET_PROTO_SIZE: u16 = 194;
     pub const SET_PROTO_FOR_EACH: u16 = 195;
-    pub const COUNT: u16 = 196;
+    pub const WEAK_MAP_CTOR: u16 = 196;
+    pub const WEAK_SET_CTOR: u16 = 197;
+    pub const WEAK_MAP_PROTO_SET: u16 = 198;
+    pub const WEAK_MAP_PROTO_GET: u16 = 199;
+    pub const WEAK_MAP_PROTO_HAS: u16 = 200;
+    pub const WEAK_MAP_PROTO_DELETE: u16 = 201;
+    pub const WEAK_SET_PROTO_ADD: u16 = 202;
+    pub const WEAK_SET_PROTO_HAS: u16 = 203;
+    pub const WEAK_SET_PROTO_DELETE: u16 = 204;
+    pub const SYMBOL_FOR: u16 = 205;
+    pub const SYMBOL_KEY_FOR: u16 = 206;
+    pub const WEAK_MAP_PROTO_GET_OR_INSERT: u16 = 207;
+    pub const WEAK_MAP_PROTO_GET_OR_INSERT_COMPUTED: u16 = 208;
+    pub const COUNT: u16 = 209;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -317,6 +330,11 @@ pub fn native_static_id(obj: &Value, name: &str) -> Option<u16> {
         }),
         STRING_FN => Some(match name {
             "fromCharCode" => STR_FROM_CHAR_CODE,
+            _ => return None,
+        }),
+        SYMBOL_FN => Some(match name {
+            "for" => SYMBOL_FOR,
+            "keyFor" => SYMBOL_KEY_FOR,
             _ => return None,
         }),
         PROMISE_CTOR => Some(match name {
@@ -349,6 +367,7 @@ pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
             "unscopables" => Some(Value::symbol(js_runtime::value::JsSymbol::unscopables())),
             "dispose" => Some(Value::symbol(js_runtime::value::JsSymbol::dispose())),
             "asyncDispose" => Some(Value::symbol(js_runtime::value::JsSymbol::async_dispose())),
+            "hasInstance" => Some(Value::symbol(js_runtime::value::JsSymbol::has_instance())),
             _ => None,
         };
     }
@@ -594,7 +613,7 @@ impl NativeFn for Builtin {
             }
             BOOLEAN_FN => Value::boolean(args.get(0).map(|v| is_truthy(v)).unwrap_or(false)),
             ARRAY_CTOR => crate::interp::make_array(args, interp.array_prototype()),
-            MAP_CTOR | SET_CTOR => {
+            MAP_CTOR | SET_CTOR | WEAK_MAP_CTOR | WEAK_SET_CTOR => {
                 return Err(InterpError::Throw(type_error_value(
                     "collection constructor requires 'new'",
                 )))
@@ -727,6 +746,24 @@ impl NativeFn for Builtin {
                 Value::symbol(js_runtime::value::JsSymbol::new(
                     args.first().map(to_string),
                 ))
+            }
+            SYMBOL_FOR => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let primitive =
+                    interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+                let key = crate::interp::to_string_of_primitive(&primitive)?;
+                Value::symbol(interp.symbol_for(key))
+            }
+            SYMBOL_KEY_FOR => {
+                let Some(ValueData::Symbol(symbol)) = args.first().map(Value::data) else {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Symbol.keyFor requires a Symbol",
+                    )));
+                };
+                interp
+                    .symbol_key_for(symbol.id)
+                    .map(Value::string)
+                    .unwrap_or_else(Value::undefined)
             }
             SYMBOL_TO_STRING => Value::string(to_string(&this)),
             SYMBOL_TO_PRIMITIVE => {
@@ -1063,6 +1100,17 @@ impl NativeFn for Builtin {
             }
             SET_PROTO_SIZE => return collection_size(&this, false),
             SET_PROTO_FOR_EACH => return collection_for_each(interp, module, &this, args, false),
+            WEAK_MAP_PROTO_SET => return weak_map_set(interp, &this, args),
+            WEAK_MAP_PROTO_GET => return weak_map_get(interp, &this, args),
+            WEAK_MAP_PROTO_HAS => return weak_map_has(interp, &this, args),
+            WEAK_MAP_PROTO_DELETE => return weak_map_delete(interp, &this, args),
+            WEAK_MAP_PROTO_GET_OR_INSERT => return weak_map_get_or_insert(interp, &this, args),
+            WEAK_MAP_PROTO_GET_OR_INSERT_COMPUTED => {
+                return weak_map_get_or_insert_computed(interp, module, &this, args)
+            }
+            WEAK_SET_PROTO_ADD => return weak_set_add(interp, &this, args),
+            WEAK_SET_PROTO_HAS => return weak_set_has(interp, &this, args),
+            WEAK_SET_PROTO_DELETE => return weak_set_delete(interp, &this, args),
             ASYNC_FROM_SYNC_NEXT => return async_from_sync_next(interp, module, &this, args),
             ASYNC_FROM_SYNC_RETURN => return async_from_sync_return(interp, module, &this, args),
             ASYNC_FROM_SYNC_THROW => return async_from_sync_throw(interp, module, &this, args),
@@ -2117,7 +2165,9 @@ fn collection_object(class: &'static str) -> Value {
         data.collection = Some(match class {
             "Map" => CollectionData::Map(Vec::new()),
             "Set" => CollectionData::Set(Vec::new()),
-            _ => unreachable!("collection_object only creates Map or Set"),
+            "WeakMap" => CollectionData::WeakMap(Vec::new()),
+            "WeakSet" => CollectionData::WeakSet(Vec::new()),
+            _ => unreachable!("unknown collection class"),
         });
     }
     Value::object(object)
@@ -2157,6 +2207,285 @@ fn canonical_collection_key(value: Value) -> Value {
     match value.data() {
         ValueData::Number(number) if *number == 0.0 => Value::integer(0),
         _ => value,
+    }
+}
+
+fn is_weak_key(interp: &Interpreter, value: &Value) -> bool {
+    value.is_object()
+        || matches!(value.data(), ValueData::Symbol(symbol) if !interp.is_registered_symbol(symbol.id))
+}
+
+fn weak_collection_receiver(this: &Value, map: bool) -> Result<JsObject, InterpError> {
+    let object = crate::interp::obj_as_object(this).cloned().ok_or_else(|| {
+        InterpError::Throw(type_error_value("incompatible weak collection receiver"))
+    })?;
+    let valid = matches!(
+        (&object.borrow().collection, map),
+        (Some(CollectionData::WeakMap(_)), true) | (Some(CollectionData::WeakSet(_)), false)
+    );
+    if valid {
+        Ok(object)
+    } else {
+        Err(InterpError::Throw(type_error_value(
+            "incompatible weak collection receiver",
+        )))
+    }
+}
+
+fn weak_map_set(
+    interp: &Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &key) {
+        return Err(InterpError::Throw(type_error_value(
+            "WeakMap key must be an object or symbol",
+        )));
+    }
+    let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::WeakMap(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some((_, existing)) = entries
+        .iter_mut()
+        .filter_map(Option::as_mut)
+        .find(|(existing, _)| same_value_zero(existing, &key))
+    {
+        *existing = value;
+    } else {
+        entries.push(Some((key, value)));
+    }
+    Ok(NativeResult::Value(this.clone()))
+}
+
+fn weak_map_get(
+    interp: &Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &key) {
+        return Ok(NativeResult::Value(Value::undefined()));
+    }
+    let data = object.borrow();
+    let Some(CollectionData::WeakMap(entries)) = data.collection.as_ref() else {
+        unreachable!()
+    };
+    Ok(NativeResult::Value(
+        entries
+            .iter()
+            .filter_map(Option::as_ref)
+            .find(|(existing, _)| same_value_zero(existing, &key))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(Value::undefined),
+    ))
+}
+
+fn weak_map_has(
+    interp: &Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &key) {
+        return Ok(NativeResult::Value(Value::boolean(false)));
+    }
+    let data = object.borrow();
+    let Some(CollectionData::WeakMap(entries)) = data.collection.as_ref() else {
+        unreachable!()
+    };
+    Ok(NativeResult::Value(Value::boolean(entries.iter().any(
+        |entry| {
+            entry
+                .as_ref()
+                .is_some_and(|(existing, _)| same_value_zero(existing, &key))
+        },
+    ))))
+}
+
+fn weak_map_delete(
+    interp: &Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &key) {
+        return Ok(NativeResult::Value(Value::boolean(false)));
+    }
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::WeakMap(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some(entry) = entries.iter_mut().find(|entry| {
+        entry
+            .as_ref()
+            .is_some_and(|(existing, _)| same_value_zero(existing, &key))
+    }) {
+        *entry = None;
+        Ok(NativeResult::Value(Value::boolean(true)))
+    } else {
+        Ok(NativeResult::Value(Value::boolean(false)))
+    }
+}
+
+fn weak_map_get_or_insert(
+    interp: &Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &key) {
+        return Err(InterpError::Throw(type_error_value(
+            "WeakMap key cannot be held weakly",
+        )));
+    }
+    let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::WeakMap(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some((_, existing)) = entries
+        .iter()
+        .filter_map(Option::as_ref)
+        .find(|(existing, _)| same_value_zero(existing, &key))
+    {
+        return Ok(NativeResult::Value(existing.clone()));
+    }
+    entries.push(Some((key, value.clone())));
+    Ok(NativeResult::Value(value))
+}
+
+fn weak_map_get_or_insert_computed(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &key) {
+        return Err(InterpError::Throw(type_error_value(
+            "WeakMap key cannot be held weakly",
+        )));
+    }
+    let callback = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    if !callback.is_function() {
+        return Err(InterpError::Throw(type_error_value(
+            "WeakMap getOrInsertComputed callback must be callable",
+        )));
+    }
+
+    {
+        let data = object.borrow();
+        let Some(CollectionData::WeakMap(entries)) = data.collection.as_ref() else {
+            unreachable!()
+        };
+        if let Some((_, existing)) = entries
+            .iter()
+            .filter_map(Option::as_ref)
+            .find(|(existing, _)| same_value_zero(existing, &key))
+        {
+            return Ok(NativeResult::Value(existing.clone()));
+        }
+    }
+
+    // No collection borrow may cross this user-code call. If the callback
+    // mutates the same key, the returned value replaces that mutation below.
+    let value = interp.call_value(module, callback, vec![key.clone()], Value::undefined())?;
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::WeakMap(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some((_, existing)) = entries
+        .iter_mut()
+        .filter_map(Option::as_mut)
+        .find(|(existing, _)| same_value_zero(existing, &key))
+    {
+        *existing = value.clone();
+    } else {
+        entries.push(Some((key, value.clone())));
+    }
+    Ok(NativeResult::Value(value))
+}
+
+fn weak_set_add(
+    interp: &Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, false)?;
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &value) {
+        return Err(InterpError::Throw(type_error_value(
+            "WeakSet value must be an object or symbol",
+        )));
+    }
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::WeakSet(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if !entries
+        .iter()
+        .filter_map(Option::as_ref)
+        .any(|existing| same_value_zero(existing, &value))
+    {
+        entries.push(Some(value));
+    }
+    Ok(NativeResult::Value(this.clone()))
+}
+
+fn weak_set_has(
+    interp: &Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, false)?;
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &value) {
+        return Ok(NativeResult::Value(Value::boolean(false)));
+    }
+    let data = object.borrow();
+    let Some(CollectionData::WeakSet(entries)) = data.collection.as_ref() else {
+        unreachable!()
+    };
+    Ok(NativeResult::Value(Value::boolean(
+        entries
+            .iter()
+            .filter_map(Option::as_ref)
+            .any(|existing| same_value_zero(existing, &value)),
+    )))
+}
+
+fn weak_set_delete(
+    interp: &Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = weak_collection_receiver(this, false)?;
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !is_weak_key(interp, &value) {
+        return Ok(NativeResult::Value(Value::boolean(false)));
+    }
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::WeakSet(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some(entry) = entries.iter_mut().find(|entry| {
+        entry
+            .as_ref()
+            .is_some_and(|existing| same_value_zero(existing, &value))
+    }) {
+        *entry = None;
+        Ok(NativeResult::Value(Value::boolean(true)))
+    } else {
+        Ok(NativeResult::Value(Value::boolean(false)))
     }
 }
 
@@ -2308,7 +2637,7 @@ fn collection_size(this: &Value, map: bool) -> Result<NativeResult, InterpError>
     let size = match data.collection.as_ref() {
         Some(CollectionData::Map(entries)) => entries.iter().flatten().count(),
         Some(CollectionData::Set(entries)) => entries.iter().flatten().count(),
-        None => unreachable!(),
+        _ => unreachable!(),
     };
     Ok(NativeResult::Value(Value::number(size as f64)))
 }
@@ -2666,6 +2995,8 @@ pub(crate) fn construct_builtin(
         ARRAY_CTOR => return Ok(Some(crate::interp::make_array(args.to_vec(), array_proto))),
         MAP_CTOR => return Ok(Some(collection_object("Map"))),
         SET_CTOR => return Ok(Some(collection_object("Set"))),
+        WEAK_MAP_CTOR => return Ok(Some(collection_object("WeakMap"))),
+        WEAK_SET_CTOR => return Ok(Some(collection_object("WeakSet"))),
         FUNCTION_CTOR => return dynamic_function(interp, modules, args.to_vec()).map(Some),
         _ => return Ok(None),
     };
@@ -4217,6 +4548,8 @@ fn native_has_construct(id: u16) -> bool {
             | ARRAY_CTOR
             | MAP_CTOR
             | SET_CTOR
+            | WEAK_MAP_CTOR
+            | WEAK_SET_CTOR
             | OBJECT_CTOR
             | FUNCTION_CTOR
             | PROXY_CTOR
@@ -4503,6 +4836,8 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("Array".to_string(), native_fn("Array", ARRAY_CTOR));
     globals.insert("Map".to_string(), native_fn("Map", MAP_CTOR));
     globals.insert("Set".to_string(), native_fn("Set", SET_CTOR));
+    globals.insert("WeakMap".to_string(), native_fn("WeakMap", WEAK_MAP_CTOR));
+    globals.insert("WeakSet".to_string(), native_fn("WeakSet", WEAK_SET_CTOR));
     globals.insert("Symbol".to_string(), native_fn("Symbol", SYMBOL_FN));
 
     globals.insert("parseInt".to_string(), native_fn("parseInt", PARSE_INT));
@@ -6607,8 +6942,22 @@ pub fn install_iterator_builtins(
         data.class = "Set";
         data.collection = Some(CollectionData::Set(Vec::new()));
     }
+    let weak_map_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = weak_map_proto.borrow_mut();
+        data.proto = realm.object_proto.clone().map(Value::object);
+        data.class = "WeakMap";
+    }
+    let weak_set_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = weak_set_proto.borrow_mut();
+        data.proto = realm.object_proto.clone().map(Value::object);
+        data.class = "WeakSet";
+    }
     install_tag(&map_proto, "Map");
     install_tag(&set_proto, "Set");
+    install_tag(&weak_map_proto, "WeakMap");
+    install_tag(&weak_set_proto, "WeakSet");
 
     for (name, native, length) in [
         ("clear", id::MAP_PROTO_CLEAR, 0),
@@ -6680,7 +7029,34 @@ pub fn install_iterator_builtins(
         },
     );
 
-    for (name, prototype) in [("Map", &map_proto), ("Set", &set_proto)] {
+    for (name, native, length) in [
+        ("delete", id::WEAK_MAP_PROTO_DELETE, 1),
+        ("get", id::WEAK_MAP_PROTO_GET, 1),
+        ("getOrInsert", id::WEAK_MAP_PROTO_GET_OR_INSERT, 2),
+        (
+            "getOrInsertComputed",
+            id::WEAK_MAP_PROTO_GET_OR_INSERT_COMPUTED,
+            2,
+        ),
+        ("has", id::WEAK_MAP_PROTO_HAS, 1),
+        ("set", id::WEAK_MAP_PROTO_SET, 2),
+    ] {
+        install_method(&weak_map_proto, name, make_method(name, native, length));
+    }
+    for (name, native, length) in [
+        ("add", id::WEAK_SET_PROTO_ADD, 1),
+        ("delete", id::WEAK_SET_PROTO_DELETE, 1),
+        ("has", id::WEAK_SET_PROTO_HAS, 1),
+    ] {
+        install_method(&weak_set_proto, name, make_method(name, native, length));
+    }
+
+    for (name, prototype) in [
+        ("Map", &map_proto),
+        ("Set", &set_proto),
+        ("WeakMap", &weak_map_proto),
+        ("WeakSet", &weak_set_proto),
+    ] {
         if let Some(constructor) = realm.globals.get(name).cloned() {
             if let Some(function) = constructor.as_function() {
                 function.object.borrow_mut().insert_string_property(
@@ -6712,6 +7088,8 @@ pub fn install_iterator_builtins(
     realm.set_iterator_proto = Some(set_iterator_proto);
     realm.map_proto = Some(map_proto);
     realm.set_proto = Some(set_proto);
+    realm.weak_map_proto = Some(weak_map_proto);
+    realm.weak_set_proto = Some(weak_set_proto);
     array_values
 }
 

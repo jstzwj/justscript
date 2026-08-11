@@ -849,6 +849,18 @@ impl Interpreter {
             .map_err(|_| InterpError::Internal("code store id space exhausted".into()))
     }
 
+    pub(crate) fn symbol_for(&self, key: String) -> js_runtime::value::JsSymbol {
+        self.persistent.borrow_mut().symbol_for(key)
+    }
+
+    pub(crate) fn symbol_key_for(&self, id: u64) -> Option<String> {
+        self.persistent.borrow().symbol_key_for(id)
+    }
+
+    pub(crate) fn is_registered_symbol(&self, id: u64) -> bool {
+        self.persistent.borrow().is_registered_symbol(id)
+    }
+
     /// Allocate a fresh `ModuleInstanceId` for a newly-instantiated Module
     /// Record. Called by the module-graph loader (pipeline) once per module per
     /// `run_module`, so two instantiations of the same bytecode get distinct
@@ -7011,14 +7023,24 @@ impl Interpreter {
             set_constructor_chain(&value, &target);
             if matches!(
                 target_function.native,
-                Some(crate::builtins::id::MAP_CTOR | crate::builtins::id::SET_CTOR)
+                Some(
+                    crate::builtins::id::MAP_CTOR
+                        | crate::builtins::id::SET_CTOR
+                        | crate::builtins::id::WEAK_MAP_CTOR
+                        | crate::builtins::id::WEAK_SET_CTOR
+                )
             ) {
                 if let Some(iterable) = args.first().filter(|value| !value.is_nullish()) {
                     self.initialize_collection_from_iterable(
                         modules,
                         &value,
                         iterable.clone(),
-                        target_function.native == Some(crate::builtins::id::MAP_CTOR),
+                        matches!(
+                            target_function.native,
+                            Some(
+                                crate::builtins::id::MAP_CTOR | crate::builtins::id::WEAK_MAP_CTOR
+                            )
+                        ),
                     )?;
                 }
             }

@@ -130,6 +130,11 @@ pub struct PrimitiveSlot {
 pub enum CollectionData {
     Map(Vec<Option<(Value, Value)>>),
     Set(Vec<Option<Value>>),
+    /// Weak collection slots use strong `Value` handles until the runtime's
+    /// tracing GC can expose weak edges. They remain distinct, non-iterable
+    /// brands now; no JavaScript operation can enumerate their contents.
+    WeakMap(Vec<Option<(Value, Value)>>),
+    WeakSet(Vec<Option<Value>>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

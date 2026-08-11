@@ -57,6 +57,8 @@ pub struct Realm {
     /// `%MapPrototype%` / `%SetPrototype%`.
     pub map_proto: Option<JsObject>,
     pub set_proto: Option<JsObject>,
+    pub weak_map_proto: Option<JsObject>,
+    pub weak_set_proto: Option<JsObject>,
     /// `%StringPrototype%`.
     pub string_proto: Option<JsObject>,
     /// `%NumberPrototype%`.
@@ -156,6 +158,8 @@ impl Realm {
             set_iterator_proto: None,
             map_proto: None,
             set_proto: None,
+            weak_map_proto: None,
+            weak_set_proto: None,
             string_proto: None,
             number_proto: None,
             boolean_proto: None,

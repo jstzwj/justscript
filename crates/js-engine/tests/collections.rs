@@ -156,6 +156,106 @@ fn collection_methods_brand_check_receivers() {
 }
 
 #[test]
+fn map_and_set_methods_reject_weak_collection_receivers() {
+    assert!(sync_pass(
+        "assert.throws(TypeError, function () { Map.prototype.get.call(new WeakMap(), {}); });
+         assert.throws(TypeError, function () { Set.prototype.add.call(new WeakSet(), {}); });
+         assert.throws(TypeError, function () { WeakMap.prototype.get.call(new Map(), {}); });
+         assert.throws(TypeError, function () { WeakSet.prototype.add.call(new Set(), {}); });"
+    ));
+}
+
+#[test]
+fn weak_map_core_operations_and_iterable_constructor() {
+    assert!(sync_pass(
+        "var a = {}, b = {};
+         var map = new WeakMap([[a, 1]]);
+         assert.sameValue(map.get(a), 1);
+         assert.sameValue(map.set(b, 2), map);
+         assert.sameValue(map.has(b), true);
+         assert.sameValue(map.delete(a), true);
+         assert.sameValue(map.has(a), false);
+         assert.sameValue(map.get(1), undefined);
+         assert.sameValue(map.has(1), false);
+         var symbol = Symbol('key');
+         map.set(symbol, 3);
+         map.set(Symbol.hasInstance, 4);
+         assert.sameValue(map.get(symbol), 3);
+         assert.sameValue(map.get(Symbol.hasInstance), 4);
+         var registered = Symbol.for('registered');
+         assert.sameValue(Symbol.for('registered'), registered);
+         assert.sameValue(Symbol.keyFor(registered), 'registered');
+         assert.sameValue(map.has(registered), false);
+         assert.throws(TypeError, function () { map.set(registered, 5); });
+         assert.throws(TypeError, function () { map.set(1, 1); });"
+    ));
+}
+
+#[test]
+fn weak_set_core_operations_and_iterable_constructor() {
+    assert!(sync_pass(
+        "var a = {}, b = {};
+         var set = new WeakSet([a]);
+         assert.sameValue(set.has(a), true);
+         assert.sameValue(set.add(b), set);
+         assert.sameValue(set.delete(a), true);
+         assert.sameValue(set.has(a), false);
+         assert.sameValue(set.has(1), false);
+         var symbol = Symbol('value');
+         set.add(symbol);
+         set.add(Symbol.hasInstance);
+         assert.sameValue(set.has(symbol), true);
+         assert.sameValue(set.has(Symbol.hasInstance), true);
+         assert.sameValue(set.has(Symbol.for('registered')), false);
+         assert.throws(TypeError, function () { set.add(Symbol.for('registered')); });
+         assert.throws(TypeError, function () { set.add(1); });"
+    ));
+}
+
+#[test]
+fn weak_collections_are_non_iterable_and_have_no_size() {
+    assert!(sync_pass(
+        "var map = new WeakMap(), set = new WeakSet();
+         assert.sameValue(map[Symbol.iterator], undefined);
+         assert.sameValue(set[Symbol.iterator], undefined);
+         assert.sameValue(map.size, undefined);
+         assert.sameValue(set.size, undefined);
+         assert.throws(TypeError, function () { WeakMap.prototype.has({}); });
+         assert.throws(TypeError, function () { WeakSet.prototype.has({}); });
+         assert.throws(TypeError, function () { WeakMap(); });
+         assert.throws(TypeError, function () { WeakSet(); });"
+    ));
+}
+
+#[test]
+fn weak_map_upsert_methods_preserve_atomic_callback_semantics() {
+    assert!(sync_pass(
+        "'use strict';
+         var map = new WeakMap(), key = {}, calls = 0;
+         assert.sameValue(map.getOrInsert(key, 1), 1);
+         assert.sameValue(map.getOrInsert(key, 2), 1);
+         assert.sameValue(map.getOrInsertComputed(key, function () { calls++; }), 1);
+         assert.sameValue(calls, 0);
+         var other = {};
+         var result = map.getOrInsertComputed(other, function (arg) {
+           calls++;
+           assert.sameValue(this, undefined);
+           assert.sameValue(arg, other);
+           map.set(other, 'intermediate');
+           return 'final';
+         });
+         assert.sameValue(result, 'final');
+         assert.sameValue(map.get(other), 'final');
+         assert.sameValue(calls, 1);
+         var thrown = {};
+         assert.throws(Error, function () {
+           map.getOrInsertComputed(thrown, function () { throw new Error(); });
+         });
+         assert.sameValue(map.has(thrown), false);"
+    ));
+}
+
+#[test]
 fn array_and_string_iterator_methods_are_generic() {
     assert!(sync_pass(
         "var arrayLike = { 0: 'a', length: 1 };
