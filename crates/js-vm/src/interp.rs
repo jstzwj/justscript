@@ -675,11 +675,24 @@ impl Interpreter {
                 // `Object.prototype`), so it resolves through the ordinary
                 // property walk — no thread-local, so two interpreters on one
                 // thread never cross-contaminate prototypes.
-                if let Some(array_ctor) = realm.globals.get("Array").and_then(obj_as_object) {
+                if let Some(array_ctor_value) = realm.globals.get("Array").cloned() {
+                    array_proto.borrow_mut().insert_string_property(
+                        "constructor".into(),
+                        js_runtime::object::PropertyDescriptor::Data {
+                            value: array_ctor_value.clone(),
+                            attr: js_runtime::object::Attribute {
+                                writable: true,
+                                enumerable: false,
+                                configurable: true,
+                            },
+                        },
+                    );
+                    let array_ctor = obj_as_object(&array_ctor_value)
+                        .expect("the Array intrinsic must be an object");
                     array_ctor.borrow_mut().properties.insert(
                         "prototype".into(),
                         js_runtime::object::PropertyDescriptor::Data {
-                            value: Value::object(array_proto),
+                            value: Value::object(array_proto.clone()),
                             attr: js_runtime::object::Attribute {
                                 writable: true,
                                 enumerable: false,
@@ -2808,30 +2821,8 @@ impl Interpreter {
             Opcode::Instanceof => {
                 let b = self.top().stack.pop();
                 let a = self.top().stack.pop();
-                // `instanceof` requires a callable right-hand side whose
-                // `.prototype` is an object; otherwise raise TypeError.
-                if b.as_function().is_none() {
-                    return Err(InterpError::Throw(type_error(
-                        "right-hand side of 'instanceof' is not callable",
-                    )));
-                }
-                let mut target = b.clone();
-                while let Some(bound_target) = target
-                    .as_function()
-                    .and_then(|function| function.bound_target.as_deref())
-                    .cloned()
-                {
-                    target = bound_target;
-                }
-                let c_proto = get_property(&target, &Value::string("prototype"));
-                if obj_as_object(&c_proto).is_none() {
-                    return Err(InterpError::Throw(type_error(
-                        "Function has non-object prototype 'undefined' in instanceof check",
-                    )));
-                }
-                self.top()
-                    .stack
-                    .push(Value::boolean(crate::builtins::instanceof_check(&a, &b)));
+                let result = self.instanceof_operator(modules, &a, &b)?;
+                self.top().stack.push(Value::boolean(result));
             }
             Opcode::In => {
                 let object = self.top().stack.pop();
@@ -9122,6 +9113,88 @@ impl Interpreter {
         };
         self.top().stack.push(Value::boolean(result));
         Ok(())
+    }
+
+    /// InstanceofOperator, including the observable @@hasInstance hook and
+    /// OrdinaryHasInstance fallback.
+    fn instanceof_operator(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        object: &Value,
+        constructor: &Value,
+    ) -> Result<bool, InterpError> {
+        if !is_object_value(constructor) {
+            return Err(InterpError::Throw(type_error(
+                "right-hand side of 'instanceof' is not an object",
+            )));
+        }
+
+        let has_instance = self.get_property_value(
+            modules,
+            constructor,
+            &Value::symbol(js_runtime::value::JsSymbol::has_instance()),
+            constructor,
+        )?;
+        if !has_instance.is_nullish() {
+            if !has_instance.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "@@hasInstance is not callable",
+                )));
+            }
+            let result = self.call_value(
+                modules,
+                has_instance,
+                vec![object.clone()],
+                constructor.clone(),
+            )?;
+            return Ok(result.to_boolean());
+        }
+
+        let Some(function) = constructor.as_function() else {
+            return Err(InterpError::Throw(type_error(
+                "right-hand side of 'instanceof' is not callable",
+            )));
+        };
+        if let Some(bound_target) = function.bound_target.as_deref() {
+            return self.instanceof_operator(modules, object, bound_target);
+        }
+        // OrdinaryHasInstance returns false for a primitive before observing
+        // C.prototype.
+        if !is_object_value(object) {
+            return Ok(false);
+        }
+
+        let prototype = self.get_property_value(
+            modules,
+            constructor,
+            &Value::string("prototype"),
+            constructor,
+        )?;
+        let Some(target) = obj_as_object(&prototype).cloned() else {
+            return Err(InterpError::Throw(type_error(
+                "Function has non-object prototype in instanceof check",
+            )));
+        };
+        let mut current = obj_as_object(object).and_then(|value| {
+            value
+                .borrow()
+                .proto
+                .as_ref()
+                .and_then(obj_as_object)
+                .cloned()
+        });
+        while let Some(candidate) = current {
+            if Rc::ptr_eq(&candidate, &target) {
+                return Ok(true);
+            }
+            current = candidate
+                .borrow()
+                .proto
+                .as_ref()
+                .and_then(obj_as_object)
+                .cloned();
+        }
+        Ok(false)
     }
 
     /// `==` — §7.2.14 Abstract Equality Comparison. Object-vs-primitive uses the
