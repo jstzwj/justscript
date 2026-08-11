@@ -2870,9 +2870,8 @@ impl Interpreter {
                 // ToPropertyKey runs as part of HasProperty, i.e. AFTER the
                 // right-hand side is type-checked (§13.10.2).
                 let key = self.to_property_key_value(modules, key)?;
-                self.top()
-                    .stack
-                    .push(Value::boolean(has_property(&object, &key)));
+                let result = self.has_property_observable(modules, &object, &key)?;
+                self.top().stack.push(Value::boolean(result));
             }
 
             // ---- unary ----
@@ -5979,15 +5978,14 @@ impl Interpreter {
             data.typed_array.clone()
         };
         if let Some(view) = typed_array {
-            if let Some(index) = match key.data() {
-                ValueData::String(name) => array_index(&name.0),
-                ValueData::Integer(index) if *index >= 0 => Some(*index as usize),
-                ValueData::Number(index) if *index >= 0.0 && index.fract() == 0.0 => {
-                    Some(*index as usize)
+            if !matches!(key.data(), ValueData::Symbol(_)) {
+                match typed_array_index(&view, &prop_name(key)) {
+                    TypedArrayIndex::Valid(index) => {
+                        return Ok(view.get(index).unwrap_or_else(Value::undefined));
+                    }
+                    TypedArrayIndex::Invalid => return Ok(Value::undefined()),
+                    TypedArrayIndex::Ordinary => {}
                 }
-                _ => None,
-            } {
-                return Ok(view.get(index).unwrap_or_else(Value::undefined));
             }
         }
         let mut current = Some(handle.clone());
@@ -6472,7 +6470,7 @@ impl Interpreter {
         Ok(())
     }
 
-    fn has_property_value(
+    pub(crate) fn has_property_value(
         &mut self,
         modules: &BytecodeGraph<'_>,
         object: &Value,
@@ -6504,6 +6502,87 @@ impl Interpreter {
                 .map(|result| result.to_boolean());
         }
         Ok(has_property(object, key))
+    }
+
+    pub(crate) fn has_property_observable(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        object: &Value,
+        key: &Value,
+    ) -> Result<bool, InterpError> {
+        self.has_property_value_seen(modules, object, key, &mut Vec::new())
+    }
+
+    fn has_property_value_seen(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        object: &Value,
+        key: &Value,
+        seen: &mut Vec<*const std::cell::RefCell<js_runtime::object::ObjectData>>,
+    ) -> Result<bool, InterpError> {
+        let Some(handle) = obj_as_object(object).cloned() else {
+            return Ok(has_property(object, key));
+        };
+        let identity = std::rc::Rc::as_ptr(&handle);
+        if seen.contains(&identity) {
+            return Ok(false);
+        }
+        seen.push(identity);
+        if let Some(proxy) = obj_as_object(object).and_then(|object| object.borrow().proxy.clone())
+        {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("has"),
+                &proxy.handler,
+            )?;
+            if trap.is_undefined() {
+                return self.has_property_value_seen(modules, &proxy.target, key, seen);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy has trap is not callable",
+                )));
+            }
+            return self
+                .call_value(
+                    modules,
+                    trap,
+                    vec![proxy.target, key.clone()],
+                    proxy.handler,
+                )
+                .map(|result| result.to_boolean());
+        }
+        let (has_own, prototype) = {
+            let data = handle.borrow();
+            let has_own = match key.data() {
+                ValueData::Symbol(symbol) => data.symbol_properties.contains_key(&symbol.id),
+                _ => {
+                    let name = prop_name(key);
+                    if let Some(view) = &data.typed_array {
+                        match typed_array_index(view, &name) {
+                            TypedArrayIndex::Valid(_) => return Ok(true),
+                            TypedArrayIndex::Invalid => return Ok(false),
+                            TypedArrayIndex::Ordinary => {}
+                        }
+                    }
+                    data.module_namespace
+                        .as_ref()
+                        .is_some_and(|namespace| namespace.contains_key(&name))
+                        || data.properties.contains_key(&name)
+                        || crate::builtins::native_static_id(object, &name).is_some()
+                        || crate::builtins::builtin_method_id(object, &name).is_some()
+                }
+            };
+            (has_own, data.proto.clone())
+        };
+        if has_own {
+            return Ok(true);
+        }
+        if let Some(prototype) = prototype {
+            return self.has_property_value_seen(modules, &prototype, key, seen);
+        }
+        Ok(false)
     }
 
     /// Object Environment Record `HasBinding`, including @@unscopables.
@@ -6939,6 +7018,17 @@ impl Interpreter {
         let Some(handle) = obj_as_object(object).cloned() else {
             return self.set_receiver_data_property(modules, receiver, key, value);
         };
+        if let Some(view) = handle.borrow().typed_array.clone() {
+            if !matches!(key.data(), ValueData::Symbol(_)) {
+                let name = prop_name(key);
+                let index = typed_array_index(&view, &name);
+                if !matches!(index, TypedArrayIndex::Ordinary) {
+                    return self.set_typed_array_target_property(
+                        modules, object, receiver, &view, key, &name, index, &value,
+                    );
+                }
+            }
+        }
         // Symbol-keyed properties live in `symbol_properties`; string keys
         // (incl. numeric indices) in `properties`. `set_property_value` must
         // consult the right table so a symbol-keyed accessor's setter is
@@ -6950,6 +7040,22 @@ impl Interpreter {
         let name = prop_name(key);
         let mut current = Some(handle);
         while let Some(candidate) = current {
+            if let Some(view) = candidate.borrow().typed_array.clone() {
+                let candidate_value = Value::object(candidate.clone());
+                let index = typed_array_index(&view, &name);
+                if !matches!(index, TypedArrayIndex::Ordinary) {
+                    return self.set_typed_array_target_property(
+                        modules,
+                        &candidate_value,
+                        receiver,
+                        &view,
+                        key,
+                        &name,
+                        index,
+                        &value,
+                    );
+                }
+            }
             let (descriptor, prototype, namespace) = {
                 let data = candidate.borrow();
                 let descriptor = if let Some(id) = symbol_key {
@@ -6986,6 +7092,34 @@ impl Interpreter {
         self.set_receiver_data_property(modules, receiver, key, value)
     }
 
+    fn set_typed_array_target_property(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        target: &Value,
+        receiver: &Value,
+        view: &js_runtime::object::TypedArrayData,
+        key: &Value,
+        name: &str,
+        index: TypedArrayIndex,
+        value: &Value,
+    ) -> Result<bool, InterpError> {
+        if !same_value_runtime(target, receiver) {
+            return match index {
+                TypedArrayIndex::Ordinary => unreachable!("ordinary key reached typed setter"),
+                TypedArrayIndex::Invalid => Ok(true),
+                TypedArrayIndex::Valid(_) => {
+                    self.set_receiver_data_property(modules, receiver, key, value.clone())
+                }
+            };
+        }
+        let numeric =
+            crate::builtins::coerce_typed_array_element(self, modules, view.kind, value.clone())?;
+        if let TypedArrayIndex::Valid(index) = typed_array_index(view, name) {
+            let _ = crate::builtins::write_typed_array_element(view, index, &numeric);
+        }
+        Ok(true)
+    }
+
     /// Complete the receiver-side half of OrdinarySetWithOwnDescriptor for a
     /// data property. A module namespace's [[GetOwnProperty]] reads its live
     /// export binding even though the eventual write must fail; that read is
@@ -6997,28 +7131,21 @@ impl Interpreter {
         key: &Value,
         value: Value,
     ) -> Result<bool, InterpError> {
+        if let Some(proxy) =
+            obj_as_object(receiver).and_then(|object| object.borrow().proxy.clone())
+        {
+            return self.define_proxy_receiver_property(modules, proxy, key, value);
+        }
         if let Some(view) =
             obj_as_object(receiver).and_then(|object| object.borrow().typed_array.clone())
         {
-            if let Some(index) = match key.data() {
-                ValueData::String(name) => array_index(&name.0),
-                ValueData::Integer(index) if *index >= 0 => Some(*index as usize),
-                ValueData::Number(index) if *index >= 0.0 && index.fract() == 0.0 => {
-                    Some(*index as usize)
+            if !matches!(key.data(), ValueData::Symbol(_)) {
+                let name = prop_name(key);
+                let index = typed_array_index(&view, &name);
+                if !matches!(index, TypedArrayIndex::Ordinary) {
+                    return self
+                        .set_typed_array_receiver_property(modules, &view, &name, index, &value);
                 }
-                _ => None,
-            } {
-                let numeric =
-                    crate::builtins::coerce_typed_array_element(self, modules, view.kind, value)?;
-                if index >= view.current_length().unwrap_or(0) {
-                    return Ok(true);
-                }
-                if !crate::builtins::write_typed_array_element(&view, index, &numeric) {
-                    return Err(InterpError::Throw(type_error(
-                        "TypedArray element write failed",
-                    )));
-                }
-                return Ok(true);
             }
         }
         if let Some(namespace) =
@@ -7033,6 +7160,75 @@ impl Interpreter {
             return Ok(false);
         }
         Ok(set_property_checked(receiver, key, value))
+    }
+
+    fn set_typed_array_receiver_property(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        view: &js_runtime::object::TypedArrayData,
+        name: &str,
+        index: TypedArrayIndex,
+        value: &Value,
+    ) -> Result<bool, InterpError> {
+        let index = match index {
+            TypedArrayIndex::Ordinary => unreachable!("ordinary key reached typed receiver"),
+            TypedArrayIndex::Invalid => return Ok(false),
+            TypedArrayIndex::Valid(index) => index,
+        };
+        let numeric =
+            crate::builtins::coerce_typed_array_element(self, modules, view.kind, value.clone())?;
+        if matches!(typed_array_index(view, name), TypedArrayIndex::Valid(current) if current == index)
+        {
+            let _ = crate::builtins::write_typed_array_element(view, index, &numeric);
+        }
+        Ok(true)
+    }
+
+    fn define_proxy_receiver_property(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        proxy: js_runtime::object::ProxyData,
+        key: &Value,
+        value: Value,
+    ) -> Result<bool, InterpError> {
+        let trap = self.get_property_value(
+            modules,
+            &proxy.handler,
+            &Value::string("defineProperty"),
+            &proxy.handler,
+        )?;
+        if trap.is_undefined() {
+            return self.set_receiver_data_property(modules, &proxy.target, key, value);
+        }
+        if !trap.is_function() {
+            return Err(InterpError::Throw(type_error(
+                "Proxy defineProperty trap is not callable",
+            )));
+        }
+        let descriptor = Value::object(js_runtime::object::ObjectData::new_handle());
+        set_property(&descriptor, &Value::string("value"), value);
+        set_property(
+            &descriptor,
+            &Value::string("writable"),
+            Value::boolean(true),
+        );
+        set_property(
+            &descriptor,
+            &Value::string("enumerable"),
+            Value::boolean(true),
+        );
+        set_property(
+            &descriptor,
+            &Value::string("configurable"),
+            Value::boolean(true),
+        );
+        self.call_value(
+            modules,
+            trap,
+            vec![proxy.target, key.clone(), descriptor],
+            proxy.handler,
+        )
+        .map(|result| is_truthy(&result))
     }
 
     fn initialize_instance_elements(
@@ -11029,6 +11225,49 @@ pub(crate) fn array_index(name: &str) -> Option<usize> {
     Some(index as usize)
 }
 
+/// Result of interpreting a string property key on an integer-indexed exotic
+/// object. Canonical numeric strings never fall through to ordinary property
+/// lookup, even when they do not denote a valid element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TypedArrayIndex {
+    Ordinary,
+    Invalid,
+    Valid(usize),
+}
+
+/// ECMA-262 CanonicalNumericIndexString, followed by IsValidIntegerIndex for
+/// the supplied TypedArray view. `-0` is canonical but never a valid index.
+pub(crate) fn typed_array_index(
+    view: &js_runtime::object::TypedArrayData,
+    name: &str,
+) -> TypedArrayIndex {
+    let number = if name == "-0" {
+        -0.0
+    } else {
+        let Ok(number) = name.parse::<f64>() else {
+            return TypedArrayIndex::Ordinary;
+        };
+        if prop_name(&Value::number(number)) != name {
+            return TypedArrayIndex::Ordinary;
+        }
+        number
+    };
+    if !number.is_finite()
+        || number.fract() != 0.0
+        || number < 0.0
+        || (number == 0.0 && number.is_sign_negative())
+        || number > usize::MAX as f64
+    {
+        return TypedArrayIndex::Invalid;
+    }
+    let index = number as usize;
+    if index as f64 != number || index >= view.current_length().unwrap_or(0) {
+        TypedArrayIndex::Invalid
+    } else {
+        TypedArrayIndex::Valid(index)
+    }
+}
+
 /// `obj[key]` / `obj.key`. Walks the prototype chain; returns `undefined` for
 /// missing properties (no throw in the milestone subset). Strings expose
 /// `.length` and integer indexing.
@@ -11088,6 +11327,15 @@ fn get_property_checked(
     let Some(handle) = obj_as_object(obj) else {
         return Ok(Value::undefined());
     };
+    if let Some(view) = handle.borrow().typed_array.clone() {
+        match typed_array_index(&view, &name) {
+            TypedArrayIndex::Valid(index) => {
+                return Ok(view.get(index).unwrap_or_else(Value::undefined));
+            }
+            TypedArrayIndex::Invalid => return Ok(Value::undefined()),
+            TypedArrayIndex::Ordinary => {}
+        }
+    }
     // Arguments Exotic Object: a live mapped numeric index delegates to the
     // shared parameter cell (two-way binding with the formal parameter). Only
     // canonical array indices map; "00"/"01"/"1.0" are ordinary properties.
@@ -11168,6 +11416,13 @@ pub(crate) fn has_property(obj: &Value, key: &Value) -> bool {
     let mut current = Some(handle.clone());
     while let Some(object) = current {
         let data = object.borrow();
+        if let Some(view) = &data.typed_array {
+            match typed_array_index(view, &name) {
+                TypedArrayIndex::Valid(_) => return true,
+                TypedArrayIndex::Invalid => return false,
+                TypedArrayIndex::Ordinary => {}
+            }
+        }
         if data
             .module_namespace
             .as_ref()
@@ -11218,6 +11473,20 @@ pub(crate) fn delete_property_strict(
         return Ok(false);
     }
     let name = prop_name(key);
+    if let Some(view) = handle.borrow().typed_array.clone() {
+        match typed_array_index(&view, &name) {
+            TypedArrayIndex::Valid(_) => {
+                if strict {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot delete a TypedArray element",
+                    )));
+                }
+                return Ok(false);
+            }
+            TypedArrayIndex::Invalid => return Ok(true),
+            TypedArrayIndex::Ordinary => {}
+        }
+    }
     // Arguments Exotic Object: `delete arguments[i]` on a mapped index breaks
     // the parameter-cell mapping (the property is configurable, so the delete
     // succeeds) — subsequent reads/writes no longer touch the formal parameter

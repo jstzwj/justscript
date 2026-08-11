@@ -338,7 +338,11 @@ pub mod id {
     pub const TEST262_IS_PRIMITIVE: u16 = 231;
     pub const TYPED_ARRAY_CTOR: u16 = 232;
     pub const BIGINT_FN: u16 = 233;
-    pub const COUNT: u16 = 234;
+    pub const OBJECT_DEFINE_PROPS: u16 = 234;
+    pub const REFLECT_GET_OWN_DESC: u16 = 235;
+    pub const TYPED_ARRAY_PROTO_SUBARRAY: u16 = 236;
+    pub const ARRAY_FROM: u16 = 237;
+    pub const COUNT: u16 = 238;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -389,6 +393,7 @@ pub fn native_static_id(obj: &Value, name: &str) -> Option<u16> {
         }),
         ARRAY_CTOR => Some(match name {
             "isArray" => ARRAY_IS_ARRAY,
+            "from" => ARRAY_FROM,
             _ => return None,
         }),
         _ => None,
@@ -970,10 +975,11 @@ impl NativeFn for Builtin {
                 return object_get_own_descriptor(&to_property_key_arg(interp, module, args, 1)?)
             }
             OBJECT_DEFINE_PROP => {
-                return object_define_property(
-                    &to_property_key_arg(interp, module, args, 1)?,
-                    false,
-                )
+                let args = to_property_key_arg(interp, module, args, 1)?;
+                return object_define_property_value(interp, module, &args, false);
+            }
+            OBJECT_DEFINE_PROPS => {
+                return object_define_properties(interp, module, &args);
             }
             OBJECT_GET_OWN_NAMES => {
                 object_own_keys(&args, OwnKeyKind::Strings, interp.array_prototype())
@@ -984,7 +990,8 @@ impl NativeFn for Builtin {
             OBJECT_FREEZE => return object_freeze(&args),
             OBJECT_IS_FROZEN => Value::boolean(object_is_frozen(&args)),
             REFLECT_DEFINE_PROP => {
-                return object_define_property(&to_property_key_arg(interp, module, args, 1)?, true)
+                let args = to_property_key_arg(interp, module, args, 1)?;
+                return object_define_property_value(interp, module, &args, true);
             }
             REFLECT_DELETE_PROP => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -1002,6 +1009,12 @@ impl NativeFn for Builtin {
                 return interp
                     .get_property_value(module, &target, &key, &receiver)
                     .map(NativeResult::Value);
+            }
+            REFLECT_GET_OWN_DESC => {
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                reflect_require_object(&target)?;
+                let args = to_property_key_arg(interp, module, args, 1)?;
+                return object_get_own_descriptor(&args);
             }
             REFLECT_CONSTRUCT => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -1028,7 +1041,11 @@ impl NativeFn for Builtin {
             REFLECT_HAS => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
                 reflect_require_object(&target)?;
-                Value::boolean(reflect_has(&to_property_key_arg(interp, module, args, 1)?))
+                let args = to_property_key_arg(interp, module, args, 1)?;
+                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                return interp
+                    .has_property_observable(module, &target, &key)
+                    .map(|value| NativeResult::Value(Value::boolean(value)));
             }
             REFLECT_PREVENT_EXTENSIONS => return object_prevent_extensions(&args, true),
             REFLECT_SET => {
@@ -1182,6 +1199,7 @@ impl NativeFn for Builtin {
                     js_runtime::object::CollectionIteratorKind::KeyValue,
                 )
             }
+            ARRAY_FROM => return array_from(interp, module, &args),
             STRING_PROTO_ITERATOR => return string_proto_iterator(interp, module, &this),
             INDEX_ITERATOR_NEXT => return index_iterator_next(interp, module, &this),
             ITERATOR_IDENTITY => return Ok(NativeResult::Value(this)),
@@ -1228,6 +1246,9 @@ impl NativeFn for Builtin {
             TYPED_ARRAY_PROTO_LENGTH => return typed_array_slot_getter(&this, "length"),
             TYPED_ARRAY_PROTO_BYTE_LENGTH => return typed_array_slot_getter(&this, "byteLength"),
             TYPED_ARRAY_PROTO_BYTE_OFFSET => return typed_array_slot_getter(&this, "byteOffset"),
+            TYPED_ARRAY_PROTO_SUBARRAY => {
+                return typed_array_subarray(interp, module, &this, &args)
+            }
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
@@ -2327,6 +2348,120 @@ fn typed_array_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, Int
     Ok(NativeResult::Value(value))
 }
 
+fn typed_array_subarray(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let object = crate::interp::obj_as_object(this).cloned().ok_or_else(|| {
+        InterpError::Throw(type_error_value(
+            "TypedArray.prototype.subarray called on non-object",
+        ))
+    })?;
+    let (view, prototype) = {
+        let data = object.borrow();
+        (data.typed_array.clone(), data.proto.clone())
+    };
+    let view = view.ok_or_else(|| {
+        InterpError::Throw(type_error_value(
+            "TypedArray.prototype.subarray called on incompatible receiver",
+        ))
+    })?;
+    let length = view
+        .current_length()
+        .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
+    let relative = |interp: &mut Interpreter, value: Value| -> Result<f64, InterpError> {
+        let primitive =
+            interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+        let number = crate::interp::to_number_of_primitive(&primitive)?;
+        let number = match number.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            _ => 0.0,
+        };
+        Ok(if number.is_nan() || number == 0.0 {
+            0.0
+        } else if number.is_infinite() {
+            number
+        } else {
+            number.trunc()
+        })
+    };
+    let clamp = |relative: f64| -> usize {
+        if relative < 0.0 {
+            ((length as f64 + relative).max(0.0)) as usize
+        } else {
+            relative.min(length as f64) as usize
+        }
+    };
+    let begin = clamp(relative(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?);
+    let end = match args.get(1) {
+        Some(value) if !value.is_undefined() => clamp(relative(interp, value.clone())?),
+        _ => length,
+    };
+    let new_length = end.saturating_sub(begin);
+    let byte_offset = view
+        .byte_offset
+        .checked_add(begin.saturating_mul(view.kind.bytes_per_element()))
+        .ok_or_else(|| InterpError::Throw(range_error_value("TypedArray offset overflow")))?;
+    let result = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = result.borrow_mut();
+        data.class = view.kind.class_name();
+        data.proto = prototype;
+        data.typed_array = Some(TypedArrayData {
+            viewed_buffer: view.viewed_buffer,
+            storage: view.storage,
+            byte_offset,
+            fixed_length: Some(new_length),
+            kind: view.kind,
+        });
+    }
+    Ok(NativeResult::Value(Value::object(result)))
+}
+
+fn array_from(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let source = args.first().cloned().unwrap_or_else(Value::undefined);
+    if source.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "Array.from requires an array-like or iterable value",
+        )));
+    }
+    let mut values = match interp.iterable_to_list_if_present(module, source.clone())? {
+        Some(values) => values,
+        None => interp.create_list_from_array_like(module, source)?,
+    };
+    let map = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    if !map.is_undefined() {
+        if !map.is_function() {
+            return Err(InterpError::Throw(type_error_value(
+                "Array.from map function is not callable",
+            )));
+        }
+        let this_arg = args.get(2).cloned().unwrap_or_else(Value::undefined);
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = interp.call_value(
+                module,
+                map.clone(),
+                vec![value.clone(), Value::number(index as f64)],
+                this_arg.clone(),
+            )?;
+        }
+    }
+    Ok(NativeResult::Value(make_array(
+        values,
+        interp.array_prototype(),
+    )))
+}
+
 fn array_buffer_storage(this: &Value) -> Result<js_runtime::object::ArrayBufferStore, InterpError> {
     crate::interp::obj_as_object(this)
         .and_then(|object| object.borrow().array_buffer.clone())
@@ -2440,16 +2575,35 @@ pub(crate) fn coerce_typed_array_element(
     kind: TypedArrayKind,
     value: Value,
 ) -> Result<Value, InterpError> {
+    if kind.is_bigint() {
+        let primitive =
+            interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+        let bigint = match primitive.data() {
+            ValueData::BigInt(value) => value.clone(),
+            ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
+            ValueData::String(value) => js_runtime::value::JsBigInt::parse(value.as_str())
+                .ok_or_else(|| {
+                    InterpError::Throw(error_ctor(
+                        &Value::undefined(),
+                        &[Value::string("invalid BigInt string")],
+                        "SyntaxError",
+                    ))
+                })?,
+            _ => {
+                return Err(InterpError::Throw(type_error_value(
+                    "value cannot be converted to BigInt",
+                )))
+            }
+        };
+        return Ok(Value::bigint(bigint));
+    }
     let numeric = interp.to_numeric(module, value)?;
     match numeric.data() {
-        ValueData::BigInt(_) if kind.is_bigint() => Ok(numeric),
-        ValueData::Integer(_) | ValueData::Number(_) if !kind.is_bigint() => Ok(numeric),
+        ValueData::Integer(_) | ValueData::Number(_) => Ok(numeric),
         ValueData::BigInt(_) => Err(InterpError::Throw(type_error_value(
             "cannot store BigInt in a numeric TypedArray",
         ))),
-        _ => Err(InterpError::Throw(type_error_value(
-            "cannot store Number in a BigInt TypedArray",
-        ))),
+        _ => unreachable!("ToNumeric returns Number or BigInt"),
     }
 }
 
@@ -3603,17 +3757,23 @@ fn own_descriptor(target: &Value, key: &Value) -> Result<Option<PropertyDescript
                     },
                 }));
             }
-            if let (Some(view), Some(index)) =
-                (&data.typed_array, crate::interp::array_index(&name))
-            {
-                return Ok(view.get(index).map(|value| PropertyDescriptor::Data {
-                    value,
-                    attr: Attribute {
-                        writable: true,
-                        enumerable: true,
-                        configurable: true,
-                    },
-                }));
+            if let Some(view) = &data.typed_array {
+                return match crate::interp::typed_array_index(view, &name) {
+                    crate::interp::TypedArrayIndex::Valid(index) => {
+                        Ok(view.get(index).map(|value| PropertyDescriptor::Data {
+                            value,
+                            attr: Attribute {
+                                writable: true,
+                                enumerable: true,
+                                configurable: true,
+                            },
+                        }))
+                    }
+                    crate::interp::TypedArrayIndex::Invalid => Ok(None),
+                    crate::interp::TypedArrayIndex::Ordinary => {
+                        Ok(data.properties.get(&name).cloned())
+                    }
+                };
             }
             // Arguments Exotic [[GetOwnProperty]]: a live mapped index's value
             // reflects the shared parameter cell (two-way binding with the
@@ -4019,6 +4179,118 @@ fn object_define_property(args: &[Value], reflect: bool) -> Result<NativeResult,
     }
 }
 
+/// Integer-Indexed exotic [[DefineOwnProperty]]. The descriptor conversion is
+/// completed before the exotic validation, while element-value coercion only
+/// happens for an index that is valid at the start of the operation.
+fn object_define_property_value(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let requested = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    let Some(object) = crate::interp::obj_as_object(&target).cloned() else {
+        return object_define_property(args, reflect);
+    };
+    let view = object.borrow().typed_array.clone();
+    let Some(view) = view else {
+        return object_define_property(args, reflect);
+    };
+    let ValueData::String(name) = key.data() else {
+        return object_define_property(args, reflect);
+    };
+    let index = crate::interp::typed_array_index(&view, &name.0);
+    if matches!(index, crate::interp::TypedArrayIndex::Ordinary) {
+        return object_define_property(args, reflect);
+    }
+
+    // ToPropertyDescriptor precedes the target's [[DefineOwnProperty]].
+    let presence = present_fields(&requested);
+    let descriptor = to_property_descriptor(&requested)?;
+    let reject = |message: &str| {
+        if reflect {
+            Ok(NativeResult::Value(Value::boolean(false)))
+        } else {
+            Err(InterpError::Throw(type_error_value(message)))
+        }
+    };
+    let crate::interp::TypedArrayIndex::Valid(index) = index else {
+        return reject("Cannot define an invalid TypedArray index");
+    };
+    if presence.get
+        || presence.set
+        || (presence.configurable && !descriptor.configurable())
+        || (presence.enumerable && !descriptor.enumerable())
+        || (presence.writable && !descriptor.writable())
+    {
+        return reject("Invalid TypedArray element descriptor");
+    }
+    if presence.value {
+        let value = match descriptor {
+            PropertyDescriptor::Data { value, .. } => value,
+            PropertyDescriptor::Accessor { .. } => unreachable!("accessors rejected above"),
+        };
+        let numeric = coerce_typed_array_element(interp, module, view.kind, value)?;
+        // Value conversion may resize or detach the buffer. IntegerIndexedElementSet
+        // silently performs no store if the index is no longer valid.
+        if matches!(
+            crate::interp::typed_array_index(&view, &name.0),
+            crate::interp::TypedArrayIndex::Valid(current) if current == index
+        ) {
+            let _ = write_typed_array_element(&view, index, &numeric);
+        }
+    }
+    Ok(NativeResult::Value(if reflect {
+        Value::boolean(true)
+    } else {
+        target
+    }))
+}
+
+fn object_define_properties(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    if crate::interp::obj_as_object(&target).is_none() {
+        return Err(InterpError::Throw(type_error_value(
+            "Object.defineProperties called on non-object",
+        )));
+    }
+    let descriptors = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let Some(descriptor_object) = crate::interp::obj_as_object(&descriptors).cloned() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Property descriptors must be an object",
+        )));
+    };
+    let keys = descriptor_object.borrow_mut().own_property_keys_ordered();
+    // Collect and convert every enumerable descriptor before mutating the
+    // target, as required by Object.defineProperties.
+    let mut definitions = Vec::new();
+    for key in keys {
+        let key_value = key.to_value();
+        let Some(own) = own_descriptor(&descriptors, &key_value)? else {
+            continue;
+        };
+        if !own.enumerable() {
+            continue;
+        }
+        let descriptor =
+            interp.get_property_value(module, &descriptors, &key_value, &descriptors)?;
+        // Validate now so an invalid later descriptor cannot leave an earlier
+        // property partially applied.
+        let _ = to_property_descriptor(&descriptor)?;
+        definitions.push((key_value, descriptor));
+    }
+    for (key, descriptor) in definitions {
+        object_define_property_value(interp, module, &[target.clone(), key, descriptor], false)?;
+    }
+    Ok(NativeResult::Value(target))
+}
+
 /// ECMA-262 Module Namespace Exotic `[[DefineOwnProperty]]`
 /// (sec-module-namespace-exotic-objects-defineownproperty-p-desc). Namespace
 /// exports and own symbols are non-configurable and immutable, so a define is
@@ -4175,14 +4447,6 @@ fn reflect_delete_property(args: &[Value]) -> bool {
     };
     let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
     crate::interp::delete_property(target, &key)
-}
-
-fn reflect_has(args: &[Value]) -> bool {
-    let Some(target) = args.first() else {
-        return false;
-    };
-    let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    crate::interp::has_property(target, &key)
 }
 
 /// The Reflect operations (§27.1) throw TypeError if `target` is not an
@@ -5283,6 +5547,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 native_fn("defineProperty", OBJECT_DEFINE_PROP),
             ),
             (
+                "defineProperties",
+                native_fn("defineProperties", OBJECT_DEFINE_PROPS),
+            ),
+            (
                 "getOwnPropertyNames",
                 native_fn("getOwnPropertyNames", OBJECT_GET_OWN_NAMES),
             ),
@@ -5369,6 +5637,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 native_fn("deleteProperty", REFLECT_DELETE_PROP),
             ),
             ("get", native_fn("get", REFLECT_GET)),
+            (
+                "getOwnPropertyDescriptor",
+                native_fn("getOwnPropertyDescriptor", REFLECT_GET_OWN_DESC),
+            ),
             ("has", native_fn("has", REFLECT_HAS)),
             (
                 "preventExtensions",
@@ -7728,6 +8000,11 @@ pub fn install_iterator_builtins(
         &typed_array_proto,
         "entries",
         make_method("entries", id::ARRAY_PROTO_ENTRIES, 0),
+    );
+    install_method(
+        &typed_array_proto,
+        "subarray",
+        make_method("subarray", id::TYPED_ARRAY_PROTO_SUBARRAY, 2),
     );
     typed_array_proto.borrow_mut().insert_symbol_property(
         js_runtime::value::JsSymbol::iterator().id,

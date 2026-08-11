@@ -203,6 +203,133 @@ fn typed_array_store_revalidates_index_after_value_conversion_resizes_buffer() {
 }
 
 #[test]
+fn canonical_numeric_keys_do_not_fall_through_to_ordinary_properties() {
+    assert!(sync_pass(
+        "var proto = Object.getPrototypeOf(Int8Array.prototype);
+         ['-0', '-1', '1.5', 'NaN', 'Infinity'].forEach(function (key) {
+           Object.defineProperty(proto, key, {
+             configurable: true,
+             get: function () { throw new Test262Error('prototype getter'); }
+           });
+           var array = new Int8Array([7]);
+           assert.sameValue(array[key], undefined);
+           assert.sameValue(Reflect.has(array, key), false);
+           assert.sameValue(delete array[key], true);
+           assert.sameValue(Object.getOwnPropertyDescriptor(array, key), undefined);
+           delete proto[key];
+         });
+         var array = new Int8Array([7]);
+         array['01'] = 9;
+         assert.sameValue(array['01'], 9);
+         assert.sameValue(Reflect.has(array, '01'), true);"
+    ));
+}
+
+#[test]
+fn typed_array_element_delete_and_descriptor_follow_exotic_contract() {
+    assert!(sync_pass(
+        "var array = new Int8Array([7]);
+         var descriptor = Object.getOwnPropertyDescriptor(array, '0');
+         assert.sameValue(descriptor.value, 7);
+         assert.sameValue(descriptor.writable, true);
+         assert.sameValue(descriptor.enumerable, true);
+         assert.sameValue(descriptor.configurable, true);
+         assert.sameValue(delete array[0], false);
+         assert.throws(TypeError, function () { 'use strict'; delete array[0]; });
+         assert.sameValue(array[0], 7);"
+    ));
+}
+
+#[test]
+fn typed_array_define_property_validates_descriptor_and_converts_once() {
+    assert!(sync_pass(
+        "var array = new Int8Array([1]);
+         assert.sameValue(Reflect.defineProperty(array, '0', {}), true);
+         assert.sameValue(Reflect.defineProperty(array, '0', { configurable: false }), false);
+         assert.sameValue(Reflect.defineProperty(array, '0', { enumerable: false }), false);
+         assert.sameValue(Reflect.defineProperty(array, '0', { writable: false }), false);
+         assert.sameValue(Reflect.defineProperty(array, '0', { get: function () {} }), false);
+         assert.throws(TypeError, function () {
+           Object.defineProperty(array, '0', { configurable: false });
+         });
+         var calls = 0;
+         Object.defineProperty(array, '0', { value: {
+           valueOf: function () { calls++; return 130; }
+         }});
+         assert.sameValue(calls, 1);
+         assert.sameValue(array[0], -126);
+         assert.sameValue(Reflect.defineProperty(array, '1', { value: {
+           valueOf: function () { throw new Test262Error('must not convert'); }
+         }}), false);"
+    ));
+}
+
+#[test]
+fn typed_array_set_respects_receiver_and_invalid_index_rules() {
+    assert!(sync_pass(
+        "var target = new Int8Array([1]);
+         var receiver = {};
+         var calls = 0;
+         var value = { valueOf: function () { calls++; return 2; } };
+         assert.sameValue(Reflect.set(target, '0', value, receiver), true);
+         assert.sameValue(receiver[0], value);
+         assert.sameValue(target[0], 1);
+         assert.sameValue(calls, 0);
+         assert.sameValue(Reflect.set(target, '2', value, receiver), true);
+         assert.sameValue(receiver.hasOwnProperty('2'), false);
+         assert.sameValue(calls, 0);
+         target['2'] = value;
+         assert.sameValue(calls, 1);
+         assert.sameValue(target.hasOwnProperty('2'), false);"
+    ));
+}
+
+#[test]
+fn typed_array_reflection_and_proxy_receiver_paths_are_observable() {
+    assert!(sync_pass(
+        "var proto = Object.getPrototypeOf(Int8Array.prototype);
+         Object.defineProperties(proto, {
+           foo: { value: 3, configurable: true },
+           blocked: { get: function () { return 4; }, configurable: true }
+         });
+         var array = new Int8Array([1]);
+         assert.sameValue(Reflect.has(array, 'foo'), true);
+         assert.sameValue(Reflect.getOwnPropertyDescriptor(array, '0').value, 1);
+         var defines = 0;
+         var receiver = new Proxy(Object.create(array), {
+           defineProperty: function (target, key, descriptor) {
+             defines++;
+             return Reflect.defineProperty(target, key, descriptor);
+           }
+         });
+         receiver[0] = 9;
+         assert.sameValue(receiver[0], 9);
+         assert.sameValue(array[0], 1);
+         assert.sameValue(defines, 1);"
+    ));
+}
+
+#[test]
+fn array_from_subarray_and_bigint_conversion_support_typed_array_harness() {
+    assert!(sync_pass(
+        "var source = { 0: 3, 1: 4, length: 2 };
+         assert.compareArray(Array.from(source, function (v, i) { return v + i; }), [3, 5]);
+         var array = new Uint16Array([10, 20, 30, 40]);
+         var middle = array.subarray(1, -1);
+         assert.sameValue(middle.length, 2);
+         assert.sameValue(middle.buffer, array.buffer);
+         middle[0] = 99;
+         assert.sameValue(array[1], 99);
+         var big = new BigInt64Array(2);
+         big[0] = false;
+         big[1] = '7';
+         assert.sameValue(big[0], 0n);
+         assert.sameValue(big[1], 7n);
+         assert.throws(SyntaxError, function () { big[0] = 'not a bigint'; });"
+    ));
+}
+
+#[test]
 fn concrete_typed_arrays_share_the_typed_array_intrinsic_chain() {
     assert!(sync_pass(
         "var TypedArray = Object.getPrototypeOf(Int8Array);
