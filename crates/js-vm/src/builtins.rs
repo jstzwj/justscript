@@ -10,8 +10,8 @@ use crate::interp::{
     NativeResult,
 };
 use js_runtime::object::{
-    Attribute, JsObject, PromiseData, PromiseReaction, PromiseState, PropertyDescriptor,
-    PropertyKey,
+    Attribute, CollectionData, CollectionIteratorKind, IteratorData, IteratorSource, JsObject,
+    PromiseData, PromiseReaction, PromiseState, PropertyDescriptor, PropertyKey,
 };
 use js_runtime::value::{JsFunction, Value, ValueData};
 use std::cell::RefCell;
@@ -159,18 +159,11 @@ pub mod id {
     /// in a plain realm. Objects exposed by source-phase imports carry this
     /// constructor identity so `x instanceof $262.AbstractModuleSource` holds.
     pub const ABSTRACT_MODULE_SOURCE_CTOR: u16 = 134;
-    /// `%ArrayPrototype%[Symbol.iterator]` / `%StringPrototype%[Symbol.iterator]`
-    /// — native functions returning an index iterator over `this`. The array
-    /// variant is installed on the realm's array prototype (currently via
-    /// `%ObjectPrototype%` with a dispatch native, since the engine builds
-    /// `%ArrayPrototype%` in `interp.rs` which this crate owns only loosely);
-    /// the native dispatches on `this` so non-array receivers throw.
+    /// `%ArrayPrototype%.values` / `%StringPrototype%[Symbol.iterator]`.
     pub const ARRAY_PROTO_ITERATOR: u16 = 135;
     pub const STRING_PROTO_ITERATOR: u16 = 136;
-    /// The `.next` method of an ArrayIterator / StringIterator exotic object.
-    /// Reads `__it_src` / `__it_idx` off `this` and returns the next
-    /// `{value, done}` result, mirroring the indexing iterator protocol the
-    /// engine's intrinsic path already used.
+    /// Shared `next` implementation for Array/String/Map/Set iterators. State
+    /// lives in ObjectData.iterator, never in reflectable properties.
     pub const INDEX_ITERATOR_NEXT: u16 = 137;
     /// Legacy generic `valueOf`/`toString` ids (no longer installed on any
     /// prototype — superseded by the per-family `*_PROTO_VALUE_OF` /
@@ -284,7 +277,29 @@ pub mod id {
     pub const FUNCTION_APPLY: u16 = 172;
     /// `Object.is` — ECMA-262 SameValue comparison.
     pub const OBJECT_IS: u16 = 173;
-    pub const COUNT: u16 = 174;
+    pub const ITERATOR_IDENTITY: u16 = 174;
+    pub const ARRAY_PROTO_KEYS: u16 = 175;
+    pub const ARRAY_PROTO_ENTRIES: u16 = 176;
+    pub const MAP_PROTO_SET: u16 = 177;
+    pub const MAP_PROTO_GET: u16 = 178;
+    pub const MAP_PROTO_HAS: u16 = 179;
+    pub const MAP_PROTO_DELETE: u16 = 180;
+    pub const MAP_PROTO_CLEAR: u16 = 181;
+    pub const MAP_PROTO_KEYS: u16 = 182;
+    pub const MAP_PROTO_VALUES: u16 = 183;
+    pub const MAP_PROTO_ENTRIES: u16 = 184;
+    pub const MAP_PROTO_SIZE: u16 = 185;
+    pub const MAP_PROTO_FOR_EACH: u16 = 186;
+    pub const SET_PROTO_ADD: u16 = 187;
+    pub const SET_PROTO_HAS: u16 = 188;
+    pub const SET_PROTO_DELETE: u16 = 189;
+    pub const SET_PROTO_CLEAR: u16 = 190;
+    pub const SET_PROTO_KEYS: u16 = 191;
+    pub const SET_PROTO_VALUES: u16 = 192;
+    pub const SET_PROTO_ENTRIES: u16 = 193;
+    pub const SET_PROTO_SIZE: u16 = 194;
+    pub const SET_PROTO_FOR_EACH: u16 = 195;
+    pub const COUNT: u16 = 196;
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -579,8 +594,11 @@ impl NativeFn for Builtin {
             }
             BOOLEAN_FN => Value::boolean(args.get(0).map(|v| is_truthy(v)).unwrap_or(false)),
             ARRAY_CTOR => crate::interp::make_array(args, interp.array_prototype()),
-            MAP_CTOR => collection_object("Map"),
-            SET_CTOR => collection_object("Set"),
+            MAP_CTOR | SET_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "collection constructor requires 'new'",
+                )))
+            }
             WRAPPER_VALUE_OF | WRAPPER_PROTO_VALUE_OF => {
                 // Legacy generic valueOf (no longer installed on any prototype;
                 // the per-family *_PROTO_VALUE_OF natives below are). Kept
@@ -993,9 +1011,58 @@ impl NativeFn for Builtin {
                 }
                 return Ok(NativeResult::Value(Value::undefined()));
             }
-            ARRAY_PROTO_ITERATOR => return array_proto_iterator(&this),
-            STRING_PROTO_ITERATOR => return string_proto_iterator(&this),
-            INDEX_ITERATOR_NEXT => return index_iterator_next(&this),
+            ARRAY_PROTO_ITERATOR => {
+                return array_proto_iterator(
+                    interp,
+                    &this,
+                    js_runtime::object::CollectionIteratorKind::Value,
+                )
+            }
+            ARRAY_PROTO_KEYS => {
+                return array_proto_iterator(
+                    interp,
+                    &this,
+                    js_runtime::object::CollectionIteratorKind::Key,
+                )
+            }
+            ARRAY_PROTO_ENTRIES => {
+                return array_proto_iterator(
+                    interp,
+                    &this,
+                    js_runtime::object::CollectionIteratorKind::KeyValue,
+                )
+            }
+            STRING_PROTO_ITERATOR => return string_proto_iterator(interp, module, &this),
+            INDEX_ITERATOR_NEXT => return index_iterator_next(interp, module, &this),
+            ITERATOR_IDENTITY => return Ok(NativeResult::Value(this)),
+            MAP_PROTO_SET => return map_set(&this, args),
+            MAP_PROTO_GET => return map_get(&this, args),
+            MAP_PROTO_HAS => return map_has(&this, args),
+            MAP_PROTO_DELETE => return map_delete(&this, args),
+            MAP_PROTO_CLEAR => return map_clear(&this),
+            MAP_PROTO_KEYS => {
+                return collection_iterator(interp, &this, true, CollectionIteratorKind::Key)
+            }
+            MAP_PROTO_VALUES => {
+                return collection_iterator(interp, &this, true, CollectionIteratorKind::Value)
+            }
+            MAP_PROTO_ENTRIES => {
+                return collection_iterator(interp, &this, true, CollectionIteratorKind::KeyValue)
+            }
+            MAP_PROTO_SIZE => return collection_size(&this, true),
+            MAP_PROTO_FOR_EACH => return collection_for_each(interp, module, &this, args, true),
+            SET_PROTO_ADD => return set_add(&this, args),
+            SET_PROTO_HAS => return set_has(&this, args),
+            SET_PROTO_DELETE => return set_delete(&this, args),
+            SET_PROTO_CLEAR => return set_clear(&this),
+            SET_PROTO_KEYS | SET_PROTO_VALUES => {
+                return collection_iterator(interp, &this, false, CollectionIteratorKind::Value)
+            }
+            SET_PROTO_ENTRIES => {
+                return collection_iterator(interp, &this, false, CollectionIteratorKind::KeyValue)
+            }
+            SET_PROTO_SIZE => return collection_size(&this, false),
+            SET_PROTO_FOR_EACH => return collection_for_each(interp, module, &this, args, false),
             ASYNC_FROM_SYNC_NEXT => return async_from_sync_next(interp, module, &this, args),
             ASYNC_FROM_SYNC_RETURN => return async_from_sync_return(interp, module, &this, args),
             ASYNC_FROM_SYNC_THROW => return async_from_sync_throw(interp, module, &this, args),
@@ -2044,13 +2111,281 @@ fn resolve_radix(
 
 fn collection_object(class: &'static str) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
-    object.borrow_mut().class = class;
-    crate::interp::set_property(
-        &Value::object(object.clone()),
-        &Value::string("size"),
-        Value::integer(0),
-    );
+    {
+        let mut data = object.borrow_mut();
+        data.class = class;
+        data.collection = Some(match class {
+            "Map" => CollectionData::Map(Vec::new()),
+            "Set" => CollectionData::Set(Vec::new()),
+            _ => unreachable!("collection_object only creates Map or Set"),
+        });
+    }
     Value::object(object)
+}
+
+fn collection_receiver(this: &Value, map: bool) -> Result<JsObject, InterpError> {
+    let object = crate::interp::obj_as_object(this)
+        .cloned()
+        .ok_or_else(|| InterpError::Throw(type_error_value("incompatible collection receiver")))?;
+    let valid = matches!(
+        (&object.borrow().collection, map),
+        (Some(CollectionData::Map(_)), true) | (Some(CollectionData::Set(_)), false)
+    );
+    if valid {
+        Ok(object)
+    } else {
+        Err(InterpError::Throw(type_error_value(
+            "incompatible collection receiver",
+        )))
+    }
+}
+
+fn same_value_zero(left: &Value, right: &Value) -> bool {
+    let number = |value: &Value| match value.data() {
+        ValueData::Integer(value) => Some(*value as f64),
+        ValueData::Number(value) => Some(*value),
+        _ => None,
+    };
+    match (number(left), number(right)) {
+        (Some(left), Some(right)) => left == right || (left.is_nan() && right.is_nan()),
+        (None, None) => crate::interp::eq_strict(left.clone(), right.clone()),
+        _ => false,
+    }
+}
+
+fn canonical_collection_key(value: Value) -> Value {
+    match value.data() {
+        ValueData::Number(number) if *number == 0.0 => Value::integer(0),
+        _ => value,
+    }
+}
+
+fn map_set(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, true)?;
+    let key = canonical_collection_key(args.first().cloned().unwrap_or_else(Value::undefined));
+    let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some((_, existing)) = entries
+        .iter_mut()
+        .filter_map(Option::as_mut)
+        .find(|(existing, _)| same_value_zero(existing, &key))
+    {
+        *existing = value;
+    } else {
+        entries.push(Some((key, value)));
+    }
+    Ok(NativeResult::Value(this.clone()))
+}
+
+fn map_get(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    let data = object.borrow();
+    let Some(CollectionData::Map(entries)) = data.collection.as_ref() else {
+        unreachable!()
+    };
+    let value = entries
+        .iter()
+        .filter_map(Option::as_ref)
+        .find(|(existing, _)| same_value_zero(existing, &key))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(Value::undefined);
+    Ok(NativeResult::Value(value))
+}
+
+fn map_has(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    let data = object.borrow();
+    let Some(CollectionData::Map(entries)) = data.collection.as_ref() else {
+        unreachable!()
+    };
+    Ok(NativeResult::Value(Value::boolean(entries.iter().any(
+        |entry| {
+            entry
+                .as_ref()
+                .is_some_and(|(existing, _)| same_value_zero(existing, &key))
+        },
+    ))))
+}
+
+fn map_delete(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, true)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some(entry) = entries.iter_mut().find(|entry| {
+        entry
+            .as_ref()
+            .is_some_and(|(existing, _)| same_value_zero(existing, &key))
+    }) {
+        *entry = None;
+        Ok(NativeResult::Value(Value::boolean(true)))
+    } else {
+        Ok(NativeResult::Value(Value::boolean(false)))
+    }
+}
+
+fn map_clear(this: &Value) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, true)?;
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    entries.iter_mut().for_each(|entry| *entry = None);
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn set_add(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, false)?;
+    let value = canonical_collection_key(args.first().cloned().unwrap_or_else(Value::undefined));
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::Set(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if !entries
+        .iter()
+        .filter_map(Option::as_ref)
+        .any(|existing| same_value_zero(existing, &value))
+    {
+        entries.push(Some(value));
+    }
+    Ok(NativeResult::Value(this.clone()))
+}
+
+fn set_has(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, false)?;
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    let data = object.borrow();
+    let Some(CollectionData::Set(entries)) = data.collection.as_ref() else {
+        unreachable!()
+    };
+    Ok(NativeResult::Value(Value::boolean(
+        entries
+            .iter()
+            .filter_map(Option::as_ref)
+            .any(|existing| same_value_zero(existing, &value)),
+    )))
+}
+
+fn set_delete(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, false)?;
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::Set(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some(entry) = entries.iter_mut().find(|entry| {
+        entry
+            .as_ref()
+            .is_some_and(|existing| same_value_zero(existing, &value))
+    }) {
+        *entry = None;
+        Ok(NativeResult::Value(Value::boolean(true)))
+    } else {
+        Ok(NativeResult::Value(Value::boolean(false)))
+    }
+}
+
+fn set_clear(this: &Value) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, false)?;
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::Set(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    entries.iter_mut().for_each(|entry| *entry = None);
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn collection_size(this: &Value, map: bool) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, map)?;
+    let data = object.borrow();
+    let size = match data.collection.as_ref() {
+        Some(CollectionData::Map(entries)) => entries.iter().flatten().count(),
+        Some(CollectionData::Set(entries)) => entries.iter().flatten().count(),
+        None => unreachable!(),
+    };
+    Ok(NativeResult::Value(Value::number(size as f64)))
+}
+
+fn collection_iterator(
+    interp: &Interpreter,
+    this: &Value,
+    map: bool,
+    kind: CollectionIteratorKind,
+) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, map)?;
+    let source = if map {
+        IteratorSource::Map(object)
+    } else {
+        IteratorSource::Set(object)
+    };
+    let proto = interp.collection_iterator_prototype(map);
+    Ok(NativeResult::Value(make_collection_iterator(
+        source,
+        kind,
+        proto,
+        if map { "Map Iterator" } else { "Set Iterator" },
+    )))
+}
+
+fn collection_for_each(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    map: bool,
+) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, map)?;
+    let callback = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !callback.is_function() {
+        return Err(InterpError::Throw(type_error_value(
+            "collection forEach callback is not callable",
+        )));
+    }
+    let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let receiver = this.clone();
+    let mut index = 0;
+    loop {
+        let entry = {
+            let data = object.borrow();
+            match data.collection.as_ref() {
+                Some(CollectionData::Map(entries)) if map => {
+                    if index >= entries.len() {
+                        None
+                    } else {
+                        let value = entries[index].clone().map(|(key, value)| (value, key));
+                        index += 1;
+                        Some(value)
+                    }
+                }
+                Some(CollectionData::Set(entries)) if !map => {
+                    if index >= entries.len() {
+                        None
+                    } else {
+                        let value = entries[index].clone().map(|value| (value.clone(), value));
+                        index += 1;
+                        Some(value)
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+        let Some(entry) = entry else { break };
+        let Some((value, key)) = entry else { continue };
+        interp.call_value(
+            module,
+            callback.clone(),
+            vec![value, key, receiver.clone()],
+            this_arg.clone(),
+        )?;
+    }
+    Ok(NativeResult::Value(Value::undefined()))
 }
 
 /// `%ObjectPrototype%.toString` tag (ECMA-262 §19.1.3.6): an own
@@ -2774,12 +3109,42 @@ fn object_define_property(args: &[Value], reflect: bool) -> Result<NativeResult,
     let extensible = !obj.borrow().non_extensible;
     // 5. ValidateAndApplyPropertyDescriptor. On failure, Object.defineProperty
     //    throws TypeError; Reflect.defineProperty returns false.
+    let array_index = match &key {
+        PropertyKey::String(name) if obj.borrow().is_exotic_array => {
+            crate::interp::array_index(name)
+        }
+        _ => None,
+    };
     match validate_and_apply_property_descriptor_requested(&obj, key, &requested, extensible) {
-        Ok(()) => Ok(NativeResult::Value(if reflect {
-            Value::boolean(true)
-        } else {
-            target
-        })),
+        Ok(()) => {
+            if let Some(index) = array_index {
+                let mut data = obj.borrow_mut();
+                let current = data
+                    .properties
+                    .get("length")
+                    .and_then(|descriptor| match descriptor {
+                        PropertyDescriptor::Data { value, .. } => match value.data() {
+                            ValueData::Integer(value) => Some(*value as usize),
+                            ValueData::Number(value) => Some(*value as usize),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                if index >= current {
+                    if let Some(PropertyDescriptor::Data { value, .. }) =
+                        data.properties.get_mut("length")
+                    {
+                        *value = Value::number((index + 1) as f64);
+                    }
+                }
+            }
+            Ok(NativeResult::Value(if reflect {
+                Value::boolean(true)
+            } else {
+                target
+            }))
+        }
         Err(InterpError::Throw(_)) if reflect => Ok(NativeResult::Value(Value::boolean(false))),
         Err(e) => Err(e),
     }
@@ -5930,165 +6295,185 @@ fn wrapper_proto(realm: &js_runtime::realm::Realm, class: &str) -> Option<Value>
 
 // ---- builtin @@iterator installation -------------------------------------
 //
-// `%ArrayPrototype%[Symbol.iterator]` and `%StringPrototype%[Symbol.iterator]`
-// are native functions returning an index iterator over `this`. Because the
-// engine constructs `%ArrayPrototype%` inside `interp.rs` (read-only to this
-// crate), the array @@iterator is installed on `%ObjectPrototype%` via
-// `install_globals` and dispatches on `this`:
-//
-//   - an exotic array (`is_exotic_array`) → an ArrayIterator;
-//   - a primitive string / String wrapper → a StringIterator;
-//   - anything else → TypeError ("not iterable"), preserving the spec rule that
-//     ordinary objects are not iterable.
-//
-// This keeps arrays iterable after Agent A removed the intrinsic indexing fast
-// path from `get_iterator_record`, and is the drop-in Agent A's
-// `get_iterator_record` expects. A coordinator/Agent-A follow-up can move the
-// array @@iterator onto a real `%ArrayPrototype%` once `interp.rs` exposes a
-// post-bootstrap hook; the dispatch native stays correct regardless of where
-// it is installed.
-//
-// Iterator objects reuse the `__it_src` / `__it_idx` slot protocol the engine's
-// (now removed) intrinsic path used, so `INDEX_ITERATOR_NEXT` works against any
-// such object and the existing yield*-delegate intrinsic path continues to
-// function.
-
-/// Iterator slot property names (mirrors the private `interp::IT_SRC` /
-/// `IT_IDX` constants; the engine has no public re-export).
-const IT_SRC: &str = "__it_src";
-const IT_IDX: &str = "__it_idx";
-
-/// The realm's single installed `@@iterator` dispatch (it lives on
-/// `%ObjectPrototype%` because a distinct `%ArrayPrototype%` / `%StringPrototype%`
-/// is not yet exposed to `builtins.rs`). It routes by receiver type: an exotic
-/// array → an ArrayIterator; a primitive string or a String wrapper (the
-/// `ToObject` of a primitive string) → a StringIterator; anything else is not
-/// iterable and raises a TypeError. Ordinary objects therefore stay
-/// non-iterable, while deleting this builtin makes arrays/strings correctly
-/// non-iterable too.
-fn array_proto_iterator(this: &Value) -> Result<NativeResult, InterpError> {
-    // `%ArrayPrototype%[Symbol.iterator]` iterates any receiver by indexed
-    // property walk over `[0, length)`. Exotic arrays, Arguments exotic
-    // objects, and any ordinary object that reaches this builtin (because its
-    // prototype chain includes `%ArrayPrototype%`) all iterate here. Primitive
-    // strings / String wrappers resolve `@@iterator` through `%StringPrototype%`
-    // and never reach this builtin; ordinary objects whose prototype is
-    // `%ObjectPrototype%` have no `@@iterator` and stay non-iterable, so they
-    // never arrive here.
-    if matches!(this.data(), ValueData::Object(_) | ValueData::Function(_)) {
-        return Ok(NativeResult::Value(make_index_iterator(this.clone())));
-    }
-    Err(InterpError::Throw(type_error_value(
-        "value is not iterable",
+// Array/String iterator creation and the shared internal-slot `next` method.
+fn array_proto_iterator(
+    interp: &Interpreter,
+    this: &Value,
+    kind: CollectionIteratorKind,
+) -> Result<NativeResult, InterpError> {
+    let source = interp.to_object(this)?;
+    Ok(NativeResult::Value(make_collection_iterator(
+        IteratorSource::Indexed(source),
+        kind,
+        interp.array_iterator_prototype(),
+        "Array Iterator",
     )))
 }
 
-/// `%StringPrototype[Symbol.iterator]`. Returns a fresh StringIterator bound to
-/// `this` after coercing it to a string. Installed so a String wrapper (the
-/// result of `ToObject` on a primitive string) is iterable; primitive strings
-/// still cannot resolve `Symbol.iterator` without a `String.prototype` in their
-/// prototype chain (Agent A's `get_iterator_record` is expected to route them
-/// through `ToObject` first).
-fn string_proto_iterator(this: &Value) -> Result<NativeResult, InterpError> {
-    let string_value = match this.data() {
-        ValueData::String(_) => this.clone(),
-        ValueData::Object(o) => {
-            // A String wrapper carries its string in the `primitive_slot`.
-            let borrowed = o.borrow();
-            match &borrowed.primitive_slot {
-                Some(slot) if slot.brand == js_runtime::object::PrimitiveBrand::String => {
-                    slot.value.clone()
-                }
-                _ => {
-                    drop(borrowed);
-                    return Err(InterpError::Throw(type_error_value(
-                        "String.prototype[Symbol.iterator] called on non-string",
-                    )));
-                }
+/// `%StringPrototype%[Symbol.iterator]`: RequireObjectCoercible followed by
+/// ToString, then a fresh code-point iterator.
+fn string_proto_iterator(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    if this.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "String iterator receiver is null or undefined",
+        )));
+    }
+    let primitive =
+        interp.to_primitive(module, this.clone(), crate::interp::ToPrimitiveHint::String)?;
+    let string_value = Value::string(crate::interp::to_string_of_primitive(&primitive)?);
+    Ok(NativeResult::Value(make_collection_iterator(
+        IteratorSource::Indexed(string_value),
+        CollectionIteratorKind::Value,
+        interp.string_iterator_prototype(),
+        "String Iterator",
+    )))
+}
+
+fn index_iterator_next(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let iterator = crate::interp::obj_as_object(this)
+        .cloned()
+        .ok_or_else(|| InterpError::Throw(type_error_value("invalid iterator receiver")))?;
+    let (source, index, kind) = {
+        let data = iterator.borrow();
+        let state = data
+            .iterator
+            .as_ref()
+            .ok_or_else(|| InterpError::Throw(type_error_value("invalid iterator receiver")))?;
+        (state.source.clone(), state.next_index, state.kind)
+    };
+    let Some(source) = source else {
+        return Ok(NativeResult::Value(crate::interp::iter_result(
+            Value::undefined(),
+            true,
+        )));
+    };
+
+    let next = match source {
+        IteratorSource::Indexed(source) => {
+            let length =
+                interp.get_property_value(module, &source, &Value::string("length"), &source)?;
+            let length = interp.to_length_value(module, length)?;
+            if index >= length {
+                None
+            } else {
+                iterator.borrow_mut().iterator.as_mut().unwrap().next_index += 1;
+                let key = if index <= i32::MAX as usize {
+                    Value::integer(index as i32)
+                } else {
+                    Value::number(index as f64)
+                };
+                let value = match kind {
+                    CollectionIteratorKind::Key => key.clone(),
+                    CollectionIteratorKind::Value | CollectionIteratorKind::KeyValue => interp
+                        .get_property_value(
+                            module,
+                            &source,
+                            &Value::string(index.to_string()),
+                            &source,
+                        )?,
+                };
+                Some(match kind {
+                    CollectionIteratorKind::Key | CollectionIteratorKind::Value => value,
+                    CollectionIteratorKind::KeyValue => {
+                        make_array(vec![key, value], interp.array_prototype())
+                    }
+                })
             }
         }
-        _ => {
-            return Err(InterpError::Throw(type_error_value(
-                "String.prototype[Symbol.iterator] called on non-string",
-            )))
+        IteratorSource::Map(collection) => {
+            let data = collection.borrow();
+            let Some(CollectionData::Map(entries)) = data.collection.as_ref() else {
+                return Err(InterpError::Throw(type_error_value(
+                    "iterator source is not a Map",
+                )));
+            };
+            let mut cursor = index;
+            let mut found = None;
+            while cursor < entries.len() {
+                let entry = entries[cursor].clone();
+                cursor += 1;
+                if let Some((key, value)) = entry {
+                    found = Some(match kind {
+                        CollectionIteratorKind::Key => key,
+                        CollectionIteratorKind::Value => value,
+                        CollectionIteratorKind::KeyValue => {
+                            make_array(vec![key, value], interp.array_prototype())
+                        }
+                    });
+                    break;
+                }
+            }
+            iterator.borrow_mut().iterator.as_mut().unwrap().next_index = cursor;
+            found
+        }
+        IteratorSource::Set(collection) => {
+            let data = collection.borrow();
+            let Some(CollectionData::Set(entries)) = data.collection.as_ref() else {
+                return Err(InterpError::Throw(type_error_value(
+                    "iterator source is not a Set",
+                )));
+            };
+            let mut cursor = index;
+            let mut found = None;
+            while cursor < entries.len() {
+                let entry = entries[cursor].clone();
+                cursor += 1;
+                if let Some(value) = entry {
+                    found = Some(match kind {
+                        CollectionIteratorKind::Key | CollectionIteratorKind::Value => value,
+                        CollectionIteratorKind::KeyValue => {
+                            make_array(vec![value.clone(), value], interp.array_prototype())
+                        }
+                    });
+                    break;
+                }
+            }
+            iterator.borrow_mut().iterator.as_mut().unwrap().next_index = cursor;
+            found
         }
     };
-    Ok(NativeResult::Value(make_index_iterator(string_value)))
+    if let Some(value) = next {
+        Ok(NativeResult::Value(crate::interp::iter_result(
+            value, false,
+        )))
+    } else {
+        iterator.borrow_mut().iterator.as_mut().unwrap().source = None;
+        Ok(NativeResult::Value(crate::interp::iter_result(
+            Value::undefined(),
+            true,
+        )))
+    }
 }
 
-/// The `.next` method of an index iterator: read `__it_src` / `__it_idx`,
-/// produce the next `{value, done}` result, and bump the index. Works for both
-/// array and string sources because both expose indexed code units through the
-/// ordinary property walk (`get_property`).
-fn index_iterator_next(this: &Value) -> Result<NativeResult, InterpError> {
-    Ok(NativeResult::Value(step_index_iterator(this)))
-}
-
-/// Build a fresh iterator object bound to `source` at index 0, carrying a bound
-/// native `.next`. The `__it_src` / `__it_idx` slots mirror the protocol the
-/// engine's removed intrinsic path used, so yield*-delegate and any code that
-/// inspects these slots continue to work.
-fn make_index_iterator(source: Value) -> Value {
+fn make_collection_iterator(
+    source: IteratorSource,
+    kind: CollectionIteratorKind,
+    proto: Option<Value>,
+    class: &'static str,
+) -> Value {
     let handle = js_runtime::object::ObjectData::new_handle();
     {
         let mut b = handle.borrow_mut();
-        b.class = "ArrayIterator";
-        b.properties
-            .insert(IT_SRC.to_string(), PropertyDescriptor::data(source));
-        b.properties.insert(
-            IT_IDX.to_string(),
-            PropertyDescriptor::data(Value::integer(0)),
-        );
-        let mut next = JsFunction::new("next", 0, 0);
-        next.native = Some(id::INDEX_ITERATOR_NEXT);
-        b.properties.insert(
-            "next".to_string(),
-            PropertyDescriptor::Data {
-                value: Value::function(next),
-                attr: Attribute {
-                    writable: true,
-                    enumerable: false,
-                    configurable: true,
-                },
-            },
-        );
+        b.class = class;
+        b.proto = proto;
+        b.iterator = Some(IteratorData {
+            source: Some(source),
+            next_index: 0,
+            kind,
+        });
     }
     Value::object(handle)
 }
 
-/// Advance an index iterator once and return the `{value, done}` result.
-/// Reads `length` from `__it_src` (ordinary property walk: arrays expose an
-/// integer `length`, primitive strings expose `length` via the string fast
-/// path, String wrappers expose the indexed `length` data property).
-fn step_index_iterator(it: &Value) -> Value {
-    let src = crate::interp::get_property(it, &Value::string(IT_SRC));
-    let idx = crate::interp::get_property(it, &Value::string(IT_IDX));
-    let len = crate::interp::get_property(&src, &Value::string("length"));
-    let i = match idx.data() {
-        ValueData::Integer(i) => *i,
-        ValueData::Number(n) => *n as i32,
-        _ => -1,
-    };
-    let l = match len.data() {
-        ValueData::Integer(i) => *i,
-        ValueData::Number(n) => *n as i32,
-        _ => 0,
-    };
-    if i < l {
-        let value = crate::interp::get_property(&src, &Value::string(i.to_string()));
-        crate::interp::set_property(it, &Value::string(IT_IDX), Value::integer(i + 1));
-        crate::interp::iter_result(value, false)
-    } else {
-        crate::interp::iter_result(Value::undefined(), true)
-    }
-}
-
-/// Install the realm's `@@iterator` builtins. Called from `install_globals`
-/// against the object constructor's `%ObjectPrototype%` so the dispatch native
-/// is reachable from every array's prototype chain. Also exposes a public entry
-/// point a future `interp.rs` bootstrap can call directly against a real
-/// `%ArrayPrototype%` / `%StringPrototype%`.
-/// Install the realm's `@@iterator` builtins on the *real* per-realm
+/// Install iterator and collection intrinsics on the real per-realm
 /// prototypes: `%ArrayPrototype%` gets the array-dispatch iterator and
 /// `%StringPrototype%` gets the string-dispatch iterator. They must NOT live
 /// on `%ObjectPrototype%` — otherwise every ordinary object inherits them and
@@ -6114,41 +6499,220 @@ pub fn install_array_prototype_to_string(array_proto: &JsObject) {
     );
 }
 
-pub fn install_iterator_builtins(array_proto: &JsObject, string_proto: &JsObject) -> Value {
-    let sym = js_runtime::value::JsSymbol::iterator();
-    let mut array_iter = JsFunction::new("[Symbol.iterator]", 0, 0);
-    array_iter.native = Some(id::ARRAY_PROTO_ITERATOR);
-    let array_iter = Value::function(array_iter);
+pub fn install_iterator_builtins(
+    realm: &mut js_runtime::Realm,
+    array_proto: &JsObject,
+    string_proto: &JsObject,
+) -> Value {
+    let method_attr = Attribute {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    };
+    let make_method = |name: &str, native: u16, length: u16| {
+        let method = native_fn_with_length(name, native, length);
+        if let Some(function) = method.as_function() {
+            function.object.borrow_mut().proto = realm.function_proto.clone();
+        }
+        method
+    };
+    let install_method = |prototype: &JsObject, name: &str, value: Value| {
+        prototype.borrow_mut().insert_string_property(
+            name.into(),
+            PropertyDescriptor::Data {
+                value,
+                attr: method_attr,
+            },
+        );
+    };
+    let install_tag = |prototype: &JsObject, tag: &str| {
+        prototype.borrow_mut().insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string(tag),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    };
+
+    let iterator_proto = js_runtime::object::ObjectData::new_handle();
+    iterator_proto.borrow_mut().proto = realm.object_proto.clone().map(Value::object);
+    let iterator_identity = make_method("[Symbol.iterator]", id::ITERATOR_IDENTITY, 0);
+    iterator_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::iterator().id,
+        PropertyDescriptor::Data {
+            value: iterator_identity,
+            attr: method_attr,
+        },
+    );
+
+    let make_iterator_proto = |tag: &str| {
+        let prototype = js_runtime::object::ObjectData::new_handle();
+        prototype.borrow_mut().proto = Some(Value::object(iterator_proto.clone()));
+        install_method(
+            &prototype,
+            "next",
+            make_method("next", id::INDEX_ITERATOR_NEXT, 0),
+        );
+        install_tag(&prototype, tag);
+        prototype
+    };
+    let array_iterator_proto = make_iterator_proto("Array Iterator");
+    let string_iterator_proto = make_iterator_proto("String Iterator");
+    let map_iterator_proto = make_iterator_proto("Map Iterator");
+    let set_iterator_proto = make_iterator_proto("Set Iterator");
+
+    let array_values = make_method("values", id::ARRAY_PROTO_ITERATOR, 0);
+    install_method(array_proto, "values", array_values.clone());
+    install_method(
+        array_proto,
+        "keys",
+        make_method("keys", id::ARRAY_PROTO_KEYS, 0),
+    );
+    install_method(
+        array_proto,
+        "entries",
+        make_method("entries", id::ARRAY_PROTO_ENTRIES, 0),
+    );
     array_proto.borrow_mut().insert_symbol_property(
-        sym.id,
+        js_runtime::value::JsSymbol::iterator().id,
         PropertyDescriptor::Data {
-            value: array_iter.clone(),
-            attr: Attribute {
-                writable: true,
-                enumerable: false,
-                configurable: true,
-            },
+            value: array_values.clone(),
+            attr: method_attr,
         },
     );
-    let mut string_iter = JsFunction::new("[Symbol.iterator]", 0, 0);
-    string_iter.native = Some(id::STRING_PROTO_ITERATOR);
     string_proto.borrow_mut().insert_symbol_property(
-        sym.id,
+        js_runtime::value::JsSymbol::iterator().id,
         PropertyDescriptor::Data {
-            value: Value::function(string_iter),
+            value: make_method("[Symbol.iterator]", id::STRING_PROTO_ITERATOR, 0),
+            attr: method_attr,
+        },
+    );
+
+    let map_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = map_proto.borrow_mut();
+        data.proto = realm.object_proto.clone().map(Value::object);
+        data.class = "Map";
+        data.collection = Some(CollectionData::Map(Vec::new()));
+    }
+    let set_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = set_proto.borrow_mut();
+        data.proto = realm.object_proto.clone().map(Value::object);
+        data.class = "Set";
+        data.collection = Some(CollectionData::Set(Vec::new()));
+    }
+    install_tag(&map_proto, "Map");
+    install_tag(&set_proto, "Set");
+
+    for (name, native, length) in [
+        ("clear", id::MAP_PROTO_CLEAR, 0),
+        ("delete", id::MAP_PROTO_DELETE, 1),
+        ("entries", id::MAP_PROTO_ENTRIES, 0),
+        ("forEach", id::MAP_PROTO_FOR_EACH, 1),
+        ("get", id::MAP_PROTO_GET, 1),
+        ("has", id::MAP_PROTO_HAS, 1),
+        ("keys", id::MAP_PROTO_KEYS, 0),
+        ("set", id::MAP_PROTO_SET, 2),
+        ("values", id::MAP_PROTO_VALUES, 0),
+    ] {
+        install_method(&map_proto, name, make_method(name, native, length));
+    }
+    let map_entries =
+        crate::interp::get_property(&Value::object(map_proto.clone()), &Value::string("entries"));
+    map_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::iterator().id,
+        PropertyDescriptor::Data {
+            value: map_entries,
+            attr: method_attr,
+        },
+    );
+    map_proto.borrow_mut().insert_string_property(
+        "size".into(),
+        PropertyDescriptor::Accessor {
+            get: Some(make_method("get size", id::MAP_PROTO_SIZE, 0)),
+            set: None,
             attr: Attribute {
-                writable: true,
+                writable: false,
                 enumerable: false,
                 configurable: true,
             },
         },
     );
-    // `%Array.prototype.values%` is ALSO the `@@iterator` of arguments exotic
-    // objects (§10.4.4.7/8 step 7). Return the exact function object so the
-    // caller can store it on the realm; arguments objects then use the stable
-    // intrinsic rather than re-reading (possibly user-overwritten)
-    // `Array.prototype[Symbol.iterator]`.
-    array_iter
+
+    for (name, native, length) in [
+        ("add", id::SET_PROTO_ADD, 1),
+        ("clear", id::SET_PROTO_CLEAR, 0),
+        ("delete", id::SET_PROTO_DELETE, 1),
+        ("entries", id::SET_PROTO_ENTRIES, 0),
+        ("forEach", id::SET_PROTO_FOR_EACH, 1),
+        ("has", id::SET_PROTO_HAS, 1),
+    ] {
+        install_method(&set_proto, name, make_method(name, native, length));
+    }
+    let set_values = make_method("values", id::SET_PROTO_VALUES, 0);
+    install_method(&set_proto, "values", set_values.clone());
+    // Set.prototype.keys and @@iterator are the exact same function object as
+    // Set.prototype.values.
+    install_method(&set_proto, "keys", set_values.clone());
+    set_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::iterator().id,
+        PropertyDescriptor::Data {
+            value: set_values,
+            attr: method_attr,
+        },
+    );
+    set_proto.borrow_mut().insert_string_property(
+        "size".into(),
+        PropertyDescriptor::Accessor {
+            get: Some(make_method("get size", id::SET_PROTO_SIZE, 0)),
+            set: None,
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+
+    for (name, prototype) in [("Map", &map_proto), ("Set", &set_proto)] {
+        if let Some(constructor) = realm.globals.get(name).cloned() {
+            if let Some(function) = constructor.as_function() {
+                function.object.borrow_mut().insert_string_property(
+                    "prototype".into(),
+                    PropertyDescriptor::Data {
+                        value: Value::object(prototype.clone()),
+                        attr: Attribute {
+                            writable: false,
+                            enumerable: false,
+                            configurable: false,
+                        },
+                    },
+                );
+            }
+            prototype.borrow_mut().insert_string_property(
+                "constructor".into(),
+                PropertyDescriptor::Data {
+                    value: constructor,
+                    attr: method_attr,
+                },
+            );
+        }
+    }
+
+    realm.iterator_proto = Some(iterator_proto);
+    realm.array_iterator_proto = Some(array_iterator_proto);
+    realm.string_iterator_proto = Some(string_iterator_proto);
+    realm.map_iterator_proto = Some(map_iterator_proto);
+    realm.set_iterator_proto = Some(set_iterator_proto);
+    realm.map_proto = Some(map_proto);
+    realm.set_proto = Some(set_proto);
+    array_values
 }
 
 /// Install the prototype methods on `%NumberPrototype%` / `%BooleanPrototype%`

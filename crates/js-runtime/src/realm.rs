@@ -48,6 +48,15 @@ pub struct Realm {
     pub generator_proto: Option<JsObject>,
     /// `%ArrayPrototype%`.
     pub array_proto: Option<JsObject>,
+    /// `%IteratorPrototype%` and concrete iterator prototypes.
+    pub iterator_proto: Option<JsObject>,
+    pub array_iterator_proto: Option<JsObject>,
+    pub string_iterator_proto: Option<JsObject>,
+    pub map_iterator_proto: Option<JsObject>,
+    pub set_iterator_proto: Option<JsObject>,
+    /// `%MapPrototype%` / `%SetPrototype%`.
+    pub map_proto: Option<JsObject>,
+    pub set_proto: Option<JsObject>,
     /// `%StringPrototype%`.
     pub string_proto: Option<JsObject>,
     /// `%NumberPrototype%`.
@@ -140,6 +149,13 @@ impl Realm {
             generator_function_proto: None,
             generator_proto: None,
             array_proto: None,
+            iterator_proto: None,
+            array_iterator_proto: None,
+            string_iterator_proto: None,
+            map_iterator_proto: None,
+            set_iterator_proto: None,
+            map_proto: None,
+            set_proto: None,
             string_proto: None,
             number_proto: None,
             boolean_proto: None,

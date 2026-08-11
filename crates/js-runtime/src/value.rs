@@ -683,7 +683,6 @@ pub struct IteratorRecord {
     pub next_method: Value,
     pub done: bool,
     pub async_from_sync: bool,
-    pub intrinsic_next: bool,
 }
 
 /// Runtime-neutral representation of a VM exception handler.

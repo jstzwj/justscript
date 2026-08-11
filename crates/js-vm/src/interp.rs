@@ -33,8 +33,6 @@ pub(crate) mod native_id {
 }
 
 /// Hidden property keys on array-iterator objects (source + cursor index).
-const IT_SRC: &str = "__it_src";
-const IT_IDX: &str = "__it_idx";
 
 /// The result of a native call: either a plain value, or a request to resume a
 /// paused generator with a normal, throw, or return completion.
@@ -653,8 +651,11 @@ impl Interpreter {
                 // ordinary objects remain non-iterable and a non-iterable
                 // receiver's TypeError is raised in VM code (entering the
                 // current frame's handler) rather than escaping a native call.
-                let array_iterator_fn =
-                    crate::builtins::install_iterator_builtins(&array_proto, &string_proto);
+                let array_iterator_fn = crate::builtins::install_iterator_builtins(
+                    &mut realm,
+                    &array_proto,
+                    &string_proto,
+                );
                 // `%ArrayPrototype%.toString` (join ",") — a real method so it
                 // shadows `%ObjectPrototype%.toString` under ToPrimitive.
                 crate::builtins::install_array_prototype_to_string(&array_proto);
@@ -1056,6 +1057,36 @@ impl Interpreter {
             .realm
             .borrow()
             .string_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn array_iterator_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .array_iterator_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn string_iterator_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .string_iterator_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn collection_iterator_prototype(&self, map: bool) -> Option<Value> {
+        let realm = self.ctx.realm.borrow();
+        let prototype = if map {
+            &realm.map_iterator_proto
+        } else {
+            &realm.set_iterator_proto
+        };
+        prototype
             .as_ref()
             .map(|handle| Value::object(handle.clone()))
     }
@@ -4828,9 +4859,6 @@ impl Interpreter {
             .clone()
             .expect("yield* iterator record");
         let result = match kind {
-            GeneratorResumeKind::Next if delegate.intrinsic_next => {
-                step_array_iterator(&delegate.iterator)
-            }
             GeneratorResumeKind::Next => self.call_iterator_method(
                 modules,
                 &delegate.iterator,
@@ -5123,7 +5151,7 @@ impl Interpreter {
         // intrinsic fast path keyed on the value being an Array or String. A
         // user override on the value or its prototype chain is honoured; an
         // absent or non-callable method yields a TypeError ("not iterable").
-        // Agent C installs `%ArrayPrototype%[@@iterator]` /
+        // Realm bootstrap installs `%ArrayPrototype%[@@iterator]` /
         // `%StringPrototype%[@@iterator]` so ordinary arrays and strings remain
         // iterable; deleting that builtin makes them correctly non-iterable.
         if let ValueData::Generator(inner, _) = iterable.data() {
@@ -5144,7 +5172,6 @@ impl Interpreter {
                 next_method,
                 done: false,
                 async_from_sync: is_async && !inner_is_async,
-                intrinsic_next: false,
             });
         }
 
@@ -5209,7 +5236,6 @@ impl Interpreter {
             next_method,
             done: false,
             async_from_sync,
-            intrinsic_next: false,
         })
     }
 
@@ -5361,7 +5387,6 @@ impl Interpreter {
             next_method,
             done: false,
             async_from_sync: false,
-            intrinsic_next: false,
         })
     }
 
@@ -5423,26 +5448,18 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         record_value: &Value,
     ) -> Result<Value, InterpError> {
-        let (iterator, next_method, done, intrinsic) = {
+        let (iterator, next_method, done) = {
             let record = self.iter_record_snapshot(record_value)?;
             (
                 record.iterator.clone(),
                 record.next_method.clone(),
                 record.done,
-                record.intrinsic_next,
             )
         };
         if done {
             // Spec: once [[Done]] is true no further next is issued. Return a
             // synthesized done result for callers that still want an object.
             return Ok(iter_result(Value::undefined(), true));
-        }
-        if intrinsic {
-            // Legacy indexing-iterator fast path. The `indexable` fallback in
-            // `get_iterator_record` that set `intrinsic_next` was removed so
-            // `Symbol.iterator` is observed unconditionally; this branch is
-            // retained for any future re-introduction of an engine intrinsic.
-            return Ok(step_array_iterator(&iterator));
         }
         if !next_method.is_function() {
             // Mark done so we stop calling next, then raise.
@@ -5639,20 +5656,16 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         record_value: &Value,
     ) -> Result<Value, InterpError> {
-        let (iterator, next_method, done, intrinsic) = {
+        let (iterator, next_method, done) = {
             let record = self.iter_record_snapshot(record_value)?;
             (
                 record.iterator.clone(),
                 record.next_method.clone(),
                 record.done,
-                record.intrinsic_next,
             )
         };
         if done {
             return Ok(iter_result(Value::undefined(), true));
-        }
-        if intrinsic {
-            return Ok(step_array_iterator(&iterator));
         }
         if !next_method.is_function() {
             self.mark_iter_done(record_value);
@@ -6996,6 +7009,19 @@ impl Interpreter {
                 object.borrow_mut().proto = Some(prototype);
             }
             set_constructor_chain(&value, &target);
+            if matches!(
+                target_function.native,
+                Some(crate::builtins::id::MAP_CTOR | crate::builtins::id::SET_CTOR)
+            ) {
+                if let Some(iterable) = args.first().filter(|value| !value.is_nullish()) {
+                    self.initialize_collection_from_iterable(
+                        modules,
+                        &value,
+                        iterable.clone(),
+                        target_function.native == Some(crate::builtins::id::MAP_CTOR),
+                    )?;
+                }
+            }
             return Ok(value);
         }
 
@@ -7060,6 +7086,77 @@ impl Interpreter {
             )?);
         }
         Ok(values)
+    }
+
+    /// AddEntriesFromIterable for Map/Set construction. The adder is obtained
+    /// from the newly-created receiver after its `newTarget.prototype` has been
+    /// installed, so subclass overrides are observable. Every abrupt completion
+    /// after iterator acquisition closes the iterator while preserving the
+    /// original error.
+    fn initialize_collection_from_iterable(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        target: &Value,
+        iterable: Value,
+        map: bool,
+    ) -> Result<(), InterpError> {
+        let adder_name = if map { "set" } else { "add" };
+        let adder = self.get_property_value(modules, target, &Value::string(adder_name), target)?;
+        if !adder.is_function() {
+            return Err(InterpError::Throw(type_error(
+                "collection adder is not callable",
+            )));
+        }
+        let record = self.get_iterator_record(modules, iterable, false)?;
+        let record = iterator_record_value(record);
+        loop {
+            let result = match self.iterator_step(modules, &record) {
+                Ok(Some(result)) => result,
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    self.iterator_close_on_abrupt(modules, &record);
+                    return Err(error);
+                }
+            };
+            let item = match self.iterator_value(modules, &result) {
+                Ok(item) => item,
+                Err(error) => {
+                    self.iterator_close_on_abrupt(modules, &record);
+                    return Err(error);
+                }
+            };
+            let arguments = if map {
+                if !item.is_object() {
+                    self.iterator_close_on_abrupt(modules, &record);
+                    return Err(InterpError::Throw(type_error(
+                        "Map iterable entry is not an object",
+                    )));
+                }
+                let key = match self.get_property_value(modules, &item, &Value::string("0"), &item)
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.iterator_close_on_abrupt(modules, &record);
+                        return Err(error);
+                    }
+                };
+                let value =
+                    match self.get_property_value(modules, &item, &Value::string("1"), &item) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            self.iterator_close_on_abrupt(modules, &record);
+                            return Err(error);
+                        }
+                    };
+                vec![key, value]
+            } else {
+                vec![item]
+            };
+            if let Err(error) = self.call_value(modules, adder.clone(), arguments, target.clone()) {
+                self.iterator_close_on_abrupt(modules, &record);
+                return Err(error);
+            }
+        }
     }
 
     /// Call a JS `callee` with `args`/`this` and run it to completion
@@ -8426,6 +8523,32 @@ impl Interpreter {
             ValueData::BigInt(_) => Ok(prim),
             _ => to_number_of_primitive(&prim),
         }
+    }
+
+    /// ECMA-262 ToLength: observable ToNumber followed by clamping to
+    /// [0, 2^53-1]. Iterator implementations use this instead of casting the
+    /// `length` property so accessors and conversion failures propagate.
+    pub(crate) fn to_length_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: Value,
+    ) -> Result<usize, InterpError> {
+        let primitive = self.to_primitive(modules, value, ToPrimitiveHint::Number)?;
+        let number = to_number_of_primitive(&primitive)?;
+        let number = match number.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            _ => unreachable!(),
+        };
+        if number.is_nan() || number <= 0.0 {
+            return Ok(0);
+        }
+        let integer = if number.is_infinite() {
+            9_007_199_254_740_991.0
+        } else {
+            number.floor().min(9_007_199_254_740_991.0)
+        };
+        Ok(integer.min(usize::MAX as f64) as usize)
     }
 
     /// ECMAScript ToPropertyKey (§7.1.2): Symbol keys are kept; everything else
@@ -11513,43 +11636,6 @@ fn binding_error_value(error: js_runtime::value::BindingError) -> InterpError {
     InterpError::Throw(value)
 }
 
-/// Build an iterator value for an iterable. Generators are their own iterator;
-/// arrays and strings get an index-cursor object.
-///
-/// Currently unreferenced after the `indexable` fallback was removed from
-/// `get_iterator_record` (so `Symbol.iterator` is observed unconditionally).
-/// Retained as a primitive any future engine-intrinsic `%ArrayPrototype%
-/// [@@iterator]` may build on; the indexing ArrayIterator shape it produces is
-/// what `step_array_iterator` consumes.
-#[allow(dead_code)]
-fn make_iterator(iterable: &Value) -> Value {
-    if iterable.is_generator() {
-        return iterable.clone();
-    }
-    let is_indexable = matches!(
-        iterable.data(),
-        ValueData::Object(o) if o.borrow().is_exotic_array)
-        || matches!(iterable.data(), ValueData::String(_));
-    let o = js_runtime::object::ObjectData::new_handle();
-    {
-        let mut b = o.borrow_mut();
-        b.class = "ArrayIterator";
-        b.properties.insert(
-            IT_SRC.to_string(),
-            js_runtime::object::PropertyDescriptor::data(if is_indexable {
-                iterable.clone()
-            } else {
-                Value::undefined()
-            }),
-        );
-        b.properties.insert(
-            IT_IDX.to_string(),
-            js_runtime::object::PropertyDescriptor::data(Value::integer(0)),
-        );
-    }
-    Value::object(o)
-}
-
 fn iterator_record_value(record: IteratorRecord) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
     {
@@ -11600,31 +11686,6 @@ fn canonicalise_own_property_keys(
     indices.extend(strings);
     indices.extend(symbols);
     indices
-}
-
-/// Step an array-iterator object once: read `__it_src`/`__it_idx`, produce the
-/// next `{value, done}` result, and bump the index.
-fn step_array_iterator(it: &Value) -> Value {
-    let src = get_property(it, &Value::string(IT_SRC));
-    let idx = get_property(it, &Value::string(IT_IDX));
-    let len = get_property(&src, &Value::string("length"));
-    let i = match idx.data() {
-        ValueData::Integer(i) => *i,
-        ValueData::Number(n) => *n as i32,
-        _ => -1,
-    };
-    let l = match len.data() {
-        ValueData::Integer(i) => *i,
-        ValueData::Number(n) => *n as i32,
-        _ => 0,
-    };
-    if i < l {
-        let value = get_property(&src, &Value::string(i.to_string()));
-        set_property(it, &Value::string(IT_IDX), Value::integer(i + 1));
-        iter_result(value, false)
-    } else {
-        iter_result(Value::undefined(), true)
-    }
 }
 
 /// Construct an array-object from a vec of values (sets numeric indices + length).
@@ -12372,7 +12433,6 @@ mod async_from_sync_native_tests {
             next_method,
             done: false,
             async_from_sync: false,
-            intrinsic_next: false,
         };
         crate::builtins::make_async_from_sync_iterator(afs_proto(interp), record)
     }

@@ -3326,7 +3326,10 @@ fn compile_for_of(
             }
         }
     }
-    let iter = func.locals.intern("<forof-iter>");
+    // Each syntactic loop owns a distinct iterator-record slot. Interning a
+    // fixed synthetic name aliases nested for-of loops, so the inner loop
+    // overwrites the outer record and prematurely exhausts it.
+    let iter = fresh_temp(func, "forof-iter");
     // ITER = GetIterator(right)  (async hint for `for await`)
     compile_expr(right, func, ctx);
     func.emit_bare(if is_async {
@@ -3443,13 +3446,14 @@ fn compile_for_of(
         return;
     }
 
-    assign_for_target(left, func, ctx);
-
-    // Protected region around the body so an abrupt throw closes the iterator.
+    // The protected region includes assignment/initialization of the iteration
+    // target: a setter or destructuring PutValue that throws must close the
+    // iterator before propagating, just like an abrupt completion in the body.
     let spec_idx = func.handlers.len() as u16;
     func.handlers.push(crate::module::HandlerSpec::default());
     func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
     ctx.handler_depth += 1;
+    assign_for_target(left, func, ctx);
     ctx.push_loop(target_labels, true);
     compile_stmt(body, func, ctx, false);
 

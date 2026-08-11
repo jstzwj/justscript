@@ -122,6 +122,41 @@ pub struct PrimitiveSlot {
     pub value: Value,
 }
 
+/// Ordered collection storage for Map and Set exotic objects. Deleted entries
+/// remain as tombstones so an iterator that is already in flight keeps its
+/// cursor position, while a delete followed by an add appends a new entry that
+/// the live iterator can still observe (ECMA-262 24.1/24.2 iteration rules).
+#[derive(Clone, Debug)]
+pub enum CollectionData {
+    Map(Vec<Option<(Value, Value)>>),
+    Set(Vec<Option<Value>>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CollectionIteratorKind {
+    Key,
+    Value,
+    KeyValue,
+}
+
+/// The source retained by an iterator object's non-reflectable internal slot.
+/// Indexed iterators are generic (Array.prototype methods also accept ordinary
+/// array-like objects); collection iterators retain the actual collection
+/// object so they observe mutations after iterator creation.
+#[derive(Clone, Debug)]
+pub enum IteratorSource {
+    Indexed(Value),
+    Map(JsObject),
+    Set(JsObject),
+}
+
+#[derive(Clone, Debug)]
+pub struct IteratorData {
+    pub source: Option<IteratorSource>,
+    pub next_index: usize,
+    pub kind: CollectionIteratorKind,
+}
+
 /// `Arguments Exotic Object` internal slots (ECMA-262 §10.4.4).
 ///
 /// When `mapped` is true (sloppy mode + simple parameter list) the numeric
@@ -236,6 +271,13 @@ pub struct ObjectData {
     /// family's prototype methods (`Number.prototype.valueOf` etc.) via the
     /// brand-checked `ThisXxxValue` abstraction.
     pub primitive_slot: Option<PrimitiveSlot>,
+    /// Map/Set ordered data. This is a true internal slot, never an ordinary
+    /// property, so reflection cannot observe or replace collection state.
+    pub collection: Option<CollectionData>,
+    /// Array/String/Map/Set iterator state. Replaces the old reflectable
+    /// `__it_src`/`__it_idx` properties and is validated by the intrinsic
+    /// iterator `next` method.
+    pub iterator: Option<IteratorData>,
     /// `%AsyncFromSyncIterator%` internal slot: the SYNCHRONOUS `IteratorRecord`
     /// this async-from-sync iterator wrapper adapts (ECMA-262 25.1.4.2
     /// `CreateAsyncFromSyncIterator`). Present only on wrapper objects whose
