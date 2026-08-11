@@ -557,6 +557,19 @@ fn compile_stmt_with_labels(
                 Some(ForInit::Var(boxed)) => collect_for_lexical_slots(boxed.as_ref(), ctx),
                 _ => Vec::new(),
             };
+            // ForBodyEvaluation performs CreatePerIterationEnvironment once
+            // before the FIRST test/body evaluation. The initializer's cell
+            // remains captured by closures created in the init; test/body use
+            // a fresh cell initialized from its value. Subsequent iterations
+            // repeat the same copy below before evaluating the update.
+            for &(slot, kind) in &lexical_slots {
+                func.emit(Instruction::new(Opcode::LdaLocal, slot));
+                func.emit(Instruction::new(
+                    Opcode::RenewLocal,
+                    crate::pack_renew_local(slot, kind),
+                ));
+                func.emit(Instruction::new(Opcode::InitLocal, slot));
+            }
             // `start` is the loop-back target: test → body → perIter → update → here.
             // The per-iteration fresh binding (CreatePerIterationEnvironment) runs
             // AFTER the body and BEFORE the update, so that the `i++` writes to a
@@ -3473,28 +3486,26 @@ fn compile_try(
             // CatchClauseEvaluation starts a fresh completion value; an empty
             // catch must not retain an expression evaluated before the throw.
             func.emit_bare(Opcode::SetCompletionUndefined);
-            // The thrown value is on the stack: bind it to the catch param (or
-            // discard if `catch {}`). The catch param plus the body's direct
-            // lexical bindings are pre-allocated into the catch's block scope
-            // (the catch param is block-scoped to the catch body per spec).
+            // The thrown value is on the stack. CatchClauseEvaluation creates
+            // a parameter Environment Record first, initializes the pattern in
+            // that record, then evaluates the catch Block in a distinct nested
+            // lexical environment. Keeping these scopes separate matters when
+            // a parameter initializer and the body both close over a
+            // same-named outer/body binding.
             let catch_items: Vec<_> = h
                 .body
                 .iter()
                 .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
                 .collect();
-            let mut catch_lexical = Vec::new();
-            collect_scope_lexical(&catch_items, &mut catch_lexical, true, ctx.current_strict());
+            let mut catch_param_lexical = Vec::new();
             if let Some(p) = &h.param {
-                // The catch parameter is block-scoped to the catch body (a
-                // mutable `let`-like binding: TDZ until bound to the thrown
-                // value, then mutable). Collect its names and tag them `Let`.
                 let mut param_names = Vec::new();
                 collect_pat_bindings(p, &mut param_names);
                 for n in param_names {
-                    catch_lexical.push((n, crate::local::BindingKind::Let));
+                    catch_param_lexical.push((n, crate::local::BindingKind::Let));
                 }
             }
-            ctx.enter_block_in_func(func, &catch_lexical);
+            ctx.enter_block_in_func(func, &catch_param_lexical);
             if finalizer.is_some() {
                 // Exception dispatch re-arms a finally-only handler while the
                 // catch body executes.
@@ -3504,7 +3515,17 @@ fn compile_try(
                 Some(p) => lower_pattern(p, PatternMode::InitializeBinding, func, ctx),
                 None => func.emit_bare(Opcode::Pop),
             }
+
+            let mut catch_body_lexical = Vec::new();
+            collect_scope_lexical(
+                &catch_items,
+                &mut catch_body_lexical,
+                true,
+                ctx.current_strict(),
+            );
+            ctx.enter_block_in_func(func, &catch_body_lexical);
             compile_block(&catch_items, func, ctx, false);
+            ctx.leave_block(func);
             // Exception dispatch re-arms a finally-only handler while the
             // catch body runs. Normal completion pops it before entering the
             // finalizer; abrupt completion consumes it in the VM.
