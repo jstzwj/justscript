@@ -1217,8 +1217,87 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
     }
     realm.globals.insert("Function".into(), constructor);
     realm.function_proto = Some(prototype_value);
+
+    // `%GeneratorPrototype%` is a genuine ordinary object. Generator values
+    // inherit through their creating function's `.prototype`, which in turn
+    // inherits from this realm intrinsic. The methods are ordinary unbound
+    // natives: their receiver is validated at call time, so extraction and
+    // `.call(...)` follow normal method semantics.
+    let generator_prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut prototype = generator_prototype.borrow_mut();
+        prototype.class = "Generator";
+        prototype.proto = realm.object_proto.clone().map(Value::object);
+        for (name, native, length) in [
+            ("next", crate::interp::native_id::GEN_NEXT, 1),
+            ("return", crate::interp::native_id::GEN_RETURN, 1),
+            ("throw", crate::interp::native_id::GEN_THROW, 1),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = realm.function_proto.clone();
+            }
+            prototype.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Generator"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+
     let generator_function_prototype = js_runtime::object::ObjectData::new_handle();
-    generator_function_prototype.borrow_mut().proto = realm.function_proto.clone();
+    {
+        let mut function_prototype = generator_function_prototype.borrow_mut();
+        function_prototype.class = "Function";
+        function_prototype.proto = realm.function_proto.clone();
+        function_prototype.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(generator_prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        function_prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("GeneratorFunction"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    generator_prototype.borrow_mut().insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Data {
+            value: Value::object(generator_function_prototype.clone()),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    realm.generator_proto = Some(generator_prototype);
     realm.generator_function_proto = Some(generator_function_prototype);
 }
 
@@ -2004,7 +2083,7 @@ fn error_proto_to_string(
 ) -> Result<Value, InterpError> {
     if !matches!(
         this.data(),
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_)
+        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
     ) {
         return Err(InterpError::Throw(type_error_value(
             "Error.prototype.toString requires an object receiver",
@@ -2054,7 +2133,13 @@ fn object_to_string_tag_value(
         ValueData::Symbol(_) => "Symbol".to_string(),
         ValueData::BigInt(_) => "BigInt".to_string(),
         ValueData::Function(_) => "Function".to_string(),
-        ValueData::Generator(_) => "Generator".to_string(),
+        ValueData::Generator(generator, _) => {
+            if generator.borrow().is_async {
+                "AsyncGenerator".to_string()
+            } else {
+                "Generator".to_string()
+            }
+        }
         ValueData::Object(o) => {
             let tag = interp.get_property_value(
                 module,
@@ -4533,7 +4618,7 @@ fn json_str(v: &Value) -> Option<String> {
         }
         ValueData::String(s) => Some(json_quote(s.as_str())),
         ValueData::BigInt(_) => None,
-        ValueData::Generator(_) => None,
+        ValueData::Generator(_, _) => None,
         ValueData::Object(o) => {
             let b = o.borrow();
             if b.is_exotic_array {
@@ -4726,6 +4811,7 @@ fn obj_as_object_value(v: &Value) -> Option<&js_runtime::object::JsObject> {
     match v.data() {
         ValueData::Object(o) => Some(o),
         ValueData::Function(function) => Some(&function.object),
+        ValueData::Generator(_, object) => Some(object),
         _ => None,
     }
 }
@@ -5741,7 +5827,7 @@ pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Valu
         ValueData::Null | ValueData::Undefined => Err(InterpError::Throw(type_error_value(
             "Cannot convert undefined or null to object",
         ))),
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => {
+        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _) => {
             Ok(value.clone())
         }
         ValueData::Integer(i) => Ok(box_primitive(

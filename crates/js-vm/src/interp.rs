@@ -26,7 +26,7 @@ use std::rc::Rc;
 pub(crate) type BytecodeGraph<'a> = [&'a BytecodeModule];
 
 /// Native (Rust-implemented) function ids registered in the VM.
-mod native_id {
+pub(crate) mod native_id {
     pub const GEN_NEXT: u16 = 0;
     pub const GEN_RETURN: u16 = 1;
     pub const GEN_THROW: u16 = 2;
@@ -255,6 +255,21 @@ struct GenNext;
 struct GenReturn;
 struct GenThrow;
 
+fn generator_receiver(
+    this: &Value,
+    function: &JsFunction,
+) -> Result<Rc<RefCell<GeneratorState>>, InterpError> {
+    function
+        .bound_generator
+        .clone()
+        .or_else(|| this.as_generator().cloned())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error(
+                "Generator.prototype method called on incompatible receiver",
+            ))
+        })
+}
+
 /// Begin a consumer request on an async generator. Returns `true` when the
 /// caller must start the generator immediately (it was idle), `false` when the
 /// request was queued behind the active one (the queue drains when the active
@@ -302,14 +317,12 @@ impl NativeFn for GenThrow {
         &self,
         interp: &mut Interpreter,
         _modules: &BytecodeGraph<'_>,
-        _this: Value,
+        this: Value,
         f: &JsFunction,
         args: Vec<Value>,
         _is_construct: bool,
     ) -> Result<NativeResult, InterpError> {
-        let gen = f.bound_generator.clone().ok_or_else(|| {
-            InterpError::Internal("generator method has no bound generator".into())
-        })?;
+        let gen = generator_receiver(&this, f)?;
         let value = args.into_iter().next().unwrap_or_else(Value::undefined);
         let (is_async, done, started) = {
             let state = gen.borrow();
@@ -355,14 +368,12 @@ impl NativeFn for GenNext {
         &self,
         interp: &mut Interpreter,
         modules: &BytecodeGraph<'_>,
-        _this: Value,
+        this: Value,
         f: &JsFunction,
         args: Vec<Value>,
         _is_construct: bool,
     ) -> Result<NativeResult, InterpError> {
-        let gen = f.bound_generator.clone().ok_or_else(|| {
-            InterpError::Internal("generator method has no bound generator".into())
-        })?;
+        let gen = generator_receiver(&this, f)?;
         let arg = args.into_iter().next().unwrap_or_else(Value::undefined);
         if gen.borrow().is_async {
             if gen.borrow().done {
@@ -403,14 +414,12 @@ impl NativeFn for GenReturn {
         &self,
         interp: &mut Interpreter,
         modules: &BytecodeGraph<'_>,
-        _this: Value,
+        this: Value,
         f: &JsFunction,
         args: Vec<Value>,
         _is_construct: bool,
     ) -> Result<NativeResult, InterpError> {
-        let gen = f.bound_generator.clone().ok_or_else(|| {
-            InterpError::Internal("generator method has no bound generator".into())
-        })?;
+        let gen = generator_receiver(&this, f)?;
         let value = args.into_iter().next().unwrap_or_else(Value::undefined);
         let (is_async, done, started) = {
             let state = gen.borrow();
@@ -1075,6 +1084,15 @@ impl Interpreter {
             .map(|prototype| Value::object(prototype.clone()))
     }
 
+    pub fn generator_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .generator_proto
+            .as_ref()
+            .map(|prototype| Value::object(prototype.clone()))
+    }
+
     /// The current realm's `%Promise%` constructor, cached at bootstrap so
     /// `PromiseResolve(%Promise%, x)` can do the spec's species identity check
     /// `SameValue(Get(x, "constructor"), %Promise%)` without a global lookup on
@@ -1198,6 +1216,11 @@ impl Interpreter {
         value.code = code_id;
         value.upvalues = upvalues;
         value.is_generator = function.is_generator;
+        value.generator_default_proto = if function.is_generator {
+            self.ctx.realm.borrow().generator_proto.clone()
+        } else {
+            None
+        };
         value.is_constructor = function.is_class_constructor
             || (!function.is_arrow
                 && !function.is_async
@@ -1218,18 +1241,24 @@ impl Interpreter {
         }) = value.object.borrow().properties.get("prototype").cloned()
         {
             if let Some(prototype) = obj_as_object(&prototype) {
-                prototype.borrow_mut().proto = self.object_prototype();
-                prototype.borrow_mut().properties.insert(
-                    "constructor".into(),
-                    PropertyDescriptor::Data {
-                        value: Value::function(value.clone()),
-                        attr: js_runtime::object::Attribute {
-                            writable: true,
-                            enumerable: false,
-                            configurable: true,
+                prototype.borrow_mut().proto = if function.is_generator {
+                    self.generator_prototype()
+                } else {
+                    self.object_prototype()
+                };
+                if !function.is_generator {
+                    prototype.borrow_mut().properties.insert(
+                        "constructor".into(),
+                        PropertyDescriptor::Data {
+                            value: Value::function(value.clone()),
+                            attr: js_runtime::object::Attribute {
+                                writable: true,
+                                enumerable: false,
+                                configurable: true,
+                            },
                         },
-                    },
-                );
+                    );
+                }
             }
         }
         if !function.is_strict
@@ -5086,7 +5115,7 @@ impl Interpreter {
         // Agent C installs `%ArrayPrototype%[@@iterator]` /
         // `%StringPrototype%[@@iterator]` so ordinary arrays and strings remain
         // iterable; deleting that builtin makes them correctly non-iterable.
-        if let ValueData::Generator(inner) = iterable.data() {
+        if let ValueData::Generator(inner, _) = iterable.data() {
             let inner_is_async = inner.borrow().is_async;
             if !is_async && inner_is_async {
                 return Err(InterpError::Throw(type_error(
@@ -5121,7 +5150,7 @@ impl Interpreter {
             return Err(InterpError::Throw(type_error("value is not iterable")));
         }
         let iterable = match iterable.data() {
-            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => iterable,
+            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _) => iterable,
             ValueData::String(_) => {
                 // `to_object` boxes the string and links it to
                 // `%StringPrototype%` (its wrapper `[[Prototype]]`).
@@ -8123,6 +8152,11 @@ impl Interpreter {
             func.function_length,
         );
         f.is_generator = func.is_generator;
+        f.generator_default_proto = if func.is_generator {
+            self.ctx.realm.borrow().generator_proto.clone()
+        } else {
+            None
+        };
         f.is_constructor = func.is_class_constructor
             || (!func.is_arrow && !func.is_async && !func.is_generator && !func.is_method);
         if !f.is_constructor && !func.is_generator {
@@ -8162,31 +8196,35 @@ impl Interpreter {
                 },
             );
             if let Some(function_prototype) = function_prototype {
-                function_prototype.borrow_mut().proto = Some(object_prototype);
+                function_prototype.borrow_mut().proto = if func.is_generator {
+                    self.generator_prototype()
+                } else {
+                    Some(object_prototype)
+                };
             }
         }
         let function_value = Value::function(f.clone());
-        if let Some(function_prototype) =
-            f.object
-                .borrow()
-                .properties
-                .get("prototype")
-                .and_then(|descriptor| match descriptor {
-                    PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
-                    PropertyDescriptor::Accessor { .. } => None,
-                })
-        {
-            function_prototype.borrow_mut().properties.insert(
-                "constructor".into(),
-                PropertyDescriptor::Data {
-                    value: function_value,
-                    attr: js_runtime::object::Attribute {
-                        writable: true,
-                        enumerable: false,
-                        configurable: true,
+        if !func.is_generator {
+            if let Some(function_prototype) =
+                f.object.borrow().properties.get("prototype").and_then(
+                    |descriptor| match descriptor {
+                        PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
+                        PropertyDescriptor::Accessor { .. } => None,
                     },
-                },
-            );
+                )
+            {
+                function_prototype.borrow_mut().properties.insert(
+                    "constructor".into(),
+                    PropertyDescriptor::Data {
+                        value: function_value,
+                        attr: js_runtime::object::Attribute {
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    },
+                );
+            }
         }
         // Inherit the caller frame's Module Record identity: a nested function
         // declaration/expression runs in the same Module Record as its enclosing
@@ -8295,7 +8333,7 @@ impl Interpreter {
         // `%ObjectPrototype%` methods. Their only primitive conversion is the
         // `Object.prototype.toString` tag they would inherit ("[object
         // Generator]" / "[object AsyncGenerator]").
-        if let ValueData::Generator(g) = input.data() {
+        if let ValueData::Generator(g, _) = input.data() {
             let tag = if g.borrow().is_async {
                 "AsyncGenerator"
             } else {
@@ -9079,7 +9117,7 @@ impl Interpreter {
             ValueData::Null | ValueData::Undefined => {
                 Ok(Value::object(self.ctx.realm.borrow().global_object.clone()))
             }
-            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_) => Ok(this),
+            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _) => Ok(this),
             _ => self.to_object(&this),
         }
     }
@@ -9232,9 +9270,11 @@ impl Interpreter {
                     args,
                     this,
                 );
-                self.top()
-                    .stack
-                    .push(Value::generator(Rc::new(RefCell::new(state))));
+                let object = self.generator_instance_object(&f, func.is_async);
+                self.top().stack.push(Value::generator_with_object(
+                    Rc::new(RefCell::new(state)),
+                    object,
+                ));
                 return Ok(());
             }
             // Non-simple parameters (destructuring / defaults / rest): run the
@@ -9270,10 +9310,16 @@ impl Interpreter {
                 }
             }
             // Prologue completed normally: checkin the frame as a suspended-
-            // start state with `pc = prologue_end` (body entry).
+            // start state with `pc = prologue_end` (body entry). The generator
+            // object is allocated only NOW: FunctionDeclarationInstantiation
+            // (including default initializers that mutate `f.prototype`) must
+            // finish before GetPrototypeFromConstructor observes that value.
             if self.frames.len() >= target {
                 self.checkin_generator_start(gen.clone(), end);
-                self.top().stack.push(Value::generator(gen));
+                let generator_object = self.generator_instance_object(&f, func.is_async);
+                self.top()
+                    .stack
+                    .push(Value::generator_with_object(gen, generator_object));
             }
             return Ok(());
         }
@@ -9526,6 +9572,37 @@ impl Interpreter {
         // set_mutable (InitializeBinding-or-assign for an already-initialised
         // mutable binding) to publish the arguments object.
         let _ = locals[slot].set_mutable(Value::object(object));
+    }
+
+    /// Create the ordinary object identity for a generator invocation.
+    /// GetPrototypeFromConstructor uses the function's public `.prototype`
+    /// when it is an object and otherwise the defining realm's intrinsic.
+    fn generator_instance_object(
+        &self,
+        function: &JsFunction,
+        is_async: bool,
+    ) -> js_runtime::object::JsObject {
+        let public_prototype = function
+            .object
+            .borrow()
+            .properties
+            .get("prototype")
+            .and_then(|descriptor| match descriptor {
+                PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
+                PropertyDescriptor::Accessor { .. } => None,
+            });
+        let prototype = public_prototype.or_else(|| function.generator_default_proto.clone());
+        let object = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut data = object.borrow_mut();
+            data.class = if is_async {
+                "AsyncGenerator"
+            } else {
+                "Generator"
+            };
+            data.proto = prototype.map(Value::object);
+        }
+        object
     }
 
     /// Build the suspended state for a freshly-called generator function.
@@ -9868,7 +9945,7 @@ impl ToPrimitiveHint {
 fn is_object_like(v: &ValueData) -> bool {
     matches!(
         v,
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_)
+        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
     )
 }
 
@@ -10129,7 +10206,7 @@ fn typeof_(a: Value) -> Value {
         ValueData::Symbol(_) => "symbol",
         ValueData::BigInt(_) => "bigint",
         ValueData::Object(_) => "object",
-        ValueData::Generator(_) => "object",
+        ValueData::Generator(_, _) => "object",
     };
     Value::string(s)
 }
@@ -10146,7 +10223,7 @@ pub(crate) fn eq_strict(a: Value, b: Value) -> bool {
         (Null, Null) | (Undefined, Undefined) => true,
         (Object(x), Object(y)) => Rc::ptr_eq(x, y),
         (Function(x), Function(y)) => Rc::ptr_eq(&x.object, &y.object),
-        (Generator(x), Generator(y)) => Rc::ptr_eq(x, y),
+        (Generator(x, _), Generator(y, _)) => Rc::ptr_eq(x, y),
         (Symbol(x), Symbol(y)) => x.id == y.id,
         (BigInt(x), BigInt(y)) => x == y,
         (Symbol(_), _) | (_, Symbol(_)) => false,
@@ -10188,7 +10265,7 @@ fn type_tag(v: &ValueData) -> TypeTag {
         String(_) => TypeTag::String,
         Symbol(_) => TypeTag::Symbol,
         BigInt(_) => TypeTag::BigInt,
-        Object(_) | Function(_) | Generator(_) => TypeTag::Object,
+        Object(_) | Function(_) | Generator(_, _) => TypeTag::Object,
     }
 }
 
@@ -10472,7 +10549,7 @@ pub(crate) fn to_string(v: &Value) -> String {
             symbol.description.as_deref().unwrap_or_default()
         ),
         ValueData::BigInt(b) => b.0.clone(),
-        ValueData::Generator(g) => {
+        ValueData::Generator(g, _) => {
             let tag = if g.borrow().is_async {
                 "AsyncGenerator"
             } else {
@@ -10662,23 +10739,6 @@ fn get_property_checked(
         f.native = Some(bid);
         return Ok(Value::function(f));
     }
-    // Generator objects expose `.next` / `.return` / `.throw` as bound native
-    // methods.
-    if let ValueData::Generator(g) = obj.data() {
-        let native = match name.as_str() {
-            "next" => Some(native_id::GEN_NEXT),
-            "return" => Some(native_id::GEN_RETURN),
-            "throw" => Some(native_id::GEN_THROW),
-            _ => None,
-        };
-        if let Some(nid) = native {
-            let mut f = JsFunction::new(name.clone(), 0, 1);
-            f.native = Some(nid);
-            f.bound_generator = Some(g.clone());
-            return Ok(Value::function(f));
-        }
-        return Ok(Value::undefined());
-    }
     // Primitive string: `.length` and index access.
     if let ValueData::String(s) = obj.data() {
         if name == "length" {
@@ -10738,7 +10798,7 @@ fn get_property_checked(
 fn is_object_value(value: &Value) -> bool {
     matches!(
         value.data(),
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_)
+        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
     )
 }
 
@@ -11613,6 +11673,7 @@ pub(crate) fn obj_as_object(v: &Value) -> Option<&js_runtime::object::JsObject> 
     match v.data() {
         ValueData::Object(o) => Some(o),
         ValueData::Function(function) => Some(&function.object),
+        ValueData::Generator(_, object) => Some(object),
         _ => None,
     }
 }

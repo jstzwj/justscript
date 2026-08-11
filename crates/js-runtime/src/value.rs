@@ -245,7 +245,10 @@ impl Value {
         Value::new(ValueData::Function(f))
     }
     pub fn generator(g: Rc<RefCell<GeneratorState>>) -> Value {
-        Value::new(ValueData::Generator(g))
+        Value::generator_with_object(g, ObjectData::new_handle())
+    }
+    pub fn generator_with_object(g: Rc<RefCell<GeneratorState>>, object: JsObject) -> Value {
+        Value::new(ValueData::Generator(g, object))
     }
 
     // --- type tests ------------------------------------------------------
@@ -261,7 +264,7 @@ impl Value {
     pub fn is_object(&self) -> bool {
         matches!(
             self.data,
-            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_)
+            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
         )
     }
     /// ECMAScript `ToBoolean`. This conversion never invokes user code.
@@ -276,7 +279,7 @@ impl Value {
             ValueData::Symbol(_)
             | ValueData::Object(_)
             | ValueData::Function(_)
-            | ValueData::Generator(_) => true,
+            | ValueData::Generator(_, _) => true,
         }
     }
     pub fn is_function(&self) -> bool {
@@ -296,12 +299,12 @@ impl Value {
     }
 
     pub fn is_generator(&self) -> bool {
-        matches!(self.data, ValueData::Generator(_))
+        matches!(self.data, ValueData::Generator(_, _))
     }
 
     pub fn as_generator(&self) -> Option<&Rc<RefCell<GeneratorState>>> {
         match &self.data {
-            ValueData::Generator(g) => Some(g),
+            ValueData::Generator(g, _) => Some(g),
             _ => None,
         }
     }
@@ -344,7 +347,7 @@ impl std::fmt::Debug for Value {
                 .debug_struct("Function")
                 .field("name", &function.name)
                 .finish_non_exhaustive(),
-            ValueData::Generator(generator) => {
+            ValueData::Generator(generator, _) => {
                 let generator = generator.borrow();
                 f.debug_struct("Generator")
                     .field("done", &generator.done)
@@ -380,10 +383,10 @@ pub enum ValueData {
     /// A callable function. For bytecode functions, [`JsFunction::id`] is the
     /// index used by the VM's function table (0 = top-level `<main>`).
     Function(JsFunction),
-    /// A generator object: a suspended execution of a `function*` body. Holds
-    /// the paused frame state; the VM checks it out on `.next()` and saves it
-    /// back on `yield` / completion.
-    Generator(Rc<RefCell<GeneratorState>>),
+    /// A generator object. The first field is its suspended execution state;
+    /// the second is its ordinary object identity, which owns properties and
+    /// `[[Prototype]]` independently of the resumable frame.
+    Generator(Rc<RefCell<GeneratorState>>, JsObject),
 }
 
 /// The suspended state of a generator: the pieces of a call frame that persist
@@ -720,6 +723,11 @@ pub struct JsFunction {
     pub private_brands: HashMap<u32, u64>,
     /// `true` for `function*` — calling it produces a generator object.
     pub is_generator: bool,
+    /// Realm intrinsic used by GetPrototypeFromConstructor when this generator
+    /// function's public `.prototype` value is not an object. Stored on the
+    /// closure so a function called from another realm still uses the realm in
+    /// which it was created.
+    pub generator_default_proto: Option<JsObject>,
     /// Whether the function has an ECMAScript [[Construct]] internal method.
     /// Callability and constructability are independent (arrows, methods,
     /// generators and most native functions are callable but not constructors).
@@ -803,6 +811,7 @@ impl JsFunction {
             class_field_keys: Rc::new(RefCell::new(Vec::new())),
             private_brands: HashMap::new(),
             is_generator: false,
+            generator_default_proto: None,
             is_constructor: false,
         }
     }

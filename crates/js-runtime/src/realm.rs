@@ -43,6 +43,9 @@ pub struct Realm {
     /// `%GeneratorFunctionPrototype%`, shared by synchronous generator
     /// functions in this realm and inheriting from FunctionPrototype.
     pub generator_function_proto: Option<JsObject>,
+    /// `%GeneratorPrototype%`, the intrinsic fallback prototype for generator
+    /// instances and the parent of each generator function's `.prototype`.
+    pub generator_proto: Option<JsObject>,
     /// `%ArrayPrototype%`.
     pub array_proto: Option<JsObject>,
     /// `%StringPrototype%`.
@@ -135,6 +138,7 @@ impl Realm {
             object_proto: None,
             function_proto: None,
             generator_function_proto: None,
+            generator_proto: None,
             array_proto: None,
             string_proto: None,
             number_proto: None,

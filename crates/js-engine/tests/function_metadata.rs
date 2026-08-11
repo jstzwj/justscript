@@ -189,6 +189,55 @@ assert.throws(TypeError, () => new first());
 }
 
 #[test]
+fn generator_instances_use_real_per_function_prototype_objects() {
+    assert!(sync_pass(
+        r#"
+var first = function*() {};
+var second = function*() {};
+var instance = first();
+
+assert.sameValue(Object.getPrototypeOf(instance), first.prototype);
+assert.notSameValue(first.prototype, second.prototype);
+assert.compareArray(Object.getOwnPropertyNames(first.prototype), []);
+assert.sameValue(instance instanceof first, true);
+assert.sameValue(instance instanceof second, false);
+"#,
+    ));
+}
+
+#[test]
+fn generator_uses_realm_default_when_public_prototype_is_not_object() {
+    assert!(sync_pass(
+        r#"
+var generator = function*() {};
+var GeneratorPrototype = Object.getPrototypeOf(generator).prototype;
+generator.prototype = null;
+assert.sameValue(Object.getPrototypeOf(generator()), GeneratorPrototype);
+"#,
+    ));
+}
+
+#[test]
+fn generator_methods_are_inherited_unbound_and_receiver_checked() {
+    assert!(sync_pass(
+        r#"
+var generator = function*() { yield 1; };
+var instance = generator();
+var inheritedNext = instance.next;
+assert.sameValue(Object.prototype.hasOwnProperty.call(instance, 'next'), false);
+assert.sameValue(inheritedNext.call(instance).value, 1);
+assert.throws(TypeError, function() { inheritedNext.call({}); });
+
+Object.defineProperty(instance, 'next', {
+  value: function() { return { value: 9, done: true }; },
+  configurable: true
+});
+assert.sameValue(instance.next().value, 9);
+"#,
+    ));
+}
+
+#[test]
 fn sloppy_function_caller_is_unsupported_without_inheriting_the_poison_pill() {
     assert!(sync_pass(
         r#"
