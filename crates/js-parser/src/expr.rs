@@ -764,20 +764,8 @@ fn parse_postfix_chain(
                         "an optional chain may not be used directly as a tagged-template tag",
                     )]);
                 }
-                let (raw, cooked, tail) = match tokens.peek_kind() {
-                    TokenKind::Template { raw, cooked, tail } => {
-                        (raw.clone(), cooked.clone(), *tail)
-                    }
-                    _ => unreachable!(),
-                };
-                let tok = tokens.bump();
-                let template = parse_template(tokens, tok.span, raw, cooked, tail, true)?;
-                let span = Span::new(expr.span().start, template.span().end);
-                *expr = Expr::TaggedTemplate {
-                    span,
-                    tag: Box::new(std::mem::replace(expr, Expr::This(Span::DUMMY))),
-                    template: Box::new(template),
-                };
+                let tag = std::mem::replace(expr, Expr::This(Span::DUMMY));
+                *expr = parse_tagged_template_after_tag(tokens, tag)?;
             }
             // Postfix update — restricted production: a line terminator before
             // `++`/`--` forbids it (`x\n++` is not postfix).
@@ -897,6 +885,13 @@ fn parse_new_expr(tokens: &mut ParserTokenStream) -> Result<Expr, Vec<Diagnostic
                         optional: false,
                     }));
                 }
+                TokenKind::Template { .. } => {
+                    // TaggedTemplate is a MemberExpression and therefore binds
+                    // inside `new`: `new tag\`x\`` is `new (tag\`x\`)`, not
+                    // `(new tag)\`x\``. Keep looping so a following `.prop` or
+                    // `[key]` remains part of the constructor callee too.
+                    e = parse_tagged_template_after_tag(tokens, e)?;
+                }
                 _ => break,
             }
         }
@@ -931,6 +926,26 @@ fn parse_new_expr(tokens: &mut ParserTokenStream) -> Result<Expr, Vec<Diagnostic
         }));
     }
     Ok(callee)
+}
+
+/// Consume the template token currently at the cursor and attach it to `tag`.
+/// Shared by the ordinary postfix chain and `new`'s member-expression callee
+/// parser so both grammar paths build the same TaggedTemplate AST.
+fn parse_tagged_template_after_tag(
+    tokens: &mut ParserTokenStream,
+    tag: Expr,
+) -> Result<Expr, Vec<Diagnostic>> {
+    let (raw, cooked, tail) = match tokens.peek_kind() {
+        TokenKind::Template { raw, cooked, tail } => (raw.clone(), cooked.clone(), *tail),
+        _ => unreachable!("tagged-template helper requires a template token"),
+    };
+    let token = tokens.bump();
+    let template = parse_template(tokens, token.span, raw, cooked, tail, true)?;
+    Ok(Expr::TaggedTemplate {
+        span: Span::new(tag.span().start, template.span().end),
+        tag: Box::new(tag),
+        template: Box::new(template),
+    })
 }
 
 /// Member access does not turn an ImportCall (a CallExpression) into the
