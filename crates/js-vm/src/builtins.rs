@@ -10,8 +10,9 @@ use crate::interp::{
     NativeResult,
 };
 use js_runtime::object::{
-    Attribute, CollectionData, CollectionIteratorKind, IteratorData, IteratorSource, JsObject,
-    PromiseData, PromiseReaction, PromiseState, PropertyDescriptor, PropertyKey,
+    ArrayBufferData, Attribute, CollectionData, CollectionIteratorKind, IteratorData,
+    IteratorSource, JsObject, PromiseData, PromiseReaction, PromiseState, PropertyDescriptor,
+    PropertyKey, TypedArrayData, TypedArrayKind,
 };
 use js_runtime::value::{JsFunction, Value, ValueData};
 use std::cell::RefCell;
@@ -312,7 +313,43 @@ pub mod id {
     pub const SYMBOL_KEY_FOR: u16 = 206;
     pub const WEAK_MAP_PROTO_GET_OR_INSERT: u16 = 207;
     pub const WEAK_MAP_PROTO_GET_OR_INSERT_COMPUTED: u16 = 208;
-    pub const COUNT: u16 = 209;
+    pub const ARRAY_BUFFER_CTOR: u16 = 209;
+    pub const INT8_ARRAY_CTOR: u16 = 210;
+    pub const UINT8_ARRAY_CTOR: u16 = 211;
+    pub const UINT8_CLAMPED_ARRAY_CTOR: u16 = 212;
+    pub const INT16_ARRAY_CTOR: u16 = 213;
+    pub const UINT16_ARRAY_CTOR: u16 = 214;
+    pub const INT32_ARRAY_CTOR: u16 = 215;
+    pub const UINT32_ARRAY_CTOR: u16 = 216;
+    pub const FLOAT32_ARRAY_CTOR: u16 = 217;
+    pub const FLOAT64_ARRAY_CTOR: u16 = 218;
+    pub const BIGINT64_ARRAY_CTOR: u16 = 219;
+    pub const BIGUINT64_ARRAY_CTOR: u16 = 220;
+    pub const TYPED_ARRAY_PROTO_BUFFER: u16 = 221;
+    pub const TYPED_ARRAY_PROTO_LENGTH: u16 = 222;
+    pub const TYPED_ARRAY_PROTO_BYTE_LENGTH: u16 = 223;
+    pub const TYPED_ARRAY_PROTO_BYTE_OFFSET: u16 = 224;
+    pub const OBJECT_PROTO_PROTO_GET: u16 = 225;
+    pub const OBJECT_PROTO_PROTO_SET: u16 = 226;
+    pub const COUNT: u16 = 227;
+}
+
+fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
+    use id::*;
+    Some(match native {
+        INT8_ARRAY_CTOR => TypedArrayKind::Int8,
+        UINT8_ARRAY_CTOR => TypedArrayKind::Uint8,
+        UINT8_CLAMPED_ARRAY_CTOR => TypedArrayKind::Uint8Clamped,
+        INT16_ARRAY_CTOR => TypedArrayKind::Int16,
+        UINT16_ARRAY_CTOR => TypedArrayKind::Uint16,
+        INT32_ARRAY_CTOR => TypedArrayKind::Int32,
+        UINT32_ARRAY_CTOR => TypedArrayKind::Uint32,
+        FLOAT32_ARRAY_CTOR => TypedArrayKind::Float32,
+        FLOAT64_ARRAY_CTOR => TypedArrayKind::Float64,
+        BIGINT64_ARRAY_CTOR => TypedArrayKind::BigInt64,
+        BIGUINT64_ARRAY_CTOR => TypedArrayKind::BigUint64,
+        _ => return None,
+    })
 }
 
 /// Resolve a static method on a global constructor function (Number/String).
@@ -353,6 +390,11 @@ pub fn native_static_id(obj: &Value, name: &str) -> Option<u16> {
 
 pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
     let function = obj.as_function()?;
+    if let Some(kind) = function.native.and_then(typed_array_kind_from_native) {
+        if name == "BYTES_PER_ELEMENT" {
+            return Some(Value::integer(kind.bytes_per_element() as i32));
+        }
+    }
     // Neither `Promise.prototype` nor `Array.prototype` is handled here: both are
     // real per-realm properties on their constructors (set in `Interpreter::new`
     // via `wire_promise_constructor` / the Array wiring), so the ordinary
@@ -613,9 +655,24 @@ impl NativeFn for Builtin {
             }
             BOOLEAN_FN => Value::boolean(args.get(0).map(|v| is_truthy(v)).unwrap_or(false)),
             ARRAY_CTOR => crate::interp::make_array(args, interp.array_prototype()),
-            MAP_CTOR | SET_CTOR | WEAK_MAP_CTOR | WEAK_SET_CTOR => {
+            MAP_CTOR
+            | SET_CTOR
+            | WEAK_MAP_CTOR
+            | WEAK_SET_CTOR
+            | ARRAY_BUFFER_CTOR
+            | INT8_ARRAY_CTOR
+            | UINT8_ARRAY_CTOR
+            | UINT8_CLAMPED_ARRAY_CTOR
+            | INT16_ARRAY_CTOR
+            | UINT16_ARRAY_CTOR
+            | INT32_ARRAY_CTOR
+            | UINT32_ARRAY_CTOR
+            | FLOAT32_ARRAY_CTOR
+            | FLOAT64_ARRAY_CTOR
+            | BIGINT64_ARRAY_CTOR
+            | BIGUINT64_ARRAY_CTOR => {
                 return Err(InterpError::Throw(type_error_value(
-                    "collection constructor requires 'new'",
+                    "constructor requires 'new'",
                 )))
             }
             WRAPPER_VALUE_OF | WRAPPER_PROTO_VALUE_OF => {
@@ -719,6 +776,48 @@ impl NativeFn for Builtin {
                     "[object {}]",
                     tag
                 ))));
+            }
+            OBJECT_PROTO_PROTO_GET => {
+                if this.is_nullish() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Object.prototype.__proto__ getter receiver is null or undefined",
+                    )));
+                }
+                let object = interp.to_object(&this)?;
+                let prototype = crate::interp::obj_as_object(&object)
+                    .and_then(|object| object.borrow().proto.clone())
+                    .unwrap_or_else(Value::null);
+                return Ok(NativeResult::Value(prototype));
+            }
+            OBJECT_PROTO_PROTO_SET => {
+                if this.is_nullish() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Object.prototype.__proto__ setter receiver is null or undefined",
+                    )));
+                }
+                let prototype = args.first().cloned().unwrap_or_else(Value::undefined);
+                if !prototype.is_null() && !prototype.is_object() {
+                    return Ok(NativeResult::Value(Value::undefined()));
+                }
+                let Some(object) = crate::interp::obj_as_object(&this) else {
+                    return Ok(NativeResult::Value(Value::undefined()));
+                };
+                let mut data = object.borrow_mut();
+                let same = match (&data.proto, prototype.data()) {
+                    (None, ValueData::Null) => true,
+                    (Some(current), _) => value_eq_strict(current, &prototype),
+                    _ => false,
+                };
+                if same {
+                    return Ok(NativeResult::Value(Value::undefined()));
+                }
+                if data.non_extensible {
+                    return Err(InterpError::Throw(type_error_value(
+                        "cannot set the prototype of a non-extensible object",
+                    )));
+                }
+                data.proto = Some(prototype);
+                return Ok(NativeResult::Value(Value::undefined()));
             }
             ARRAY_PROTO_TO_STRING => {
                 return array_to_string(interp, module, &this).map(NativeResult::Value);
@@ -927,7 +1026,13 @@ impl NativeFn for Builtin {
             REFLECT_SET => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
                 reflect_require_object(&target)?;
-                Value::boolean(reflect_set(&to_property_key_arg(interp, module, args, 1)?))
+                let args = to_property_key_arg(interp, module, args, 1)?;
+                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let value = args.get(2).cloned().unwrap_or_else(Value::undefined);
+                let receiver = args.get(3).cloned().unwrap_or_else(|| target.clone());
+                return interp
+                    .set_property_value(module, &target, &key, value, &receiver)
+                    .map(|written| NativeResult::Value(Value::boolean(written)));
             }
             REFLECT_OWN_KEYS => object_own_keys(&args, OwnKeyKind::All, interp.array_prototype()),
             ARRAY_IS_ARRAY => Value::boolean(
@@ -1111,6 +1216,10 @@ impl NativeFn for Builtin {
             WEAK_SET_PROTO_ADD => return weak_set_add(interp, &this, args),
             WEAK_SET_PROTO_HAS => return weak_set_has(interp, &this, args),
             WEAK_SET_PROTO_DELETE => return weak_set_delete(interp, &this, args),
+            TYPED_ARRAY_PROTO_BUFFER => return typed_array_slot_getter(&this, "buffer"),
+            TYPED_ARRAY_PROTO_LENGTH => return typed_array_slot_getter(&this, "length"),
+            TYPED_ARRAY_PROTO_BYTE_LENGTH => return typed_array_slot_getter(&this, "byteLength"),
+            TYPED_ARRAY_PROTO_BYTE_OFFSET => return typed_array_slot_getter(&this, "byteOffset"),
             ASYNC_FROM_SYNC_NEXT => return async_from_sync_next(interp, module, &this, args),
             ASYNC_FROM_SYNC_RETURN => return async_from_sync_return(interp, module, &this, args),
             ASYNC_FROM_SYNC_THROW => return async_from_sync_throw(interp, module, &this, args),
@@ -2173,6 +2282,203 @@ fn collection_object(class: &'static str) -> Value {
     Value::object(object)
 }
 
+fn typed_array_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, InterpError> {
+    let view = crate::interp::obj_as_object(this)
+        .and_then(|object| object.borrow().typed_array.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "TypedArray accessor receiver has no TypedArray internal slots",
+            ))
+        })?;
+    let detached = view.storage.borrow().detached;
+    let value = match slot {
+        "buffer" => Value::object(view.viewed_buffer),
+        "length" => Value::number(if detached {
+            0.0
+        } else {
+            view.array_length as f64
+        }),
+        "byteLength" => Value::number(if detached {
+            0.0
+        } else {
+            (view.array_length * view.kind.bytes_per_element()) as f64
+        }),
+        "byteOffset" => Value::number(if detached {
+            0.0
+        } else {
+            view.byte_offset as f64
+        }),
+        _ => unreachable!(),
+    };
+    Ok(NativeResult::Value(value))
+}
+
+const MAX_ARRAY_BUFFER_BYTES: usize = 1 << 28;
+
+fn array_buffer_object(
+    byte_length: usize,
+    prototype: Option<Value>,
+) -> Result<(Value, js_runtime::object::ArrayBufferStore), InterpError> {
+    if byte_length > MAX_ARRAY_BUFFER_BYTES {
+        return Err(InterpError::Throw(range_error_value(
+            "ArrayBuffer allocation exceeds the host limit",
+        )));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_length)
+        .map_err(|_| InterpError::Throw(range_error_value("ArrayBuffer allocation failed")))?;
+    bytes.resize(byte_length, 0);
+    let storage = Rc::new(RefCell::new(ArrayBufferData {
+        bytes,
+        detached: false,
+    }));
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "ArrayBuffer";
+        data.proto = prototype;
+        data.array_buffer = Some(storage.clone());
+    }
+    Ok((Value::object(object), storage))
+}
+
+pub(crate) fn coerce_typed_array_element(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    kind: TypedArrayKind,
+    value: Value,
+) -> Result<Value, InterpError> {
+    let numeric = interp.to_numeric(module, value)?;
+    match numeric.data() {
+        ValueData::BigInt(_) if kind.is_bigint() => Ok(numeric),
+        ValueData::Integer(_) | ValueData::Number(_) if !kind.is_bigint() => Ok(numeric),
+        ValueData::BigInt(_) => Err(InterpError::Throw(type_error_value(
+            "cannot store BigInt in a numeric TypedArray",
+        ))),
+        _ => Err(InterpError::Throw(type_error_value(
+            "cannot store Number in a BigInt TypedArray",
+        ))),
+    }
+}
+
+pub(crate) fn write_typed_array_element(
+    view: &TypedArrayData,
+    index: usize,
+    numeric: &Value,
+) -> bool {
+    match numeric.data() {
+        ValueData::BigInt(bigint) => view.set_bigint(index, bigint),
+        ValueData::Integer(number) => view.set_number(index, *number as f64),
+        ValueData::Number(number) => view.set_number(index, *number),
+        _ => false,
+    }
+}
+
+pub(crate) fn store_typed_array_element(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    view: &TypedArrayData,
+    index: usize,
+    value: Value,
+) -> Result<(), InterpError> {
+    let numeric = coerce_typed_array_element(interp, module, view.kind, value)?;
+    let stored = write_typed_array_element(view, index, &numeric);
+    if stored {
+        Ok(())
+    } else {
+        Err(InterpError::Throw(type_error_value(
+            "TypedArray is detached or out of bounds",
+        )))
+    }
+}
+
+fn typed_array_object(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    kind: TypedArrayKind,
+    args: &[Value],
+) -> Result<Value, InterpError> {
+    let first = args.first().cloned().unwrap_or_else(Value::undefined);
+    let bpe = kind.bytes_per_element();
+
+    let (buffer, storage, length, initial_values) = if let Some(buffer_object) =
+        crate::interp::obj_as_object(&first).filter(|object| object.borrow().array_buffer.is_some())
+    {
+        let storage = buffer_object
+            .borrow()
+            .array_buffer
+            .as_ref()
+            .unwrap()
+            .clone();
+        let byte_length = storage.borrow().bytes.len();
+        if byte_length % bpe != 0 {
+            return Err(InterpError::Throw(range_error_value(
+                "ArrayBuffer byte length is not aligned for this TypedArray",
+            )));
+        }
+        (first, storage, byte_length / bpe, Vec::new())
+    } else if first.is_object() {
+        let values = match interp.iterable_to_list_if_present(module, first.clone())? {
+            Some(values) => values,
+            None => {
+                let length_value =
+                    interp.get_property_value(module, &first, &Value::string("length"), &first)?;
+                let length = interp.to_length_value(module, length_value)?;
+                let mut values = Vec::with_capacity(length);
+                for index in 0..length {
+                    values.push(interp.get_property_value(
+                        module,
+                        &first,
+                        &Value::string(index.to_string()),
+                        &first,
+                    )?);
+                }
+                values
+            }
+        };
+        let length = values.len();
+        let byte_length = length.checked_mul(bpe).ok_or_else(|| {
+            InterpError::Throw(range_error_value("TypedArray length is too large"))
+        })?;
+        let (buffer, storage) = array_buffer_object(byte_length, interp.array_buffer_prototype())?;
+        (buffer, storage, length, values)
+    } else {
+        let length = if first.is_undefined() {
+            0
+        } else {
+            interp.to_length_value(module, first)?
+        };
+        let byte_length = length.checked_mul(bpe).ok_or_else(|| {
+            InterpError::Throw(range_error_value("TypedArray length is too large"))
+        })?;
+        let (buffer, storage) = array_buffer_object(byte_length, interp.array_buffer_prototype())?;
+        (buffer, storage, length, Vec::new())
+    };
+
+    let object = js_runtime::object::ObjectData::new_handle();
+    let view = TypedArrayData {
+        viewed_buffer: crate::interp::obj_as_object(&buffer)
+            .expect("fresh ArrayBuffer is an object")
+            .clone(),
+        storage,
+        byte_offset: 0,
+        array_length: length,
+        kind,
+    };
+    {
+        let mut data = object.borrow_mut();
+        data.class = kind.class_name();
+        data.typed_array = Some(view.clone());
+    }
+    if !initial_values.is_empty() {
+        for (index, value) in initial_values.into_iter().enumerate() {
+            store_typed_array_element(interp, module, &view, index, value)?;
+        }
+    }
+    Ok(Value::object(object))
+}
+
 fn collection_receiver(this: &Value, map: bool) -> Result<JsObject, InterpError> {
     let object = crate::interp::obj_as_object(this)
         .cloned()
@@ -2962,6 +3268,18 @@ pub(crate) fn construct_builtin(
         Some(n) => n,
         None => return Ok(None),
     };
+    if let Some(kind) = typed_array_kind_from_native(native) {
+        return typed_array_object(interp, modules, kind, args).map(Some);
+    }
+    if native == ARRAY_BUFFER_CTOR {
+        let byte_length = match args.first() {
+            Some(value) => interp.to_length_value(modules, value.clone())?,
+            None => 0,
+        };
+        return Ok(Some(
+            array_buffer_object(byte_length, interp.array_buffer_prototype())?.0,
+        ));
+    }
     let (class, primitive) = match native {
         NUMBER_FN => {
             let p = match args.first() {
@@ -3074,6 +3392,18 @@ fn own_descriptor(target: &Value, key: &Value) -> Result<Option<PropertyDescript
                         writable: true,
                         enumerable: true,
                         configurable: false,
+                    },
+                }));
+            }
+            if let (Some(view), Some(index)) =
+                (&data.typed_array, crate::interp::array_index(&name))
+            {
+                return Ok(view.get(index).map(|value| PropertyDescriptor::Data {
+                    value,
+                    attr: Attribute {
+                        writable: true,
+                        enumerable: true,
+                        configurable: true,
                     },
                 }));
             }
@@ -3645,15 +3975,6 @@ fn reflect_has(args: &[Value]) -> bool {
     };
     let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
     crate::interp::has_property(target, &key)
-}
-
-fn reflect_set(args: &[Value]) -> bool {
-    let Some(target) = args.first() else {
-        return false;
-    };
-    let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let value = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    crate::interp::set_property_checked(target, &key, value)
 }
 
 /// The Reflect operations (§27.1) throw TypeError if `target` is not an
@@ -4550,6 +4871,18 @@ fn native_has_construct(id: u16) -> bool {
             | SET_CTOR
             | WEAK_MAP_CTOR
             | WEAK_SET_CTOR
+            | ARRAY_BUFFER_CTOR
+            | INT8_ARRAY_CTOR
+            | UINT8_ARRAY_CTOR
+            | UINT8_CLAMPED_ARRAY_CTOR
+            | INT16_ARRAY_CTOR
+            | UINT16_ARRAY_CTOR
+            | INT32_ARRAY_CTOR
+            | UINT32_ARRAY_CTOR
+            | FLOAT32_ARRAY_CTOR
+            | FLOAT64_ARRAY_CTOR
+            | BIGINT64_ARRAY_CTOR
+            | BIGUINT64_ARRAY_CTOR
             | OBJECT_CTOR
             | FUNCTION_CTOR
             | PROXY_CTOR
@@ -4793,6 +5126,18 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 attr,
             },
         );
+        proto.insert_string_property(
+            "__proto__".to_string(),
+            js_runtime::object::PropertyDescriptor::Accessor {
+                get: Some(native_fn("get __proto__", OBJECT_PROTO_PROTO_GET)),
+                set: Some(native_fn("set __proto__", OBJECT_PROTO_PROTO_SET)),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
         proto.properties.insert(
             "toString".to_string(),
             js_runtime::object::PropertyDescriptor::Data {
@@ -4838,6 +5183,25 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("Set".to_string(), native_fn("Set", SET_CTOR));
     globals.insert("WeakMap".to_string(), native_fn("WeakMap", WEAK_MAP_CTOR));
     globals.insert("WeakSet".to_string(), native_fn("WeakSet", WEAK_SET_CTOR));
+    globals.insert(
+        "ArrayBuffer".to_string(),
+        native_fn("ArrayBuffer", ARRAY_BUFFER_CTOR),
+    );
+    for (name, native) in [
+        ("Int8Array", INT8_ARRAY_CTOR),
+        ("Uint8Array", UINT8_ARRAY_CTOR),
+        ("Uint8ClampedArray", UINT8_CLAMPED_ARRAY_CTOR),
+        ("Int16Array", INT16_ARRAY_CTOR),
+        ("Uint16Array", UINT16_ARRAY_CTOR),
+        ("Int32Array", INT32_ARRAY_CTOR),
+        ("Uint32Array", UINT32_ARRAY_CTOR),
+        ("Float32Array", FLOAT32_ARRAY_CTOR),
+        ("Float64Array", FLOAT64_ARRAY_CTOR),
+        ("BigInt64Array", BIGINT64_ARRAY_CTOR),
+        ("BigUint64Array", BIGUINT64_ARRAY_CTOR),
+    ] {
+        globals.insert(name.to_string(), native_fn(name, native));
+    }
     globals.insert("Symbol".to_string(), native_fn("Symbol", SYMBOL_FN));
 
     globals.insert("parseInt".to_string(), native_fn("parseInt", PARSE_INT));
@@ -5031,14 +5395,28 @@ fn object_keys(args: &[Value], array_proto: Option<Value>) -> Value {
     let keys: Vec<Value> = match target.data() {
         ValueData::Object(o) => {
             let handle = o.clone();
-            if handle.borrow().module_namespace.is_some() {
-                handle
-                    .borrow()
-                    .module_namespace
-                    .as_ref()
-                    .map(|ns| ns.keys().map(|k| Value::string(k.clone())).collect())
-                    .unwrap_or_default()
-            } else if handle.borrow().is_exotic_array {
+            let (module_namespace, typed_array, is_exotic_array) = {
+                let data = handle.borrow();
+                (
+                    data.module_namespace.clone(),
+                    data.typed_array.clone(),
+                    data.is_exotic_array,
+                )
+            };
+            if let Some(namespace) = module_namespace {
+                namespace
+                    .keys()
+                    .map(|key| Value::string(key.clone()))
+                    .collect()
+            } else if let Some(view) = typed_array {
+                if view.storage.borrow().detached {
+                    Vec::new()
+                } else {
+                    (0..view.array_length)
+                        .map(|i| Value::string(i.to_string()))
+                        .collect()
+                }
+            } else if is_exotic_array {
                 (0..array_len(&target))
                     .map(|i| Value::string(i.to_string()))
                     .collect()
@@ -5077,14 +5455,22 @@ fn object_values(args: &[Value], array_proto: Option<Value>) -> Value {
     let vals: Vec<Value> = match target.data() {
         ValueData::Object(o) => {
             let handle = o.clone();
-            if handle.borrow().module_namespace.is_some() {
-                handle
-                    .borrow()
-                    .module_namespace
-                    .as_ref()
-                    .map(|ns| ns.values().filter_map(|b| b.get().ok()).collect())
-                    .unwrap_or_default()
-            } else if handle.borrow().is_exotic_array {
+            let (module_namespace, typed_array, is_exotic_array) = {
+                let data = handle.borrow();
+                (
+                    data.module_namespace.clone(),
+                    data.typed_array.clone(),
+                    data.is_exotic_array,
+                )
+            };
+            if let Some(namespace) = module_namespace {
+                namespace
+                    .values()
+                    .filter_map(|binding| binding.get().ok())
+                    .collect()
+            } else if let Some(view) = typed_array {
+                (0..view.array_length).filter_map(|i| view.get(i)).collect()
+            } else if is_exotic_array {
                 (0..array_len(&target))
                     .map(|i| array_get(&target, i))
                     .collect()
@@ -5121,21 +5507,37 @@ fn object_entries(args: &[Value], array_proto: Option<Value>) -> Value {
     let mut entries: Vec<Value> = Vec::new();
     if let ValueData::Object(o) = target.data() {
         let handle = o.clone();
-        if handle.borrow().module_namespace.is_some() {
-            let b = handle.borrow();
-            if let Some(namespace) = &b.module_namespace {
-                for (key, binding) in namespace {
-                    if let Ok(value) = binding.get() {
-                        entries.push(make_array(
-                            vec![Value::string(key.clone()), value],
-                            array_proto.clone(),
-                        ));
-                    }
+        let (module_namespace, typed_array, is_exotic_array) = {
+            let data = handle.borrow();
+            (
+                data.module_namespace.clone(),
+                data.typed_array.clone(),
+                data.is_exotic_array,
+            )
+        };
+        if let Some(namespace) = module_namespace {
+            for (key, binding) in namespace.iter() {
+                if let Ok(value) = binding.get() {
+                    entries.push(make_array(
+                        vec![Value::string(key.clone()), value],
+                        array_proto.clone(),
+                    ));
                 }
             }
             return make_array(entries, array_proto);
         }
-        if handle.borrow().is_exotic_array {
+        if let Some(view) = typed_array {
+            for i in 0..view.array_length {
+                if let Some(value) = view.get(i) {
+                    entries.push(make_array(
+                        vec![Value::string(i.to_string()), value],
+                        array_proto.clone(),
+                    ));
+                }
+            }
+            return make_array(entries, array_proto);
+        }
+        if is_exotic_array {
             let len = array_len(&target);
             for i in 0..len {
                 entries.push(make_array(
@@ -7081,6 +7483,127 @@ pub fn install_iterator_builtins(
         }
     }
 
+    let typed_array_proto = js_runtime::object::ObjectData::new_handle();
+    typed_array_proto.borrow_mut().proto = realm.object_proto.clone().map(Value::object);
+    let typed_values = make_method("values", id::ARRAY_PROTO_ITERATOR, 0);
+    install_method(&typed_array_proto, "values", typed_values.clone());
+    install_method(
+        &typed_array_proto,
+        "keys",
+        make_method("keys", id::ARRAY_PROTO_KEYS, 0),
+    );
+    install_method(
+        &typed_array_proto,
+        "entries",
+        make_method("entries", id::ARRAY_PROTO_ENTRIES, 0),
+    );
+    typed_array_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::iterator().id,
+        PropertyDescriptor::Data {
+            value: typed_values,
+            attr: method_attr,
+        },
+    );
+    for (name, native) in [
+        ("buffer", id::TYPED_ARRAY_PROTO_BUFFER),
+        ("length", id::TYPED_ARRAY_PROTO_LENGTH),
+        ("byteLength", id::TYPED_ARRAY_PROTO_BYTE_LENGTH),
+        ("byteOffset", id::TYPED_ARRAY_PROTO_BYTE_OFFSET),
+    ] {
+        typed_array_proto.borrow_mut().insert_string_property(
+            name.into(),
+            PropertyDescriptor::Accessor {
+                get: Some(make_method(&format!("get {name}"), native, 0)),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+
+    let mut typed_array_protos = std::collections::HashMap::new();
+    for (name, native) in [
+        ("Int8Array", id::INT8_ARRAY_CTOR),
+        ("Uint8Array", id::UINT8_ARRAY_CTOR),
+        ("Uint8ClampedArray", id::UINT8_CLAMPED_ARRAY_CTOR),
+        ("Int16Array", id::INT16_ARRAY_CTOR),
+        ("Uint16Array", id::UINT16_ARRAY_CTOR),
+        ("Int32Array", id::INT32_ARRAY_CTOR),
+        ("Uint32Array", id::UINT32_ARRAY_CTOR),
+        ("Float32Array", id::FLOAT32_ARRAY_CTOR),
+        ("Float64Array", id::FLOAT64_ARRAY_CTOR),
+        ("BigInt64Array", id::BIGINT64_ARRAY_CTOR),
+        ("BigUint64Array", id::BIGUINT64_ARRAY_CTOR),
+    ] {
+        let prototype = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut data = prototype.borrow_mut();
+            data.proto = Some(Value::object(typed_array_proto.clone()));
+            data.insert_string_property(
+                "BYTES_PER_ELEMENT".into(),
+                PropertyDescriptor::Data {
+                    value: Value::integer(
+                        typed_array_kind_from_native(native)
+                            .unwrap()
+                            .bytes_per_element() as i32,
+                    ),
+                    attr: Attribute::read_only(),
+                },
+            );
+        }
+        if let Some(constructor) = realm.globals.get(name).cloned() {
+            if let Some(function) = constructor.as_function() {
+                function.object.borrow_mut().insert_string_property(
+                    "prototype".into(),
+                    PropertyDescriptor::Data {
+                        value: Value::object(prototype.clone()),
+                        attr: Attribute {
+                            writable: false,
+                            enumerable: false,
+                            configurable: false,
+                        },
+                    },
+                );
+            }
+            prototype.borrow_mut().insert_string_property(
+                "constructor".into(),
+                PropertyDescriptor::Data {
+                    value: constructor,
+                    attr: method_attr,
+                },
+            );
+        }
+        typed_array_protos.insert(name, prototype);
+    }
+
+    let array_buffer_proto = js_runtime::object::ObjectData::new_handle();
+    array_buffer_proto.borrow_mut().proto = realm.object_proto.clone().map(Value::object);
+    if let Some(constructor) = realm.globals.get("ArrayBuffer").cloned() {
+        if let Some(function) = constructor.as_function() {
+            function.object.borrow_mut().insert_string_property(
+                "prototype".into(),
+                PropertyDescriptor::Data {
+                    value: Value::object(array_buffer_proto.clone()),
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: false,
+                    },
+                },
+            );
+        }
+        array_buffer_proto.borrow_mut().insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor,
+                attr: method_attr,
+            },
+        );
+    }
+
     realm.iterator_proto = Some(iterator_proto);
     realm.array_iterator_proto = Some(array_iterator_proto);
     realm.string_iterator_proto = Some(string_iterator_proto);
@@ -7090,6 +7613,9 @@ pub fn install_iterator_builtins(
     realm.set_proto = Some(set_proto);
     realm.weak_map_proto = Some(weak_map_proto);
     realm.weak_set_proto = Some(weak_set_proto);
+    realm.typed_array_proto = Some(typed_array_proto);
+    realm.typed_array_protos = typed_array_protos;
+    realm.array_buffer_proto = Some(array_buffer_proto);
     array_values
 }
 

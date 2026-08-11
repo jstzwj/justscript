@@ -1013,6 +1013,23 @@ pub fn is_str_white_space(c: char) -> bool {
 pub struct JsBigInt(pub String);
 
 impl JsBigInt {
+    /// The mathematical value modulo 2^64, used by BigInt typed-array stores.
+    pub fn low_u64(&self) -> u64 {
+        let (negative, digits) = self
+            .0
+            .strip_prefix('-')
+            .map_or((false, self.0.as_str()), |digits| (true, digits));
+        let magnitude = digits.bytes().fold(0u64, |acc, digit| {
+            acc.wrapping_mul(10)
+                .wrapping_add((digit.saturating_sub(b'0')) as u64)
+        });
+        if negative {
+            magnitude.wrapping_neg()
+        } else {
+            magnitude
+        }
+    }
+
     pub fn from_i64(n: i64) -> JsBigInt {
         JsBigInt(n.to_string())
     }

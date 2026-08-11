@@ -59,6 +59,11 @@ pub struct Realm {
     pub set_proto: Option<JsObject>,
     pub weak_map_proto: Option<JsObject>,
     pub weak_set_proto: Option<JsObject>,
+    /// Shared `%TypedArrayPrototype%`, concrete typed-array prototypes, and
+    /// `%ArrayBufferPrototype%`.
+    pub typed_array_proto: Option<JsObject>,
+    pub typed_array_protos: HashMap<&'static str, JsObject>,
+    pub array_buffer_proto: Option<JsObject>,
     /// `%StringPrototype%`.
     pub string_proto: Option<JsObject>,
     /// `%NumberPrototype%`.
@@ -160,6 +165,9 @@ impl Realm {
             set_proto: None,
             weak_map_proto: None,
             weak_set_proto: None,
+            typed_array_proto: None,
+            typed_array_protos: HashMap::new(),
+            array_buffer_proto: None,
             string_proto: None,
             number_proto: None,
             boolean_proto: None,

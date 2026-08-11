@@ -2217,8 +2217,8 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                             // (§13.2.5.5: ComputedPropertyName step 3 runs
                             // ToPropertyKey, then the value is evaluated). Stash
                             // the converted key in a temp via PrepareMemberRef,
-                            // then SetProp reuses it (ToPropertyKey is
-                            // idempotent, so the user conversion runs once).
+                            // then CreateDataProperty reuses it (ToPropertyKey
+                            // is idempotent, so the user conversion runs once).
                             let key_slot = fresh_temp(func, "objlit-key");
                             func.emit_bare(Opcode::Dup); // [obj, obj]
                             compile_prop_key_push(&p.key, true, func, ctx); // [obj, obj, key]
@@ -2228,13 +2228,13 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                             func.emit_bare(Opcode::Swap); // [obj, value, obj]
                             func.emit(Instruction::new(Opcode::LdaLocal, key_slot));
                             // [obj, value, obj, key]
-                            func.emit_bare(Opcode::SetProp); // [obj]
+                            func.emit_bare(Opcode::DefineDataProperty); // [obj]
                         } else {
                             func.emit_bare(Opcode::Dup);
                             compile_expr(value, func, ctx);
                             func.emit_bare(Opcode::Swap);
                             compile_prop_key_push(&p.key, false, func, ctx);
-                            func.emit_bare(Opcode::SetProp);
+                            func.emit_bare(Opcode::DefineDataProperty);
                         }
                     }
                     ObjectPropValue::Method(method) => {

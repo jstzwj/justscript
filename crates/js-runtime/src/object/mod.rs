@@ -162,6 +162,177 @@ pub struct IteratorData {
     pub kind: CollectionIteratorKind,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TypedArrayKind {
+    pub fn bytes_per_element(self) -> usize {
+        match self {
+            TypedArrayKind::Int8 | TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => 1,
+            TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
+            TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
+            TypedArrayKind::Float64 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 8,
+        }
+    }
+
+    pub fn class_name(self) -> &'static str {
+        match self {
+            TypedArrayKind::Int8 => "Int8Array",
+            TypedArrayKind::Uint8 => "Uint8Array",
+            TypedArrayKind::Uint8Clamped => "Uint8ClampedArray",
+            TypedArrayKind::Int16 => "Int16Array",
+            TypedArrayKind::Uint16 => "Uint16Array",
+            TypedArrayKind::Int32 => "Int32Array",
+            TypedArrayKind::Uint32 => "Uint32Array",
+            TypedArrayKind::Float32 => "Float32Array",
+            TypedArrayKind::Float64 => "Float64Array",
+            TypedArrayKind::BigInt64 => "BigInt64Array",
+            TypedArrayKind::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    pub fn is_bigint(self) -> bool {
+        matches!(self, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)
+    }
+}
+
+/// Shared bytes behind an ArrayBuffer and every view over it. Detachment is
+/// state on the backing store, not on an individual view.
+#[derive(Debug, Default)]
+pub struct ArrayBufferData {
+    pub bytes: Vec<u8>,
+    pub detached: bool,
+}
+
+pub type ArrayBufferStore = Rc<RefCell<ArrayBufferData>>;
+
+/// Non-reflectable TypedArray view slots. The `viewed_buffer` object preserves
+/// JavaScript identity for `.buffer`; `storage` is shared with that object's
+/// ArrayBuffer internal slot and with sibling views.
+#[derive(Clone, Debug)]
+pub struct TypedArrayData {
+    pub viewed_buffer: JsObject,
+    pub storage: ArrayBufferStore,
+    pub byte_offset: usize,
+    pub array_length: usize,
+    pub kind: TypedArrayKind,
+}
+
+impl TypedArrayData {
+    fn byte_range(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        if index >= self.array_length {
+            return None;
+        }
+        let size = self.kind.bytes_per_element();
+        let start = self.byte_offset.checked_add(index.checked_mul(size)?)?;
+        Some(start..start.checked_add(size)?)
+    }
+
+    pub fn get(&self, index: usize) -> Option<Value> {
+        let range = self.byte_range(index)?;
+        let storage = self.storage.borrow();
+        if storage.detached || range.end > storage.bytes.len() {
+            return None;
+        }
+        let b = &storage.bytes[range];
+        Some(match self.kind {
+            TypedArrayKind::Int8 => Value::integer(i8::from_le_bytes([b[0]]) as i32),
+            TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => Value::integer(b[0] as i32),
+            TypedArrayKind::Int16 => Value::integer(i16::from_le_bytes([b[0], b[1]]) as i32),
+            TypedArrayKind::Uint16 => Value::integer(u16::from_le_bytes([b[0], b[1]]) as i32),
+            TypedArrayKind::Int32 => Value::integer(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            TypedArrayKind::Uint32 => {
+                Value::number(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+            }
+            TypedArrayKind::Float32 => {
+                Value::number(f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+            }
+            TypedArrayKind::Float64 => Value::number(f64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ])),
+            TypedArrayKind::BigInt64 => Value::bigint(crate::value::JsBigInt(
+                i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]).to_string(),
+            )),
+            TypedArrayKind::BigUint64 => Value::bigint(crate::value::JsBigInt(
+                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]).to_string(),
+            )),
+        })
+    }
+
+    pub fn set_number(&self, index: usize, number: f64) -> bool {
+        let Some(range) = self.byte_range(index) else {
+            return false;
+        };
+        let mut storage = self.storage.borrow_mut();
+        if storage.detached || range.end > storage.bytes.len() {
+            return false;
+        }
+        let bytes: Vec<u8> = match self.kind {
+            TypedArrayKind::Int8 => vec![(number.trunc() as i128).rem_euclid(1 << 8) as u8],
+            TypedArrayKind::Uint8 => vec![(number.trunc() as i128).rem_euclid(1 << 8) as u8],
+            TypedArrayKind::Uint8Clamped => vec![clamp_uint8(number)],
+            TypedArrayKind::Int16 | TypedArrayKind::Uint16 => {
+                ((number.trunc() as i128).rem_euclid(1 << 16) as u16)
+                    .to_le_bytes()
+                    .to_vec()
+            }
+            TypedArrayKind::Int32 | TypedArrayKind::Uint32 => {
+                ((number.trunc() as i128).rem_euclid(1i128 << 32) as u32)
+                    .to_le_bytes()
+                    .to_vec()
+            }
+            TypedArrayKind::Float32 => (number as f32).to_le_bytes().to_vec(),
+            TypedArrayKind::Float64 => number.to_le_bytes().to_vec(),
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => return false,
+        };
+        storage.bytes[range].copy_from_slice(&bytes);
+        true
+    }
+
+    pub fn set_bigint(&self, index: usize, value: &crate::value::JsBigInt) -> bool {
+        if !self.kind.is_bigint() {
+            return false;
+        }
+        let Some(range) = self.byte_range(index) else {
+            return false;
+        };
+        let mut storage = self.storage.borrow_mut();
+        if storage.detached || range.end > storage.bytes.len() {
+            return false;
+        }
+        storage.bytes[range].copy_from_slice(&value.low_u64().to_le_bytes());
+        true
+    }
+}
+
+fn clamp_uint8(number: f64) -> u8 {
+    if number.is_nan() || number <= 0.0 {
+        return 0;
+    }
+    if number >= 255.0 {
+        return 255;
+    }
+    let floor = number.floor();
+    let fraction = number - floor;
+    if fraction > 0.5 || (fraction == 0.5 && floor as u64 % 2 == 1) {
+        (floor as u8) + 1
+    } else {
+        floor as u8
+    }
+}
+
 /// `Arguments Exotic Object` internal slots (ECMA-262 §10.4.4).
 ///
 /// When `mapped` is true (sloppy mode + simple parameter list) the numeric
@@ -283,6 +454,10 @@ pub struct ObjectData {
     /// `__it_src`/`__it_idx` properties and is validated by the intrinsic
     /// iterator `next` method.
     pub iterator: Option<IteratorData>,
+    /// ArrayBuffer backing bytes, present only on ArrayBuffer instances.
+    pub array_buffer: Option<ArrayBufferStore>,
+    /// Integer-indexed exotic view state, present only on TypedArray instances.
+    pub typed_array: Option<TypedArrayData>,
     /// `%AsyncFromSyncIterator%` internal slot: the SYNCHRONOUS `IteratorRecord`
     /// this async-from-sync iterator wrapper adapts (ECMA-262 25.1.4.2
     /// `CreateAsyncFromSyncIterator`). Present only on wrapper objects whose
@@ -430,11 +605,25 @@ impl ObjectData {
         if self.symbol_order.len() != self.symbol_properties.len() {
             self.rebuild_symbol_order();
         }
-        let mut keys: Vec<PropertyKey> = self
-            .property_order
-            .iter()
-            .map(|name| PropertyKey::String(name.clone()))
+        let typed_length = self
+            .typed_array
+            .as_ref()
+            .filter(|view| !view.storage.borrow().detached)
+            .map_or(0, |view| view.array_length);
+        let mut keys: Vec<PropertyKey> = (0..typed_length)
+            .map(|index| PropertyKey::String(index.to_string()))
             .collect();
+        keys.extend(
+            self.property_order
+                .iter()
+                .filter(|name| {
+                    is_array_index_string(name)
+                        .then(|| name.parse::<usize>().ok())
+                        .flatten()
+                        .map_or(true, |index| index >= typed_length)
+                })
+                .map(|name| PropertyKey::String(name.clone())),
+        );
         for id in &self.symbol_order {
             keys.push(PropertyKey::Symbol(crate::value::JsSymbol {
                 id: *id,

@@ -1091,6 +1091,15 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    pub(crate) fn array_buffer_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .array_buffer_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
     pub(crate) fn collection_iterator_prototype(&self, map: bool) -> Option<Value> {
         let realm = self.ctx.realm.borrow();
         let prototype = if map {
@@ -5251,6 +5260,52 @@ impl Interpreter {
         })
     }
 
+    /// Collect a synchronous iterable when `@@iterator` is present, otherwise
+    /// return `None` so callers can perform their spec-defined array-like
+    /// fallback. Iterator acquisition and every `next`/`done`/`value` read are
+    /// observable; an abrupt value read closes the iterator before propagating.
+    pub(crate) fn iterable_to_list_if_present(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        iterable: Value,
+    ) -> Result<Option<Vec<Value>>, InterpError> {
+        let Some(method) = self.get_optional_method(
+            modules,
+            &iterable,
+            Value::symbol(js_runtime::value::JsSymbol::iterator()),
+        )?
+        else {
+            return Ok(None);
+        };
+        let iterator = self.call_value(modules, method, Vec::new(), iterable)?;
+        if !iterator.is_object() {
+            return Err(InterpError::Throw(type_error(
+                "iterator method returned a non-object",
+            )));
+        }
+        let next_method =
+            self.get_property_value(modules, &iterator, &Value::string("next"), &iterator)?;
+        let record = iterator_record_value(IteratorRecord {
+            iterator,
+            next_method,
+            done: false,
+            async_from_sync: false,
+        });
+        let mut values = Vec::new();
+        loop {
+            let Some(result) = self.iterator_step(modules, &record)? else {
+                return Ok(Some(values));
+            };
+            match self.iterator_value(modules, &result) {
+                Ok(value) => values.push(value),
+                Err(error) => {
+                    let _ = self.iterator_close(modules, &record, false, Value::undefined());
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     /// ECMA-262 PerformPromiseAll for the intrinsic `%Promise%` constructor.
     /// Iteration, PromiseResolve and reaction registration are interleaved in
     /// source order; any abrupt completion after iterator acquisition closes
@@ -5914,6 +5969,31 @@ impl Interpreter {
             }
             return get_property_checked(object, key).map_err(binding_error_value);
         };
+        let (typed_array, array_buffer) = {
+            let data = handle.borrow();
+            (data.typed_array.clone(), data.array_buffer.clone())
+        };
+        if let Some(view) = typed_array {
+            if let Some(index) = match key.data() {
+                ValueData::String(name) => array_index(&name.0),
+                ValueData::Integer(index) if *index >= 0 => Some(*index as usize),
+                ValueData::Number(index) if *index >= 0.0 && index.fract() == 0.0 => {
+                    Some(*index as usize)
+                }
+                _ => None,
+            } {
+                return Ok(view.get(index).unwrap_or_else(Value::undefined));
+            }
+        } else if let Some(storage) = array_buffer {
+            if matches!(key.data(), ValueData::String(name) if name.as_str() == "byteLength") {
+                let storage = storage.borrow();
+                return Ok(Value::number(if storage.detached {
+                    0.0
+                } else {
+                    storage.bytes.len() as f64
+                }));
+            }
+        }
         let mut current = Some(handle.clone());
         while let Some(candidate) = current {
             let (descriptor, prototype) = {
@@ -6827,7 +6907,7 @@ impl Interpreter {
         delete_property(&global, &Value::string(name))
     }
 
-    fn set_property_value(
+    pub(crate) fn set_property_value(
         &mut self,
         modules: &BytecodeGraph<'_>,
         object: &Value,
@@ -6861,7 +6941,7 @@ impl Interpreter {
                 .map(|result| is_truthy(&result));
         }
         let Some(handle) = obj_as_object(object).cloned() else {
-            return self.set_receiver_data_property(receiver, key, value);
+            return self.set_receiver_data_property(modules, receiver, key, value);
         };
         // Symbol-keyed properties live in `symbol_properties`; string keys
         // (incl. numeric indices) in `properties`. `set_property_value` must
@@ -6901,13 +6981,13 @@ impl Interpreter {
                     PropertyDescriptor::Accessor { set: None, .. } => Ok(false),
                     PropertyDescriptor::Data { attr, .. } if !attr.writable => Ok(false),
                     PropertyDescriptor::Data { .. } => {
-                        self.set_receiver_data_property(receiver, key, value)
+                        self.set_receiver_data_property(modules, receiver, key, value)
                     }
                 };
             }
             current = prototype.as_ref().and_then(obj_as_object).cloned();
         }
-        self.set_receiver_data_property(receiver, key, value)
+        self.set_receiver_data_property(modules, receiver, key, value)
     }
 
     /// Complete the receiver-side half of OrdinarySetWithOwnDescriptor for a
@@ -6915,11 +6995,36 @@ impl Interpreter {
     /// export binding even though the eventual write must fail; that read is
     /// observable when the binding is still in TDZ.
     fn set_receiver_data_property(
-        &self,
+        &mut self,
+        modules: &BytecodeGraph<'_>,
         receiver: &Value,
         key: &Value,
         value: Value,
     ) -> Result<bool, InterpError> {
+        if let Some(view) =
+            obj_as_object(receiver).and_then(|object| object.borrow().typed_array.clone())
+        {
+            if let Some(index) = match key.data() {
+                ValueData::String(name) => array_index(&name.0),
+                ValueData::Integer(index) if *index >= 0 => Some(*index as usize),
+                ValueData::Number(index) if *index >= 0.0 && index.fract() == 0.0 => {
+                    Some(*index as usize)
+                }
+                _ => None,
+            } {
+                let numeric =
+                    crate::builtins::coerce_typed_array_element(self, modules, view.kind, value)?;
+                if index >= view.array_length || view.storage.borrow().detached {
+                    return Ok(true);
+                }
+                if !crate::builtins::write_typed_array_element(&view, index, &numeric) {
+                    return Err(InterpError::Throw(type_error(
+                        "TypedArray element write failed",
+                    )));
+                }
+                return Ok(true);
+            }
+        }
         if let Some(namespace) =
             obj_as_object(receiver).and_then(|object| object.borrow().module_namespace.clone())
         {
