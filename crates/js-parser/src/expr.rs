@@ -1671,7 +1671,7 @@ fn parse_property_key(tokens: &mut ParserTokenStream) -> Result<(PropKey, bool),
         }
         TokenKind::String(s) => {
             tokens.bump();
-            Ok((PropKey::String(s), false))
+            Ok((PropKey::String(s.as_str().to_string()), false))
         }
         TokenKind::Numeric(raw) => {
             tokens.bump();

@@ -2199,7 +2199,7 @@ fn extract_literal_import_attributes(options: Option<&Expr>) -> Option<Vec<(Stri
             ObjectPropValue::Expr(Expr::Lit(Lit::String(_, raw, _, _))) => raw.clone(),
             _ => return None,
         };
-        attributes.push((key, value));
+        attributes.push((key, value.as_str().to_string()));
     }
     attributes.sort();
     Some(attributes)
@@ -2771,7 +2771,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                     let attributes = extract_literal_import_attributes(options.as_deref());
                     if options.is_none() || attributes.is_some() {
                         let request = crate::module::DynamicModuleRequest {
-                            specifier: specifier.clone(),
+                            specifier: specifier.as_str().to_string(),
                             phase: *phase,
                             attributes: attributes.unwrap_or_default(),
                         };

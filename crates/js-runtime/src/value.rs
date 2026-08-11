@@ -868,45 +868,7 @@ impl JsFunction {
 
 // --- string / symbol / bigint --------------------------------------------
 
-/// A JavaScript string is a sequence of UTF-16 code units. We use Rust `String`
-/// (UTF-8) for storage in the skeleton; lone surrogates are a known limitation.
-#[derive(Clone, Debug, Default)]
-pub struct JsString(pub String);
-
-impl JsString {
-    pub fn new(s: impl Into<String>) -> JsString {
-        JsString(s.into())
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for JsString {
-    fn from(s: String) -> JsString {
-        JsString(s)
-    }
-}
-
-impl From<&str> for JsString {
-    fn from(s: &str) -> JsString {
-        JsString(s.to_string())
-    }
-}
-
-impl std::ops::Deref for JsString {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl PartialEq for JsString {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-impl Eq for JsString {}
+pub use js_syntax::Utf16String as JsString;
 
 /// A unique Symbol value. Identity is by address (the `Arc` pointer), matching
 /// the spec's "distinct symbol" semantics.

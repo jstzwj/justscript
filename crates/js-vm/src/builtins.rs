@@ -14,7 +14,7 @@ use js_runtime::object::{
     IteratorSource, JsObject, PromiseData, PromiseReaction, PromiseState, PropertyDescriptor,
     PropertyKey, TypedArrayData, TypedArrayKind,
 };
-use js_runtime::value::{JsFunction, Value, ValueData};
+use js_runtime::value::{JsFunction, JsString, Value, ValueData};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -918,7 +918,7 @@ impl Builtin {
             }
             STRING_PROTO_TO_STRING => {
                 let s = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::String)?;
-                Value::string(to_string(&s))
+                s
             }
             BIGINT_PROTO_TO_STRING => {
                 let b = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::BigInt)?;
@@ -1321,7 +1321,7 @@ impl Builtin {
                 return str_map_wrapper(&this, |s| s.trim_end().to_string())
                     .map(NativeResult::Value);
             }
-            STR_FROM_CHAR_CODE => return str_from_char_code(&args),
+            STR_FROM_CHAR_CODE => return str_from_char_code(interp, module, &args),
             STR_CODE_POINT_AT => return str_code_point_at(&this, &args),
             REGEX_TEST => regex_test(&this, &args),
             REGEX_EXEC => return regex_exec(&this, &args, interp.array_prototype()),
@@ -5576,11 +5576,11 @@ pub(crate) fn construct_builtin(
             value: primitive.clone(),
         });
         if let ValueData::String(string) = primitive.data() {
-            for (index, character) in string.as_str().chars().enumerate() {
+            for (index, code_unit) in string.code_units().iter().enumerate() {
                 b.insert_string_property(
                     index.to_string(),
                     PropertyDescriptor::Data {
-                        value: Value::string(character.to_string()),
+                        value: Value::string(JsString::from_code_units(vec![*code_unit])),
                         attr: Attribute {
                             writable: false,
                             enumerable: true,
@@ -5592,7 +5592,7 @@ pub(crate) fn construct_builtin(
             b.insert_string_property(
                 "length".into(),
                 PropertyDescriptor::Data {
-                    value: Value::integer(string.as_str().encode_utf16().count() as i32),
+                    value: Value::integer(string.len() as i32),
                     attr: Attribute::read_only(),
                 },
             );
@@ -6178,7 +6178,7 @@ fn object_define_property_value(
     let ValueData::String(name) = key.data() else {
         return object_define_property(args, reflect);
     };
-    let index = crate::interp::typed_array_index(&view, &name.0);
+    let index = crate::interp::typed_array_index(&view, name.as_str());
     if matches!(index, crate::interp::TypedArrayIndex::Ordinary) {
         return object_define_property(args, reflect);
     }
@@ -6216,7 +6216,7 @@ fn object_define_property_value(
         // Value conversion may resize or detach the buffer. IntegerIndexedElementSet
         // silently performs no store if the index is no longer valid.
         if matches!(
-            crate::interp::typed_array_index(&view, &name.0),
+            crate::interp::typed_array_index(&view, name.as_str()),
             crate::interp::TypedArrayIndex::Valid(current) if current == index
         ) {
             let _ = write_typed_array_element(&view, index, &numeric);
@@ -6683,8 +6683,8 @@ fn str_char_at(this: &Value, args: Vec<Value>) -> Result<Value, InterpError> {
     let i = arg_int(&args, 0).unwrap_or(0);
     let string = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::String)?;
     if let ValueData::String(s) = string.data() {
-        if let Some(c) = s.as_str().chars().nth(i as usize) {
-            return Ok(Value::string(c.to_string()));
+        if let Some(code_unit) = s.code_units().get(i as usize) {
+            return Ok(Value::string(JsString::from_code_units(vec![*code_unit])));
         }
     }
     Ok(Value::string(String::new()))
@@ -6693,8 +6693,8 @@ fn str_char_at(this: &Value, args: Vec<Value>) -> Result<Value, InterpError> {
 fn str_char_code_at(this: &Value, args: Vec<Value>) -> Value {
     let i = arg_int(&args, 0).unwrap_or(0);
     if let ValueData::String(s) = this.data() {
-        if let Some(c) = s.as_str().chars().nth(i as usize) {
-            return Value::integer(c as i32);
+        if let Some(code_unit) = s.code_units().get(i as usize) {
+            return Value::integer(*code_unit as i32);
         }
     }
     Value::number(f64::NAN)
@@ -9476,16 +9476,34 @@ fn num_is_integer(args: &[Value]) -> bool {
 
 // ---- String extras ----
 
-fn str_from_char_code(args: &[Value]) -> Result<NativeResult, InterpError> {
-    let mut out = String::new();
-    for a in args {
-        if let Some(code) = arg_f64(&[a.clone()], 0) {
-            if let Some(c) = char::from_u32(code as u32) {
-                out.push(c);
+fn str_from_char_code(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let mut out = Vec::with_capacity(args.len());
+    for argument in args {
+        let numeric = interp.to_numeric(module, argument.clone())?;
+        let number = match numeric.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            ValueData::BigInt(_) => {
+                return Err(InterpError::Throw(type_error_value(
+                    "cannot convert BigInt to a number",
+                )))
             }
-        }
+            _ => unreachable!("ToNumeric returned a non-numeric value"),
+        };
+        let code_unit = if !number.is_finite() || number == 0.0 {
+            0
+        } else {
+            number.trunc().rem_euclid(65536.0) as u16
+        };
+        out.push(code_unit);
     }
-    Ok(NativeResult::Value(Value::string(out)))
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(out),
+    )))
 }
 
 fn str_code_point_at(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
@@ -9819,12 +9837,14 @@ pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Valu
             // properties, mirroring a string exotic object. We materialize them
             // up front so `[[OwnPropertyKeys]]` / `CopyDataProperties` work
             // without a boxing-aware special case in every reader.
-            let chars: Vec<char> = s.as_str().chars().collect();
-            let mut indexed: Vec<(String, Value)> = Vec::with_capacity(chars.len());
-            for (i, c) in chars.iter().enumerate() {
-                indexed.push((i.to_string(), Value::string(c.to_string())));
+            let mut indexed: Vec<(String, Value)> = Vec::with_capacity(s.len() + 1);
+            for (index, code_unit) in s.code_units().iter().enumerate() {
+                indexed.push((
+                    index.to_string(),
+                    Value::string(JsString::from_code_units(vec![*code_unit])),
+                ));
             }
-            indexed.push(("length".to_string(), Value::integer(chars.len() as i32)));
+            indexed.push(("length".to_string(), Value::integer(s.len() as i32)));
             Ok(box_primitive(
                 "String",
                 Value::string(s.clone()),
@@ -9913,9 +9933,12 @@ fn string_proto_iterator(
     }
     let primitive =
         interp.to_primitive(module, this.clone(), crate::interp::ToPrimitiveHint::String)?;
-    let string_value = Value::string(crate::interp::to_string_of_primitive(&primitive)?);
+    let string = match primitive.data() {
+        ValueData::String(string) => string.clone(),
+        _ => JsString::new(crate::interp::to_string_of_primitive(&primitive)?),
+    };
     Ok(NativeResult::Value(make_collection_iterator(
-        IteratorSource::Indexed(string_value),
+        IteratorSource::String(string),
         CollectionIteratorKind::Value,
         interp.string_iterator_prototype(),
         "String Iterator",
@@ -9983,6 +10006,26 @@ fn index_iterator_next(
                         make_array(vec![key, value], interp.array_prototype())
                     }
                 })
+            }
+        }
+        IteratorSource::String(string) => {
+            let units = string.code_units();
+            if index >= units.len() {
+                None
+            } else {
+                let width = if (0xd800..=0xdbff).contains(&units[index])
+                    && units
+                        .get(index + 1)
+                        .is_some_and(|unit| (0xdc00..=0xdfff).contains(unit))
+                {
+                    2
+                } else {
+                    1
+                };
+                iterator.borrow_mut().iterator.as_mut().unwrap().next_index += width;
+                Some(Value::string(JsString::from_code_units(
+                    units[index..index + width].to_vec(),
+                )))
             }
         }
         IteratorSource::Map(collection) => {

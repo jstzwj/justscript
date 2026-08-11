@@ -1,6 +1,6 @@
 //! Literal AST nodes.
 
-use crate::Span;
+use crate::{Span, Utf16String};
 
 /// A literal expression.
 #[derive(Clone, Debug)]
@@ -17,7 +17,7 @@ pub enum Lit {
     /// decimal escape, and whether it contained any escape or line
     /// continuation. The latter is needed because an escaped string remains in
     /// a Directive Prologue but cannot itself be a Use Strict Directive.
-    String(Span, String, bool, bool),
+    String(Span, Utf16String, bool, bool),
     /// A regex literal: `pattern` + `flags`.
     Regex {
         span: Span,

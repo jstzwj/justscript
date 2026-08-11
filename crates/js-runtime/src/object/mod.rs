@@ -155,6 +155,10 @@ pub enum CollectionIteratorKind {
 #[derive(Clone, Debug)]
 pub enum IteratorSource {
     Indexed(Value),
+    /// Immutable UTF-16 snapshot used by %StringIteratorPrototype%. Unlike an
+    /// indexed array-like source, `next` advances by one Unicode code point
+    /// (a valid surrogate pair together, a lone surrogate by itself).
+    String(crate::value::JsString),
     Map(JsObject),
     Set(JsObject),
 }

@@ -16,7 +16,7 @@ use js_runtime::context::RealmContext;
 use js_runtime::object::PropertyDescriptor;
 use js_runtime::value::{
     BindingReference, Completion, DisposeContinuation, GeneratorResumeKind, GeneratorState,
-    GeneratorTryState, IteratorRecord, JsBigInt, JsFunction, Value, ValueData,
+    GeneratorTryState, IteratorRecord, JsBigInt, JsFunction, JsString, Value, ValueData,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -2560,7 +2560,7 @@ impl Interpreter {
                 self.ensure_deferred_namespace(modules, &v)?;
                 let keys: Vec<String> = match v.data() {
                     ValueData::Object(o) => enumerate_object_properties(o.clone())?,
-                    ValueData::String(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
+                    ValueData::String(s) => (0..s.len()).map(|i| i.to_string()).collect(),
                     _ => Vec::new(),
                 };
                 let o = js_runtime::object::ObjectData::new_handle();
@@ -3241,7 +3241,7 @@ impl Interpreter {
             }
             Opcode::PrepareNameRef | Opcode::PrepareNameRefStrict => {
                 let name = match self.top().stack.pop().data() {
-                    ValueData::String(name) => name.0.clone(),
+                    ValueData::String(name) => name.as_str().to_string(),
                     _ => {
                         return Err(InterpError::Internal(
                             "PrepareNameRef expected a string constant".into(),
@@ -5291,7 +5291,8 @@ impl Interpreter {
         // linked to the realm's `%StringPrototype%`, so `Symbol.iterator`
         // resolves through the proper prototype chain (the @@iterator builtin
         // lives on `%StringPrototype%`, not `%ObjectPrototype%`) and the string
-        // iterates by code unit. Other primitives (number/boolean/symbol/
+        // iterator combines valid surrogate pairs while preserving lone
+        // surrogates. Other primitives (number/boolean/symbol/
         // bigint) are left unboxed: they have no `@@iterator`, so the method
         // lookup raises "not iterable" directly (a catchable TypeError, matching
         // `assert.throws(TypeError, () => [,] = true)`).
@@ -6029,7 +6030,7 @@ impl Interpreter {
             );
         }
         if let ValueData::String(name) = key.data() {
-            if let Some(value) = crate::builtins::native_static_value(object, &name.0) {
+            if let Some(value) = crate::builtins::native_static_value(object, name.as_str()) {
                 return Ok(value);
             }
         }
@@ -6046,7 +6047,7 @@ impl Interpreter {
             let d = h.borrow();
             d.arguments.as_ref().is_some_and(|args| {
                 let index = match key.data() {
-                    ValueData::String(name) => crate::interp::array_index(&name.0),
+                    ValueData::String(name) => crate::interp::array_index(name.as_str()),
                     ValueData::Integer(i) => Some(*i as usize),
                     ValueData::Number(n) if n.fract() == 0.0 && *n >= 0.0 => Some(*n as usize),
                     _ => None,
@@ -9480,9 +9481,10 @@ impl Interpreter {
         let result = if matches!(lp.data(), ValueData::String(_))
             && matches!(rp.data(), ValueData::String(_))
         {
-            let ls = to_string_of_primitive(&lp)?;
-            let rs = to_string_of_primitive(&rp)?;
-            ord_apply(ls.as_str().cmp(rs.as_str()), dir)
+            let (ValueData::String(left), ValueData::String(right)) = (lp.data(), rp.data()) else {
+                unreachable!("both relational operands were checked as strings")
+            };
+            ord_apply(js_string_cmp(left, right), dir)
         } else {
             let big_mode = matches!(lp.data(), ValueData::BigInt(_))
                 || matches!(rp.data(), ValueData::BigInt(_));
@@ -11748,6 +11750,12 @@ fn ord_apply(o: std::cmp::Ordering, dir: OrdDir) -> bool {
     }
 }
 
+/// ECMAScript String ordering compares UTF-16 code units, not UTF-8 bytes or
+/// Unicode scalar values.
+fn js_string_cmp(left: &JsString, right: &JsString) -> std::cmp::Ordering {
+    left.code_units().cmp(right.code_units())
+}
+
 /// Map an f64 comparison to a relational boolean per `OrdDir` (NaN makes all
 /// four return false — exactly the spec's `undefined` outcome).
 fn ord_apply_f64(x: f64, y: f64, dir: OrdDir) -> bool {
@@ -12102,11 +12110,11 @@ fn get_property_checked(
     // Primitive string: `.length` and index access.
     if let ValueData::String(s) = obj.data() {
         if name == "length" {
-            return Ok(Value::integer(s.chars().count() as i32));
+            return Ok(Value::integer(s.len() as i32));
         }
         if let Ok(i) = name.parse::<usize>() {
-            if let Some(c) = s.as_str().chars().nth(i) {
-                return Ok(Value::string(c.to_string()));
+            if let Some(code_unit) = s.code_units().get(i) {
+                return Ok(Value::string(JsString::from_code_units(vec![*code_unit])));
             }
         }
         return Ok(Value::undefined());
@@ -13103,7 +13111,7 @@ pub(crate) fn array_len(arr: &Value) -> usize {
                 })
                 .unwrap_or(0)
         }
-        ValueData::String(s) => s.chars().count(),
+        ValueData::String(s) => s.len(),
         _ => 0,
     }
 }

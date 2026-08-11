@@ -443,7 +443,7 @@ fn module_export_name(tokens: &mut ParserTokenStream) -> Result<ModuleExportName
                 )]);
             }
             tokens.bump();
-            Ok(ModuleExportName::String(value))
+            Ok(ModuleExportName::String(value.as_str().to_string()))
         }
         other => Err(vec![Diagnostic::error(
             span,
@@ -510,7 +510,7 @@ fn parse_module_request_tail(
     };
     let attributes = parse_with_clause(tokens)?;
     Ok(ModuleRequest {
-        specifier,
+        specifier: specifier.as_str().to_string(),
         phase,
         attributes,
     })
@@ -532,7 +532,7 @@ fn parse_with_clause(
         let key = match tokens.peek_kind().clone() {
             TokenKind::String(key) => {
                 tokens.bump();
-                key
+                key.as_str().to_string()
             }
             TokenKind::Ident(_) | TokenKind::Keyword(_) => ident_name(tokens)?,
             other => {
@@ -562,7 +562,7 @@ fn parse_with_clause(
         attributes.push(ImportAttribute {
             span: Span::new(start.start, end),
             key,
-            value,
+            value: value.as_str().to_string(),
         });
         if !tokens.eat_punctuator(Punctuator::Comma) {
             break;
@@ -697,7 +697,7 @@ fn parse_import(tokens: &mut ParserTokenStream, span: Span) -> Result<Decl, Vec<
             span,
             spec: ImportSpec::Bare {
                 request: ModuleRequest {
-                    specifier: src,
+                    specifier: src.as_str().to_string(),
                     phase: ImportPhase::Eval,
                     attributes,
                 },

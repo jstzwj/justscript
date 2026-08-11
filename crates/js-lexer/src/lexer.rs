@@ -893,11 +893,7 @@ impl<'a> Lexer<'a> {
             self.cursor.bump();
         }
         if valid && terminated {
-            // The AST currently stores Rust strings. Lone surrogates remain
-            // syntactically valid ordinary JS strings and are represented
-            // lossily; productions that require well-formed Unicode inspect
-            // the raw source before accepting the token.
-            TokenKind::String(String::from_utf16_lossy(&out))
+            TokenKind::String(js_syntax::Utf16String::from_code_units(out))
         } else {
             TokenKind::Unknown(quote)
         }

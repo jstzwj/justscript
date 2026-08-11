@@ -1685,3 +1685,21 @@ fn super_put_respects_reference_strictness() {
          assert.throws(TypeError, function(){ new Strict().method(); });"
     ));
 }
+
+#[test]
+fn relational_string_comparison_uses_utf16_code_units() {
+    assert!(sync_pass(
+        r#"
+        assert.sameValue("\u{10000}" > "\uD7FF", true);
+        assert.sameValue("\u{10000}" > "\uFFFF", false);
+        assert.sameValue("\u{12345}" > "\u{10000}", true);
+        assert.sameValue("\uDC00" > "\uD800", true);
+        assert.sameValue("\u{104A0}".length, 2);
+        assert.sameValue("\u{104A0}".charCodeAt(0), 0xD801);
+        assert.sameValue("\u{104A0}".charCodeAt(1), 0xDCA0);
+        var lone = String.fromCharCode(0xD800);
+        assert.sameValue(lone.length, 1);
+        assert.sameValue(lone.charCodeAt(0), 0xD800);
+        "#,
+    ));
+}

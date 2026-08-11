@@ -8,6 +8,7 @@
 use crate::keyword::Keyword;
 use crate::punctuator::Punctuator;
 use crate::source::Span;
+use crate::Utf16String;
 
 /// The category + payload of a single token.
 #[derive(Clone, Debug)]
@@ -33,7 +34,7 @@ pub enum TokenKind {
     /// converts to a value. Storing raw text preserves `0b101`, `1e3`, etc.
     Numeric(String),
     /// A string literal, *already unescaped* (escapes resolved, quotes stripped).
-    String(String),
+    String(Utf16String),
     /// A bigint literal as raw text (e.g. `123n`).
     Bigint(String),
     /// A regex literal: the full `patternflags` source between slashes.

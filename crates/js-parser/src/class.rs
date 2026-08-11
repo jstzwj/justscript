@@ -444,7 +444,7 @@ fn parse_member_key(tokens: &mut ParserTokenStream) -> Result<(PropKey, bool), V
         }
         TokenKind::String(s) => {
             tokens.bump();
-            Ok((PropKey::String(s), false))
+            Ok((PropKey::String(s.as_str().to_string()), false))
         }
         TokenKind::Numeric(raw) => {
             tokens.bump();

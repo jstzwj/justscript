@@ -9,7 +9,7 @@ use std::collections::HashMap;
 pub struct ConstantPool {
     items: Vec<Value>,
     /// String → index, to dedupe string constants.
-    by_str: HashMap<String, u16>,
+    by_str: HashMap<JsString, u16>,
     /// Number bits → index.
     by_num: HashMap<u64, u16>,
     /// Canonical decimal BigInt value -> index.
@@ -30,12 +30,12 @@ impl ConstantPool {
     }
 
     /// Intern a string constant; returns its index.
-    pub fn intern_str(&mut self, s: impl Into<String>) -> u16 {
+    pub fn intern_str(&mut self, s: impl Into<JsString>) -> u16 {
         let s = s.into();
         if let Some(&i) = self.by_str.get(&s) {
             return i;
         }
-        let idx = self.push(Value::string(JsString::new(s.clone())));
+        let idx = self.push(Value::string(s.clone()));
         self.by_str.insert(s, idx);
         idx
     }
