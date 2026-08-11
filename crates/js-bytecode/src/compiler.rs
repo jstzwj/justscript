@@ -1518,7 +1518,17 @@ fn preallocate_function_body_bindings(
     let mut lexical = Vec::new();
     collect_scope_lexical(&items, &mut lexical, false, ctx.current_strict());
     for (name, kind) in lexical {
-        ctx.declare_lexical_with_kind(function, &name, kind);
+        if separate_from_parameters {
+            // HasParameterExpressions creates a distinct body lexical
+            // environment outside the ParameterEnvironment. A body `let`
+            // must therefore never reuse a same-named parameter/implicit
+            // `arguments`/function-name slot. Parameter initializers were
+            // compiled before this point and keep their original cells;
+            // replacing the scope map here makes body code see the fresh one.
+            ctx.declare_fresh_lexical_with_kind(function, &name, kind);
+        } else {
+            ctx.declare_lexical_with_kind(function, &name, kind);
+        }
     }
 }
 
@@ -6395,6 +6405,24 @@ impl CompilerCtx {
             }
         };
         func.locals.set_kind(slot, kind);
+        self.scopes[top].lexical_names.insert(name.to_string());
+        slot
+    }
+
+    /// Mint a lexical cell even when the current scope map already contains a
+    /// same-named binding. Used when a non-simple parameter list causes
+    /// FunctionDeclarationInstantiation to create a distinct body lexical
+    /// environment nested inside the ParameterEnvironment.
+    fn declare_fresh_lexical_with_kind(
+        &mut self,
+        func: &mut BytecodeFunction,
+        name: &str,
+        kind: crate::local::BindingKind,
+    ) -> u16 {
+        let top = self.scopes.len() - 1;
+        let slot = func.locals.alloc_fresh(name);
+        func.locals.set_kind(slot, kind);
+        self.scopes[top].locals.insert(name.to_string(), slot);
         self.scopes[top].lexical_names.insert(name.to_string());
         slot
     }

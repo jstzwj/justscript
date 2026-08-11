@@ -296,3 +296,51 @@ assert.sameValue(final.value(), 17);
 "#,
     ));
 }
+
+#[test]
+fn parameter_initializers_see_arguments_outside_body_lexicals() {
+    assert!(sync_pass(
+        r#"
+var captured = [];
+
+var expression = function(x = captured.push(arguments)) {
+  let arguments;
+};
+function declaration(x = captured.push(arguments)) {
+  let arguments;
+}
+var generatorExpression = function*(x = captured.push(arguments)) {
+  let arguments;
+};
+function* generatorDeclaration(x = captured.push(arguments)) {
+  let arguments;
+}
+
+expression();
+declaration();
+generatorExpression().next();
+generatorDeclaration().next();
+
+assert.sameValue(captured.length, 4);
+for (var value of captured) {
+  assert.sameValue(Object.prototype.toString.call(value), '[object Arguments]');
+  assert.sameValue(value.length, 0);
+}
+"#,
+    ));
+}
+
+#[test]
+fn parameter_closure_and_body_lexical_keep_distinct_cells() {
+    assert!(sync_pass(
+        r#"
+var fromParameter;
+function f(make = (fromParameter = function() { return arguments; })) {
+  let arguments = 7;
+  assert.sameValue(arguments, 7);
+}
+f();
+assert.sameValue(Object.prototype.toString.call(fromParameter()), '[object Arguments]');
+"#,
+    ));
+}
