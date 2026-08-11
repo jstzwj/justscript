@@ -124,3 +124,157 @@ fn legacy_proto_setter_cannot_mutate_a_non_extensible_object() {
          assert.sameValue(Object.getPrototypeOf(object), original);"
     ));
 }
+
+#[test]
+fn resizable_array_buffer_tracks_limits_and_zero_fills_growth() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(2, { maxByteLength: 8 });
+         assert.sameValue(buffer.byteLength, 2);
+         assert.sameValue(buffer.maxByteLength, 8);
+         assert.sameValue(buffer.resizable, true);
+         var bytes = new Uint8Array(buffer);
+         bytes[0] = 9;
+         buffer.resize(4);
+         assert.sameValue(buffer.byteLength, 4);
+         assert.sameValue(bytes.length, 4);
+         assert.sameValue(bytes[0], 9);
+         assert.sameValue(bytes[2], 0);
+         buffer.resize(1);
+         assert.sameValue(bytes.length, 1);
+         assert.throws(RangeError, function () { buffer.resize(9); });
+         var fixed = new ArrayBuffer(1);
+         assert.sameValue(fixed.resizable, false);
+         assert.sameValue(fixed.maxByteLength, 1);
+         assert.throws(TypeError, function () { fixed.resize(0); });"
+    ));
+}
+
+#[test]
+fn fixed_and_length_tracking_views_follow_resize_bounds() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(4, { maxByteLength: 8 });
+         var fixed = new Uint8Array(buffer, 1, 2);
+         var tracking = new Uint8Array(buffer, 1);
+         assert.sameValue(fixed.length, 2);
+         assert.sameValue(tracking.length, 3);
+         buffer.resize(2);
+         assert.sameValue(fixed.length, 0);
+         assert.sameValue(fixed.byteLength, 0);
+         assert.sameValue(fixed.byteOffset, 0);
+         assert.sameValue(tracking.length, 1);
+         assert.sameValue(tracking.byteOffset, 1);
+         buffer.resize(3);
+         assert.sameValue(fixed.length, 2);
+         assert.sameValue(fixed.byteOffset, 1);
+         assert.sameValue(tracking.length, 2);
+         buffer.resize(0);
+         assert.sameValue(tracking.length, 0);
+         assert.sameValue(tracking.byteOffset, 0);
+         buffer.resize(5);
+         assert.sameValue(fixed.length, 2);
+         assert.sameValue(tracking.length, 4);"
+    ));
+}
+
+#[test]
+fn typed_array_buffer_constructor_checks_offset_alignment_and_length() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+         var fixed = new Uint16Array(buffer, 2, 2);
+         var tracking = new Uint16Array(buffer, 2);
+         assert.sameValue(fixed.byteOffset, 2);
+         assert.sameValue(fixed.byteLength, 4);
+         assert.sameValue(tracking.length, 3);
+         assert.throws(RangeError, function () { new Uint16Array(buffer, 1); });
+         assert.throws(RangeError, function () { new Uint16Array(buffer, 6, 2); });
+         assert.throws(RangeError, function () { new Uint16Array(buffer, -1); });"
+    ));
+}
+
+#[test]
+fn typed_array_store_revalidates_index_after_value_conversion_resizes_buffer() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(0, { maxByteLength: 1 });
+         var array = new Int8Array(buffer);
+         array[0] = { valueOf: function () { buffer.resize(1); return 100; } };
+         assert.sameValue(array.length, 1);
+         assert.sameValue(array[0], 100);"
+    ));
+}
+
+#[test]
+fn concrete_typed_arrays_share_the_typed_array_intrinsic_chain() {
+    assert!(sync_pass(
+        "var TypedArray = Object.getPrototypeOf(Int8Array);
+         assert.sameValue(Object.getPrototypeOf(Uint8Array), TypedArray);
+         assert.sameValue(Object.getPrototypeOf(Int8Array.prototype), TypedArray.prototype);
+         assert.sameValue(Object.getPrototypeOf(BigInt64Array.prototype), TypedArray.prototype);
+         assert.sameValue(TypedArray.prototype.constructor, TypedArray);
+         class MyUint16Array extends Uint16Array {}
+         assert.sameValue(MyUint16Array.BYTES_PER_ELEMENT, 2);
+         var subclass = new MyUint16Array([3, 4]);
+         assert.sameValue(subclass.length, 2);
+         assert.sameValue(subclass[1], 4);
+         assert.throws(TypeError, function () { TypedArray(); });
+         assert.throws(TypeError, function () { new TypedArray(); });"
+    ));
+}
+
+#[test]
+fn test262_harness_exposes_is_primitive_for_typed_array_helpers() {
+    assert!(sync_pass(
+        "assert.sameValue(isPrimitive(1), true);
+         assert.sameValue(isPrimitive(Symbol()), true);
+         assert.sameValue(isPrimitive({}), false);
+         assert.sameValue(isPrimitive(function () {}), false);"
+    ));
+}
+
+#[test]
+fn bigint_global_coerces_exact_values_and_is_not_constructible() {
+    assert!(sync_pass(
+        "assert.sameValue(BigInt(3), 3n);
+         assert.sameValue(BigInt(true), 1n);
+         assert.sameValue(BigInt('0xff'), 255n);
+         assert.sameValue(BigInt({ valueOf: function () { return 7; } }), 7n);
+         assert.sameValue(BigInt.prototype.valueOf.call(Object(9n)), 9n);
+         assert.throws(RangeError, function () { BigInt(1.5); });
+         assert.throws(SyntaxError, function () { BigInt('1.5'); });
+         assert.throws(TypeError, function () { BigInt(); });
+         assert.throws(TypeError, function () { new BigInt(1); });"
+    ));
+}
+
+#[test]
+fn typed_array_iterator_distinguishes_out_of_bounds_from_empty_tracking_view() {
+    assert!(sync_pass(
+        "var fixedBuffer = new ArrayBuffer(4, { maxByteLength: 8 });
+         var fixed = new Uint8Array(fixedBuffer, 1, 2);
+         var fixedIterator = fixed.values();
+         assert.sameValue(fixedIterator.next().done, false);
+         fixedBuffer.resize(1);
+         assert.throws(TypeError, function () { fixedIterator.next(); });
+         var trackingBuffer = new ArrayBuffer(2, { maxByteLength: 4 });
+         var tracking = new Uint8Array(trackingBuffer);
+         var trackingIterator = tracking.values();
+         assert.sameValue(trackingIterator.next().done, false);
+         trackingBuffer.resize(0);
+         assert.sameValue(trackingIterator.next().done, true);
+         var offsetBuffer = new ArrayBuffer(4, { maxByteLength: 8 });
+         var offset = new Uint8Array(offsetBuffer, 2);
+         var offsetIterator = offset.values();
+         offsetBuffer.resize(1);
+         assert.throws(TypeError, function () { offsetIterator.next(); });"
+    ));
+}
+
+#[test]
+fn for_in_enumerates_typed_array_indices_in_order() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+         var array = new Uint16Array(buffer, 2, 3);
+         var keys = '';
+         for (var key in array) { keys += key; }
+         assert.sameValue(keys, '012');"
+    ));
+}

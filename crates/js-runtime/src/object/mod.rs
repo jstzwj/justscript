@@ -214,6 +214,10 @@ impl TypedArrayKind {
 pub struct ArrayBufferData {
     pub bytes: Vec<u8>,
     pub detached: bool,
+    /// `Some(max)` identifies a resizable ArrayBuffer. Fixed-length buffers
+    /// keep this slot absent; the current byte length always comes from
+    /// `bytes.len()` so every view observes resize atomically.
+    pub max_byte_length: Option<usize>,
 }
 
 pub type ArrayBufferStore = Rc<RefCell<ArrayBufferData>>;
@@ -226,13 +230,38 @@ pub struct TypedArrayData {
     pub viewed_buffer: JsObject,
     pub storage: ArrayBufferStore,
     pub byte_offset: usize,
-    pub array_length: usize,
+    /// `Some(length)` is a fixed-length view. `None` is a length-tracking view
+    /// whose length is derived from the backing store on every operation.
+    pub fixed_length: Option<usize>,
     pub kind: TypedArrayKind,
 }
 
 impl TypedArrayData {
+    /// Current element length, or `None` when the buffer is detached or this
+    /// view is out of bounds. A fixed-length view can become valid again after
+    /// its resizable buffer grows back into range.
+    pub fn current_length(&self) -> Option<usize> {
+        let storage = self.storage.borrow();
+        if storage.detached || self.byte_offset > storage.bytes.len() {
+            return None;
+        }
+        let available = storage.bytes.len() - self.byte_offset;
+        match self.fixed_length {
+            Some(length) => {
+                let required = length.checked_mul(self.kind.bytes_per_element())?;
+                (required <= available).then_some(length)
+            }
+            None => Some(available / self.kind.bytes_per_element()),
+        }
+    }
+
+    pub fn current_byte_length(&self) -> Option<usize> {
+        self.current_length()?
+            .checked_mul(self.kind.bytes_per_element())
+    }
+
     fn byte_range(&self, index: usize) -> Option<std::ops::Range<usize>> {
-        if index >= self.array_length {
+        if index >= self.current_length()? {
             return None;
         }
         let size = self.kind.bytes_per_element();
@@ -608,8 +637,8 @@ impl ObjectData {
         let typed_length = self
             .typed_array
             .as_ref()
-            .filter(|view| !view.storage.borrow().detached)
-            .map_or(0, |view| view.array_length);
+            .and_then(TypedArrayData::current_length)
+            .unwrap_or(0);
         let mut keys: Vec<PropertyKey> = (0..typed_length)
             .map(|index| PropertyKey::String(index.to_string()))
             .collect();

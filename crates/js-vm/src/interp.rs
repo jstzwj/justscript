@@ -2435,6 +2435,7 @@ impl Interpreter {
                     ValueData::Object(o) => {
                         let is_array = o.borrow().is_exotic_array;
                         let has_namespace = o.borrow().module_namespace.is_some();
+                        let typed_array = o.borrow().typed_array.clone();
                         // For arrays, expose numeric indices (skip "length").
                         if has_namespace {
                             let b = o.borrow();
@@ -2449,6 +2450,10 @@ impl Interpreter {
                             } else {
                                 Vec::new()
                             }
+                        } else if let Some(view) = typed_array {
+                            (0..view.current_length().unwrap_or(0))
+                                .map(|index| index.to_string())
+                                .collect()
                         } else if is_array {
                             (0..o.borrow().properties.len().saturating_sub(1))
                                 .map(|i| i.to_string())
@@ -5969,9 +5974,9 @@ impl Interpreter {
             }
             return get_property_checked(object, key).map_err(binding_error_value);
         };
-        let (typed_array, array_buffer) = {
+        let typed_array = {
             let data = handle.borrow();
-            (data.typed_array.clone(), data.array_buffer.clone())
+            data.typed_array.clone()
         };
         if let Some(view) = typed_array {
             if let Some(index) = match key.data() {
@@ -5983,15 +5988,6 @@ impl Interpreter {
                 _ => None,
             } {
                 return Ok(view.get(index).unwrap_or_else(Value::undefined));
-            }
-        } else if let Some(storage) = array_buffer {
-            if matches!(key.data(), ValueData::String(name) if name.as_str() == "byteLength") {
-                let storage = storage.borrow();
-                return Ok(Value::number(if storage.detached {
-                    0.0
-                } else {
-                    storage.bytes.len() as f64
-                }));
             }
         }
         let mut current = Some(handle.clone());
@@ -7014,7 +7010,7 @@ impl Interpreter {
             } {
                 let numeric =
                     crate::builtins::coerce_typed_array_element(self, modules, view.kind, value)?;
-                if index >= view.array_length || view.storage.borrow().detached {
+                if index >= view.current_length().unwrap_or(0) {
                     return Ok(true);
                 }
                 if !crate::builtins::write_typed_array_element(&view, index, &numeric) {
@@ -8676,6 +8672,40 @@ impl Interpreter {
             number.floor().min(9_007_199_254_740_991.0)
         };
         Ok(integer.min(usize::MAX as f64) as usize)
+    }
+
+    /// ECMA-262 §7.1.22 ToIndex. Unlike ToLength, negative and infinite
+    /// values are errors rather than clamped. Buffer and view constructors use
+    /// this single observable conversion path for lengths and byte offsets.
+    pub(crate) fn to_index_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: Value,
+    ) -> Result<usize, InterpError> {
+        let primitive = self.to_primitive(modules, value, ToPrimitiveHint::Number)?;
+        let number = to_number_of_primitive(&primitive)?;
+        let number = match number.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            _ => unreachable!(),
+        };
+        let integer = if number.is_nan() || number == 0.0 {
+            0.0
+        } else {
+            number.trunc()
+        };
+        if integer < 0.0
+            || !integer.is_finite()
+            || integer > 9_007_199_254_740_991.0
+            || integer > usize::MAX as f64
+        {
+            return Err(InterpError::Throw(crate::builtins::error_ctor(
+                &Value::undefined(),
+                &[Value::string("index is outside the valid range")],
+                "RangeError",
+            )));
+        }
+        Ok(integer as usize)
     }
 
     /// ECMAScript ToPropertyKey (§7.1.2): Symbol keys are kept; everything else
@@ -10699,7 +10729,7 @@ fn bigint_eq_number(bigint_value: &Value, y: f64) -> bool {
 /// bounded by the f64 range, so this never overflows — EXCEPT `±0`, whose
 /// all-zero bit pattern has `exp_raw = -1023` (so `1 << -e` would be `1 <<
 /// 1075`); reduce zero directly.
-fn integer_f64_to_bigint(y: f64) -> JsBigInt {
+pub(crate) fn integer_f64_to_bigint(y: f64) -> JsBigInt {
     if y == 0.0 {
         return JsBigInt::zero();
     }

@@ -308,19 +308,30 @@ pub enum RuntimeOutcome {
 }
 
 /// The harness helper files whose API we provide natively (`assert.js`,
-/// `sta.js`, `compareArray.js`) or inject as a preamble (`asyncHelpers.js`).
+/// `sta.js`, `compareArray.js`) or execute as an independent Script
+/// (`asyncHelpers.js`, `testTypedArray.js`).
 /// `compareArray.js` is a deprecated empty stub upstream — `compareArray` is
 /// defined natively (and on `assert`) — so listing it here only stops the
 /// include gate from skipping tests that pull it in. `deepEqual.js` /
 /// `propertyHelper.js` additionally depend on native `assert` internals
 /// (`_formatIdentityFreeValue`, `fail`, …) the engine does not expose yet, so
 /// they stay unsupported.
-const SUPPORTED_INCLUDES: &[&str] = &["assert.js", "sta.js", "compareArray.js", "asyncHelpers.js"];
+const SUPPORTED_INCLUDES: &[&str] = &[
+    "assert.js",
+    "sta.js",
+    "compareArray.js",
+    "asyncHelpers.js",
+    "testTypedArray.js",
+    "resizableArrayBufferUtils.js",
+];
 
-/// Harness files that must be evaluated as a JS preamble (their contents are
-/// concatenated before the test source), as opposed to those provided natively
-/// (`assert.js`, `sta.js`).
-const PREAMBLE_INCLUDES: &[&str] = &["asyncHelpers.js"];
+/// Harness files that must be evaluated as independent Scripts before the test
+/// source, as opposed to those provided natively (`assert.js`, `sta.js`).
+const PREAMBLE_INCLUDES: &[&str] = &[
+    "asyncHelpers.js",
+    "testTypedArray.js",
+    "resizableArrayBufferUtils.js",
+];
 
 /// Features backed by proposals this engine has not implemented. Tests
 /// requiring them are skipped up front rather than run into an `Incomplete`
