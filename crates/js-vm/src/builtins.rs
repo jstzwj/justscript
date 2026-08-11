@@ -407,7 +407,8 @@ pub mod id {
     pub const STR_LAST_INDEX_OF: u16 = 300;
     pub const PROXY_REVOCABLE: u16 = 301;
     pub const PROXY_REVOKE: u16 = 302;
-    pub const COUNT: u16 = 303;
+    pub const REGEX_TO_STRING: u16 = 303;
+    pub const COUNT: u16 = 304;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -535,6 +536,7 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
         ValueData::Object(o) if o.borrow().class == "RegExp" => Some(match name {
             "test" => REGEX_TEST,
             "exec" => REGEX_EXEC,
+            "toString" => REGEX_TO_STRING,
             _ => return None,
         }),
         ValueData::Object(o)
@@ -1306,6 +1308,7 @@ impl Builtin {
             STR_CODE_POINT_AT => return str_code_point_at(&this, &args),
             REGEX_TEST => regex_test(&this, &args),
             REGEX_EXEC => return regex_exec(&this, &args, interp.array_prototype()),
+            REGEX_TO_STRING => return regexp_to_string(interp, module, &this),
             STR_MATCH => return str_match(&this, &args, interp.array_prototype()),
             STR_SEARCH => Value::integer(str_search(&this, &args) as i32),
             // ---- test262 harness ----
@@ -1805,7 +1808,11 @@ pub(crate) fn wire_regexp_constructor(realm: &mut js_runtime::Realm) {
             enumerable: false,
             configurable: true,
         };
-        for (name, native, length) in [("exec", id::REGEX_EXEC, 1), ("test", id::REGEX_TEST, 1)] {
+        for (name, native, length) in [
+            ("exec", id::REGEX_EXEC, 1),
+            ("test", id::REGEX_TEST, 1),
+            ("toString", id::REGEX_TO_STRING, 0),
+        ] {
             data.insert_string_property(
                 name.into(),
                 PropertyDescriptor::Data {
@@ -1819,6 +1826,25 @@ pub(crate) fn wire_regexp_constructor(realm: &mut js_runtime::Realm) {
             PropertyDescriptor::Data {
                 value: constructor.clone(),
                 attr,
+            },
+        );
+        let regexp_slot_attr = Attribute {
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        };
+        data.insert_string_property(
+            "source".into(),
+            PropertyDescriptor::Data {
+                value: Value::string("(?:)"),
+                attr: regexp_slot_attr,
+            },
+        );
+        data.insert_string_property(
+            "flags".into(),
+            PropertyDescriptor::Data {
+                value: Value::string(""),
+                attr: regexp_slot_attr,
             },
         );
     }
@@ -9480,6 +9506,29 @@ fn regex_test(this: &Value, args: &[Value]) -> Value {
     };
     let input = args.get(0).map(to_string).unwrap_or_default();
     Value::boolean(prog.run(&input, 0).is_some())
+}
+
+fn regexp_to_string(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "RegExp.prototype.toString requires an object receiver",
+        )));
+    }
+    let source = interp.get_property_value(module, this, &Value::string("source"), this)?;
+    let source = interp.to_primitive(module, source, crate::interp::ToPrimitiveHint::String)?;
+    let source = crate::interp::to_string_of_primitive(&source)?;
+
+    let flags = interp.get_property_value(module, this, &Value::string("flags"), this)?;
+    let flags = interp.to_primitive(module, flags, crate::interp::ToPrimitiveHint::String)?;
+    let flags = crate::interp::to_string_of_primitive(&flags)?;
+
+    Ok(NativeResult::Value(Value::string(format!(
+        "/{source}/{flags}"
+    ))))
 }
 
 fn regex_exec(

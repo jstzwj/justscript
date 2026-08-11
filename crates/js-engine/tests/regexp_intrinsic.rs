@@ -70,3 +70,22 @@ fn unicode_case_folding_and_forward_named_backreferences_work() {
          assert.sameValue(/\\k<a>(?<a>x)/.test('x'), true);"
     ));
 }
+
+#[test]
+fn regexp_to_string_is_installed_and_observes_get_order() {
+    assert!(pass(
+        "assert.sameValue((/a/gi).toString(), '/a/gi');
+         assert.sameValue(eval('{}/1/g;').toString(), '/1/g');
+         assert.sameValue(RegExp.prototype.toString(), '/(?:)/');
+         var log = [];
+         var receiver = {
+           get source() { log.push('source'); return 'x'; },
+           get flags() { log.push('flags'); return 'm'; }
+         };
+         assert.sameValue(RegExp.prototype.toString.call(receiver), '/x/m');
+         assert.compareArray(log, ['source', 'flags']);
+         assert.throws(TypeError, function() {
+           RegExp.prototype.toString.call(1);
+         });"
+    ));
+}
