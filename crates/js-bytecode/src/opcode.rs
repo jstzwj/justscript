@@ -33,6 +33,11 @@ pub enum Opcode {
     LdaConst,
     /// Load local slot `operand` and push it.
     LdaLocal,
+    /// Create a fresh Array from the current invocation's arguments beginning
+    /// at index `operand` and push it. Used by BindingRestElement in formal
+    /// parameters; the original argument list remains available to the
+    /// independent `arguments` exotic object.
+    LdaRestArgs,
     /// Pop and store into local slot `operand`.
     StaLocal,
     /// Pop the top of the stack (discard).
@@ -517,7 +522,8 @@ impl Opcode {
             | Opcode::NewArray
             | Opcode::DynamicImport
             | Opcode::DynamicImportSource
-            | Opcode::DynamicImportDefer => ArgumentCount,
+            | Opcode::DynamicImportDefer
+            | Opcode::LdaRestArgs => ArgumentCount,
             Opcode::TryBegin => Handler,
             Opcode::LoadClassFieldKey => ClassField,
             Opcode::GetTemplateObject => TemplateSite,

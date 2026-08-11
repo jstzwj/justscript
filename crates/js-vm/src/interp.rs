@@ -2599,6 +2599,16 @@ impl Interpreter {
                     .map_err(binding_error_value)?;
                 self.top().stack.push(v);
             }
+            Opcode::LdaRestArgs => {
+                let values = self
+                    .top()
+                    .arguments
+                    .get(ins.operand as usize..)
+                    .unwrap_or_default()
+                    .to_vec();
+                let array = make_array(values, self.array_prototype());
+                self.top().stack.push(array);
+            }
             Opcode::StaLocal => {
                 let v = self.top().stack.pop();
                 let strict = func_ref(module, self.top().func_index).is_strict || module.is_module;

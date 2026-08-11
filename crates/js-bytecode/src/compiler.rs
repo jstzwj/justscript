@@ -1190,10 +1190,7 @@ fn compile_function_value(
         .last()
         .is_some_and(|scope| scope.parameter_names.contains("arguments"));
     ctx.in_parameter_initializer = !is_arrow || parameter_binds_arguments;
-    for (scratch, pat) in &pattern_params {
-        nested.emit(Instruction::new(Opcode::LdaLocal, *scratch));
-        lower_pattern(pat, PatternMode::InitializeBinding, &mut nested, ctx);
-    }
+    lower_parameter_patterns(&pattern_params, &mut nested, ctx);
     ctx.in_parameter_initializer = previous_parameter_initializer;
     // A parameter expression closes over the parameter Environment Record,
     // outside the function body's var/lexical environments. Install body
@@ -1571,10 +1568,7 @@ fn compile_class_value(
     // IteratorBindingInitialization (array patterns) / object property reads.
     let previous_parameter_initializer = ctx.in_parameter_initializer;
     ctx.in_parameter_initializer = true;
-    for (scratch, pat) in &ctor_pattern_params {
-        ctor.emit(Instruction::new(Opcode::LdaLocal, *scratch));
-        lower_pattern(pat, PatternMode::InitializeBinding, &mut ctor, ctx);
-    }
+    lower_parameter_patterns(&ctor_pattern_params, &mut ctor, ctx);
     ctx.in_parameter_initializer = previous_parameter_initializer;
     if ctor_has_parameter_expressions {
         preallocate_function_body_bindings(&ctor_body, &mut ctor, ctx, true);
@@ -3871,6 +3865,26 @@ fn collect_pattern_binding_names(pattern: &Pat, names: &mut std::collections::Ha
 enum PatternMode {
     InitializeBinding,
     PutValue,
+}
+
+/// Emit FunctionDeclarationInstantiation's positional parameter prologue.
+/// Ordinary formals read their scratch slot; a rest formal creates a fresh
+/// current-realm Array from the invocation's remaining arguments before the
+/// shared binding-pattern walker initializes its inner binding.
+fn lower_parameter_patterns(
+    parameters: &[(u16, &Pat)],
+    function: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+) {
+    for (scratch, pattern) in parameters {
+        if let Pat::Rest { arg, .. } = pattern {
+            function.emit(Instruction::new(Opcode::LdaRestArgs, *scratch));
+            lower_pattern(arg, PatternMode::InitializeBinding, function, ctx);
+        } else {
+            function.emit(Instruction::new(Opcode::LdaLocal, *scratch));
+            lower_pattern(pattern, PatternMode::InitializeBinding, function, ctx);
+        }
+    }
 }
 
 /// The unified recursive pattern walker. The value to bind/assign is on top of
