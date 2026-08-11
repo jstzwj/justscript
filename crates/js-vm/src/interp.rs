@@ -1118,6 +1118,18 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    pub(crate) fn typed_array_instance_prototype(
+        &self,
+        kind: js_runtime::object::TypedArrayKind,
+    ) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .typed_array_protos
+            .get(kind.class_name())
+            .map(|handle| Value::object(handle.clone()))
+    }
+
     pub(crate) fn collection_iterator_prototype(&self, map: bool) -> Option<Value> {
         let realm = self.ctx.realm.borrow();
         let prototype = if map {

@@ -248,6 +248,63 @@ fn data_view_uses_non_reflectable_slots_over_shared_and_resizable_storage() {
 }
 
 #[test]
+fn typed_array_from_and_of_use_typed_array_create_and_element_conversion() {
+    assert!(sync_pass(
+        "assert.sameValue(Uint8Array.from, Int16Array.from);
+         assert.sameValue(Uint8Array.of, Int16Array.of);
+         var receiver = { bias: 3 };
+         var mapped = Uint8Array.from(new Set([1, 2]), function (value, index) {
+           assert.sameValue(this, receiver);
+           return value + index + this.bias;
+         }, receiver);
+         assert.sameValue(Object.getPrototypeOf(mapped), Uint8Array.prototype);
+         assert.compareArray(mapped, [4, 6]);
+         assert.compareArray(Int16Array.from({ 0: 7, 1: 8, length: 2 }), [7, 8]);"
+    ));
+}
+
+#[test]
+fn typed_array_from_and_of_support_bigint_and_custom_constructors() {
+    assert!(sync_pass(
+        "assert.compareArray(BigInt64Array.of(1n, -2n), [1n, -2n]);
+         assert.throws(TypeError, function () { BigInt64Array.of(1); });
+         var target = new Uint8Array(3);
+         function custom() { return target; }
+         assert.sameValue(Uint8Array.from.call(custom, [9, 8]), target);
+         assert.compareArray(target, [9, 8, 0]);"
+    ));
+}
+
+#[test]
+fn typed_array_from_and_of_reject_invalid_custom_constructor_results() {
+    assert!(sync_pass(
+        "assert.throws(TypeError, function () {
+           Uint8Array.of.call(function () { return {}; }, 1);
+         });"
+    ));
+}
+
+#[test]
+fn typed_array_from_and_of_reject_too_small_custom_result() {
+    assert!(sync_pass(
+        "assert.throws(TypeError, function () {
+           Uint8Array.of.call(function () { return new Uint8Array(0); }, 1);
+         });"
+    ));
+}
+
+#[test]
+fn typed_array_new_target_non_object_prototype_uses_concrete_intrinsic() {
+    assert!(sync_pass(
+        "function C() {}
+         C.prototype = null;
+         var array = Reflect.construct(Uint16Array, [2], C);
+         assert.sameValue(Object.getPrototypeOf(array), Uint16Array.prototype);
+         assert.sameValue(array.length, 2);"
+    ));
+}
+
+#[test]
 fn typed_array_buffer_constructor_checks_offset_alignment_and_length() {
     assert!(sync_pass(
         "var buffer = new ArrayBuffer(8, { maxByteLength: 16 });

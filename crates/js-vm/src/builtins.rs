@@ -354,7 +354,9 @@ pub mod id {
     pub const DATA_VIEW_PROTO_BYTE_OFFSET: u16 = 247;
     pub const DATA_VIEW_PROTO_GET_UINT8: u16 = 248;
     pub const TYPED_ARRAY_PROTO_SET: u16 = 249;
-    pub const COUNT: u16 = 250;
+    pub const TYPED_ARRAY_FROM: u16 = 250;
+    pub const TYPED_ARRAY_OF: u16 = 251;
+    pub const COUNT: u16 = 252;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -569,6 +571,27 @@ struct Builtin {
 
 impl NativeFn for Builtin {
     fn call(
+        &self,
+        interp: &mut Interpreter,
+        module: &BytecodeGraph<'_>,
+        this: Value,
+        _f: &JsFunction,
+        args: Vec<Value>,
+        is_construct: bool,
+    ) -> Result<NativeResult, InterpError> {
+        use id::*;
+        match self.id {
+            ASSERT_THROWS => assert_throws(interp, module, &args),
+            TYPED_ARRAY_FROM => typed_array_from(interp, module, &this, &args),
+            TYPED_ARRAY_OF => typed_array_of(interp, module, &this, &args),
+            _ => self.call_fallback(interp, module, this, _f, args, is_construct),
+        }
+    }
+}
+
+impl Builtin {
+    #[cold]
+    fn call_fallback(
         &self,
         interp: &mut Interpreter,
         module: &BytecodeGraph<'_>,
@@ -1143,7 +1166,6 @@ impl NativeFn for Builtin {
             }
             ASSERT_SAME_VALUE => return assert_same_value(&args, false),
             ASSERT_NOT_SAME_VALUE => return assert_same_value(&args, true),
-            ASSERT_THROWS => return assert_throws(interp, module, &args),
             ASSERT => return assert_truthy(&args),
             ASSERT_COMPARE_ARRAY => return assert_compare_array(interp, module, &args),
             COMPARE_ARRAY => return compare_array_native(interp, module, &args),
@@ -2552,6 +2574,148 @@ fn typed_array_set(
     Ok(NativeResult::Value(Value::undefined()))
 }
 
+fn validate_typed_array_create(
+    target: Value,
+    length: usize,
+) -> Result<(Value, TypedArrayData), InterpError> {
+    let view = crate::interp::obj_as_object(&target)
+        .and_then(|object| object.borrow().typed_array.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "TypedArray constructor did not return a TypedArray",
+            ))
+        })?;
+    let actual_length = view
+        .current_length()
+        .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
+    if actual_length < length {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray constructor returned an instance that is too small",
+        )));
+    }
+    Ok((target, view))
+}
+
+fn typed_array_from(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    constructor: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if !constructor
+        .as_function()
+        .is_some_and(|function| function.is_constructor)
+    {
+        return Err(InterpError::Throw(type_error_value(
+            "%TypedArray%.from receiver is not a constructor",
+        )));
+    }
+    let source = args.first().cloned().unwrap_or_else(Value::undefined);
+    if source.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "%TypedArray%.from source cannot be null or undefined",
+        )));
+    }
+    let map = args.get(1).filter(|value| !value.is_undefined()).cloned();
+    if map.as_ref().is_some_and(|value| !value.is_function()) {
+        return Err(InterpError::Throw(type_error_value(
+            "%TypedArray%.from mapfn is not callable",
+        )));
+    }
+    let this_arg = args.get(2).cloned().unwrap_or_else(Value::undefined);
+
+    if let Some(values) = interp.iterable_to_list_if_present(module, source.clone())? {
+        let target = interp.construct_value(
+            module,
+            constructor.clone(),
+            vec![Value::number(values.len() as f64)],
+            constructor.clone(),
+        )?;
+        let (target, view) = validate_typed_array_create(target, values.len())?;
+        for (index, value) in values.into_iter().enumerate() {
+            let value = if let Some(map) = &map {
+                interp.call_value(
+                    module,
+                    map.clone(),
+                    vec![value, Value::number(index as f64)],
+                    this_arg.clone(),
+                )?
+            } else {
+                value
+            };
+            store_typed_array_element(interp, module, &view, index, value)?;
+        }
+        return Ok(NativeResult::Value(target));
+    }
+
+    let length_value =
+        interp.get_property_value(module, &source, &Value::string("length"), &source)?;
+    let length = interp.to_length_value(module, length_value)?;
+    let target = interp.construct_value(
+        module,
+        constructor.clone(),
+        vec![Value::number(length as f64)],
+        constructor.clone(),
+    )?;
+    let (target, view) = validate_typed_array_create(target, length)?;
+    for index in 0..length {
+        let value = interp.get_property_value(
+            module,
+            &source,
+            &Value::string(index.to_string()),
+            &source,
+        )?;
+        let value = if let Some(map) = &map {
+            interp.call_value(
+                module,
+                map.clone(),
+                vec![value, Value::number(index as f64)],
+                this_arg.clone(),
+            )?
+        } else {
+            value
+        };
+        store_typed_array_element(interp, module, &view, index, value)?;
+    }
+    Ok(NativeResult::Value(target))
+}
+
+fn typed_array_of(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    constructor: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if !constructor
+        .as_function()
+        .is_some_and(|function| function.is_constructor)
+    {
+        return Err(InterpError::Throw(type_error_value(
+            "%TypedArray%.of receiver is not a constructor",
+        )));
+    }
+    let target = interp.construct_value(
+        module,
+        constructor.clone(),
+        vec![Value::number(args.len() as f64)],
+        constructor.clone(),
+    )?;
+    typed_array_of_finish(interp, module, target, args)
+}
+
+fn typed_array_of_finish(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    target: Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (target, view) = validate_typed_array_create(target, args.len())?;
+    for (index, value) in args.iter().cloned().enumerate() {
+        store_typed_array_element(interp, module, &view, index, value)?;
+    }
+    Ok(NativeResult::Value(target))
+}
+
 fn array_from(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -3014,118 +3178,176 @@ fn typed_array_object(
     args: &[Value],
 ) -> Result<Value, InterpError> {
     let first = args.first().cloned().unwrap_or_else(Value::undefined);
-    let bpe = kind.bytes_per_element();
-
-    let (buffer, storage, byte_offset, fixed_length, initial_values) = if let Some(buffer_object) =
-        crate::interp::obj_as_object(&first).filter(|object| object.borrow().array_buffer.is_some())
+    if let Some(buffer_object) = crate::interp::obj_as_object(&first)
+        .filter(|object| object.borrow().array_buffer.is_some())
+        .cloned()
     {
-        let storage = buffer_object
-            .borrow()
-            .array_buffer
-            .as_ref()
-            .unwrap()
-            .clone();
-        let byte_offset = interp.to_index_value(
-            module,
-            args.get(1).cloned().unwrap_or_else(Value::undefined),
-        )?;
-        if byte_offset % bpe != 0 {
-            return Err(InterpError::Throw(range_error_value(
-                "TypedArray byteOffset is not aligned",
-            )));
-        }
-        if storage.borrow().detached {
-            return Err(InterpError::Throw(type_error_value(
-                "cannot create a TypedArray over a detached ArrayBuffer",
-            )));
-        }
-        let explicit_length = args.get(2).filter(|value| !value.is_undefined()).cloned();
-        let fixed_length = if let Some(length) = explicit_length {
-            let length = interp.to_index_value(module, length)?;
-            let required = length
-                .checked_mul(bpe)
-                .and_then(|bytes| byte_offset.checked_add(bytes))
-                .ok_or_else(|| {
-                    InterpError::Throw(range_error_value("TypedArray view is too large"))
-                })?;
-            if required > storage.borrow().bytes.len() {
-                return Err(InterpError::Throw(range_error_value(
-                    "TypedArray view is outside the ArrayBuffer",
-                )));
-            }
-            Some(length)
-        } else {
-            let data = storage.borrow();
-            if byte_offset > data.bytes.len() || (data.bytes.len() - byte_offset) % bpe != 0 {
-                return Err(InterpError::Throw(range_error_value(
-                    "ArrayBuffer byte length is not aligned for this TypedArray",
-                )));
-            }
-            if data.max_byte_length.is_some() {
-                None
-            } else {
-                Some((data.bytes.len() - byte_offset) / bpe)
-            }
-        };
-        (first, storage, byte_offset, fixed_length, Vec::new())
-    } else if first.is_object() {
-        let values = match interp.iterable_to_list_if_present(module, first.clone())? {
-            Some(values) => values,
-            None => {
-                let length_value =
-                    interp.get_property_value(module, &first, &Value::string("length"), &first)?;
-                let length = interp.to_length_value(module, length_value)?;
-                let byte_length = length.checked_mul(bpe).ok_or_else(|| {
-                    InterpError::Throw(range_error_value("TypedArray length is too large"))
-                })?;
-                if byte_length > MAX_ARRAY_BUFFER_BYTES {
-                    return Err(InterpError::Throw(range_error_value(
-                        "TypedArray allocation exceeds the host limit",
-                    )));
-                }
-                let mut values = Vec::with_capacity(length);
-                for index in 0..length {
-                    values.push(interp.get_property_value(
-                        module,
-                        &first,
-                        &Value::string(index.to_string()),
-                        &first,
-                    )?);
-                }
-                values
-            }
-        };
-        let length = values.len();
-        let byte_length = length.checked_mul(bpe).ok_or_else(|| {
-            InterpError::Throw(range_error_value("TypedArray length is too large"))
-        })?;
-        let (buffer, storage) = array_buffer_object(
-            byte_length,
-            None,
-            interp.array_buffer_prototype(),
-            false,
-            false,
-        )?;
-        (buffer, storage, 0, Some(length), values)
-    } else {
-        let length = if first.is_undefined() {
-            0
-        } else {
-            interp.to_index_value(module, first)?
-        };
-        let byte_length = length.checked_mul(bpe).ok_or_else(|| {
-            InterpError::Throw(range_error_value("TypedArray length is too large"))
-        })?;
-        let (buffer, storage) = array_buffer_object(
-            byte_length,
-            None,
-            interp.array_buffer_prototype(),
-            false,
-            false,
-        )?;
-        (buffer, storage, 0, Some(length), Vec::new())
-    };
+        return typed_array_from_buffer(interp, module, kind, args, first, buffer_object);
+    }
+    if first.is_object() {
+        return typed_array_from_object(interp, module, kind, first);
+    }
+    typed_array_from_length(interp, module, kind, first)
+}
 
+fn typed_array_from_buffer(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    kind: TypedArrayKind,
+    args: &[Value],
+    buffer: Value,
+    buffer_object: JsObject,
+) -> Result<Value, InterpError> {
+    let bpe = kind.bytes_per_element();
+    let storage = buffer_object
+        .borrow()
+        .array_buffer
+        .as_ref()
+        .unwrap()
+        .clone();
+    let byte_offset = interp.to_index_value(
+        module,
+        args.get(1).cloned().unwrap_or_else(Value::undefined),
+    )?;
+    if byte_offset % bpe != 0 {
+        return Err(InterpError::Throw(range_error_value(
+            "TypedArray byteOffset is not aligned",
+        )));
+    }
+    if storage.borrow().detached {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot create a TypedArray over a detached ArrayBuffer",
+        )));
+    }
+    let explicit_length = args.get(2).filter(|value| !value.is_undefined()).cloned();
+    let fixed_length = if let Some(length) = explicit_length {
+        let length = interp.to_index_value(module, length)?;
+        let required = length
+            .checked_mul(bpe)
+            .and_then(|bytes| byte_offset.checked_add(bytes))
+            .ok_or_else(|| InterpError::Throw(range_error_value("TypedArray view is too large")))?;
+        if required > storage.borrow().bytes.len() {
+            return Err(InterpError::Throw(range_error_value(
+                "TypedArray view is outside the ArrayBuffer",
+            )));
+        }
+        Some(length)
+    } else {
+        let data = storage.borrow();
+        if byte_offset > data.bytes.len() || (data.bytes.len() - byte_offset) % bpe != 0 {
+            return Err(InterpError::Throw(range_error_value(
+                "ArrayBuffer byte length is not aligned for this TypedArray",
+            )));
+        }
+        if data.max_byte_length.is_some() {
+            None
+        } else {
+            Some((data.bytes.len() - byte_offset) / bpe)
+        }
+    };
+    finish_typed_array_object(
+        interp,
+        module,
+        kind,
+        buffer,
+        storage,
+        byte_offset,
+        fixed_length,
+        Vec::new(),
+    )
+}
+
+fn typed_array_from_object(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    kind: TypedArrayKind,
+    source: Value,
+) -> Result<Value, InterpError> {
+    let bpe = kind.bytes_per_element();
+    let values = match interp.iterable_to_list_if_present(module, source.clone())? {
+        Some(values) => values,
+        None => {
+            let length_value =
+                interp.get_property_value(module, &source, &Value::string("length"), &source)?;
+            let length = interp.to_length_value(module, length_value)?;
+            if length
+                .checked_mul(bpe)
+                .is_none_or(|bytes| bytes > MAX_ARRAY_BUFFER_BYTES)
+            {
+                return Err(InterpError::Throw(range_error_value(
+                    "TypedArray allocation exceeds the host limit",
+                )));
+            }
+            let mut values = Vec::with_capacity(length);
+            for index in 0..length {
+                values.push(interp.get_property_value(
+                    module,
+                    &source,
+                    &Value::string(index.to_string()),
+                    &source,
+                )?);
+            }
+            values
+        }
+    };
+    let length = values.len();
+    typed_array_from_values(interp, module, kind, length, values)
+}
+
+fn typed_array_from_length(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    kind: TypedArrayKind,
+    value: Value,
+) -> Result<Value, InterpError> {
+    let length = if value.is_undefined() {
+        0
+    } else {
+        interp.to_index_value(module, value)?
+    };
+    typed_array_from_values(interp, module, kind, length, Vec::new())
+}
+
+fn typed_array_from_values(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    kind: TypedArrayKind,
+    length: usize,
+    values: Vec<Value>,
+) -> Result<Value, InterpError> {
+    let byte_length = length
+        .checked_mul(kind.bytes_per_element())
+        .ok_or_else(|| InterpError::Throw(range_error_value("TypedArray length is too large")))?;
+    let (buffer, storage) = array_buffer_object(
+        byte_length,
+        None,
+        interp.array_buffer_prototype(),
+        false,
+        false,
+    )?;
+    finish_typed_array_object(
+        interp,
+        module,
+        kind,
+        buffer,
+        storage,
+        0,
+        Some(length),
+        values,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_typed_array_object(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    kind: TypedArrayKind,
+    buffer: Value,
+    storage: js_runtime::object::ArrayBufferStore,
+    byte_offset: usize,
+    fixed_length: Option<usize>,
+    initial_values: Vec<Value>,
+) -> Result<Value, InterpError> {
     let object = js_runtime::object::ObjectData::new_handle();
     let view = TypedArrayData {
         viewed_buffer: crate::interp::obj_as_object(&buffer)
@@ -3139,6 +3361,7 @@ fn typed_array_object(
     {
         let mut data = object.borrow_mut();
         data.class = kind.class_name();
+        data.proto = interp.typed_array_instance_prototype(kind);
         data.typed_array = Some(view.clone());
     }
     if !initial_values.is_empty() {
@@ -8500,6 +8723,20 @@ pub fn install_iterator_builtins(
                     enumerable: false,
                     configurable: false,
                 },
+            },
+        );
+        object.insert_string_property(
+            "from".into(),
+            PropertyDescriptor::Data {
+                value: make_method("from", id::TYPED_ARRAY_FROM, 1),
+                attr: method_attr,
+            },
+        );
+        object.insert_string_property(
+            "of".into(),
+            PropertyDescriptor::Data {
+                value: make_method("of", id::TYPED_ARRAY_OF, 0),
+                attr: method_attr,
             },
         );
     }
