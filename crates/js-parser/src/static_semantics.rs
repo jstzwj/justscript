@@ -446,7 +446,9 @@ fn collect_var_declared_names(stmt: &Stmt, names: &mut std::collections::HashSet
 }
 
 pub(crate) fn contains_use_strict(body: &[Stmt]) -> bool {
-    body.iter().map_while(directive).any(|d| d == "use strict")
+    body.iter()
+        .map_while(directive)
+        .any(|(value, escaped)| value == "use strict" && !escaped)
 }
 
 pub(crate) fn program_contains_use_strict(body: &[ProgramItem]) -> bool {
@@ -455,13 +457,15 @@ pub(crate) fn program_contains_use_strict(body: &[ProgramItem]) -> bool {
             ProgramItem::Stmt(stmt) => directive(stmt),
             ProgramItem::Decl(_) => None,
         })
-        .any(|d| d == "use strict")
+        .any(|(value, escaped)| value == "use strict" && !escaped)
 }
 
-fn directive(stmt: &Stmt) -> Option<&str> {
+fn directive(stmt: &Stmt) -> Option<(&str, bool)> {
     match stmt {
         Stmt::Expr { expr, .. } => match expr.as_ref() {
-            js_syntax::ast::Expr::Lit(Lit::String(_, value, _)) => Some(value.as_str()),
+            js_syntax::ast::Expr::Lit(Lit::String(_, value, _, escaped)) => {
+                Some((value.as_str(), *escaped))
+            }
             _ => None,
         },
         _ => None,
@@ -699,7 +703,12 @@ mod tests {
     fn string_stmt(value: &str) -> Stmt {
         Stmt::Expr {
             span: Span::DUMMY,
-            expr: Box::new(Expr::Lit(Lit::String(Span::DUMMY, value.into(), false))),
+            expr: Box::new(Expr::Lit(Lit::String(
+                Span::DUMMY,
+                value.into(),
+                false,
+                false,
+            ))),
         }
     }
 
@@ -725,9 +734,25 @@ mod tests {
                     Span::DUMMY,
                     "use strict".into(),
                     false,
+                    false,
                 ))),
             }),
         };
         assert!(!contains_use_strict(&[stmt]));
+    }
+
+    #[test]
+    fn escaped_string_is_not_use_strict_but_keeps_directive_prologue_open() {
+        let escaped = Stmt::Expr {
+            span: Span::DUMMY,
+            expr: Box::new(Expr::Lit(Lit::String(
+                Span::DUMMY,
+                "use strict".into(),
+                false,
+                true,
+            ))),
+        };
+        assert!(!contains_use_strict(std::slice::from_ref(&escaped)));
+        assert!(contains_use_strict(&[escaped, string_stmt("use strict")]));
     }
 }

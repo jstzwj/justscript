@@ -122,7 +122,7 @@ fn compile_program_inner(
                 js_syntax::ast::ProgramItem::Stmt(stmt) => stmt_directive(stmt),
                 js_syntax::ast::ProgramItem::Decl(_) => None,
             })
-            .any(|d| d == "use strict");
+            .any(|(value, escaped)| value == "use strict" && !escaped);
     let mut ctx = CompilerCtx {
         constants: ConstantPool::new(),
         functions: Vec::new(),
@@ -301,7 +301,7 @@ pub fn eval_var_declared_names(program: &Program) -> Vec<String> {
                 js_syntax::ast::ProgramItem::Stmt(statement) => stmt_directive(statement),
                 js_syntax::ast::ProgramItem::Decl(_) => None,
             })
-            .any(|directive| directive == "use strict");
+            .any(|(value, escaped)| value == "use strict" && !escaped);
     for item in &program.body {
         match item {
             js_syntax::ast::ProgramItem::Stmt(statement) => {
@@ -2142,7 +2142,7 @@ fn extract_literal_import_attributes(options: Option<&Expr>) -> Option<Vec<(Stri
             _ => return None,
         };
         let value = match &prop.value {
-            ObjectPropValue::Expr(Expr::Lit(Lit::String(_, raw, _))) => raw.clone(),
+            ObjectPropValue::Expr(Expr::Lit(Lit::String(_, raw, _, _))) => raw.clone(),
             _ => return None,
         };
         attributes.push((key, value));
@@ -2762,7 +2762,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             // non-literal source has no static request; the sentinel index
             // `u16::MAX` asks the host to resolve its runtime string value.
             let request_index = match source.as_ref() {
-                Expr::Lit(Lit::String(_, specifier, _)) => {
+                Expr::Lit(Lit::String(_, specifier, _, _)) => {
                     let attributes = extract_literal_import_attributes(options.as_deref());
                     if options.is_none() || attributes.is_some() {
                         let request = crate::module::DynamicModuleRequest {
@@ -3106,7 +3106,7 @@ fn compile_lit(lit: &Lit, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
             };
             func.emit(Instruction::new(Opcode::LdaConst, idx));
         }
-        Lit::String(_, s, _) => {
+        Lit::String(_, s, _, _) => {
             let idx = ctx.constants.intern_str(s);
             func.emit(Instruction::new(Opcode::LdaConst, idx));
         }
@@ -5456,10 +5456,10 @@ fn load_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
 /// expression statement whose sole expression is a string literal. Mirrors the
 /// `directive` prologue rule of ECMA-262 §11.1.1 (used only to detect strict
 /// mode; not a general directive consumer).
-fn stmt_directive(stmt: &Stmt) -> Option<&str> {
+fn stmt_directive(stmt: &Stmt) -> Option<(&str, bool)> {
     match stmt {
         Stmt::Expr { expr, .. } => match expr.as_ref() {
-            Expr::Lit(Lit::String(_, value, _)) => Some(value.as_str()),
+            Expr::Lit(Lit::String(_, value, _, escaped)) => Some((value.as_str(), *escaped)),
             _ => None,
         },
         _ => None,
@@ -5473,7 +5473,7 @@ fn body_has_use_strict(stmts: &[Stmt]) -> bool {
     stmts
         .iter()
         .map_while(stmt_directive)
-        .any(|d| d == "use strict")
+        .any(|(value, escaped)| value == "use strict" && !escaped)
 }
 
 fn program_item_contains_direct_eval(item: &js_syntax::ast::ProgramItem) -> bool {

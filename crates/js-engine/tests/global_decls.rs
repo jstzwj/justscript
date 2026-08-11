@@ -68,6 +68,22 @@ fn assign_restricted_global_strict_throws() {
     assert_eq!(run(src), "true");
 }
 
+#[test]
+fn typeof_global_performs_observable_get_before_intrinsic_fallback() {
+    assert_eq!(
+        run("var calls = 0;
+             Object.defineProperty(globalThis, 'observed', {
+               get: function() { calls++; return 7; }, configurable: true
+             });
+             var observedType = typeof observed;
+             Object.defineProperty(globalThis, 'eval', {
+               value: 5, writable: true, configurable: true
+             });
+             observedType + ',' + calls + ',' + (typeof eval) + ',' + (typeof missingName)"),
+        "number,1,number,undefined"
+    );
+}
+
 /// `CreateGlobalFunctionBinding` (ECMA-262 9.1.1.2): when a name already has a
 /// non-configurable writable+enumerable data property, the function binding
 /// reuses it PRESERVING `configurable:false` (the spec's descriptor omits

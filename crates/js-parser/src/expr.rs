@@ -1055,13 +1055,15 @@ fn parse_primary(tokens: &mut ParserTokenStream) -> Result<Expr, Vec<Diagnostic>
                 .map_err(|e| vec![Diagnostic::error(span, e.message())])?;
             Ok(Expr::Lit(Lit::BigInt(span, raw)))
         }
-        TokenKind::String(s) => Ok(Expr::Lit(Lit::String(
-            span,
-            s,
-            tokens
-                .token_span_snippet(span)
-                .is_some_and(string_contains_legacy_escape),
-        ))),
+        TokenKind::String(s) => {
+            let raw = tokens.token_span_snippet(span);
+            Ok(Expr::Lit(Lit::String(
+                span,
+                s,
+                raw.is_some_and(string_contains_legacy_escape),
+                raw.is_some_and(|source| source.contains('\\')),
+            )))
+        }
         TokenKind::Regex { pattern, flags } => {
             crate::regexp::validate_pattern(&pattern, &flags)
                 .map_err(|message| vec![Diagnostic::error(span, message)])?;

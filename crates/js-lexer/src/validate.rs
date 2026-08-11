@@ -83,6 +83,19 @@ pub fn parse_number(raw: &str) -> Result<f64, NumericError> {
             .map_err(|_| NumericError::Empty);
     }
 
+    // Annex B LegacyOctalIntegerLiteral: a leading-zero integer containing
+    // only octal digits is interpreted in radix 8 in non-strict code. Strict
+    // rejection is a parser early error because lexical numeric conversion is
+    // intentionally context-free. Forms containing 8 or 9 remain decimal.
+    if body.len() > 1
+        && body.starts_with('0')
+        && body.chars().all(|digit| matches!(digit, '0'..='7'))
+    {
+        return u64::from_str_radix(body, 8)
+            .map(|number| number as f64)
+            .map_err(|_| NumericError::Empty);
+    }
+
     // Decimal: drop separators and let Rust parse the rest (`.`, exponent, sign).
     let cleaned = strip_underscores(body);
     cleaned.parse::<f64>().map_err(|_| NumericError::Empty)
@@ -301,6 +314,10 @@ mod tests {
         assert_eq!(parse_number("0xff_ff"), Ok(65535.0));
         assert_eq!(parse_number("0b1010_0011"), Ok(163.0));
         assert_eq!(parse_number("0o17"), Ok(15.0));
+        assert_eq!(parse_number("070"), Ok(56.0));
+        assert_eq!(parse_number("077"), Ok(63.0));
+        assert_eq!(parse_number("08"), Ok(8.0));
+        assert_eq!(parse_number("09"), Ok(9.0));
         assert_eq!(parse_number("1_000n"), Ok(1000.0));
         assert!(parse_number("1_").is_err());
         assert!(parse_number("0x_1").is_err());

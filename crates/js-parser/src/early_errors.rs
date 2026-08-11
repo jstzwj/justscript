@@ -1572,7 +1572,7 @@ impl Checker {
                                 "legacy octal literals are not allowed in strict mode",
                             );
                         }
-                        Lit::String(span, _, true) => {
+                        Lit::String(span, _, true, _) => {
                             self.err(
                                 *span,
                                 "legacy escape sequences are not allowed in strict mode",

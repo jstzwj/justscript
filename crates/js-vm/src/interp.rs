@@ -2957,11 +2957,13 @@ impl Interpreter {
                 let value = if let Some(cell) = lexical_cell {
                     Some(cell.get().map_err(binding_error_value)?)
                 } else {
-                    intrinsic.or_else(|| {
-                        let global = Value::object(global_object);
-                        has_property(&global, &Value::string(name))
-                            .then(|| get_property(&global, &Value::string(name)))
-                    })
+                    let global = Value::object(global_object);
+                    let key = Value::string(name);
+                    if has_property(&global, &key) {
+                        Some(self.get_property_value(modules, &global, &key, &global)?)
+                    } else {
+                        intrinsic
+                    }
                 };
                 self.top().stack.push(match value {
                     Some(value) => typeof_(value),
@@ -9669,7 +9671,7 @@ impl Interpreter {
             .map_while(|item| match item {
                 js_syntax::ast::ProgramItem::Stmt(js_syntax::ast::Stmt::Expr { expr, .. }) => {
                     match expr.as_ref() {
-                        js_syntax::ast::Expr::Lit(js_syntax::ast::Lit::String(_, value, _)) => {
+                        js_syntax::ast::Expr::Lit(js_syntax::ast::Lit::String(_, value, _, _)) => {
                             Some(value.as_str())
                         }
                         _ => None,
