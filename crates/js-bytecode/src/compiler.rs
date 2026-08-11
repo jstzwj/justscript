@@ -1565,6 +1565,12 @@ fn compile_class_definition(
     func: &mut BytecodeFunction,
     ctx: &mut CompilerCtx,
 ) {
+    // Every part of ClassDefinition is strict mode code, including heritage
+    // and computed property-name expressions. Keep one strict region around
+    // compilation AND emission so nested functions created in those
+    // expressions inherit strictness just like methods and initializers do.
+    let strict_depth_before_class = ctx.strict_stack.len();
+    ctx.strict_stack.push(true);
     let inner_name_slot = binding_name.map(|name| {
         ctx.enter_block_in_func(
             func,
@@ -1579,6 +1585,8 @@ fn compile_class_definition(
     if inner_name_slot.is_some() {
         ctx.leave_block(func);
     }
+    ctx.strict_stack.pop();
+    debug_assert_eq!(ctx.strict_stack.len(), strict_depth_before_class);
 }
 
 /// Compile a class into its constructor and hidden element initializers.
@@ -1633,14 +1641,9 @@ fn compile_class_value(
 
     // Build the user-visible constructor body. Instance fields execute through
     // a separate initializer at the base/derived construction boundary.
-    // A class is always strict mode code: push a strict context for the
-    // constructor, every method/accessor, and the instance/static initializers
-    // compiled below. `compile_function_value` reads `current_strict()` for the
-    // method/accessor BytecodeFunctions; the inline ctor and initializers set
-    // `is_strict` directly. (Heritage + computed-key expressions are compiled by
-    // the caller in the enclosing context, outside this push.)
-    let strict_depth_before_class = ctx.strict_stack.len();
-    ctx.strict_stack.push(true);
+    // `compile_class_definition` established the class-wide strict region.
+    // `compile_function_value` reads it for method/accessor BytecodeFunctions;
+    // the inline ctor and initializers also set `is_strict` explicitly.
     let fname = name.unwrap_or("<class>").to_string();
     let mut ctor = BytecodeFunction::new(span, fname, ctor_params.len() as u16);
     ctor.function_length = expected_argument_count(&ctor_params);
@@ -1912,9 +1915,6 @@ fn compile_class_value(
         initializer_id
     });
 
-    // Pop the class-body strict context pushed above the constructor.
-    ctx.strict_stack.pop();
-    debug_assert_eq!(ctx.strict_stack.len(), strict_depth_before_class);
     ctx.private_scopes.pop();
     let _ = parent;
     CompiledClass {
@@ -3387,7 +3387,11 @@ fn compile_delete(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx
             } else {
                 compile_expr(&member.object, func, ctx);
                 compile_member_key_push(&member.property, func, ctx);
-                func.emit_bare(Opcode::DeleteProp);
+                func.emit_bare(if ctx.current_strict() {
+                    Opcode::DeletePropStrict
+                } else {
+                    Opcode::DeleteProp
+                });
             }
         }
         Expr::Ident { name, .. } => match ctx.resolve_var(name) {
@@ -4442,10 +4446,10 @@ fn prepare_assignment_target(
 fn put_prepared_assignment(
     target: PreparedAssignmentTarget,
     func: &mut BytecodeFunction,
-    _ctx: &mut CompilerCtx,
+    ctx: &mut CompilerCtx,
 ) {
     match target {
-        PreparedAssignmentTarget::Ident(name) => store_ident(&name, func, _ctx),
+        PreparedAssignmentTarget::Ident(name) => store_ident(&name, func, ctx),
         PreparedAssignmentTarget::DynamicIdent { reference } => {
             func.emit(Instruction::new(Opcode::PutNameRef, reference));
         }
@@ -4466,7 +4470,11 @@ fn put_prepared_assignment(
             // the user conversion still runs exactly once.
             func.emit(Instruction::new(Opcode::LdaLocal, object));
             func.emit(Instruction::new(Opcode::LdaLocal, key));
-            func.emit_bare(Opcode::SetProp);
+            func.emit_bare(if ctx.current_strict() {
+                Opcode::SetPropStrict
+            } else {
+                Opcode::SetProp
+            });
         }
         PreparedAssignmentTarget::Super {
             base,
@@ -4547,7 +4555,14 @@ fn prepare_identifier_target(
     let reference = fresh_temp(func, "name-ref");
     let name = ctx.constants.intern_str(name);
     func.emit(Instruction::new(Opcode::LdaConst, name));
-    func.emit(Instruction::new(Opcode::PrepareNameRef, reference));
+    func.emit(Instruction::new(
+        if ctx.current_strict() {
+            Opcode::PrepareNameRefStrict
+        } else {
+            Opcode::PrepareNameRef
+        },
+        reference,
+    ));
     PreparedAssignmentTarget::DynamicIdent { reference }
 }
 
@@ -5809,7 +5824,14 @@ fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
     let reference = ctx.resolve_var(name);
     if ctx.uses_dynamic_name(&reference) {
         let idx = ctx.constants.intern_str(name);
-        func.emit(Instruction::new(Opcode::SetName, idx));
+        func.emit(Instruction::new(
+            if ctx.current_strict() {
+                Opcode::SetNameStrict
+            } else {
+                Opcode::SetName
+            },
+            idx,
+        ));
         return;
     }
     match reference {
@@ -5827,7 +5849,7 @@ fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
             // (`set_static_name`) enforces the strict check. Sloppy mode keeps
             // `SetGlobal` to preserve legacy global-property creation.
             if ctx.current_strict() {
-                func.emit(Instruction::new(Opcode::SetName, idx));
+                func.emit(Instruction::new(Opcode::SetNameStrict, idx));
             } else {
                 func.emit(Instruction::new(Opcode::SetGlobal, idx));
             }

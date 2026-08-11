@@ -3150,13 +3150,16 @@ impl Interpreter {
                 self.top().stack.push(this_value);
                 self.top().stack.push(function);
             }
-            Opcode::SetName => {
+            Opcode::SetName | Opcode::SetNameStrict => {
                 let value = self.top().stack.pop();
                 let name = constant_string(module, ins.operand);
+                let force_strict = ins.op == Opcode::SetNameStrict;
                 if let Some(object) = self.with_binding_object(modules, &name)? {
                     let strict = {
                         let frame = self.frames.last().expect("active frame");
-                        func_ref(module, frame.func_index).is_strict || module.is_module
+                        force_strict
+                            || func_ref(module, frame.func_index).is_strict
+                            || module.is_module
                     };
                     self.put_binding_reference_value(
                         modules,
@@ -3168,10 +3171,10 @@ impl Interpreter {
                         value,
                     )?;
                 } else {
-                    self.set_static_name(module, &name, value)?;
+                    self.set_static_name(module, &name, value, force_strict)?;
                 }
             }
-            Opcode::PrepareNameRef => {
+            Opcode::PrepareNameRef | Opcode::PrepareNameRefStrict => {
                 let name = match self.top().stack.pop().data() {
                     ValueData::String(name) => name.0.clone(),
                     _ => {
@@ -3180,7 +3183,12 @@ impl Interpreter {
                         ))
                     }
                 };
-                let reference = self.resolve_binding_reference(modules, module, &name)?;
+                let reference = self.resolve_binding_reference(
+                    modules,
+                    module,
+                    &name,
+                    ins.op == Opcode::PrepareNameRefStrict,
+                )?;
                 self.top().binding_references.insert(ins.operand, reference);
             }
             Opcode::GetNameRef => {
@@ -3668,7 +3676,7 @@ impl Interpreter {
                 let value = self.get_property_value(modules, &obj, &key, &obj)?;
                 self.top().stack.push(value);
             }
-            Opcode::SetProp => {
+            Opcode::SetProp | Opcode::SetPropStrict => {
                 // Stack: [..., value, obj, key] (key on top). Pops key, obj,
                 // value; the compiler keeps the assignment result via a
                 // preceding `Dup` of the value.
@@ -3688,11 +3696,13 @@ impl Interpreter {
                 // A failed property write throws TypeError ONLY in strict mode;
                 // sloppy assignment silently no-ops (ECMA-262 6.2.4.5 PutValue:
                 // strict → [[Set]] false throws, sloppy → returns false).
-                let strict = {
-                    let frame = self.top();
-                    let f = func_ref(module, frame.func_index);
-                    f.is_strict
-                } || module.is_module;
+                let strict = ins.op == Opcode::SetPropStrict
+                    || {
+                        let frame = self.top();
+                        let f = func_ref(module, frame.func_index);
+                        f.is_strict
+                    }
+                    || module.is_module;
                 // PutValue on a primitive-base Reference performs [[Set]] on
                 // ToObject(base), but preserves the original primitive as the
                 // receiver. This lets inherited setters / Proxy traps observe
@@ -3957,7 +3967,7 @@ impl Interpreter {
                 self.copy_data_properties(modules, &target, &source, &excluded)?;
                 self.top().stack.push(target);
             }
-            Opcode::DeleteProp => {
+            Opcode::DeleteProp | Opcode::DeletePropStrict => {
                 let key = self.top().stack.pop();
                 let object = self.top().stack.pop();
                 // A null/undefined base throws TypeError BEFORE ToPropertyKey
@@ -3973,11 +3983,13 @@ impl Interpreter {
                 // Strict delete semantics are driven by the CURRENT function's
                 // strictness (a `"use strict"` directive may appear in a sloppy
                 // module's function body), not by the module's strictness alone.
-                let strict = {
-                    let frame = self.top();
-                    let f = func_ref(module, frame.func_index);
-                    f.is_strict
-                } || module.is_module;
+                let strict = ins.op == Opcode::DeletePropStrict
+                    || {
+                        let frame = self.top();
+                        let f = func_ref(module, frame.func_index);
+                        f.is_strict
+                    }
+                    || module.is_module;
                 let deleted = delete_property_strict(&object, &key, strict)?;
                 self.top().stack.push(Value::boolean(deleted));
             }
@@ -6740,8 +6752,9 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         module: &BytecodeModule,
         name: &str,
+        force_strict: bool,
     ) -> Result<BindingReference, InterpError> {
-        let strict = {
+        let strict = force_strict || {
             let frame = self.frames.last().expect("active frame");
             func_ref(module, frame.func_index).is_strict || module.is_module
         };
@@ -6986,6 +6999,7 @@ impl Interpreter {
         module: &BytecodeModule,
         name: &str,
         value: Value,
+        force_strict: bool,
     ) -> Result<(), InterpError> {
         let (local, upvalue, is_strict) = {
             let frame = self.frames.last().expect("active frame");
@@ -6996,7 +7010,7 @@ impl Interpreter {
                     .upvalue_names
                     .iter()
                     .position(|candidate| candidate == name),
-                function.is_strict,
+                force_strict || function.is_strict,
             )
         };
         if let Some(slot) = local {
@@ -9916,7 +9930,7 @@ impl Interpreter {
         initializers.reverse();
         for (name, function_id) in initializers {
             let function = self.function_value(&eval_bytecode, None, function_id)?;
-            self.set_static_name(&eval_bytecode, &name, Value::function(function))?;
+            self.set_static_name(&eval_bytecode, &name, Value::function(function), false)?;
         }
         while self.frames.len() > caller_depth {
             match self.step(enclosing_modules) {

@@ -313,6 +313,8 @@ pub enum Opcode {
     GetProp,
     /// Pop value + key + object.
     SetProp,
+    /// `SetProp` with the Reference's strict bit forced true.
+    SetPropStrict,
     /// Compound member read (`a[p] op= ...`, `a[p]++`, `a[p] &&= ...`): pop
     /// object + key, null-check the base, ToPropertyKey the key ONCE (writing
     /// the converted key back into the local slot named by the operand), then
@@ -362,6 +364,8 @@ pub enum Opcode {
     CopyDataProperties,
     /// Delete an own property. Stack input is `[object, key]`; pushes a bool.
     DeleteProp,
+    /// `DeleteProp` with the Reference's strict bit forced true.
+    DeletePropStrict,
     /// Evaluate and reject deletion of a super property Reference.
     DeleteSuperProp,
     /// Delete an unqualified global reference named by a string constant.
@@ -402,11 +406,15 @@ pub enum Opcode {
     /// `undefined`. This preserves the Reference through call evaluation.
     GetNameForCall,
     SetName,
+    /// `SetName` with the Reference's strict bit forced true.
+    SetNameStrict,
     /// Resolve an identifier Reference once and retain its Environment Record
     /// in the frame entry keyed by local `operand`. The identifier name is
     /// popped from the stack. `GetNameRef` and `PutNameRef` reuse that exact
     /// Reference across RHS side effects and suspension.
     PrepareNameRef,
+    /// Retain an identifier Reference with its strict bit forced true.
+    PrepareNameRefStrict,
     GetNameRef,
     PutNameRef,
     TypeofName,
@@ -495,6 +503,7 @@ impl Opcode {
             | Opcode::GetName
             | Opcode::GetNameForCall
             | Opcode::SetName
+            | Opcode::SetNameStrict
             | Opcode::TypeofName
             | Opcode::DeleteName
             | Opcode::GetPrivate
@@ -512,6 +521,7 @@ impl Opcode {
             | Opcode::PrepareMemberRef
             | Opcode::GetSuperProp
             | Opcode::PrepareNameRef
+            | Opcode::PrepareNameRefStrict
             | Opcode::GetNameRef
             | Opcode::PutNameRef => Local,
             Opcode::LdaUpvalue | Opcode::StaUpvalue | Opcode::InitUpvalue => Upvalue,
