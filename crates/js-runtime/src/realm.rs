@@ -59,6 +59,11 @@ pub struct Realm {
     /// `%GeneratorPrototype%`, the intrinsic fallback prototype for generator
     /// instances and the parent of each generator function's `.prototype`.
     pub generator_proto: Option<JsObject>,
+    /// `%AsyncGeneratorFunctionPrototype%`, the `[[Prototype]]` of async
+    /// generator functions in this realm.
+    pub async_generator_function_proto: Option<JsObject>,
+    /// `%AsyncGeneratorPrototype%`, inheriting from `%AsyncIteratorPrototype%`.
+    pub async_generator_proto: Option<JsObject>,
     /// `%ArrayPrototype%`.
     pub array_proto: Option<JsObject>,
     /// `%RegExpPrototype%`.
@@ -182,6 +187,8 @@ impl Realm {
             function_proto: None,
             generator_function_proto: None,
             generator_proto: None,
+            async_generator_function_proto: None,
+            async_generator_proto: None,
             array_proto: None,
             regexp_proto: None,
             date_proto: None,

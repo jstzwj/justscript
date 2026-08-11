@@ -432,7 +432,9 @@ pub mod id {
     pub const REFLECT_APPLY: u16 = 317;
     /// `%GeneratorFunction%` dynamic function constructor.
     pub const GENERATOR_FUNCTION_CTOR: u16 = 318;
-    pub const COUNT: u16 = 319;
+    /// `%AsyncGeneratorFunction%` dynamic function constructor.
+    pub const ASYNC_GENERATOR_FUNCTION_CTOR: u16 = 319;
+    pub const COUNT: u16 = 320;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1101,6 +1103,10 @@ impl Builtin {
             }
             GENERATOR_FUNCTION_CTOR => {
                 return dynamic_generator_function(interp, module, args).map(NativeResult::Value)
+            }
+            ASYNC_GENERATOR_FUNCTION_CTOR => {
+                return dynamic_async_generator_function(interp, module, args)
+                    .map(NativeResult::Value)
             }
             FUNCTION_PROTO_CALL => Value::undefined(),
             EVAL => {
@@ -2281,6 +2287,135 @@ pub(crate) fn install_async_iterator_prototype(realm: &mut js_runtime::Realm) {
         );
     }
     realm.async_iterator_proto = Some(proto);
+}
+
+/// Install the async-generator intrinsic prototype chain:
+///
+/// `async generator instance → function.prototype → %AsyncGeneratorPrototype%
+/// → %AsyncIteratorPrototype% → %ObjectPrototype%`, while async generator
+/// functions themselves inherit from `%AsyncGeneratorFunctionPrototype%`.
+pub(crate) fn install_async_generator_intrinsics(realm: &mut js_runtime::Realm) {
+    if realm.async_generator_proto.is_some() {
+        return;
+    }
+    install_async_iterator_prototype(realm);
+    let method_attr = Attribute {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    };
+
+    let generator_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut prototype = generator_proto.borrow_mut();
+        prototype.class = "AsyncGenerator";
+        prototype.proto = realm
+            .async_iterator_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()));
+        for (name, native, length) in [
+            ("next", crate::interp::native_id::GEN_NEXT, 1),
+            ("return", crate::interp::native_id::GEN_RETURN, 1),
+            ("throw", crate::interp::native_id::GEN_THROW, 1),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = realm.function_proto.clone();
+            }
+            prototype.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("AsyncGenerator"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+
+    let function_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut prototype = function_proto.borrow_mut();
+        prototype.class = "Function";
+        prototype.proto = realm.function_proto.clone();
+        prototype.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(generator_proto.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("AsyncGeneratorFunction"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+
+    let mut constructor = native_fn_with_length(
+        "AsyncGeneratorFunction",
+        id::ASYNC_GENERATOR_FUNCTION_CTOR,
+        1,
+    );
+    if let Some(function) = constructor.as_function_mut() {
+        function.object.borrow_mut().function_realm = Some(realm.realm_id);
+        function.object.borrow_mut().proto = realm.function_proto.clone();
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(function_proto.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    function_proto.borrow_mut().insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Data {
+            value: constructor,
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    generator_proto.borrow_mut().insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Data {
+            value: Value::object(function_proto.clone()),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    realm.async_generator_function_proto = Some(function_proto);
+    realm.async_generator_proto = Some(generator_proto);
 }
 
 // ---- %AsyncFromSyncIterator% (ECMA-262 25.1.4) -------------------------------
@@ -6531,6 +6666,9 @@ pub(crate) fn construct_builtin(
         GENERATOR_FUNCTION_CTOR => {
             return dynamic_generator_function(interp, modules, args.to_vec()).map(Some)
         }
+        ASYNC_GENERATOR_FUNCTION_CTOR => {
+            return dynamic_async_generator_function(interp, modules, args.to_vec()).map(Some)
+        }
         _ => return Ok(None),
     };
     // Borrow the realm ONLY here, after the user-code coercion above (which may
@@ -8412,6 +8550,7 @@ fn native_has_construct(id: u16) -> bool {
             | OBJECT_CTOR
             | FUNCTION_CTOR
             | GENERATOR_FUNCTION_CTOR
+            | ASYNC_GENERATOR_FUNCTION_CTOR
             | PROXY_CTOR
             | REGEXP_CTOR
             | ABSTRACT_MODULE_SOURCE_CTOR
@@ -8460,7 +8599,7 @@ fn dynamic_function(
     module: &BytecodeGraph<'_>,
     args: Vec<Value>,
 ) -> Result<Value, InterpError> {
-    dynamic_function_kind(interp, module, args, false)
+    dynamic_function_kind(interp, module, args, DynamicFunctionKind::Normal)
 }
 
 fn dynamic_generator_function(
@@ -8468,14 +8607,29 @@ fn dynamic_generator_function(
     module: &BytecodeGraph<'_>,
     args: Vec<Value>,
 ) -> Result<Value, InterpError> {
-    dynamic_function_kind(interp, module, args, true)
+    dynamic_function_kind(interp, module, args, DynamicFunctionKind::Generator)
+}
+
+fn dynamic_async_generator_function(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: Vec<Value>,
+) -> Result<Value, InterpError> {
+    dynamic_function_kind(interp, module, args, DynamicFunctionKind::AsyncGenerator)
+}
+
+#[derive(Copy, Clone)]
+enum DynamicFunctionKind {
+    Normal,
+    Generator,
+    AsyncGenerator,
 }
 
 fn dynamic_function_kind(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     args: Vec<Value>,
-    generator: bool,
+    kind: DynamicFunctionKind,
 ) -> Result<Value, InterpError> {
     let mut strings = Vec::with_capacity(args.len());
     for value in args {
@@ -8489,8 +8643,12 @@ fn dynamic_function_kind(
     // but never closes over the caller. Indirect eval supplies exactly that
     // global environment and registers the resulting bytecode in CodeStore,
     // so the returned function remains callable across later executions.
-    let star = if generator { "*" } else { "" };
-    let source = format!("(function{star} anonymous({parameters}) {{\n{body}\n}})");
+    let prefix = match kind {
+        DynamicFunctionKind::Normal => "function",
+        DynamicFunctionKind::Generator => "function*",
+        DynamicFunctionKind::AsyncGenerator => "async function*",
+    };
+    let source = format!("({prefix} anonymous({parameters}) {{\n{body}\n}})");
     interp.eval_value(module, Value::string(source), false, None)
 }
 

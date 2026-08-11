@@ -188,6 +188,10 @@ pub enum Opcode {
     /// `await`: perform Promise resolution and suspend a top-level module;
     /// resumption pushes the fulfillment or throws the rejection reason.
     Await,
+    /// Await an explicit `return` expression in an async generator before the
+    /// subsequent `Return` consumes the settled value. This uses the async
+    /// generator request continuation, not an ordinary async-function frame.
+    AsyncGeneratorAwaitReturn,
     /// `throw expr` (pops a value): raise it as an exception.
     Throw,
     /// Push an exception handler (catch_pc + finally_pc from the function's

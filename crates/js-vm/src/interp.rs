@@ -677,6 +677,7 @@ impl Interpreter {
                 // Mint `%AsyncFromSyncIteratorPrototype%` (next/return/throw)
                 // for `for await (x of syncIterable)` adaptation.
                 crate::builtins::install_async_from_sync_prototype(&mut realm);
+                crate::builtins::install_async_generator_intrinsics(&mut realm);
                 // `%Array.prototype.values%` doubles as the arguments object's
                 // stable `@@iterator` (§10.4.4.7/8). Cache it on the realm so
                 // `install_arguments_object` uses the intrinsic, never a later
@@ -1258,6 +1259,24 @@ impl Interpreter {
             .map(|prototype| Value::object(prototype.clone()))
     }
 
+    pub fn async_generator_function_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .async_generator_function_proto
+            .as_ref()
+            .map(|prototype| Value::object(prototype.clone()))
+    }
+
+    pub fn async_generator_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .async_generator_proto
+            .as_ref()
+            .map(|prototype| Value::object(prototype.clone()))
+    }
+
     /// The current realm's `%Promise%` constructor, cached at bootstrap so
     /// `PromiseResolve(%Promise%, x)` can do the spec's species identity check
     /// `SameValue(Get(x, "constructor"), %Promise%)` without a global lookup on
@@ -1383,7 +1402,11 @@ impl Interpreter {
         value.upvalues = upvalues;
         value.is_generator = function.is_generator;
         value.generator_default_proto = if function.is_generator {
-            self.ctx.realm.borrow().generator_proto.clone()
+            if function.is_async {
+                self.ctx.realm.borrow().async_generator_proto.clone()
+            } else {
+                self.ctx.realm.borrow().generator_proto.clone()
+            }
         } else {
             None
         };
@@ -1392,8 +1415,12 @@ impl Interpreter {
                 && !function.is_async
                 && !function.is_generator
                 && !function.is_method);
-        value.object.borrow_mut().proto = if function.is_generator && !function.is_async {
-            self.generator_function_prototype()
+        value.object.borrow_mut().proto = if function.is_generator {
+            if function.is_async {
+                self.async_generator_function_prototype()
+            } else {
+                self.generator_function_prototype()
+            }
         } else {
             self.function_prototype()
         };
@@ -1408,7 +1435,11 @@ impl Interpreter {
         {
             if let Some(prototype) = obj_as_object(&prototype) {
                 prototype.borrow_mut().proto = if function.is_generator {
-                    self.generator_prototype()
+                    if function.is_async {
+                        self.async_generator_prototype()
+                    } else {
+                        self.generator_prototype()
+                    }
                 } else {
                     self.object_prototype()
                 };
@@ -3437,6 +3468,17 @@ impl Interpreter {
             Opcode::Await => {
                 let awaited = self.top().stack.pop();
                 return self.suspend_async_await(modules, awaited, true, AsyncAwaitSite::Plain);
+            }
+            Opcode::AsyncGeneratorAwaitReturn => {
+                let awaited = self.top().stack.pop();
+                return self.suspend_generator(
+                    modules,
+                    awaited,
+                    false,
+                    SuspendYield::AsyncAwait(
+                        js_runtime::value::AsyncGeneratorAwaitSite::ReturnExpression,
+                    ),
+                );
             }
 
             // ---- calls ----
@@ -7635,6 +7677,14 @@ impl Interpreter {
                 object.borrow_mut().proto =
                     self.function_realm_generator_function_prototype(new_target)?;
             }
+        } else if matches!(
+            native,
+            Some(crate::builtins::id::ASYNC_GENERATOR_FUNCTION_CTOR)
+        ) {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto =
+                    self.function_realm_async_generator_function_prototype(new_target)?;
+            }
         } else if matches!(native, Some(crate::builtins::id::DATE_CTOR)) {
             if let Some(object) = obj_as_object(&value) {
                 object.borrow_mut().proto = self.function_realm_date_prototype(new_target)?;
@@ -8021,6 +8071,30 @@ impl Interpreter {
         Ok(prototype)
     }
 
+    fn function_realm_async_generator_function_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context
+            .realm
+            .borrow()
+            .async_generator_function_proto
+            .clone()
+            .map(Value::object);
+        Ok(prototype)
+    }
+
     fn function_realm_error_prototype(
         &self,
         constructor: &Value,
@@ -8246,7 +8320,9 @@ impl Interpreter {
     /// and, if another request is queued, start it via the microtask queue
     /// (AsyncGeneratorResumeNext). `active_request` must be `None` here — the
     /// settled request's promise is owned by whoever settled it and was already
-    /// drained from `active_request`.
+    /// drained from `active_request`. AsyncGeneratorResumeNext advances the
+    /// queue before returning to unrelated Promise reactions, so the internal
+    /// continuation is inserted at the front of the VM job queue.
     fn finish_async_generator_request(&mut self, generator: Rc<RefCell<GeneratorState>>) {
         let next = {
             let mut state = generator.borrow_mut();
@@ -8259,7 +8335,7 @@ impl Interpreter {
         };
         if let Some(request) = next {
             self.jobs
-                .push_back(PromiseJob::AsyncGeneratorRequest { generator, request });
+                .push_front(PromiseJob::AsyncGeneratorRequest { generator, request });
         }
     }
 
@@ -8391,8 +8467,15 @@ impl Interpreter {
                     }
                     let target_depth = self.frames.len();
                     let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
-                    self.checkout_generator(generator.clone(), request.kind, request.value)?;
+                    self.checkout_generator(
+                        generator.clone(),
+                        request.kind,
+                        request.value.clone(),
+                    )?;
                     self.top().async_generator_promise = Some(request.promise);
+                    if request.kind == GeneratorResumeKind::Return {
+                        self.suspend_async_generator_return_request(modules, request.value)?;
+                    }
                     while self.frames.len() > target_depth {
                         match self.step(modules) {
                             Ok(Step::More) => {}
@@ -8563,6 +8646,8 @@ impl Interpreter {
     /// - `YieldValue` REJECTED: the rejection is injected as a Throw completion
     ///   at the `yield` expression (so a `try/catch` can catch it); if it
     ///   escapes the body, the active request promise rejects.
+    /// - `ReturnExpression` FULFILLED: resume at the bytecode `Return` with the
+    ///   settled value, preserving the body's `finally` completion routing.
     /// - `DelegateResult` / `DelegateValue` / `CloseResult` / `ReturnValue`
     ///   FULFILLED: the settled value is pushed onto the frame stack and the
     ///   body is resumed at the `yield*` instruction (which consumes the site).
@@ -8679,9 +8764,64 @@ impl Interpreter {
             return Ok(());
         }
 
-        // ---- Fulfilled yield* await: resume the body; `step_yield_star`
-        // consumes the await-site (the value is pushed and the pc is at the
-        // `YieldStar` instruction). The active request promise stays pending.
+        // AsyncGeneratorUnwrapYieldResumption awaits a consumer's return
+        // value before delivering the Return completion to the suspended
+        // body. Re-enter through the normal generator checkout so `finally`
+        // and `yield*` observe a real Return resumption carrying the settled
+        // value.
+        if matches!(
+            site,
+            js_runtime::value::AsyncGeneratorAwaitSite::ResumeReturn
+        ) {
+            generator
+                .borrow_mut()
+                .async_state
+                .as_mut()
+                .unwrap()
+                .await_site = None;
+            let target_depth = self.frames.len();
+            let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
+            self.checkout_generator(generator.clone(), GeneratorResumeKind::Return, argument)?;
+            self.top().async_generator_promise = request_promise;
+            while self.frames.len() > target_depth {
+                match self.step(modules) {
+                    Ok(Step::More) => {}
+                    Ok(Step::Done(_)) => break,
+                    Ok(Step::Suspend(_)) => {
+                        return Err(InterpError::Internal(
+                            "async generator return continuation entered module suspension".into(),
+                        ));
+                    }
+                    Err(error) => self.handle_exception(modules, error, target_depth)?,
+                }
+            }
+            if let (Some(depth), Some(caller)) = (caller_stack_depth, self.frames.last_mut()) {
+                while caller.stack.depth() > depth {
+                    caller.stack.pop();
+                }
+            }
+            return Ok(());
+        }
+
+        // Unlike the yield* sites below, a ReturnExpression resumes after its
+        // dedicated await opcode. Clear the site before running the following
+        // Return; there is no replaying instruction that would consume it.
+        if matches!(
+            site,
+            js_runtime::value::AsyncGeneratorAwaitSite::ReturnExpression
+        ) {
+            generator
+                .borrow_mut()
+                .async_state
+                .as_mut()
+                .unwrap()
+                .await_site = None;
+        }
+
+        // ---- Fulfilled body await: resume the body. `step_yield_star`
+        // consumes a delegation await-site; ReturnExpression was cleared
+        // above and resumes at the following Return. The active request
+        // promise stays pending until the body completes.
         let target_depth = self.frames.len();
         let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
         let mut frame = self.checkout_generator_frame(generator.clone())?;
@@ -8706,6 +8846,29 @@ impl Interpreter {
             }
         }
         Ok(())
+    }
+
+    /// Await a consumer `.return(value)` before injecting the Return
+    /// completion into a suspended async generator. No bytecode instruction
+    /// has run in the checked-out frame, so checking it in here preserves the
+    /// exact suspension point. The reaction checks it out again with the
+    /// settled value as a Return resumption.
+    fn suspend_async_generator_return_request(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: Value,
+    ) -> Result<(), InterpError> {
+        match self.suspend_generator(
+            modules,
+            value,
+            false,
+            SuspendYield::AsyncAwait(js_runtime::value::AsyncGeneratorAwaitSite::ResumeReturn),
+        )? {
+            Step::More => Ok(()),
+            Step::Done(_) | Step::Suspend(_) => Err(InterpError::Internal(
+                "async generator return await produced an invalid dispatch outcome".into(),
+            )),
+        }
     }
 
     /// Check out a suspended generator's frame WITHOUT applying a resume
@@ -9228,7 +9391,11 @@ impl Interpreter {
         f.object.borrow_mut().function_realm = Some(self.realm_id);
         f.is_generator = func.is_generator;
         f.generator_default_proto = if func.is_generator {
-            self.ctx.realm.borrow().generator_proto.clone()
+            if func.is_async {
+                self.ctx.realm.borrow().async_generator_proto.clone()
+            } else {
+                self.ctx.realm.borrow().generator_proto.clone()
+            }
         } else {
             None
         };
@@ -9243,8 +9410,12 @@ impl Interpreter {
                 attr.writable = false;
             }
         }
-        f.object.borrow_mut().proto = if func.is_generator && !func.is_async {
-            self.generator_function_prototype()
+        f.object.borrow_mut().proto = if func.is_generator {
+            if func.is_async {
+                self.async_generator_function_prototype()
+            } else {
+                self.generator_function_prototype()
+            }
         } else {
             self.function_prototype()
         };
@@ -9272,7 +9443,11 @@ impl Interpreter {
             );
             if let Some(function_prototype) = function_prototype {
                 function_prototype.borrow_mut().proto = if func.is_generator {
-                    self.generator_prototype()
+                    if func.is_async {
+                        self.async_generator_prototype()
+                    } else {
+                        self.generator_prototype()
+                    }
                 } else {
                     Some(object_prototype)
                 };
@@ -10611,8 +10786,11 @@ impl Interpreter {
             }
             Ok(NativeResult::ResumeAsyncGenerator(generator, kind, argument, promise)) => {
                 self.error_trace = prior_trace;
-                self.checkout_generator(generator, kind, argument)?;
+                self.checkout_generator(generator, kind, argument.clone())?;
                 self.top().async_generator_promise = Some(promise);
+                if kind == GeneratorResumeKind::Return {
+                    self.suspend_async_generator_return_request(modules, argument)?;
+                }
             }
             Err(error) => return Err(error),
         }

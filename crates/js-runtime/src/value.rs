@@ -543,11 +543,18 @@ pub struct AsyncGeneratorState {
 /// - `DelegateValue`: `yield*` over an async-from-sync iterator awaited the
 ///   `.value` of an already-done result. The settled value is the final value;
 ///   complete the yield*.
+/// - `ReturnExpression`: an explicit `return expr` awaited its expression;
+///   resume at the following bytecode `Return` so enclosing `finally` blocks
+///   still participate in completion routing.
+/// - `ResumeReturn`: a consumer `.return(value)` awaited `value` before its
+///   Return completion is delivered to the suspended generator body.
 /// - `ReturnValue` / `CloseResult`: `yield*` awaited the value/close result
 ///   during `.return()` / `.throw()`; resume continues the close path.
 #[derive(Clone, Debug)]
 pub enum AsyncGeneratorAwaitSite {
     YieldValue,
+    ReturnExpression,
+    ResumeReturn,
     DelegateResult {
         resume_kind: GeneratorResumeKind,
     },

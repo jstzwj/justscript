@@ -438,7 +438,16 @@ fn compile_stmt_with_labels(
         }
         Stmt::Return { arg, .. } => {
             match arg {
-                Some(e) => compile_expr(e, func, ctx),
+                Some(e) => {
+                    compile_expr(e, func, ctx);
+                    // AsyncGeneratorStart awaits the value of an explicit
+                    // ReturnStatement expression. An absent expression (and
+                    // implicit fall-through) returns undefined directly and
+                    // therefore intentionally does not take this extra turn.
+                    if func.is_async && func.is_generator {
+                        func.emit_bare(Opcode::AsyncGeneratorAwaitReturn);
+                    }
+                }
                 None => func.emit_bare(Opcode::LdaUndefined),
             }
             func.emit_bare(Opcode::Return);

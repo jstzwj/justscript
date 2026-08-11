@@ -56,6 +56,32 @@ fn assert_int(setup: &str, observe: &str, expected: i32) {
     }
 }
 
+#[test]
+fn async_generator_uses_distinct_intrinsic_prototype_chain() {
+    assert_str(
+        r#"
+        async function* source() { yield 1; }
+        var functionPrototype = Object.getPrototypeOf(source);
+        var instancePrototype = source.prototype;
+        var intrinsicPrototype = Object.getPrototypeOf(instancePrototype);
+        var asyncIteratorPrototype = Object.getPrototypeOf(intrinsicPrototype);
+        var dynamic = functionPrototype.constructor("yield 2");
+        dynamic().next().then(result => {
+          globalThis.__o = [
+            functionPrototype === source.constructor.prototype,
+            intrinsicPrototype === functionPrototype.prototype,
+            Object.getPrototypeOf(asyncIteratorPrototype) === Object.prototype,
+            asyncIteratorPrototype[Symbol.asyncIterator]() === asyncIteratorPrototype,
+            result.value,
+            result.done
+          ].join(":");
+        });
+        "#,
+        "globalThis.__o",
+        "true:true:true:true:2:false",
+    );
+}
+
 /// The Round 6B.1 reproducer: a pending `yield` value must not run the body
 /// until the promise settles, and the settled value completes the active
 /// request while the NEXT request carries the resume argument.
@@ -429,5 +455,57 @@ fn queued_request_not_started_in_current_stack() {
         "#,
         "globalThis.__sync + '|' + globalThis.__final",
         "body-start,sync|body-start,sync,body-resume:42",
+    );
+}
+
+#[test]
+fn return_resumption_awaits_value_before_reentering_body() {
+    assert_str(
+        r#"
+        var log = ["start-script"];
+        async function* g() {
+          log.push("start");
+          yield 123;
+          log.push("unreachable");
+        }
+        Promise.resolve(0)
+          .then(() => log.push("tick 1"))
+          .then(() => log.push("tick 2"))
+          .then(() => globalThis.__o = log.join("|"));
+        var it = g();
+        it.next();
+        it.return({ get then() { log.push("get then"); } });
+        "#,
+        "globalThis.__o",
+        "start-script|start|tick 1|get then|tick 2",
+    );
+}
+
+#[test]
+fn yield_star_return_resumption_awaits_before_delegate_return_lookup() {
+    assert_str(
+        r#"
+        var log = [];
+        var delegate = {
+          [Symbol.asyncIterator]() { return this; },
+          next() { return { done: false }; },
+          get return() { log.push("get return"); }
+        };
+        async function* g() {
+          log.push("start");
+          yield* delegate;
+          log.push("unreachable");
+        }
+        Promise.resolve(0)
+          .then(() => log.push("tick 1"))
+          .then(() => log.push("tick 2"))
+          .then(() => log.push("tick 3"))
+          .then(() => globalThis.__o = log.join("|"));
+        var it = g();
+        it.next();
+        it.return({ get then() { log.push("get then"); } });
+        "#,
+        "globalThis.__o",
+        "start|tick 1|get then|tick 2|get return|get then|tick 3",
     );
 }
