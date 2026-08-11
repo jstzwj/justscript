@@ -69,6 +69,20 @@ fn assign_restricted_global_strict_throws() {
 }
 
 #[test]
+fn delete_preserves_reference_semantics_and_global_descriptors() {
+    assert_eq!(
+        run("var a = delete missingName;
+             var b = delete (parenthesizedMissingName);
+             var c = delete NaN;
+             globalThis.configurableGlobal = 1;
+             var d = delete configurableGlobal;
+             [a, b, c, d, Number.isNaN(NaN),
+              Object.prototype.hasOwnProperty.call(globalThis, 'configurableGlobal')].join(',')"),
+        "true,true,false,true,true,false"
+    );
+}
+
+#[test]
 fn typeof_global_performs_observable_get_before_intrinsic_fallback() {
     assert_eq!(
         run("var calls = 0;

@@ -3218,10 +3218,8 @@ impl Interpreter {
                     self.top().stack.push(Value::boolean(deleted));
                     return Ok(Step::More);
                 }
-                let removed = self.ctx.realm.borrow_mut().globals.remove(&name).is_some();
-                let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-                let deleted = delete_property(&global, &Value::string(name.as_str()));
-                self.top().stack.push(Value::boolean(removed || deleted));
+                let deleted = self.delete_global_object_binding(&name);
+                self.top().stack.push(Value::boolean(deleted));
             }
 
             // ---- control flow ----
@@ -7060,9 +7058,22 @@ impl Interpreter {
         {
             return false;
         }
-        self.ctx.realm.borrow_mut().globals.remove(name);
+        self.delete_global_object_binding(name)
+    }
+
+    /// Delete a binding from the Object Record of the global environment.
+    /// The object property is authoritative; `realm.globals` is only a fast
+    /// intrinsic lookup cache and must never make deletion of a
+    /// non-configurable property (for example `NaN`) report success. Remove a
+    /// cached value only after the actual `[[Delete]]` succeeds so subsequent
+    /// identifier lookup cannot resurrect a configurable global.
+    fn delete_global_object_binding(&mut self, name: &str) -> bool {
         let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-        delete_property(&global, &Value::string(name))
+        let deleted = delete_property(&global, &Value::string(name));
+        if deleted {
+            self.ctx.realm.borrow_mut().globals.remove(name);
+        }
+        deleted
     }
 
     pub(crate) fn set_property_value(

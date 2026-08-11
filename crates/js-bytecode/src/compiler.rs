@@ -3292,6 +3292,10 @@ fn emit_binop(op: BinOp, func: &mut BytecodeFunction) {
 /// side effects before producing `true`.
 fn compile_delete(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
     match arg {
+        // Parentheses preserve the Reference produced by their operand. In
+        // particular, `delete (missing)` must not perform GetValue first and
+        // turn an unresolvable sloppy reference into a ReferenceError.
+        Expr::Paren { expr, .. } => compile_delete(expr, func, ctx),
         Expr::Member(member) => {
             if matches!(member.object.as_ref(), Expr::Super(_)) {
                 let target = prepare_assignment_target(&Pat::Member(member.clone()), func, ctx)
