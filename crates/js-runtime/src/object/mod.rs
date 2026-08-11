@@ -624,6 +624,15 @@ impl ObjectData {
         self.symbol_properties.insert(id, descriptor);
     }
 
+    /// Remove a symbol-keyed property and its creation-order entry together.
+    pub fn remove_symbol_property(&mut self, id: u64) -> Option<PropertyDescriptor> {
+        let previous = self.symbol_properties.remove(&id);
+        if previous.is_some() {
+            self.symbol_order.retain(|candidate| *candidate != id);
+        }
+        previous
+    }
+
     /// Re-sort `property_order` so that canonical array-index strings appear
     /// first in ascending numeric order, followed by the remaining keys in
     /// insertion order. This is the deterministic order mandated by

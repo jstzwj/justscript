@@ -19,7 +19,7 @@ use js_runtime::value::{
     GeneratorTryState, IteratorRecord, JsBigInt, JsFunction, Value, ValueData,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
@@ -1329,7 +1329,7 @@ impl Interpreter {
                     self.object_prototype()
                 };
                 if !function.is_generator {
-                    prototype.borrow_mut().properties.insert(
+                    prototype.borrow_mut().insert_string_property(
                         "constructor".into(),
                         PropertyDescriptor::Data {
                             value: Value::function(value.clone()),
@@ -2462,64 +2462,7 @@ impl Interpreter {
                 let v = self.top().stack.pop();
                 self.ensure_deferred_namespace(modules, &v)?;
                 let keys: Vec<String> = match v.data() {
-                    ValueData::Object(o) => {
-                        let is_array = o.borrow().is_exotic_array;
-                        let has_namespace = o.borrow().module_namespace.is_some();
-                        let typed_array = o.borrow().typed_array.clone();
-                        // For arrays, expose numeric indices (skip "length").
-                        if has_namespace {
-                            let b = o.borrow();
-                            if let Some(namespace) = &b.module_namespace {
-                                if namespace.values().any(|binding| !binding.is_initialized()) {
-                                    return Err(InterpError::Throw(type_error_named(
-                                        "ReferenceError",
-                                        "cannot access binding before initialization",
-                                    )));
-                                }
-                                namespace.keys().cloned().collect()
-                            } else {
-                                Vec::new()
-                            }
-                        } else if let Some(view) = typed_array {
-                            (0..view.current_length().unwrap_or(0))
-                                .map(|index| index.to_string())
-                                .collect()
-                        } else if is_array {
-                            (0..o.borrow().properties.len().saturating_sub(1))
-                                .map(|i| i.to_string())
-                                .collect()
-                        } else {
-                            // `for-in` enumerates only ENUMERABLE own string keys,
-                            // in OrdinaryOwnPropertyKeys order (indices ascending,
-                            // then strings in insertion order) — ECMA-262 13.7.5.15
-                            // + the [[Enumerable]] filter. Arguments objects store
-                            // `length`/`callee` as non-enumerable own props and must
-                            // NOT appear here. Reuse `own_property_keys_ordered`
-                            // (which rebuilds the order vector when callers mutated
-                            // `properties` directly, e.g. `DefineDataProperty`).
-                            let ordered = o.borrow_mut().own_property_keys_ordered();
-                            let b = o.borrow();
-                            let mut keys = Vec::new();
-                            for key in ordered {
-                                let js_runtime::object::PropertyKey::String(name) = key else {
-                                    continue;
-                                };
-                                let enumerable = matches!(
-                                    b.properties.get(&name),
-                                    Some(js_runtime::object::PropertyDescriptor::Data { attr, .. })
-                                        if attr.enumerable
-                                ) || matches!(
-                                    b.properties.get(&name),
-                                    Some(js_runtime::object::PropertyDescriptor::Accessor { attr, .. })
-                                        if attr.enumerable
-                                );
-                                if enumerable {
-                                    keys.push(name);
-                                }
-                            }
-                            keys
-                        }
-                    }
+                    ValueData::Object(o) => enumerate_object_properties(o.clone())?,
                     ValueData::String(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
                     _ => Vec::new(),
                 };
@@ -8824,7 +8767,7 @@ impl Interpreter {
                 },
             );
             if let Some(function_prototype) = function_prototype {
-                function_prototype.borrow_mut().properties.insert(
+                function_prototype.borrow_mut().insert_string_property(
                     "constructor".into(),
                     PropertyDescriptor::Data {
                         value: Value::function(f.clone()),
@@ -11572,7 +11515,7 @@ pub(crate) fn delete_property_strict(
             None => return Ok(true),
         };
         if configurable {
-            handle.borrow_mut().symbol_properties.remove(&symbol.id);
+            handle.borrow_mut().remove_symbol_property(symbol.id);
             return Ok(true);
         }
         if strict {
@@ -11643,7 +11586,7 @@ pub(crate) fn delete_property_strict(
         }
         return Ok(false);
     }
-    handle.borrow_mut().properties.remove(&name);
+    handle.borrow_mut().remove_string_property(&name);
     // Break the mapping only now that the delete actually succeeded (it must be
     // configurable, which we just verified). Mark the index broken via a
     // copy-on-write `Rc::make_mut` of the ArgumentsData (cheap: only this one
@@ -11665,6 +11608,82 @@ pub(crate) fn delete_property_strict(
 /// Sloppy-mode delete: never throws, returns whether the property was removed.
 pub(crate) fn delete_property(obj: &Value, key: &Value) -> bool {
     delete_property_strict(obj, key, false).unwrap_or(false)
+}
+
+/// EnumerateObjectProperties over an ordinary prototype chain. Every own
+/// string key is marked visited before its enumerable attribute is considered,
+/// so a non-enumerable own property correctly shadows an enumerable property
+/// of the same name on a prototype. Each level contributes keys in its
+/// [[OwnPropertyKeys]] order.
+fn enumerate_object_properties(
+    start: js_runtime::object::JsObject,
+) -> Result<Vec<String>, InterpError> {
+    let mut result = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = Some(start);
+    while let Some(object) = current {
+        let namespace = object.borrow().module_namespace.clone();
+        if let Some(namespace) = namespace {
+            // Module namespace [[OwnPropertyKeys]] comes from the sorted export
+            // table rather than the ordinary property map. Its
+            // [[GetOwnProperty]] reads each live binding, so enumeration must
+            // surface a TDZ ReferenceError before yielding any key.
+            for (name, binding) in namespace {
+                binding.get().map_err(binding_error_value)?;
+                if visited.insert(name.clone()) {
+                    result.push(name);
+                }
+            }
+            current = object
+                .borrow()
+                .proto
+                .as_ref()
+                .and_then(obj_as_object)
+                .cloned();
+            continue;
+        }
+        let ordered = object.borrow_mut().own_property_keys_ordered();
+        for key in ordered {
+            let js_runtime::object::PropertyKey::String(name) = key else {
+                continue;
+            };
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let enumerable = {
+                let data = object.borrow();
+                if data.is_exotic_array && name == "length" {
+                    // ArraySetLength is represented by a dictionary entry in
+                    // this runtime, but the exotic descriptor is always
+                    // non-enumerable.
+                    false
+                } else if let Some(view) = &data.typed_array {
+                    matches!(typed_array_index(view, &name), TypedArrayIndex::Valid(_))
+                        || descriptor_is_enumerable(data.properties.get(&name))
+                } else {
+                    descriptor_is_enumerable(data.properties.get(&name))
+                }
+            };
+            if enumerable {
+                result.push(name);
+            }
+        }
+        current = object
+            .borrow()
+            .proto
+            .as_ref()
+            .and_then(obj_as_object)
+            .cloned();
+    }
+    Ok(result)
+}
+
+fn descriptor_is_enumerable(descriptor: Option<&PropertyDescriptor>) -> bool {
+    matches!(
+        descriptor,
+        Some(PropertyDescriptor::Data { attr, .. } | PropertyDescriptor::Accessor { attr, .. })
+            if attr.enumerable
+    )
 }
 
 fn type_error(message: &str) -> Value {

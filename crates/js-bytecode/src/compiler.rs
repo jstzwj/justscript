@@ -3547,10 +3547,14 @@ fn compile_for_in(
             }
         }
     }
-    let src = func.locals.intern("<forin-src>");
-    let idx = func.locals.intern("<forin-idx>");
-    let len = func.locals.intern("<forin-len>");
+    let object = fresh_temp(func, "forin-object");
+    let src = fresh_temp(func, "forin-src");
+    let idx = fresh_temp(func, "forin-idx");
+    let len = fresh_temp(func, "forin-len");
+    let key = fresh_temp(func, "forin-key");
     compile_expr(right, func, ctx);
+    func.emit_bare(Opcode::Dup);
+    func.emit(Instruction::new(Opcode::StaLocal, object));
     func.emit_bare(Opcode::ObjectKeys);
     func.emit(Instruction::new(Opcode::StaLocal, src));
     func.emit(Instruction::new(Opcode::LdaLocal, src));
@@ -3569,6 +3573,15 @@ fn compile_for_in(
     func.emit(Instruction::new(Opcode::LdaLocal, src));
     func.emit(Instruction::new(Opcode::LdaLocal, idx));
     func.emit_bare(Opcode::GetProp);
+    func.emit(Instruction::new(Opcode::StaLocal, key));
+    // EnumerateObjectProperties snapshots candidate keys, but a property
+    // deleted before its turn must not be yielded. Recheck the live object
+    // (including its current prototype chain) immediately before binding.
+    func.emit(Instruction::new(Opcode::LdaLocal, key));
+    func.emit(Instruction::new(Opcode::LdaLocal, object));
+    func.emit_bare(Opcode::In);
+    let jmp_deleted = emit_placeholder(func, Opcode::JumpIfFalse);
+    func.emit(Instruction::new(Opcode::LdaLocal, key));
 
     if for_target_is_using(left) {
         // `for (using x in ...)`: per-iteration disposable scope, disposed on
@@ -3588,6 +3601,11 @@ fn compile_for_in(
         let continue_target = func.here();
         func.emit_bare(Opcode::TryEnd);
         func.emit_bare(Opcode::DisposeResources);
+        // A deleted snapshot key never entered the per-iteration disposable
+        // scope, so it must skip the close sequence and continue at the
+        // shared index update.
+        let update_target = func.here();
+        patch(func, jmp_deleted, update_target);
         // Advance the index.
         let one = ctx.constants.intern_int(1);
         func.emit(Instruction::new(Opcode::LdaLocal, idx));
@@ -3623,6 +3641,7 @@ fn compile_for_in(
     ctx.push_loop(target_labels, true);
     compile_stmt(body, func, ctx, false);
     let update_target = func.here();
+    patch(func, jmp_deleted, update_target);
     let one = ctx.constants.intern_int(1);
     func.emit(Instruction::new(Opcode::LdaLocal, idx));
     func.emit(Instruction::new(Opcode::LdaConst, one));

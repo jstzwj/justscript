@@ -739,7 +739,7 @@ impl Builtin {
                     _ => unreachable!(),
                 }
             }
-            OBJECT_CREATE => return object_create(&args),
+            OBJECT_CREATE => return object_create(interp, module, &args),
             JSON_STRINGIFY => json_stringify(&args),
             PARSE_INT => parse_int(&args),
             PARSE_FLOAT => parse_float(&args),
@@ -5549,7 +5549,11 @@ fn object_get_prototype(args: &[Value]) -> Value {
         .unwrap_or_else(Value::null)
 }
 
-fn object_create(args: &[Value]) -> Result<NativeResult, InterpError> {
+fn object_create(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
     let prototype = args.first().cloned().unwrap_or_else(Value::undefined);
     if !matches!(prototype.data(), ValueData::Null) && !prototype.is_object() {
         return Err(InterpError::Throw(type_error_value(
@@ -5565,7 +5569,11 @@ fn object_create(args: &[Value]) -> Result<NativeResult, InterpError> {
             data.proto = Some(prototype);
         }
     }
-    Ok(NativeResult::Value(Value::object(object)))
+    let result = Value::object(object);
+    if let Some(properties) = args.get(1).filter(|value| !value.is_undefined()) {
+        object_define_properties(interp, module, &[result.clone(), properties.clone()])?;
+    }
+    Ok(NativeResult::Value(result))
 }
 
 fn object_set_prototype(args: &[Value]) -> Result<NativeResult, InterpError> {
@@ -7126,6 +7134,30 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             native_fn("__lookupSetter__", OBJECT_LOOKUP_SETTER),
         ),
     ]);
+    if let ValueData::Object(prototype) = object_prototype.data() {
+        let mut prototype = prototype.borrow_mut();
+        for name in [
+            "hasOwnProperty",
+            "propertyIsEnumerable",
+            "__lookupGetter__",
+            "__lookupSetter__",
+        ] {
+            let Some(mut descriptor) = prototype.properties.remove(name) else {
+                continue;
+            };
+            match &mut descriptor {
+                PropertyDescriptor::Data { attr, .. }
+                | PropertyDescriptor::Accessor { attr, .. } => {
+                    *attr = Attribute {
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                    };
+                }
+            }
+            prototype.insert_string_property(name.to_string(), descriptor);
+        }
+    }
     // NOTE: `@@iterator` is NOT installed on `%ObjectPrototype%` here. It
     // belongs on the realm's real `%ArrayPrototype%` / `%StringPrototype%`
     // (created in `Interpreter::new`), so ordinary objects stay non-iterable
@@ -7189,7 +7221,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     // exists. It is a writable, non-enumerable, configurable data property.
     match object_prototype.data() {
         js_runtime::value::ValueData::Object(proto_handle) => {
-            proto_handle.borrow_mut().properties.insert(
+            proto_handle.borrow_mut().insert_string_property(
                 "constructor".to_string(),
                 js_runtime::object::PropertyDescriptor::Data {
                     value: object_constructor.clone(),
@@ -7217,7 +7249,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             enumerable: false,
             configurable: true,
         };
-        proto.properties.insert(
+        proto.insert_string_property(
             "valueOf".to_string(),
             js_runtime::object::PropertyDescriptor::Data {
                 value: native_fn("valueOf", OBJECT_PROTO_VALUE_OF),
@@ -7236,7 +7268,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 },
             },
         );
-        proto.properties.insert(
+        proto.insert_string_property(
             "toString".to_string(),
             js_runtime::object::PropertyDescriptor::Data {
                 value: native_fn("toString", OBJECT_PROTO_TO_STRING),
@@ -9381,7 +9413,7 @@ fn make_collection_iterator(
 /// during ToPrimitive. Called once from the realm bootstrap.
 pub fn install_array_prototype_methods(array_proto: &JsObject) {
     let mut prototype = array_proto.borrow_mut();
-    prototype.properties.insert(
+    prototype.insert_string_property(
         "toString".to_string(),
         PropertyDescriptor::Data {
             value: native_fn("toString", id::ARRAY_PROTO_TO_STRING),
@@ -9392,7 +9424,7 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
             },
         },
     );
-    prototype.properties.insert(
+    prototype.insert_string_property(
         "splice".to_string(),
         PropertyDescriptor::Data {
             value: native_fn_with_length("splice", id::ARRAY_PROTO_SPLICE, 2),
@@ -9403,10 +9435,25 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
             },
         },
     );
-    prototype.properties.insert(
+    prototype.insert_string_property(
         "slice".to_string(),
         PropertyDescriptor::Data {
             value: native_fn_with_length("slice", id::ARR_SLICE, 2),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    // This method historically came from the virtual array-method fallback.
+    // Materialize it on the real prototype so assignment preserves the
+    // standard non-enumerable descriptor instead of creating an enumerable
+    // own property.
+    prototype.insert_string_property(
+        "reduce".to_string(),
+        PropertyDescriptor::Data {
+            value: native_fn_with_length("reduce", id::ARR_REDUCE, 1),
             attr: Attribute {
                 writable: true,
                 enumerable: false,
