@@ -2759,6 +2759,7 @@ impl Interpreter {
                         initializer.superclass = Some(Box::new(superclass));
                     }
                 }
+                refresh_function_prototype_constructor(&class);
                 self.top().stack.push(class);
             }
             Opcode::SetClassInstanceInitializer => {
@@ -2781,6 +2782,7 @@ impl Interpreter {
                 initializer_function.home_object =
                     Some(Box::new(get_property(&class, &Value::string("prototype"))));
                 class.as_function_mut().unwrap().instance_initializer = Some(Box::new(initializer));
+                refresh_function_prototype_constructor(&class);
                 self.top().stack.push(class);
             }
             Opcode::DefineClassFieldKey => {
@@ -8733,29 +8735,6 @@ impl Interpreter {
                 };
             }
         }
-        let function_value = Value::function(f.clone());
-        if !func.is_generator {
-            if let Some(function_prototype) =
-                f.object.borrow().properties.get("prototype").and_then(
-                    |descriptor| match descriptor {
-                        PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
-                        PropertyDescriptor::Accessor { .. } => None,
-                    },
-                )
-            {
-                function_prototype.borrow_mut().properties.insert(
-                    "constructor".into(),
-                    PropertyDescriptor::Data {
-                        value: function_value,
-                        attr: js_runtime::object::Attribute {
-                            writable: true,
-                            enumerable: false,
-                            configurable: true,
-                        },
-                    },
-                );
-            }
-        }
         // Inherit the caller frame's Module Record identity: a nested function
         // declaration/expression runs in the same Module Record as its enclosing
         // frame. Script/eval frames have `module_instance = None`, so their
@@ -8830,6 +8809,33 @@ impl Interpreter {
         if func.is_class_constructor {
             let brand = self.allocate_private_brand()?;
             f.private_brands.insert(id, brand);
+        }
+        // Install the public prototype's constructor backlink only after the
+        // function has its final CodeId, module identity, captured environments
+        // and private brands. Storing an earlier clone leaves a callable that
+        // shares the public object but cannot resolve its bytecode when code
+        // later reaches it through `instance.constructor` (for example
+        // SpeciesConstructor in ArrayBuffer.prototype.slice).
+        if !func.is_generator {
+            let function_prototype = f.object.borrow().properties.get("prototype").and_then(
+                |descriptor| match descriptor {
+                    PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
+                    PropertyDescriptor::Accessor { .. } => None,
+                },
+            );
+            if let Some(function_prototype) = function_prototype {
+                function_prototype.borrow_mut().properties.insert(
+                    "constructor".into(),
+                    PropertyDescriptor::Data {
+                        value: Value::function(f.clone()),
+                        attr: js_runtime::object::Attribute {
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    },
+                );
+            }
         }
         Ok(f)
     }
@@ -11943,6 +11949,39 @@ fn set_constructor_chain(object: &Value, constructor: &Value) {
         return;
     };
     collect(constructor, &mut object.borrow_mut().constructor_chain);
+}
+
+/// Keep a constructor's public `prototype.constructor` backlink aligned with
+/// the function metadata assembled after `LdaFunction`. Class evaluation adds
+/// the instance initializer and heritage in later opcodes; without refreshing
+/// here, property lookup returns an earlier function clone that shares the
+/// object identity but lacks the final superclass/CodeId/captured state.
+fn refresh_function_prototype_constructor(constructor: &Value) {
+    let Some(function) = constructor.as_function() else {
+        return;
+    };
+    let prototype = function
+        .object
+        .borrow()
+        .properties
+        .get("prototype")
+        .and_then(|descriptor| match descriptor {
+            PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
+            PropertyDescriptor::Accessor { .. } => None,
+        });
+    if let Some(prototype) = prototype {
+        prototype.borrow_mut().insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor.clone(),
+                attr: js_runtime::object::Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
 }
 
 pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bool {

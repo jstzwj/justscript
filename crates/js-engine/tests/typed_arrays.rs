@@ -349,6 +349,65 @@ fn immutable_array_buffers_preserve_reads_and_reject_all_view_writes() {
 }
 
 #[test]
+fn array_buffer_is_view_and_species_slice_follow_internal_slots() {
+    assert!(sync_pass(
+        "var source = new ArrayBuffer(4);
+         new Uint8Array(source).set([1, 2, 3, 4]);
+         assert.sameValue(ArrayBuffer.isView(source), false);
+         assert.sameValue(ArrayBuffer.isView(new Uint8Array(source)), true);
+         assert.sameValue(ArrayBuffer.isView(new DataView(source)), true);
+         assert.sameValue(ArrayBuffer.isView(new Proxy(new Uint8Array(source), {})), false);
+         var larger;
+         source.constructor = { [Symbol.species]: function (length) {
+           assert.sameValue(length, 2);
+           return larger = new ArrayBuffer(4);
+         }};
+         var sliced = source.slice(1, 3);
+         assert.sameValue(sliced, larger);
+         assert.sameValue(sliced.byteLength, 4);
+         assert.compareArray(new Uint8Array(sliced), [2, 3, 0, 0]);
+         source.constructor = { [Symbol.species]: function () {
+           return new ArrayBuffer(1).transferToImmutable();
+         }};
+         assert.throws(TypeError, function () { source.slice(0, 1); });"
+    ));
+}
+
+#[test]
+fn array_buffer_transfer_copies_bytes_detaches_source_and_tracks_resizability() {
+    assert!(sync_pass(
+        "var source = new ArrayBuffer(3, { maxByteLength: 8 });
+         new Uint8Array(source).set([7, 8, 9]);
+         var grown = source.transfer(5);
+         assert.sameValue(source.detached, true);
+         assert.sameValue(source.byteLength, 0);
+         assert.sameValue(grown.resizable, true);
+         assert.sameValue(grown.maxByteLength, 8);
+         assert.compareArray(new Uint8Array(grown), [7, 8, 9, 0, 0]);
+         var fixed = grown.transferToFixedLength(2);
+         assert.sameValue(grown.detached, true);
+         assert.sameValue(fixed.resizable, false);
+         assert.sameValue(fixed.maxByteLength, 2);
+         assert.compareArray(new Uint8Array(fixed), [7, 8]);
+         assert.throws(TypeError, function () { grown.transfer(); });"
+    ));
+}
+
+#[test]
+fn array_buffer_slice_uses_complete_subclass_constructor_identity() {
+    assert!(sync_pass(
+        "class CustomBuffer extends ArrayBuffer {}
+         var source = new CustomBuffer(3);
+         new Uint8Array(source).set([4, 5, 6]);
+         assert.sameValue(source.constructor, CustomBuffer);
+         var sliced = source.slice(1);
+         assert.sameValue(sliced instanceof CustomBuffer, true);
+         assert.sameValue(sliced instanceof ArrayBuffer, true);
+         assert.compareArray(new Uint8Array(sliced), [5, 6]);"
+    ));
+}
+
+#[test]
 fn array_splice_filters_immutable_typed_array_factory_without_losing_holes() {
     assert!(sync_pass(
         "var factories = [function a(){}, function b(){}, function immutable(){}];

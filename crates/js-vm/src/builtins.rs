@@ -385,7 +385,12 @@ pub mod id {
     pub const TEST262_IS_NEGATIVE_ZERO: u16 = 278;
     pub const ARRAY_BUFFER_PROTO_DETACHED: u16 = 279;
     pub const TYPED_ARRAY_PROTO_SLICE: u16 = 280;
-    pub const COUNT: u16 = 281;
+    pub const ARRAY_BUFFER_IS_VIEW: u16 = 281;
+    pub const ARRAY_BUFFER_SPECIES: u16 = 282;
+    pub const ARRAY_BUFFER_PROTO_SLICE: u16 = 283;
+    pub const ARRAY_BUFFER_PROTO_TRANSFER: u16 = 284;
+    pub const ARRAY_BUFFER_PROTO_TRANSFER_TO_FIXED_LENGTH: u16 = 285;
+    pub const COUNT: u16 = 286;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -666,6 +671,15 @@ impl Builtin {
             ARR_FILL => arr_fill(&this, args),
             ARR_AT => arr_at(&this, args),
             ARRAY_PROTO_SPLICE => return array_proto_splice(interp, module, &this, &args),
+            ARRAY_BUFFER_IS_VIEW => Value::boolean(
+                args.first()
+                    .and_then(crate::interp::obj_as_object)
+                    .is_some_and(|object| {
+                        let object = object.borrow();
+                        object.typed_array.is_some() || object.data_view.is_some()
+                    }),
+            ),
+            ARRAY_BUFFER_SPECIES => this,
             TEST262_FORMAT_SIMPLE_VALUE => format_simple_value(&args),
             TEST262_IS_NEGATIVE_ZERO => {
                 Value::boolean(args.first().is_some_and(|value| match value.data() {
@@ -1346,6 +1360,13 @@ impl Builtin {
             ARRAY_BUFFER_PROTO_IMMUTABLE => return array_buffer_slot_getter(&this, "immutable"),
             ARRAY_BUFFER_PROTO_DETACHED => return array_buffer_slot_getter(&this, "detached"),
             ARRAY_BUFFER_PROTO_RESIZE => return array_buffer_resize(interp, module, &this, &args),
+            ARRAY_BUFFER_PROTO_SLICE => return array_buffer_slice(interp, module, &this, &args),
+            ARRAY_BUFFER_PROTO_TRANSFER => {
+                return array_buffer_transfer(interp, module, &this, &args, true)
+            }
+            ARRAY_BUFFER_PROTO_TRANSFER_TO_FIXED_LENGTH => {
+                return array_buffer_transfer(interp, module, &this, &args, false)
+            }
             SHARED_ARRAY_BUFFER_PROTO_BYTE_LENGTH => {
                 return shared_array_buffer_slot_getter(&this, "byteLength")
             }
@@ -3357,7 +3378,7 @@ fn array_proto_splice(
     Ok(NativeResult::Value(removed))
 }
 
-fn mutable_array_buffer_storage(
+fn nonshared_array_buffer_storage(
     this: &Value,
 ) -> Result<js_runtime::object::ArrayBufferStore, InterpError> {
     let storage = array_buffer_storage(this)?;
@@ -3368,18 +3389,38 @@ fn mutable_array_buffer_storage(
                 "operation requires an ArrayBuffer, not a SharedArrayBuffer",
             )));
         }
-        if data.detached {
-            return Err(InterpError::Throw(type_error_value(
-                "operation requires a non-detached ArrayBuffer",
-            )));
-        }
-        if data.immutable {
-            return Err(InterpError::Throw(type_error_value(
-                "operation requires a mutable ArrayBuffer",
-            )));
-        }
     }
     Ok(storage)
+}
+
+fn validate_transfer_source(
+    storage: &js_runtime::object::ArrayBufferStore,
+) -> Result<(), InterpError> {
+    let data = storage.borrow();
+    if data.detached {
+        return Err(InterpError::Throw(type_error_value(
+            "operation requires a non-detached ArrayBuffer",
+        )));
+    }
+    if data.immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "operation requires a mutable ArrayBuffer",
+        )));
+    }
+    Ok(())
+}
+
+fn array_buffer_transfer_length(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    source: &js_runtime::object::ArrayBufferStore,
+    args: &[Value],
+) -> Result<usize, InterpError> {
+    match args.first() {
+        None => Ok(source.borrow().bytes.len()),
+        Some(value) if value.is_undefined() => Ok(source.borrow().bytes.len()),
+        Some(value) => interp.to_index_value(module, value.clone()),
+    }
 }
 
 fn array_buffer_transfer_to_immutable(
@@ -3388,25 +3429,9 @@ fn array_buffer_transfer_to_immutable(
     this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    let source = mutable_array_buffer_storage(this)?;
-    let new_length = match args.first() {
-        None => source.borrow().bytes.len(),
-        Some(value) if value.is_undefined() => source.borrow().bytes.len(),
-        Some(value) => interp.to_index_value(module, value.clone())?,
-    };
-    {
-        let data = source.borrow();
-        if data.detached {
-            return Err(InterpError::Throw(type_error_value(
-                "ArrayBuffer was detached while converting the new length",
-            )));
-        }
-        if data.immutable {
-            return Err(InterpError::Throw(type_error_value(
-                "ArrayBuffer became immutable during transfer",
-            )));
-        }
-    }
+    let source = nonshared_array_buffer_storage(this)?;
+    let new_length = array_buffer_transfer_length(interp, module, &source, args)?;
+    validate_transfer_source(&source)?;
     let (target, target_storage) = array_buffer_object(
         new_length,
         None,
@@ -3426,6 +3451,151 @@ fn array_buffer_transfer_to_immutable(
         source.detached = true;
         source.max_byte_length = None;
     }
+    Ok(NativeResult::Value(target))
+}
+
+fn array_buffer_transfer(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    preserve_resizability: bool,
+) -> Result<NativeResult, InterpError> {
+    let source = nonshared_array_buffer_storage(this)?;
+    let new_length = array_buffer_transfer_length(interp, module, &source, args)?;
+    validate_transfer_source(&source)?;
+    let target_max_byte_length = if preserve_resizability {
+        source.borrow().max_byte_length
+    } else {
+        None
+    };
+    if target_max_byte_length.is_some_and(|max| new_length > max) {
+        return Err(InterpError::Throw(range_error_value(
+            "new ArrayBuffer length exceeds maxByteLength",
+        )));
+    }
+    let (target, target_storage) = array_buffer_object(
+        new_length,
+        target_max_byte_length,
+        interp.array_buffer_prototype(),
+        false,
+        false,
+    )?;
+    {
+        let source_data = source.borrow();
+        let count = source_data.bytes.len().min(new_length);
+        target_storage.borrow_mut().bytes[..count].copy_from_slice(&source_data.bytes[..count]);
+    }
+    {
+        let mut source_data = source.borrow_mut();
+        source_data.bytes.clear();
+        source_data.detached = true;
+        source_data.max_byte_length = None;
+    }
+    Ok(NativeResult::Value(target))
+}
+
+fn array_buffer_slice(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let source = nonshared_array_buffer_storage(this)?;
+    let source_length = {
+        let data = source.borrow();
+        if data.detached {
+            return Err(InterpError::Throw(type_error_value(
+                "ArrayBuffer.prototype.slice receiver is detached",
+            )));
+        }
+        data.bytes.len()
+    };
+    let first = relative_index(
+        to_integer_or_infinity(
+            interp,
+            module,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?,
+        source_length,
+    );
+    let final_index = match args.get(1) {
+        None => source_length,
+        Some(value) if value.is_undefined() => source_length,
+        Some(value) => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            source_length,
+        ),
+    };
+    let new_length = final_index.saturating_sub(first);
+
+    let constructor =
+        interp.get_property_value(module, this, &Value::string("constructor"), this)?;
+    let species = if constructor.is_undefined() {
+        Value::undefined()
+    } else {
+        if !constructor.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "ArrayBuffer constructor property is not an object",
+            )));
+        }
+        interp.get_property_value(
+            module,
+            &constructor,
+            &Value::symbol(js_runtime::value::JsSymbol::species()),
+            &constructor,
+        )?
+    };
+    let target = if species.is_undefined() || species.is_null() {
+        array_buffer_object(
+            new_length,
+            None,
+            interp.array_buffer_prototype(),
+            false,
+            false,
+        )?
+        .0
+    } else {
+        interp.construct_value(
+            module,
+            species.clone(),
+            vec![Value::number(new_length as f64)],
+            species,
+        )?
+    };
+    let target_storage = array_buffer_storage(&target)?;
+    {
+        let target_data = target_storage.borrow();
+        if target_data.shared
+            || target_data.detached
+            || target_data.immutable
+            || target_data.bytes.len() < new_length
+        {
+            return Err(InterpError::Throw(type_error_value(
+                "ArrayBuffer species returned an invalid buffer",
+            )));
+        }
+    }
+    if Rc::ptr_eq(&source, &target_storage) {
+        return Err(InterpError::Throw(type_error_value(
+            "ArrayBuffer species returned the source buffer",
+        )));
+    }
+    let bytes = {
+        let source_data = source.borrow();
+        if source_data.detached {
+            return Err(InterpError::Throw(type_error_value(
+                "ArrayBuffer was detached during species construction",
+            )));
+        }
+        if source_data.bytes.len() < final_index {
+            return Err(InterpError::Throw(type_error_value(
+                "ArrayBuffer shrank during species construction",
+            )));
+        }
+        source_data.bytes[first..first + new_length].to_vec()
+    };
+    target_storage.borrow_mut().bytes[..new_length].copy_from_slice(&bytes);
     Ok(NativeResult::Value(target))
 }
 
@@ -9692,6 +9862,25 @@ pub fn install_iterator_builtins(
     );
     install_method(
         &array_buffer_proto,
+        "slice",
+        make_method("slice", id::ARRAY_BUFFER_PROTO_SLICE, 2),
+    );
+    install_method(
+        &array_buffer_proto,
+        "transfer",
+        make_method("transfer", id::ARRAY_BUFFER_PROTO_TRANSFER, 0),
+    );
+    install_method(
+        &array_buffer_proto,
+        "transferToFixedLength",
+        make_method(
+            "transferToFixedLength",
+            id::ARRAY_BUFFER_PROTO_TRANSFER_TO_FIXED_LENGTH,
+            0,
+        ),
+    );
+    install_method(
+        &array_buffer_proto,
         "transferToImmutable",
         make_method(
             "transferToImmutable",
@@ -9710,7 +9899,8 @@ pub fn install_iterator_builtins(
     );
     if let Some(constructor) = realm.globals.get("ArrayBuffer").cloned() {
         if let Some(function) = constructor.as_function() {
-            function.object.borrow_mut().insert_string_property(
+            let mut object = function.object.borrow_mut();
+            object.insert_string_property(
                 "prototype".into(),
                 PropertyDescriptor::Data {
                     value: Value::object(array_buffer_proto.clone()),
@@ -9718,6 +9908,29 @@ pub fn install_iterator_builtins(
                         writable: false,
                         enumerable: false,
                         configurable: false,
+                    },
+                },
+            );
+            object.insert_string_property(
+                "isView".into(),
+                PropertyDescriptor::Data {
+                    value: make_method("isView", id::ARRAY_BUFFER_IS_VIEW, 1),
+                    attr: method_attr,
+                },
+            );
+            object.insert_symbol_property(
+                js_runtime::value::JsSymbol::species().id,
+                PropertyDescriptor::Accessor {
+                    get: Some(make_method(
+                        "get [Symbol.species]",
+                        id::ARRAY_BUFFER_SPECIES,
+                        0,
+                    )),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
                     },
                 },
             );
