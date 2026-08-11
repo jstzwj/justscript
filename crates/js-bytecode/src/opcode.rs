@@ -396,6 +396,11 @@ pub enum Opcode {
     /// Resolve a name through active object Environment Records, then through
     /// the statically known local/upvalue/global fallback.
     GetName,
+    /// Resolve an identifier used as a CallExpression callee. Pushes
+    /// `[thisValue, function]`: an Object Environment Record contributes its
+    /// `WithBaseObject()` as `thisValue`; every other Environment Record uses
+    /// `undefined`. This preserves the Reference through call evaluation.
+    GetNameForCall,
     SetName,
     /// Resolve an identifier Reference once and retain its Environment Record
     /// in the frame entry keyed by local `operand`. The identifier name is
@@ -488,6 +493,7 @@ impl Opcode {
             | Opcode::InitGlobalLexical
             | Opcode::DeleteGlobal
             | Opcode::GetName
+            | Opcode::GetNameForCall
             | Opcode::SetName
             | Opcode::TypeofName
             | Opcode::DeleteName

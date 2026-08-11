@@ -17,7 +17,7 @@ use crate::module::{
 use crate::opcode::{Instruction, Opcode};
 use js_diagnostics::{DiagResult, Diagnostic};
 use js_syntax::ast::expr::{
-    AssignTarget, CallArg, Expr, MemberExpr, MemberProp, ObjectPropKind, ObjectPropValue,
+    AssignTarget, CallArg, CallExpr, Expr, MemberExpr, MemberProp, ObjectPropKind, ObjectPropValue,
 };
 use js_syntax::ast::lit::Lit;
 use js_syntax::ast::op::{BinOp, UpdateOp};
@@ -863,6 +863,28 @@ fn compile_decl(
                         0u16
                     };
                 if let Some(init) = &d.init {
+                    // VariableDeclaration : BindingIdentifier Initializer
+                    // resolves its binding before evaluating the initializer.
+                    // This matters when an Object Environment Record is live:
+                    // the RHS may delete the property that selected that
+                    // record, but PutValue must still use the original
+                    // Reference rather than resolving the name again.
+                    let prepared_var = match (&kind, &d.name) {
+                        (js_syntax::ast::stmt::VarKind::Var, Pat::Ident { name, .. }) => {
+                            let reference = ctx.resolve_var(name);
+                            if ctx.uses_object_environment_name(&reference) {
+                                Some(prepare_identifier_target(name, func, ctx))
+                            } else {
+                                // A statically selected declarative/global
+                                // binding needs no runtime Reference snapshot;
+                                // retaining one here would add three bytecodes
+                                // to every ordinary `var x = ...`, including
+                                // hot loop bodies.
+                                Some(PreparedAssignmentTarget::Ident(name.clone()))
+                            }
+                        }
+                        _ => None,
+                    };
                     if let Pat::Ident { name, .. } = &d.name {
                         compile_named_evaluation(init, name, func, ctx);
                     } else {
@@ -884,7 +906,11 @@ fn compile_decl(
                     } else {
                         PatternMode::InitializeBinding
                     };
-                    lower_pattern(&d.name, mode, func, ctx);
+                    if let Some(target) = prepared_var {
+                        put_prepared_assignment(target, func, ctx);
+                    } else {
+                        lower_pattern(&d.name, mode, func, ctx);
+                    }
                 // consumes
                 } else if !matches!(kind, js_syntax::ast::stmt::VarKind::Var) {
                     // `let x;` (no initializer): per spec this initializes `x`
@@ -2645,56 +2671,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                     }
                     func.emit(Instruction::new(Opcode::CallMethod, count));
                 }
-                _ => {
-                    compile_expr(&call.callee, func, ctx);
-                    if call
-                        .args
-                        .iter()
-                        .any(|arg| matches!(arg, CallArg::Spread(_)))
-                    {
-                        compile_argument_list(&call.args, func, ctx);
-                        let opcode = if matches!(
-                            call.callee.as_ref(),
-                            Expr::Ident { name, .. } if name == "eval"
-                        ) {
-                            Opcode::CallDirectEvalWithArgumentList
-                        } else {
-                            Opcode::CallWithArgumentList
-                        };
-                        if opcode == Opcode::CallDirectEvalWithArgumentList {
-                            record_direct_eval_environment(func, ctx);
-                        }
-                        func.emit_bare(opcode);
-                        func.annotate_since(start_pc, expr.span());
-                        return;
-                    }
-                    let mut count = 0u16;
-                    for a in &call.args {
-                        match a {
-                            CallArg::Expr(e) => compile_expr(e, func, ctx),
-                            CallArg::Spread(_) => {
-                                ctx.errors.push(Diagnostic::error(
-                                    expr.span(),
-                                    "spread arguments are not supported yet",
-                                ));
-                                func.emit_bare(Opcode::LdaUndefined);
-                            }
-                        }
-                        count += 1;
-                    }
-                    let opcode = if matches!(
-                        call.callee.as_ref(),
-                        Expr::Ident { name, .. } if name == "eval"
-                    ) {
-                        Opcode::CallDirectEval
-                    } else {
-                        Opcode::Call
-                    };
-                    if opcode == Opcode::CallDirectEval {
-                        record_direct_eval_environment(func, ctx);
-                    }
-                    func.emit(Instruction::new(opcode, count));
-                }
+                _ => compile_value_call(call, func, ctx),
             }
         }
         Expr::Function(f) => {
@@ -2816,6 +2793,83 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
         }
     }
     func.annotate_since(start_pc, expr.span());
+}
+
+/// Compile a non-property CallExpression. Kept outside `compile_expr` so the
+/// latter's recursive stack frame does not retain all call-lowering locals at
+/// every expression depth (deep class/initializer trees otherwise approach the
+/// default Rust test-thread stack limit).
+fn compile_value_call(call: &CallExpr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    // A call through an Object Environment Record created by `with` uses
+    // WithBaseObject() as its `this` value. Preserve that Environment Reference
+    // rather than compiling the identifier as a plain value and calling with
+    // undefined. Direct eval keeps its dedicated path below.
+    let dynamic_name = match transparent_callee(call.callee.as_ref()) {
+        Expr::Ident { name, .. } if name != "eval" => {
+            let reference = ctx.resolve_var(name);
+            ctx.uses_object_environment_name(&reference)
+                .then_some(name.as_str())
+        }
+        _ => None,
+    };
+    if let Some(name) = dynamic_name {
+        let name = ctx.constants.intern_str(name);
+        func.emit(Instruction::new(Opcode::GetNameForCall, name));
+    } else {
+        compile_expr(&call.callee, func, ctx);
+    }
+
+    if call
+        .args
+        .iter()
+        .any(|arg| matches!(arg, CallArg::Spread(_)))
+    {
+        compile_argument_list(&call.args, func, ctx);
+        let opcode = if dynamic_name.is_some() {
+            Opcode::CallMethodWithArgumentList
+        } else if matches!(
+            call.callee.as_ref(),
+            Expr::Ident { name, .. } if name == "eval"
+        ) {
+            Opcode::CallDirectEvalWithArgumentList
+        } else {
+            Opcode::CallWithArgumentList
+        };
+        if opcode == Opcode::CallDirectEvalWithArgumentList {
+            record_direct_eval_environment(func, ctx);
+        }
+        func.emit_bare(opcode);
+        return;
+    }
+
+    let mut count = 0u16;
+    for argument in &call.args {
+        match argument {
+            CallArg::Expr(expression) => compile_expr(expression, func, ctx),
+            CallArg::Spread(_) => {
+                ctx.errors.push(Diagnostic::error(
+                    call.span,
+                    "spread arguments are not supported yet",
+                ));
+                func.emit_bare(Opcode::LdaUndefined);
+            }
+        }
+        count += 1;
+    }
+    let opcode = if dynamic_name.is_some() {
+        Opcode::CallMethod
+    } else if matches!(
+        call.callee.as_ref(),
+        Expr::Ident { name, .. } if name == "eval"
+    ) {
+        Opcode::CallDirectEval
+    } else {
+        Opcode::Call
+    };
+    if opcode == Opcode::CallDirectEval {
+        record_direct_eval_environment(func, ctx);
+    }
+    func.emit(Instruction::new(opcode, count));
 }
 
 fn transparent_callee(expression: &Expr) -> &Expr {
@@ -6497,6 +6551,19 @@ impl CompilerCtx {
         if self.with_depth == 0 {
             return current_has_direct_eval
                 && matches!(reference, VarRef::Upvalue(_) | VarRef::Global);
+        }
+        self.uses_object_environment_name(reference)
+    }
+
+    /// Whether an active Object Environment Record can shadow this static
+    /// reference. This is deliberately narrower than `uses_dynamic_name`,
+    /// which also accounts for a function containing direct eval. Operations
+    /// that specifically need `WithBaseObject()` or must retain the selected
+    /// object record across RHS evaluation should use this predicate so direct
+    /// eval alone does not pessimize every global access in the function.
+    fn uses_object_environment_name(&self, reference: &VarRef) -> bool {
+        if self.with_depth == 0 {
+            return false;
         }
         // ECMA-262: a `with` object environment sits on the scope chain at the
         // `with`'s position. A reference is resolved THROUGH the object env

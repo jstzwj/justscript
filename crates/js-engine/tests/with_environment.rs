@@ -149,3 +149,42 @@ fn get_binding_value_rechecks_property_after_unscopables() {
         "#,
     ));
 }
+
+#[test]
+fn identifier_calls_use_the_with_base_object_as_this() {
+    assert!(sync_pass(
+        r#"
+        var getterThis, callThis, escaped;
+        var scope = {
+          get method() {
+            getterThis = this;
+            return function() { callThis = this; };
+          }
+        };
+        with (scope) {
+          method();
+          escaped = function() { return method(); };
+        }
+        assert.sameValue(getterThis, scope);
+        assert.sameValue(callThis, scope);
+        callThis = null;
+        escaped();
+        assert.sameValue(callThis, scope, 'captured object environment');
+        "#,
+    ));
+}
+
+#[test]
+fn var_initializer_keeps_the_pre_rhs_binding_reference() {
+    assert!(sync_pass(
+        r#"
+        var value;
+        var scope = { value: 1 };
+        with (scope) {
+          var value = delete scope.value;
+        }
+        assert.sameValue(scope.value, true);
+        assert.sameValue(value, undefined);
+        "#,
+    ));
+}

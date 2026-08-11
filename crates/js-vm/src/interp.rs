@@ -3144,6 +3144,12 @@ impl Interpreter {
                     value
                 });
             }
+            Opcode::GetNameForCall => {
+                let name = constant_string(module, ins.operand);
+                let (this_value, function) = self.resolve_name_for_call(modules, module, name)?;
+                self.top().stack.push(this_value);
+                self.top().stack.push(function);
+            }
             Opcode::SetName => {
                 let value = self.top().stack.pop();
                 let name = constant_string(module, ins.operand);
@@ -6691,6 +6697,33 @@ impl Interpreter {
             return Ok(Some(object));
         }
         Ok(None)
+    }
+
+    /// Resolve an identifier CallExpression to its `thisValue` and function
+    /// value. Kept outside the main dispatch loop so the temporary Reference
+    /// record does not inflate every recursive VM `step` frame.
+    fn resolve_name_for_call(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        module: &BytecodeModule,
+        name: String,
+    ) -> Result<(Value, Value), InterpError> {
+        let Some(object) = self.with_binding_object(modules, &name)? else {
+            return Ok((Value::undefined(), self.static_name_value(module, &name)?));
+        };
+        let strict = {
+            let frame = self.frames.last().expect("active frame");
+            func_ref(module, frame.func_index).is_strict || module.is_module
+        };
+        let function = self.get_binding_reference_value(
+            modules,
+            &BindingReference::Object {
+                base: object.clone(),
+                name,
+                strict,
+            },
+        )?;
+        Ok((object, function))
     }
 
     /// ResolveBinding for an identifier Reference whose base must survive RHS
