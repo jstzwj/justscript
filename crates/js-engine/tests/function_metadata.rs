@@ -86,6 +86,22 @@ assert.sameValue(E.name, 'E');
 }
 
 #[test]
+fn uninferred_anonymous_functions_have_empty_names() {
+    assert!(sync_pass(
+        r#"
+var ordinary = [function() {}][0];
+var arrow = [() => {}][0];
+var generator = [function*() {}][0];
+var asyncFunction = [async function() {}][0];
+assert.sameValue(ordinary.name, '');
+assert.sameValue(arrow.name, '');
+assert.sameValue(generator.name, '');
+assert.sameValue(asyncFunction.name, '');
+"#,
+    ));
+}
+
+#[test]
 fn bound_constructors_have_construct_but_no_own_prototype() {
     assert!(sync_pass(
         r#"

@@ -1145,7 +1145,12 @@ fn compile_function_value(
     // higher indices).
     let id = (ctx.functions.len() + 1) as u32;
     ctx.functions.push(BytecodeFunction::default());
-    let fname = name.unwrap_or("<anonymous>").to_string();
+    // `BytecodeFunction::name` is the ECMAScript-visible function name, not a
+    // diagnostic label. An anonymous FunctionExpression has the empty string
+    // here; inferred-name sites emit `SetFunctionName` later. Stack formatting
+    // may choose its own `<anonymous>` placeholder without leaking it through
+    // the observable `name` property.
+    let fname = name.unwrap_or("").to_string();
     let mut nested = BytecodeFunction::new(span, fname.clone(), params.len() as u16);
     nested.function_length = expected_argument_count(params);
     nested.is_arrow = is_arrow;
