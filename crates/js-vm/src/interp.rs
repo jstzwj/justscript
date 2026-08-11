@@ -658,7 +658,7 @@ impl Interpreter {
                 );
                 // `%ArrayPrototype%.toString` (join ",") — a real method so it
                 // shadows `%ObjectPrototype%.toString` under ToPrimitive.
-                crate::builtins::install_array_prototype_to_string(&array_proto);
+                crate::builtins::install_array_prototype_methods(&array_proto);
                 // Wire `%PromisePrototype%.constructor = %Promise%` and cache
                 // the realm's `%Promise%` for `PromiseResolve`'s species check.
                 crate::builtins::wire_promise_constructor(&mut realm);
@@ -6380,7 +6380,7 @@ impl Interpreter {
     /// `[[DefineOwnProperty]]` invariants are enforced (extensibility,
     /// non-configurable preservation, etc.). The target is assumed to be an
     /// ordinary object created by the caller.
-    fn create_data_property(
+    pub(crate) fn create_data_property(
         &mut self,
         _modules: &BytecodeGraph<'_>,
         target: &Value,
@@ -7144,6 +7144,11 @@ impl Interpreter {
         }
         let numeric =
             crate::builtins::coerce_typed_array_element(self, modules, view.kind, value.clone())?;
+        if matches!(index, TypedArrayIndex::Valid(_)) && view.storage.borrow().immutable {
+            return Err(InterpError::Throw(type_error(
+                "cannot write to an immutable ArrayBuffer",
+            )));
+        }
         if let TypedArrayIndex::Valid(index) = typed_array_index(view, name) {
             let _ = crate::builtins::write_typed_array_element(view, index, &numeric);
         }
@@ -7207,6 +7212,11 @@ impl Interpreter {
         };
         let numeric =
             crate::builtins::coerce_typed_array_element(self, modules, view.kind, value.clone())?;
+        if view.storage.borrow().immutable {
+            return Err(InterpError::Throw(type_error(
+                "cannot write to an immutable ArrayBuffer",
+            )));
+        }
         if matches!(typed_array_index(view, name), TypedArrayIndex::Valid(current) if current == index)
         {
             let _ = crate::builtins::write_typed_array_element(view, index, &numeric);
@@ -10742,7 +10752,14 @@ fn numeric_pow(a: Value, b: Value) -> Value {
 fn as_int(v: &Value) -> Option<i32> {
     match v.data() {
         ValueData::Integer(i) => Some(*i),
-        ValueData::Number(n) if n.fract() == 0.0 && n.is_finite() => Some(*n as i32),
+        ValueData::Number(n)
+            if n.fract() == 0.0
+                && n.is_finite()
+                && *n >= i32::MIN as f64
+                && *n <= i32::MAX as f64 =>
+        {
+            Some(*n as i32)
+        }
         _ => None,
     }
 }

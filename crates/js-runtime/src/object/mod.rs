@@ -214,6 +214,9 @@ impl TypedArrayKind {
 pub struct ArrayBufferData {
     pub bytes: Vec<u8>,
     pub detached: bool,
+    /// Immutable ArrayBuffers permit reads and view construction but reject
+    /// writes; each write algorithm controls the required validation order.
+    pub immutable: bool,
     /// SharedArrayBuffer and ArrayBuffer use the same backing-store model;
     /// this bit selects the host-visible buffer kind and its allowed mutation.
     pub shared: bool,
@@ -337,7 +340,7 @@ impl TypedArrayData {
             return false;
         };
         let mut storage = self.storage.borrow_mut();
-        if storage.detached || range.end > storage.bytes.len() {
+        if storage.detached || storage.immutable || range.end > storage.bytes.len() {
             return false;
         }
         let bytes: Vec<u8> = match self.kind {
@@ -370,7 +373,7 @@ impl TypedArrayData {
             return false;
         };
         let mut storage = self.storage.borrow_mut();
-        if storage.detached || range.end > storage.bytes.len() {
+        if storage.detached || storage.immutable || range.end > storage.bytes.len() {
             return false;
         }
         storage.bytes[range].copy_from_slice(&value.low_u64().to_le_bytes());

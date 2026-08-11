@@ -507,9 +507,12 @@ fn spawn_execute_one(exe: &Path, root: &Path, path: &Path, variant: Variant) -> 
         Ok(c) => c,
         Err(e) => return RuntimeOutcome::Incomplete(format!("could not spawn child: {e}")),
     };
-    // Wait with a per-test timeout (test262 programs should run in well under a
-    // second; a hung child is killed).
-    const TIMEOUT_SECS: u64 = 10;
+    // Most tests complete in well under a second, but coercion stress tests in
+    // newer proposals deliberately execute thousands of observable conversion
+    // and view-allocation combinations. Keep isolation while leaving enough
+    // headroom for an unoptimized test build; genuine infinite loops are still
+    // killed deterministically.
+    const TIMEOUT_SECS: u64 = 20;
     let outcome = wait_with_timeout(child, TIMEOUT_SECS);
     parse_child_reply(&outcome)
 }

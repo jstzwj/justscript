@@ -377,7 +377,15 @@ pub mod id {
     pub const DATA_VIEW_PROTO_SET_FLOAT64: u16 = 270;
     pub const DATA_VIEW_PROTO_SET_BIGINT64: u16 = 271;
     pub const DATA_VIEW_PROTO_SET_BIGUINT64: u16 = 272;
-    pub const COUNT: u16 = 273;
+    pub const ARRAY_BUFFER_PROTO_IMMUTABLE: u16 = 273;
+    pub const ARRAY_BUFFER_PROTO_TRANSFER_TO_IMMUTABLE: u16 = 274;
+    pub const ARRAY_BUFFER_PROTO_SLICE_TO_IMMUTABLE: u16 = 275;
+    pub const ARRAY_PROTO_SPLICE: u16 = 276;
+    pub const TEST262_FORMAT_SIMPLE_VALUE: u16 = 277;
+    pub const TEST262_IS_NEGATIVE_ZERO: u16 = 278;
+    pub const ARRAY_BUFFER_PROTO_DETACHED: u16 = 279;
+    pub const TYPED_ARRAY_PROTO_SLICE: u16 = 280;
+    pub const COUNT: u16 = 281;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -612,6 +620,12 @@ impl NativeFn for Builtin {
             ASSERT_THROWS => assert_throws(interp, module, &args),
             TYPED_ARRAY_FROM => typed_array_from(interp, module, &this, &args),
             TYPED_ARRAY_OF => typed_array_of(interp, module, &this, &args),
+            ARRAY_BUFFER_PROTO_TRANSFER_TO_IMMUTABLE => {
+                array_buffer_transfer_to_immutable(interp, module, &this, &args)
+            }
+            ARRAY_BUFFER_PROTO_SLICE_TO_IMMUTABLE => {
+                array_buffer_slice_to_immutable(interp, module, &this, &args)
+            }
             _ => self.call_fallback(interp, module, this, _f, args, is_construct),
         }
     }
@@ -634,7 +648,7 @@ impl Builtin {
             ARR_POP => arr_pop(&this),
             ARR_SHIFT => arr_shift(&this),
             ARR_JOIN => arr_join(&this, args),
-            ARR_SLICE => arr_slice(&this, args, interp.array_prototype()),
+            ARR_SLICE => return array_proto_slice(interp, module, &this, &args),
             ARR_CONCAT => arr_concat(&this, args, interp.array_prototype()),
             ARR_INDEX_OF => arr_index_of(&this, args),
             ARR_INCLUDES => Value::boolean(arr_find(&this, &args).is_some()),
@@ -651,6 +665,14 @@ impl Builtin {
             ARR_FLAT => arr_flat(&this, args, interp.array_prototype()),
             ARR_FILL => arr_fill(&this, args),
             ARR_AT => arr_at(&this, args),
+            ARRAY_PROTO_SPLICE => return array_proto_splice(interp, module, &this, &args),
+            TEST262_FORMAT_SIMPLE_VALUE => format_simple_value(&args),
+            TEST262_IS_NEGATIVE_ZERO => {
+                Value::boolean(args.first().is_some_and(|value| match value.data() {
+                    ValueData::Number(number) => *number == 0.0 && number.is_sign_negative(),
+                    _ => false,
+                }))
+            }
             STR_CHAR_AT => str_char_at(&this, args),
             STR_CHAR_CODE_AT => str_char_code_at(&this, args),
             STR_SLICE => str_slice(&this, args),
@@ -1314,12 +1336,15 @@ impl Builtin {
             TYPED_ARRAY_PROTO_SUBARRAY => {
                 return typed_array_subarray(interp, module, &this, &args)
             }
+            TYPED_ARRAY_PROTO_SLICE => return typed_array_slice(interp, module, &this, &args),
             TYPED_ARRAY_PROTO_SET => return typed_array_set(interp, module, &this, &args),
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
             }
             ARRAY_BUFFER_PROTO_RESIZABLE => return array_buffer_slot_getter(&this, "resizable"),
+            ARRAY_BUFFER_PROTO_IMMUTABLE => return array_buffer_slot_getter(&this, "immutable"),
+            ARRAY_BUFFER_PROTO_DETACHED => return array_buffer_slot_getter(&this, "detached"),
             ARRAY_BUFFER_PROTO_RESIZE => return array_buffer_resize(interp, module, &this, &args),
             SHARED_ARRAY_BUFFER_PROTO_BYTE_LENGTH => {
                 return shared_array_buffer_slot_getter(&this, "byteLength")
@@ -2508,6 +2533,110 @@ fn typed_array_subarray(
     Ok(NativeResult::Value(Value::object(result)))
 }
 
+fn typed_array_slice(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let view = crate::interp::obj_as_object(this)
+        .and_then(|object| object.borrow().typed_array.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "TypedArray.prototype.slice called on incompatible receiver",
+            ))
+        })?;
+    let length = view.current_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value("TypedArray is detached or out of bounds"))
+    })?;
+    let start = match args.first() {
+        Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
+        None => 0.0,
+    };
+    let first = relative_index(start, length);
+    let end = match args.get(1) {
+        None => length,
+        Some(value) if value.is_undefined() => length,
+        Some(value) => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            length,
+        ),
+    };
+    let count = end.saturating_sub(first);
+    let (target, target_view) = typed_array_species_create(interp, module, this, view.kind, count)?;
+    let current_length = view.current_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value(
+            "source TypedArray became detached or out of bounds",
+        ))
+    })?;
+    if first
+        .checked_add(count)
+        .is_none_or(|end| end > current_length)
+    {
+        return Err(InterpError::Throw(type_error_value(
+            "source TypedArray became too short during species construction",
+        )));
+    }
+    for offset in 0..count {
+        let value = view.get(first + offset).unwrap_or_else(Value::undefined);
+        store_typed_array_element(interp, module, &target_view, offset, value)?;
+    }
+    Ok(NativeResult::Value(target))
+}
+
+fn typed_array_species_create(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    source: &Value,
+    default_kind: TypedArrayKind,
+    length: usize,
+) -> Result<(Value, TypedArrayData), InterpError> {
+    let default_create = |interp: &mut Interpreter| {
+        typed_array_from_values(interp, module, default_kind, length, Vec::new())
+            .and_then(|target| validate_typed_array_create(target, length))
+    };
+    let mut constructor =
+        interp.get_property_value(module, source, &Value::string("constructor"), source)?;
+    if constructor.is_undefined() {
+        return default_create(interp);
+    }
+    if !constructor.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray constructor property is not an object",
+        )));
+    }
+    constructor = interp.get_property_value(
+        module,
+        &constructor,
+        &Value::symbol(js_runtime::value::JsSymbol::species()),
+        &constructor,
+    )?;
+    if constructor.is_null() || constructor.is_undefined() {
+        return default_create(interp);
+    }
+    if !constructor
+        .as_function()
+        .is_some_and(|function| function.is_constructor)
+    {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray species is not a constructor",
+        )));
+    }
+    let target = interp.construct_value(
+        module,
+        constructor.clone(),
+        vec![array_length_value(length)],
+        constructor,
+    )?;
+    let (target, view) = validate_typed_array_create(target, length)?;
+    if view.kind.is_bigint() != default_kind.is_bigint() {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray species has a different content type",
+        )));
+    }
+    Ok((target, view))
+}
+
 fn typed_array_set(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -2521,6 +2650,11 @@ fn typed_array_set(
                 "TypedArray.prototype.set called on incompatible receiver",
             ))
         })?;
+    if target.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot write to an immutable ArrayBuffer",
+        )));
+    }
     let initial_target_length = target
         .current_length()
         .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
@@ -2612,6 +2746,11 @@ fn validate_typed_array_create(
                 "TypedArray constructor did not return a TypedArray",
             ))
         })?;
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray constructor returned an immutable destination",
+        )));
+    }
     let actual_length = view
         .current_length()
         .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
@@ -2811,6 +2950,8 @@ fn array_buffer_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, In
             storage.max_byte_length.unwrap_or(storage.bytes.len()) as f64
         }),
         "resizable" => Value::boolean(storage.max_byte_length.is_some()),
+        "immutable" => Value::boolean(storage.immutable),
+        "detached" => Value::boolean(storage.detached),
         _ => unreachable!(),
     };
     Ok(NativeResult::Value(value))
@@ -2825,7 +2966,7 @@ fn array_buffer_resize(
     let storage = array_buffer_storage(this)?;
     {
         let data = storage.borrow();
-        if data.shared || data.max_byte_length.is_none() {
+        if data.shared || data.immutable || data.max_byte_length.is_none() {
             return Err(InterpError::Throw(type_error_value(
                 "ArrayBuffer is not resizable",
             )));
@@ -2950,6 +3091,406 @@ fn relative_index(index: f64, length: usize) -> usize {
     }
 }
 
+fn array_index_value(index: usize) -> Value {
+    Value::string(index.to_string())
+}
+
+fn array_length_value(length: usize) -> Value {
+    if length <= i32::MAX as usize {
+        Value::integer(length as i32)
+    } else {
+        Value::number(length as f64)
+    }
+}
+
+fn set_property_or_throw(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+    key: &Value,
+    value: Value,
+) -> Result<(), InterpError> {
+    if interp.set_property_value(module, object, key, value, object)? {
+        Ok(())
+    } else {
+        Err(InterpError::Throw(type_error_value(
+            "Array.prototype.splice could not set a property",
+        )))
+    }
+}
+
+fn create_index_data_property_or_throw(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+    index: usize,
+    value: Value,
+) -> Result<(), InterpError> {
+    interp.create_data_property(
+        module,
+        object,
+        &PropertyKey::String(index.to_string()),
+        value,
+    )
+}
+
+fn delete_property_or_throw(object: &Value, key: &Value) -> Result<(), InterpError> {
+    if crate::interp::delete_property_strict(object, key, false)? {
+        Ok(())
+    } else {
+        Err(InterpError::Throw(type_error_value(
+            "Array.prototype.splice could not delete a property",
+        )))
+    }
+}
+
+fn array_create_with_length(interp: &Interpreter, length: usize) -> Result<Value, InterpError> {
+    if length > u32::MAX as usize {
+        return Err(InterpError::Throw(range_error_value(
+            "Array length exceeds 2^32 - 1",
+        )));
+    }
+    let array = make_array(Vec::new(), interp.array_prototype());
+    let _ = crate::interp::set_property_checked(
+        &array,
+        &Value::string("length"),
+        array_length_value(length),
+    );
+    Ok(array)
+}
+
+fn array_species_create(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    original: &Value,
+    length: usize,
+) -> Result<Value, InterpError> {
+    let is_array = crate::interp::obj_as_object(original)
+        .is_some_and(|object| object.borrow().is_exotic_array);
+    if !is_array {
+        return array_create_with_length(interp, length);
+    }
+
+    let mut constructor =
+        interp.get_property_value(module, original, &Value::string("constructor"), original)?;
+    if constructor.is_object() {
+        constructor = interp.get_property_value(
+            module,
+            &constructor,
+            &Value::symbol(js_runtime::value::JsSymbol::species()),
+            &constructor,
+        )?;
+        if constructor.is_null() {
+            constructor = Value::undefined();
+        }
+    }
+    if constructor.is_undefined() {
+        return array_create_with_length(interp, length);
+    }
+    if !constructor
+        .as_function()
+        .is_some_and(|function| function.is_constructor)
+    {
+        return Err(InterpError::Throw(type_error_value(
+            "Array species is not a constructor",
+        )));
+    }
+    interp.construct_value(
+        module,
+        constructor.clone(),
+        vec![array_length_value(length)],
+        constructor,
+    )
+}
+
+fn array_proto_slice(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if this.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "Array.prototype.slice called on null or undefined",
+        )));
+    }
+    let length_value = interp.get_property_value(module, this, &Value::string("length"), this)?;
+    let length = interp.to_length_value(module, length_value)?;
+    let start = match args.first() {
+        Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
+        None => 0.0,
+    };
+    let first = relative_index(start, length);
+    let end = match args.get(1) {
+        None => length,
+        Some(value) if value.is_undefined() => length,
+        Some(value) => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            length,
+        ),
+    };
+    let count = end.saturating_sub(first);
+    let result = array_species_create(interp, module, this, count)?;
+    for offset in 0..count {
+        let from = array_index_value(first + offset);
+        if interp.has_property_value(module, this, &from)? {
+            let value = interp.get_property_value(module, this, &from, this)?;
+            create_index_data_property_or_throw(interp, module, &result, offset, value)?;
+        }
+    }
+    set_property_or_throw(
+        interp,
+        module,
+        &result,
+        &Value::string("length"),
+        array_length_value(count),
+    )?;
+    Ok(NativeResult::Value(result))
+}
+
+/// ECMA-262 Array.prototype.splice. The movement phase deliberately goes
+/// through observable HasProperty/Get/Set/Delete operations: sparse arrays and
+/// generic array-like receivers retain holes, and inherited accessors keep the
+/// specified left-to-right/right-to-left order.
+fn array_proto_splice(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if this.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "Array.prototype.splice called on null or undefined",
+        )));
+    }
+    let length_value = interp.get_property_value(module, this, &Value::string("length"), this)?;
+    let length = interp.to_length_value(module, length_value)?;
+
+    let start = match args.first() {
+        Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
+        None => 0.0,
+    };
+    let actual_start = relative_index(start, length);
+    let insert_count = args.len().saturating_sub(2);
+    let actual_delete_count = match args.len() {
+        0 => 0,
+        1 => length - actual_start,
+        _ => {
+            let requested = to_integer_or_infinity(interp, module, args[1].clone())?;
+            if requested <= 0.0 || requested.is_nan() {
+                0
+            } else if requested == f64::INFINITY {
+                length - actual_start
+            } else {
+                (requested as usize).min(length - actual_start)
+            }
+        }
+    };
+    let new_length = length
+        .checked_sub(actual_delete_count)
+        .and_then(|value| value.checked_add(insert_count))
+        .filter(|value| *value <= 9_007_199_254_740_991usize.min(usize::MAX))
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Array.prototype.splice result exceeds the maximum safe length",
+            ))
+        })?;
+    let removed = array_species_create(interp, module, this, actual_delete_count)?;
+    for index in 0..actual_delete_count {
+        let from = array_index_value(actual_start + index);
+        if interp.has_property_value(module, this, &from)? {
+            let value = interp.get_property_value(module, this, &from, this)?;
+            create_index_data_property_or_throw(interp, module, &removed, index, value)?;
+        }
+    }
+    set_property_or_throw(
+        interp,
+        module,
+        &removed,
+        &Value::string("length"),
+        array_length_value(actual_delete_count),
+    )?;
+
+    if insert_count < actual_delete_count {
+        for index in actual_start..(length - actual_delete_count) {
+            let from = array_index_value(index + actual_delete_count);
+            let to = array_index_value(index + insert_count);
+            if interp.has_property_value(module, this, &from)? {
+                let value = interp.get_property_value(module, this, &from, this)?;
+                set_property_or_throw(interp, module, this, &to, value)?;
+            } else {
+                delete_property_or_throw(this, &to)?;
+            }
+        }
+        for index in (new_length..length).rev() {
+            delete_property_or_throw(this, &array_index_value(index))?;
+        }
+    } else if insert_count > actual_delete_count {
+        for index in (actual_start..(length - actual_delete_count)).rev() {
+            let from = array_index_value(index + actual_delete_count);
+            let to = array_index_value(index + insert_count);
+            if interp.has_property_value(module, this, &from)? {
+                let value = interp.get_property_value(module, this, &from, this)?;
+                set_property_or_throw(interp, module, this, &to, value)?;
+            } else {
+                delete_property_or_throw(this, &to)?;
+            }
+        }
+    }
+
+    for (offset, item) in args.iter().skip(2).enumerate() {
+        set_property_or_throw(
+            interp,
+            module,
+            this,
+            &array_index_value(actual_start + offset),
+            item.clone(),
+        )?;
+    }
+    set_property_or_throw(
+        interp,
+        module,
+        this,
+        &Value::string("length"),
+        array_length_value(new_length),
+    )?;
+    Ok(NativeResult::Value(removed))
+}
+
+fn mutable_array_buffer_storage(
+    this: &Value,
+) -> Result<js_runtime::object::ArrayBufferStore, InterpError> {
+    let storage = array_buffer_storage(this)?;
+    {
+        let data = storage.borrow();
+        if data.shared {
+            return Err(InterpError::Throw(type_error_value(
+                "operation requires an ArrayBuffer, not a SharedArrayBuffer",
+            )));
+        }
+        if data.detached {
+            return Err(InterpError::Throw(type_error_value(
+                "operation requires a non-detached ArrayBuffer",
+            )));
+        }
+        if data.immutable {
+            return Err(InterpError::Throw(type_error_value(
+                "operation requires a mutable ArrayBuffer",
+            )));
+        }
+    }
+    Ok(storage)
+}
+
+fn array_buffer_transfer_to_immutable(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let source = mutable_array_buffer_storage(this)?;
+    let new_length = match args.first() {
+        None => source.borrow().bytes.len(),
+        Some(value) if value.is_undefined() => source.borrow().bytes.len(),
+        Some(value) => interp.to_index_value(module, value.clone())?,
+    };
+    {
+        let data = source.borrow();
+        if data.detached {
+            return Err(InterpError::Throw(type_error_value(
+                "ArrayBuffer was detached while converting the new length",
+            )));
+        }
+        if data.immutable {
+            return Err(InterpError::Throw(type_error_value(
+                "ArrayBuffer became immutable during transfer",
+            )));
+        }
+    }
+    let (target, target_storage) = array_buffer_object(
+        new_length,
+        None,
+        interp.array_buffer_prototype(),
+        false,
+        false,
+    )?;
+    {
+        let source_data = source.borrow();
+        let count = source_data.bytes.len().min(new_length);
+        target_storage.borrow_mut().bytes[..count].copy_from_slice(&source_data.bytes[..count]);
+    }
+    target_storage.borrow_mut().immutable = true;
+    {
+        let mut source = source.borrow_mut();
+        source.bytes.clear();
+        source.detached = true;
+        source.max_byte_length = None;
+    }
+    Ok(NativeResult::Value(target))
+}
+
+fn array_buffer_slice_to_immutable(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let source = array_buffer_storage(this)?;
+    let source_length = {
+        let data = source.borrow();
+        if data.shared {
+            return Err(InterpError::Throw(type_error_value(
+                "sliceToImmutable receiver is a SharedArrayBuffer",
+            )));
+        }
+        if data.detached {
+            return Err(InterpError::Throw(type_error_value(
+                "sliceToImmutable receiver is detached",
+            )));
+        }
+        data.bytes.len()
+    };
+    let start = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let first = relative_index(start, source_length);
+    let final_index = match args.get(1) {
+        None => source_length,
+        Some(value) if value.is_undefined() => source_length,
+        Some(value) => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            source_length,
+        ),
+    };
+    let new_length = final_index.saturating_sub(first);
+    let bytes = {
+        let data = source.borrow();
+        if data.detached {
+            return Err(InterpError::Throw(type_error_value(
+                "ArrayBuffer was detached while resolving slice bounds",
+            )));
+        }
+        if data.bytes.len() < final_index {
+            return Err(InterpError::Throw(range_error_value(
+                "ArrayBuffer shrank below the resolved slice bound",
+            )));
+        }
+        data.bytes[first..first + new_length].to_vec()
+    };
+    let (target, target_storage) = array_buffer_object(
+        new_length,
+        None,
+        interp.array_buffer_prototype(),
+        false,
+        false,
+    )?;
+    target_storage.borrow_mut().bytes.copy_from_slice(&bytes);
+    target_storage.borrow_mut().immutable = true;
+    Ok(NativeResult::Value(target))
+}
+
 fn shared_array_buffer_slice(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -3062,6 +3603,7 @@ fn array_buffer_object(
     let storage = Rc::new(RefCell::new(ArrayBufferData {
         bytes,
         detached: false,
+        immutable: false,
         shared,
         pending_allocation_error: exceeds_host_limit,
         max_byte_length,
@@ -3205,6 +3747,11 @@ fn data_view_set(
     kind: DataViewElement,
 ) -> Result<NativeResult, InterpError> {
     let view = data_view_data(this)?;
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot write to an immutable ArrayBuffer",
+        )));
+    }
     let index = interp.to_index_value(
         module,
         args.first().cloned().unwrap_or_else(Value::undefined),
@@ -3398,6 +3945,9 @@ pub(crate) fn write_typed_array_element(
     index: usize,
     numeric: &Value,
 ) -> bool {
+    if view.storage.borrow().immutable {
+        return false;
+    }
     match numeric.data() {
         ValueData::BigInt(bigint) => view.set_bigint(index, bigint),
         ValueData::Integer(number) => view.set_number(index, *number as f64),
@@ -3413,6 +3963,11 @@ pub(crate) fn store_typed_array_element(
     index: usize,
     value: Value,
 ) -> Result<(), InterpError> {
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot write to an immutable ArrayBuffer",
+        )));
+    }
     let numeric = coerce_typed_array_element(interp, module, view.kind, value)?;
     let stored = write_typed_array_element(view, index, &numeric);
     if stored {
@@ -5126,6 +5681,9 @@ fn object_define_property_value(
     let crate::interp::TypedArrayIndex::Valid(index) = index else {
         return reject("Cannot define an invalid TypedArray index");
     };
+    if view.storage.borrow().immutable {
+        return reject("Cannot define an element on an immutable TypedArray");
+    }
     if presence.get
         || presence.set
         || (presence.configurable && !descriptor.configurable())
@@ -5496,22 +6054,6 @@ fn arr_join(this: &Value, args: Vec<Value>) -> Value {
         })
         .collect();
     Value::string(parts.join(&sep))
-}
-
-fn arr_slice(this: &Value, args: Vec<Value>, array_proto: Option<Value>) -> Value {
-    let len = array_len(this) as isize;
-    let start = clamp_index(arg_int(&args, 0).unwrap_or(0) as isize, len);
-    let end = match arg_int(&args, 1) {
-        Some(e) => clamp_index(e as isize, len),
-        None => len,
-    };
-    let mut out = Vec::new();
-    let mut i = start;
-    while i < end {
-        out.push(array_get(this, i as usize));
-        i += 1;
-    }
-    make_array(out, array_proto)
 }
 
 fn arr_concat(this: &Value, args: Vec<Value>, array_proto: Option<Value>) -> Value {
@@ -7189,6 +7731,17 @@ fn json_quote(s: &str) -> String {
     out
 }
 
+fn format_simple_value(args: &[Value]) -> Value {
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    let formatted = match value.data() {
+        ValueData::String(string) => json_quote(string.as_str()),
+        ValueData::BigInt(bigint) => format!("{}n", bigint.0),
+        ValueData::Number(number) if *number == 0.0 && number.is_sign_negative() => "-0".into(),
+        _ => to_string(&value),
+    };
+    Value::string(formatted)
+}
+
 fn json_number(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e21 {
         format!("{}", n as i64)
@@ -7725,6 +8278,9 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     // wraps it to throw on mismatch.
     let compare_array_value = native_fn("compareArray", COMPARE_ARRAY);
     let is_primitive_value = native_fn_with_length("isPrimitive", TEST262_IS_PRIMITIVE, 1);
+    let format_simple_value =
+        native_fn_with_length("formatSimpleValue", TEST262_FORMAT_SIMPLE_VALUE, 1);
+    let is_negative_zero = native_fn_with_length("isNegativeZero", TEST262_IS_NEGATIVE_ZERO, 1);
 
     // `%AbstractModuleSource%`: host-only constructor surfaced as
     // `$262.AbstractModuleSource` per INTERPRETING.md. It is intentionally NOT
@@ -7743,6 +8299,8 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     globals.insert("$262".to_string(), dollar_262_value.clone());
     globals.insert("compareArray".to_string(), compare_array_value.clone());
     globals.insert("isPrimitive".to_string(), is_primitive_value.clone());
+    globals.insert("formatSimpleValue".to_string(), format_simple_value.clone());
+    globals.insert("isNegativeZero".to_string(), is_negative_zero.clone());
 
     // Mirror the harness bindings onto the real global object so
     // `globalThis.assert` / `globalThis.$DONE` (used by `asyncHelpers.js`'s
@@ -7774,6 +8332,14 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
         obj.properties.insert(
             "compareArray".into(),
             js_runtime::object::PropertyDescriptor::data(compare_array_value),
+        );
+        obj.properties.insert(
+            "formatSimpleValue".into(),
+            js_runtime::object::PropertyDescriptor::data(format_simple_value),
+        );
+        obj.properties.insert(
+            "isNegativeZero".into(),
+            js_runtime::object::PropertyDescriptor::data(is_negative_zero),
         );
     }
 }
@@ -8643,11 +9209,34 @@ fn make_collection_iterator(
 /// Install a real non-enumerable `%ArrayPrototype%.toString` (join ",") on the
 /// realm's array prototype so it shadows the generic `%ObjectPrototype%.toString`
 /// during ToPrimitive. Called once from the realm bootstrap.
-pub fn install_array_prototype_to_string(array_proto: &JsObject) {
-    array_proto.borrow_mut().properties.insert(
+pub fn install_array_prototype_methods(array_proto: &JsObject) {
+    let mut prototype = array_proto.borrow_mut();
+    prototype.properties.insert(
         "toString".to_string(),
         PropertyDescriptor::Data {
             value: native_fn("toString", id::ARRAY_PROTO_TO_STRING),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    prototype.properties.insert(
+        "splice".to_string(),
+        PropertyDescriptor::Data {
+            value: native_fn_with_length("splice", id::ARRAY_PROTO_SPLICE, 2),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    prototype.properties.insert(
+        "slice".to_string(),
+        PropertyDescriptor::Data {
+            value: native_fn_with_length("slice", id::ARR_SLICE, 2),
             attr: Attribute {
                 writable: true,
                 enumerable: false,
@@ -8925,6 +9514,11 @@ pub fn install_iterator_builtins(
     );
     install_method(
         &typed_array_proto,
+        "slice",
+        make_method("slice", id::TYPED_ARRAY_PROTO_SLICE, 2),
+    );
+    install_method(
+        &typed_array_proto,
         "set",
         make_method("set", id::TYPED_ARRAY_PROTO_SET, 1),
     );
@@ -9075,6 +9669,8 @@ pub fn install_iterator_builtins(
         ("byteLength", id::ARRAY_BUFFER_PROTO_BYTE_LENGTH),
         ("maxByteLength", id::ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH),
         ("resizable", id::ARRAY_BUFFER_PROTO_RESIZABLE),
+        ("immutable", id::ARRAY_BUFFER_PROTO_IMMUTABLE),
+        ("detached", id::ARRAY_BUFFER_PROTO_DETACHED),
     ] {
         array_buffer_proto.borrow_mut().insert_string_property(
             name.into(),
@@ -9093,6 +9689,24 @@ pub fn install_iterator_builtins(
         &array_buffer_proto,
         "resize",
         make_method("resize", id::ARRAY_BUFFER_PROTO_RESIZE, 1),
+    );
+    install_method(
+        &array_buffer_proto,
+        "transferToImmutable",
+        make_method(
+            "transferToImmutable",
+            id::ARRAY_BUFFER_PROTO_TRANSFER_TO_IMMUTABLE,
+            0,
+        ),
+    );
+    install_method(
+        &array_buffer_proto,
+        "sliceToImmutable",
+        make_method(
+            "sliceToImmutable",
+            id::ARRAY_BUFFER_PROTO_SLICE_TO_IMMUTABLE,
+            2,
+        ),
     );
     if let Some(constructor) = realm.globals.get("ArrayBuffer").cloned() {
         if let Some(function) = constructor.as_function() {

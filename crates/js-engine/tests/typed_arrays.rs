@@ -324,6 +324,55 @@ fn data_view_constructor_revalidates_bounds_after_new_target_prototype_access() 
 }
 
 #[test]
+fn immutable_array_buffers_preserve_reads_and_reject_all_view_writes() {
+    assert!(sync_pass(
+        "var source = new ArrayBuffer(4);
+         new Uint8Array(source).set([1, 2, 3, 4]);
+         var immutable = source.transferToImmutable();
+         assert.sameValue(source.byteLength, 0);
+         assert.sameValue(immutable.immutable, true);
+         assert.sameValue(immutable.resizable, false);
+         assert.compareArray(new Uint8Array(immutable), [1, 2, 3, 4]);
+         assert.sameValue(new DataView(immutable).getUint16(0), 0x0102);
+         var calls = 0;
+         assert.throws(TypeError, function () {
+           new DataView(immutable).setUint8({ valueOf: function () { calls++; return 0; } }, 9);
+         });
+         assert.sameValue(calls, 0);
+         assert.throws(TypeError, function () { Reflect.set(new Uint8Array(immutable), '0', 9); });
+         assert.throws(TypeError, function () { immutable.transferToImmutable(); });
+         var copy = immutable.sliceToImmutable(1, 3);
+         assert.sameValue(copy.immutable, true);
+         assert.compareArray(new Uint8Array(copy), [2, 3]);
+         assert.compareArray(new Uint8Array(immutable), [1, 2, 3, 4]);"
+    ));
+}
+
+#[test]
+fn array_splice_filters_immutable_typed_array_factory_without_losing_holes() {
+    assert!(sync_pass(
+        "var factories = [function a(){}, function b(){}, function immutable(){}];
+         factories.splice(2, 1);
+         assert.sameValue(factories.length, 2);
+         assert.sameValue(factories[0].name, 'a');
+         assert.sameValue(factories[1].name, 'b');
+         var sparse = [0, , 2, 3];
+         var removed = sparse.splice(1, 2, 7);
+         assert.sameValue(removed.length, 2);
+         assert.sameValue(0 in removed, false);
+         assert.sameValue(removed[1], 2);
+         assert.compareArray(sparse, [0, 7, 3]);
+         var generic = {0: 'x', 2: 'z', length: 3};
+         removed = Array.prototype.splice.call(generic, 0, 2, 'a');
+         assert.sameValue(removed[0], 'x');
+         assert.sameValue(1 in removed, false);
+         assert.sameValue(generic[0], 'a');
+         assert.sameValue(generic[1], 'z');
+         assert.sameValue(generic.length, 2);"
+    ));
+}
+
+#[test]
 fn typed_array_from_and_of_use_typed_array_create_and_element_conversion() {
     assert!(sync_pass(
         "assert.sameValue(Uint8Array.from, Int16Array.from);
