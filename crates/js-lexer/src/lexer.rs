@@ -311,7 +311,7 @@ impl<'a> Lexer<'a> {
         let mut saw_bare_k = false;
         loop {
             let c = self.cursor.first();
-            if c == EOF_CHAR {
+            if self.cursor.is_eof() {
                 invalid = true; // unterminated
                 break;
             }
@@ -322,7 +322,7 @@ impl<'a> Lexer<'a> {
             if c == '\\' {
                 self.cursor.bump(); // consume '\'
                 let e = self.cursor.first();
-                if e == EOF_CHAR || is_line_terminator(e) {
+                if self.cursor.is_eof() || is_line_terminator(e) {
                     invalid = true; // incomplete backslash sequence
                     break;
                 }
@@ -447,7 +447,7 @@ impl<'a> Lexer<'a> {
         // chars don't re-lex as a stray identifier.
         let mut flags = String::new();
         let mut seen: u32 = 0;
-        while is_id_continue(self.cursor.first()) {
+        while !self.cursor.is_eof() && is_id_continue(self.cursor.first()) {
             let f = self.cursor.first();
             flags.push(f);
             let bit = match f {
@@ -479,14 +479,14 @@ impl<'a> Lexer<'a> {
     /// an empty name, an invalid name char, or a missing `>`.
     fn read_regex_name(&mut self) -> Option<String> {
         let first = self.cursor.first();
-        if !is_id_start(first) || first == EOF_CHAR || is_line_terminator(first) {
+        if self.cursor.is_eof() || !is_id_start(first) || is_line_terminator(first) {
             return None; // empty name (`>`) or invalid start
         }
         let mut name = String::new();
         name.push(first);
         self.cursor.bump();
         while is_id_continue(self.cursor.first())
-            && self.cursor.first() != EOF_CHAR
+            && !self.cursor.is_eof()
             && !is_line_terminator(self.cursor.first())
         {
             name.push(self.cursor.first());
@@ -680,7 +680,7 @@ impl<'a> Lexer<'a> {
             return Some(self.read_unicode_escape().unwrap_or('\0'));
         }
         let c = self.cursor.first();
-        if c == EOF_CHAR {
+        if self.cursor.is_eof() {
             return None;
         }
         // A non-id char ends the identifier.
@@ -1151,6 +1151,14 @@ mod regex_tests {
         assert!(is_regex("/(?=a)/"));
         assert!(is_regex("/(?<=a)b/"));
         assert!(is_regex("/(?<name>x)/"));
+        assert!(matches!(
+            kinds("/\0/").as_slice(),
+            [TokenKind::Regex { pattern, flags }] if pattern == "\0" && flags.is_empty()
+        ));
+        assert!(matches!(
+            kinds("/\\\0/").as_slice(),
+            [TokenKind::Regex { pattern, flags }] if pattern == "\\\0" && flags.is_empty()
+        ));
     }
 
     #[test]

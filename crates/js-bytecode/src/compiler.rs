@@ -2712,7 +2712,9 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
         }
         Expr::ImportMeta(_) => func.emit_bare(Opcode::GetImportMeta),
         Expr::Regex { pattern, flags, .. } => {
-            let combined = format!("{}\0{}", pattern, flags);
+            // Length-prefix the payload: a sentinel cannot represent arbitrary
+            // RegExp source because U+0000 is a valid pattern character.
+            let combined = format!("{}:{}{}", pattern.len(), pattern, flags);
             let idx = ctx.constants.intern_str(combined);
             func.emit(Instruction::new(Opcode::NewRegex, idx));
         }

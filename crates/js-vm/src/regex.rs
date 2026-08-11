@@ -37,6 +37,8 @@ enum Ast {
     Look(Box<Ast>, bool, bool),
     /// `\1` / `\k<name>`: backreference to a numbered capture group.
     Backref(usize),
+    /// Temporary parse node resolved after all named captures are known.
+    NamedBackref(String),
 }
 
 // ---- NFA instructions (Pike VM only) --------------------------------------
@@ -70,6 +72,7 @@ pub struct RegexProgram {
     pub ignore_case: bool,
     pub multiline: bool,
     pub dotall: bool,
+    pub unicode: bool,
     /// True iff the pattern uses lookaround or backreferences — selects the
     /// backtracking path; otherwise the Pike VM fast path is used.
     pub needs_backtrack: bool,
@@ -101,21 +104,27 @@ struct Parser<'a> {
     pos: usize,
     group_count: usize,
     names: Vec<(String, usize)>,
+    unicode: bool,
 }
 
 impl<'a> Parser<'a> {
-    fn parse(pattern: &'a str) -> Result<(Ast, usize, Vec<(String, usize)>), String> {
+    fn parse(
+        pattern: &'a str,
+        unicode: bool,
+    ) -> Result<(Ast, usize, Vec<(String, usize)>), String> {
         let chars: Vec<char> = pattern.chars().collect();
         let mut p = Parser {
             chars: &chars,
             pos: 0,
             group_count: 0,
             names: Vec::new(),
+            unicode,
         };
-        let ast = p.parse_alt()?;
+        let mut ast = p.parse_alt()?;
         if p.pos < p.chars.len() {
             return Err(format!("unexpected '{}' at {}", p.chars[p.pos], p.pos));
         }
+        resolve_named_backrefs(&mut ast, &p.names)?;
         Ok((ast, p.group_count, p.names))
     }
 
@@ -421,9 +430,14 @@ impl<'a> Parser<'a> {
     fn class_escape_char(&mut self) -> Result<char, String> {
         let c = self.bump().ok_or("bad class escape")?;
         Ok(match c {
+            '0' => '\0',
+            'f' => '\u{000C}',
             'n' => '\n',
             't' => '\t',
             'r' => '\r',
+            'v' => '\u{000B}',
+            'x' => self.read_fixed_hex_escape(2)?,
+            'u' => self.read_unicode_escape()?,
             _ => c,
         })
     }
@@ -458,16 +472,18 @@ impl<'a> Parser<'a> {
             )),
             'b' => Ok(Ast::WordBoundary),
             'B' => Ok(Ast::NotWordBoundary),
+            '0' => Ok(Ast::Char('\0')),
+            'f' => Ok(Ast::Char('\u{000C}')),
             'n' => Ok(Ast::Char('\n')),
             't' => Ok(Ast::Char('\t')),
             'r' => Ok(Ast::Char('\r')),
+            'v' => Ok(Ast::Char('\u{000B}')),
+            'x' => Ok(Ast::Char(self.read_fixed_hex_escape(2)?)),
+            'u' => Ok(Ast::Char(self.read_unicode_escape()?)),
             'k' => {
                 // named backreference: \k<name> or \k'name'
                 let name = self.read_backref_name()?;
-                let num = self
-                    .lookup_name(&name)
-                    .ok_or_else(|| format!("unknown group name '{}'", name))?;
-                Ok(Ast::Backref(num))
+                Ok(Ast::NamedBackref(name))
             }
             ch if ch.is_ascii_digit() && ch != '0' => {
                 // numeric backreference \1..\9 (possibly multi-digit, take greedy)
@@ -513,9 +529,85 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn lookup_name(&self, name: &str) -> Option<usize> {
-        self.names.iter().find(|(n, _)| n == name).map(|(_, n)| *n)
+    fn read_fixed_hex_escape(&mut self, digits: usize) -> Result<char, String> {
+        let start = self.pos;
+        let end = start + digits;
+        if end > self.chars.len() || !self.chars[start..end].iter().all(char::is_ascii_hexdigit) {
+            return Err("invalid hexadecimal escape".into());
+        }
+        let value = u32::from_str_radix(&self.chars[start..end].iter().collect::<String>(), 16)
+            .map_err(|_| "invalid hexadecimal escape")?;
+        self.pos = end;
+
+        if digits == 4 && self.unicode && (0xD800..=0xDBFF).contains(&value) {
+            let trail_start = self.pos;
+            if self.chars.get(trail_start) == Some(&'\\')
+                && self.chars.get(trail_start + 1) == Some(&'u')
+                && trail_start + 6 <= self.chars.len()
+                && self.chars[trail_start + 2..trail_start + 6]
+                    .iter()
+                    .all(char::is_ascii_hexdigit)
+            {
+                let trail = u32::from_str_radix(
+                    &self.chars[trail_start + 2..trail_start + 6]
+                        .iter()
+                        .collect::<String>(),
+                    16,
+                )
+                .unwrap();
+                if (0xDC00..=0xDFFF).contains(&trail) {
+                    self.pos += 6;
+                    let scalar = 0x10000 + ((value - 0xD800) << 10) + (trail - 0xDC00);
+                    return char::from_u32(scalar).ok_or_else(|| "invalid Unicode escape".into());
+                }
+            }
+        }
+
+        char::from_u32(value).ok_or_else(|| "invalid Unicode escape".into())
     }
+
+    fn read_unicode_escape(&mut self) -> Result<char, String> {
+        if self.peek() != Some('{') {
+            return self.read_fixed_hex_escape(4);
+        }
+        self.bump();
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            self.bump();
+        }
+        if self.pos == start || self.peek() != Some('}') {
+            return Err("invalid Unicode code point escape".into());
+        }
+        let value =
+            u32::from_str_radix(&self.chars[start..self.pos].iter().collect::<String>(), 16)
+                .map_err(|_| "invalid Unicode code point escape")?;
+        self.bump();
+        char::from_u32(value).ok_or_else(|| "invalid Unicode code point escape".into())
+    }
+}
+
+fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<(), String> {
+    match ast {
+        Ast::NamedBackref(name) => {
+            let number = names
+                .iter()
+                .find_map(|(candidate, number)| (candidate == name).then_some(*number))
+                .ok_or_else(|| format!("unknown group name '{name}'"))?;
+            *ast = Ast::Backref(number);
+        }
+        Ast::Concat(nodes) | Ast::Alt(nodes) => {
+            for node in nodes {
+                resolve_named_backrefs(node, names)?;
+            }
+        }
+        Ast::Star(node, _)
+        | Ast::Plus(node, _)
+        | Ast::Quest(node, _)
+        | Ast::Group(node, _)
+        | Ast::Look(node, _, _) => resolve_named_backrefs(node, names)?,
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Expand a bounded repetition `{min, max}` into the existing AST primitives so
@@ -549,7 +641,7 @@ fn expand_repeat(atom: Ast, min: usize, max: Option<usize>, greedy: bool) -> Ast
 /// backtracking path).
 fn needs_backtrack(ast: &Ast) -> bool {
     match ast {
-        Ast::Look(..) | Ast::Backref(_) => true,
+        Ast::Look(..) | Ast::Backref(_) | Ast::NamedBackref(_) => true,
         Ast::Empty
         | Ast::Char(_)
         | Ast::Dot
@@ -674,14 +766,15 @@ impl Compiler {
             }
             // Lookaround / backreferences are unreachable on the Pike VM path
             // (needs_backtrack ⇒ backtracking simulator is used instead).
-            Ast::Look(..) | Ast::Backref(_) => {}
+            Ast::Look(..) | Ast::Backref(_) | Ast::NamedBackref(_) => {}
         }
     }
 }
 
 /// Compile a pattern + flags into a [`RegexProgram`].
 pub fn compile(pattern: &str, flags: &str) -> Result<RegexProgram, String> {
-    let (ast, num_groups, names) = Parser::parse(pattern)?;
+    let unicode = flags.contains('u') || flags.contains('v');
+    let (ast, num_groups, names) = Parser::parse(pattern, unicode)?;
     let nb = needs_backtrack(&ast);
     let insns = if nb {
         Vec::new()
@@ -701,6 +794,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<RegexProgram, String> {
         ignore_case: flags.contains('i'),
         multiline: flags.contains('m'),
         dotall: flags.contains('s'),
+        unicode,
         needs_backtrack: nb,
     })
 }
@@ -805,7 +899,7 @@ impl RegexProgram {
             for &(pc, ref caps) in &clist {
                 match &self.insns[pc] {
                     Insn::Char(ch) => {
-                        if char_eq(c, *ch, self.ignore_case) {
+                        if char_eq(c, *ch, self.ignore_case, self.unicode) {
                             vm.add(
                                 pc + 1,
                                 caps.clone(),
@@ -817,7 +911,7 @@ impl RegexProgram {
                         }
                     }
                     Insn::Class(ranges, neg) => {
-                        if class_matches(c, ranges, *neg, self.ignore_case) {
+                        if class_matches(c, ranges, *neg, self.ignore_case, self.unicode) {
                             vm.add(
                                 pc + 1,
                                 caps.clone(),
@@ -902,7 +996,7 @@ impl RegexProgram {
         match node {
             Ast::Empty => cont(pos, caps),
             Ast::Char(c) => {
-                if pos < chars.len() && char_eq(chars[pos], *c, self.ignore_case) {
+                if pos < chars.len() && char_eq(chars[pos], *c, self.ignore_case, self.unicode) {
                     cont(pos + 1, caps)
                 } else {
                     None
@@ -916,7 +1010,9 @@ impl RegexProgram {
                 }
             }
             Ast::Class(r, neg) => {
-                if pos < chars.len() && class_matches(chars[pos], r, *neg, self.ignore_case) {
+                if pos < chars.len()
+                    && class_matches(chars[pos], r, *neg, self.ignore_case, self.unicode)
+                {
                     cont(pos + 1, caps)
                 } else {
                     None
@@ -1041,6 +1137,7 @@ impl RegexProgram {
                     }
                 }
             }
+            Ast::NamedBackref(_) => unreachable!("named backreferences are resolved after parsing"),
         }
     }
 
@@ -1296,18 +1393,26 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-fn char_eq(a: char, b: char, ignore_case: bool) -> bool {
+fn char_eq(a: char, b: char, ignore_case: bool, unicode: bool) -> bool {
     if a == b {
         return true;
     }
-    if ignore_case {
+    if ignore_case && unicode {
+        a.to_lowercase().eq(b.to_lowercase())
+    } else if ignore_case {
         a.to_ascii_lowercase() == b.to_ascii_lowercase()
     } else {
         false
     }
 }
 
-fn class_matches(c: char, ranges: &[(char, char)], negated: bool, ignore_case: bool) -> bool {
+fn class_matches(
+    c: char,
+    ranges: &[(char, char)],
+    negated: bool,
+    ignore_case: bool,
+    unicode: bool,
+) -> bool {
     let mut found = false;
     for &(lo, hi) in ranges {
         if c >= lo && c <= hi {
@@ -1315,8 +1420,16 @@ fn class_matches(c: char, ranges: &[(char, char)], negated: bool, ignore_case: b
             break;
         }
         if ignore_case {
-            let cl = c.to_ascii_lowercase();
-            let cu = c.to_ascii_uppercase();
+            let cl = if unicode {
+                c.to_lowercase().next().unwrap_or(c)
+            } else {
+                c.to_ascii_lowercase()
+            };
+            let cu = if unicode {
+                c.to_uppercase().next().unwrap_or(c)
+            } else {
+                c.to_ascii_uppercase()
+            };
             if (cl >= lo && cl <= hi) || (cu >= lo && cu <= hi) {
                 found = true;
                 break;
@@ -1396,6 +1509,19 @@ mod tests {
         let prog = compile("hello", "i").unwrap();
         assert!(prog.run("HELLO", 0).is_some());
         assert!(prog.run("HeLLo", 0).is_some());
+    }
+
+    #[test]
+    fn unicode_escapes_case_folding_and_forward_named_references() {
+        assert!(compile("\\0", "u").unwrap().run("\0", 0).is_some());
+        assert!(compile("\\x3f", "u").unwrap().run("?", 0).is_some());
+        assert!(compile("\\u{10ffff}", "u")
+            .unwrap()
+            .run("\u{10ffff}", 0)
+            .is_some());
+        assert!(compile("\\u212a", "iu").unwrap().run("k", 0).is_some());
+        assert!(!compile("\\u212a", "i").unwrap().run("k", 0).is_some());
+        assert!(compile("\\k<a>(?<a>x)", "").unwrap().run("x", 0).is_some());
     }
 
     // ---- new feature tests ----

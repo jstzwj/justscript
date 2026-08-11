@@ -530,10 +530,10 @@ pub struct Interpreter {
     evaluation_status: Option<Rc<RefCell<Vec<crate::ModuleEvaluationState>>>>,
 }
 
-/// Hard cap on instructions per program. Generous enough for legitimate
-/// programs, small enough to bound a stuck run (each exhausted budget costs a
-/// fraction of a second, which matters when many tests hit it).
-const MAX_STEPS: u64 = 5_000_000;
+/// Hard cap on instructions per program. This covers conformance stress tests
+/// that deliberately perform tens of thousands of evals while still bounding
+/// runaway programs before the host's process timeout.
+const MAX_STEPS: u64 = 10_000_000;
 /// Maximum nested call depth. JS recursion drives Rust recursion through
 /// `step → invoke → call_value → step`, so this bounds the native stack and
 /// prevents a stack-overflow abort on deep (or runaway) recursion.
@@ -3556,17 +3556,29 @@ impl Interpreter {
                 self.top().stack.push(Value::object(o));
             }
             Opcode::NewRegex => {
-                // Constant holds "pattern\0flags".
+                // Constant holds "<pattern-byte-length>:<pattern><flags>".
+                // The length prefix keeps U+0000 available as pattern data.
                 let combined = match module.constants.get(ins.operand).data() {
                     ValueData::String(s) => s.as_str().to_string(),
                     _ => String::new(),
                 };
-                let (pattern, flags) = combined
-                    .split_once('\0')
-                    .map(|(p, f)| (p.to_string(), f.to_string()))
-                    .unwrap_or((combined.clone(), String::new()));
-                let value =
-                    crate::builtins::regexp_object(pattern, flags, self.regexp_prototype())?;
+                let (length, payload) = combined.split_once(':').ok_or_else(|| {
+                    InterpError::Internal("malformed RegExp bytecode constant".into())
+                })?;
+                let pattern_len = length.parse::<usize>().map_err(|_| {
+                    InterpError::Internal("malformed RegExp bytecode length".into())
+                })?;
+                if pattern_len > payload.len() || !payload.is_char_boundary(pattern_len) {
+                    return Err(InterpError::Internal(
+                        "RegExp bytecode length is out of bounds".into(),
+                    ));
+                }
+                let (pattern, flags) = payload.split_at(pattern_len);
+                let value = crate::builtins::regexp_object(
+                    pattern.into(),
+                    flags.into(),
+                    self.regexp_prototype(),
+                )?;
                 self.top().stack.push(value);
             }
             Opcode::NewArray => {

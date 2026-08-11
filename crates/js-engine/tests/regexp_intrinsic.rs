@@ -50,3 +50,23 @@ fn regexp_intrinsic_and_math_exp_have_function_type() {
          assert.sameValue(Math.exp(0), 1);"
     ));
 }
+
+#[test]
+fn regexp_literals_preserve_nul_and_decode_unicode_escapes() {
+    assert!(pass(
+        "var nul = String.fromCharCode(0);\n\
+         assert.sameValue(/\0/.source, nul);\n\
+         assert.sameValue(/\\0/u.test(nul), true);\n\
+         assert.sameValue(/\\u{3f}/u.test('?'), true);\n\
+         assert.sameValue(/^[\\ud834\\udf06]$/u.test('\\ud834\\udf06'), true);"
+    ));
+}
+
+#[test]
+fn unicode_case_folding_and_forward_named_backreferences_work() {
+    assert!(pass(
+        "assert.sameValue(/\\u212a/i.test('k'), false);\n\
+         assert.sameValue(/\\u212a/iu.test('k'), true);\n\
+         assert.sameValue(/\\k<a>(?<a>x)/.test('x'), true);"
+    ));
+}

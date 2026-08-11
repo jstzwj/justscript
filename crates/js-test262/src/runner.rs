@@ -512,7 +512,7 @@ fn spawn_execute_one(exe: &Path, root: &Path, path: &Path, variant: Variant) -> 
     // and view-allocation combinations. Keep isolation while leaving enough
     // headroom for an unoptimized test build; genuine infinite loops are still
     // killed deterministically.
-    const TIMEOUT_SECS: u64 = 20;
+    const TIMEOUT_SECS: u64 = 60;
     let outcome = wait_with_timeout(child, TIMEOUT_SECS);
     parse_child_reply(&outcome)
 }
