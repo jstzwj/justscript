@@ -174,6 +174,9 @@ struct AsyncGeneratorAwaitContinuation {
 enum SuspendYield {
     /// Sync generator: push `{value, done:false}` onto the caller's stack.
     Sync,
+    /// Sync `yield*`: forward the delegate's IteratorResult object unchanged.
+    /// In particular, do not read `.value` while `done` is false.
+    SyncDelegate,
     /// Async generator forwarding a value VERBATIM (yield* innerResult value):
     /// resolve the active request with `{value, done:false}` and suspend — the
     /// value is never awaited (`yield-star-promise-not-unwrapped`).
@@ -2171,29 +2174,7 @@ impl Interpreter {
             match kind {
                 GeneratorResumeKind::Next => self.top().stack.push(value),
                 GeneratorResumeKind::Throw => return Err(InterpError::Throw(value)),
-                GeneratorResumeKind::Return => {
-                    // Generator `.return(v)`: if the body is suspended inside a
-                    // try/finally (or an array-pattern IteratorClose handler,
-                    // which is compiled as a finally), the finally must run
-                    // first. Pop the handler, install a Return completion and
-                    // jump to its pc; `FinallyEnd` finishes the return (or
-                    // visits any outer finally) once nothing intercepts it.
-                    // Only when no finally protects the resume point do we
-                    // complete immediately.
-                    let finally_pc = self
-                        .frames
-                        .last()
-                        .and_then(|f| f.try_stack.last())
-                        .and_then(|h| h.finally_pc);
-                    if let Some(finally_pc) = finally_pc {
-                        let frame = self.frames.last_mut().unwrap();
-                        frame.try_stack.pop();
-                        frame.completion = Some(Completion::Return(value));
-                        frame.pc = finally_pc as usize;
-                    } else {
-                        return self.complete_generator_request(value);
-                    }
-                }
+                GeneratorResumeKind::Return => return self.route_generator_return(value),
             }
         }
         // Script/eval frames carry their bytecode in `retained_module` (stable
@@ -4764,6 +4745,13 @@ impl Interpreter {
                 self.top().stack.push(iter_result(yielded, false));
                 Ok(Step::More)
             }
+            SuspendYield::SyncDelegate => {
+                if self.frames.is_empty() {
+                    return Ok(Step::Done(Value::undefined()));
+                }
+                self.top().stack.push(yielded);
+                Ok(Step::More)
+            }
             SuspendYield::AsyncForward => {
                 // Async `yield*` value forward: resolve the active request with
                 // `{value, done:false}` VERBATIM (never awaited). The request
@@ -4934,7 +4922,7 @@ impl Interpreter {
                         );
                     }
                     generator.borrow_mut().delegate = None;
-                    return self.complete_generator_request(received);
+                    return self.route_generator_return(received);
                 };
                 self.call_iterator_method(modules, &delegate.iterator, method, received)?
             }
@@ -4961,6 +4949,9 @@ impl Interpreter {
         }
         let done = self.get_property_value(modules, &result, &Value::string("done"), &result)?;
         let done = is_truthy(&done);
+        if !done && !is_async {
+            return self.suspend_generator(modules, result, true, SuspendYield::SyncDelegate);
+        }
         let value = self.get_property_value(modules, &result, &Value::string("value"), &result)?;
         if is_async && delegate.async_from_sync {
             // ECMA-262 yield* step 6.a.iv.2.b (done) / the received-completion
@@ -4981,7 +4972,7 @@ impl Interpreter {
         if done {
             generator.borrow_mut().delegate = None;
             if kind == GeneratorResumeKind::Return {
-                self.complete_generator_request(value)
+                self.route_generator_return(value)
             } else {
                 self.top().stack.push(value);
                 Ok(Step::More)
@@ -4995,6 +4986,22 @@ impl Interpreter {
             }
             self.suspend_generator(modules, value, true, SuspendYield::Sync)
         }
+    }
+
+    /// Apply a Return completion delivered to a suspended generator. Catch-only
+    /// records do not intercept return; the first enclosing finally does. Its
+    /// `FinallyEnd` will continue the same completion through any outer finally
+    /// before the generator is completed.
+    fn route_generator_return(&mut self, value: Value) -> Result<Step, InterpError> {
+        while let Some(handler) = self.top().try_stack.pop() {
+            if let Some(finally_pc) = handler.finally_pc {
+                let frame = self.top();
+                frame.completion = Some(Completion::Return(value));
+                frame.pc = finally_pc as usize;
+                return Ok(Step::More);
+            }
+        }
+        self.complete_generator_request(value)
     }
 
     /// Take the suspended yield* await-site off the generator, along with the
@@ -5944,18 +5951,51 @@ impl Interpreter {
         }) {
             return get_property_checked(object, key).map_err(binding_error_value);
         }
-        let Some(handle) = obj_as_object(object) else {
+        let handle = if let Some(handle) = obj_as_object(object) {
+            handle.clone()
+        } else {
             // ECMA-262 GetV / GetPropertyValue: property access on null or
-            // undefined throws a TypeError (ToObject step). Primitive strings
-            // are handled below; other primitives (number/boolean/symbol/
-            // bigint) currently fall through to `get_property_checked`, which
-            // reads properties off the boxed primitive view.
+            // undefined throws a TypeError (ToObject step).
             if object.is_nullish() {
                 return Err(InterpError::Throw(type_error(
                     "Cannot read properties of null or undefined (reading property)",
                 )));
             }
-            return get_property_checked(object, key).map_err(binding_error_value);
+
+            // A primitive string's virtual own `length` and indexed properties
+            // precede `%StringPrototype%` in its boxed view.
+            if matches!(object.data(), ValueData::String(_)) {
+                let own_string_key = match key.data() {
+                    ValueData::String(name) => {
+                        name.as_str() == "length" || array_index(name.as_str()).is_some()
+                    }
+                    ValueData::Integer(index) => *index >= 0,
+                    ValueData::Number(index) => index.fract() == 0.0 && *index >= 0.0,
+                    _ => false,
+                };
+                if own_string_key {
+                    return get_property_checked(object, key).map_err(binding_error_value);
+                }
+            }
+
+            // GetV boxes every other primitive with the current realm's
+            // family prototype. Start the ordinary descriptor walk there so
+            // user-defined methods and symbol properties are observable; the
+            // legacy virtual builtin table remains only the final fallback.
+            let realm = self.ctx.realm.borrow();
+            let prototype = match object.data() {
+                ValueData::String(_) => realm.string_proto.clone(),
+                ValueData::Integer(_) | ValueData::Number(_) => realm.number_proto.clone(),
+                ValueData::Boolean(_) => realm.boolean_proto.clone(),
+                ValueData::Symbol(_) => realm.symbol_proto.clone(),
+                ValueData::BigInt(_) => realm.bigint_proto.clone(),
+                _ => None,
+            };
+            drop(realm);
+            let Some(prototype) = prototype else {
+                return get_property_checked(object, key).map_err(binding_error_value);
+            };
+            prototype
         };
         let typed_array = {
             let data = handle.borrow();
