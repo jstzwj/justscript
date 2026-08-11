@@ -455,6 +455,24 @@ pub struct ArgumentsData {
     pub deleted: Vec<bool>,
 }
 
+/// One FinalizationRegistry cell. Targets are retained strongly until the
+/// runtime gains a tracing garbage collector; register/unregister identity and
+/// all validation semantics remain exact and the state is never reflectable.
+#[derive(Clone, Debug)]
+pub struct FinalizationRegistration {
+    pub target: Value,
+    pub held_value: Value,
+    pub unregister_token: Option<Value>,
+}
+
+/// `%FinalizationRegistry%` internal slots implemented without exposing them
+/// as ordinary properties.
+#[derive(Clone, Debug)]
+pub struct FinalizationRegistryData {
+    pub cleanup_callback: Value,
+    pub registrations: Vec<FinalizationRegistration>,
+}
+
 /// The concrete object payload.
 #[derive(Debug, Default)]
 pub struct ObjectData {
@@ -529,6 +547,14 @@ pub struct ObjectData {
     /// `Some(NaN)` is the valid-but-invalid-time state carried by
     /// `new Date(NaN)`. `%DatePrototype%` intentionally has no such slot.
     pub date_value: Option<f64>,
+    /// `[[WeakRefTarget]]`. `None` means the receiver is not a WeakRef object;
+    /// a constructed WeakRef stores its target here. The current runtime has no
+    /// tracing garbage collector, so the target remains strongly reachable for
+    /// the lifetime of the wrapper; the slot is still non-reflectable and keeps
+    /// the observable `WeakRef.prototype.deref` brand/identity semantics exact.
+    pub weak_ref_target: Option<Value>,
+    /// `[[CleanupCallback]]` plus `[[Cells]]` for FinalizationRegistry.
+    pub finalization_registry: Option<FinalizationRegistryData>,
     /// Map/Set ordered data. This is a true internal slot, never an ordinary
     /// property, so reflection cannot observe or replace collection state.
     pub collection: Option<CollectionData>,

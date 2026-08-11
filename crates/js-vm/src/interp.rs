@@ -635,10 +635,13 @@ impl Interpreter {
                 realm.object_proto = object_proto_value.as_ref().and_then(obj_as_object).cloned();
                 crate::builtins::wire_regexp_constructor(&mut realm);
                 crate::builtins::wire_date_constructor(&mut realm);
+                crate::builtins::wire_weak_ref_constructor(&mut realm);
+                crate::builtins::wire_finalization_registry_constructor(&mut realm);
                 // Wire Function last among constructor families created so
                 // far: its graph walk assigns `%FunctionPrototype%` to every
                 // native method installed by those family-specific steps.
                 crate::builtins::wire_function_constructor(&mut realm);
+                crate::builtins::wire_aggregate_error_constructor_inheritance(&mut realm);
                 // `%ArrayPrototype%` is a fresh ordinary object whose
                 // `[[Prototype]]` is `%ObjectPrototype%`
                 // (sec-properties-of-the-array-prototype-object), so
@@ -5401,6 +5404,37 @@ impl Interpreter {
         }
     }
 
+    /// ECMA-262 IteratorToList for a required synchronous iterable. Unlike the
+    /// optional array-like helper above, an absent `@@iterator` is a TypeError.
+    /// Every abrupt completion after iterator acquisition closes the iterator
+    /// while preserving the original completion.
+    pub(crate) fn iterable_to_list(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        iterable: Value,
+    ) -> Result<Vec<Value>, InterpError> {
+        let record = self.get_iterator_record(modules, iterable, false)?;
+        let record = iterator_record_value(record);
+        let mut values = Vec::new();
+        loop {
+            let result = match self.iterator_step(modules, &record) {
+                Ok(Some(result)) => result,
+                Ok(None) => return Ok(values),
+                Err(error) => {
+                    self.iterator_close_on_abrupt(modules, &record);
+                    return Err(error);
+                }
+            };
+            match self.iterator_value(modules, &result) {
+                Ok(value) => values.push(value),
+                Err(error) => {
+                    self.iterator_close_on_abrupt(modules, &record);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     /// ECMA-262 PerformPromiseAll for the intrinsic `%Promise%` constructor.
     /// Iteration, PromiseResolve and reaction registration are interleaved in
     /// source order; any abrupt completion after iterator acquisition closes
@@ -7512,6 +7546,69 @@ impl Interpreter {
         new_target: &Value,
         native: Option<u16>,
     ) -> Result<Option<Value>, InterpError> {
+        if matches!(native, Some(crate::builtins::id::AGGREGATE_ERROR_CTOR)) {
+            let prototype = self.get_property_value(
+                modules,
+                new_target,
+                &Value::string("prototype"),
+                new_target,
+            )?;
+            let prototype = if prototype.is_object() {
+                Some(prototype)
+            } else {
+                self.function_realm_error_prototype(new_target, "AggregateError")?
+            };
+            let value = crate::builtins::aggregate_error_create(self, modules, args, prototype)?;
+            set_constructor_chain(&value, target);
+            return Ok(Some(value));
+        }
+        if matches!(native, Some(crate::builtins::id::WEAK_REF_CTOR)) {
+            let target_value = args.first().cloned().unwrap_or_else(Value::undefined);
+            if !crate::builtins::can_be_held_weakly(self, &target_value) {
+                return Err(InterpError::Throw(type_error(
+                    "WeakRef target cannot be held weakly",
+                )));
+            }
+            let prototype = self.get_property_value(
+                modules,
+                new_target,
+                &Value::string("prototype"),
+                new_target,
+            )?;
+            let prototype = if prototype.is_object() {
+                Some(prototype)
+            } else {
+                self.function_realm_weak_ref_prototype(new_target)?
+            };
+            let value = crate::builtins::weak_ref_create(target_value, prototype);
+            set_constructor_chain(&value, target);
+            return Ok(Some(value));
+        }
+        if matches!(
+            native,
+            Some(crate::builtins::id::FINALIZATION_REGISTRY_CTOR)
+        ) {
+            let cleanup_callback = args.first().cloned().unwrap_or_else(Value::undefined);
+            if !cleanup_callback.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "FinalizationRegistry cleanup callback is not callable",
+                )));
+            }
+            let prototype = self.get_property_value(
+                modules,
+                new_target,
+                &Value::string("prototype"),
+                new_target,
+            )?;
+            let prototype = if prototype.is_object() {
+                Some(prototype)
+            } else {
+                self.function_realm_finalization_registry_prototype(new_target)?
+            };
+            let value = crate::builtins::finalization_registry_create(cleanup_callback, prototype);
+            set_constructor_chain(&value, target);
+            return Ok(Some(value));
+        }
         let realm = self.ctx.realm.clone();
         let array_proto = self.array_prototype();
         let Some(value) =
@@ -7884,6 +7981,74 @@ impl Interpreter {
                 InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
             })?;
         let prototype = context.realm.borrow().date_proto.clone().map(Value::object);
+        Ok(prototype)
+    }
+
+    fn function_realm_error_prototype(
+        &self,
+        constructor: &Value,
+        name: &str,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context.realm.borrow().error_prototypes.get(name).cloned();
+        Ok(prototype)
+    }
+
+    fn function_realm_weak_ref_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context
+            .realm
+            .borrow()
+            .weak_ref_proto
+            .clone()
+            .map(Value::object);
+        Ok(prototype)
+    }
+
+    fn function_realm_finalization_registry_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context
+            .realm
+            .borrow()
+            .finalization_registry_proto
+            .clone()
+            .map(Value::object);
         Ok(prototype)
     }
 

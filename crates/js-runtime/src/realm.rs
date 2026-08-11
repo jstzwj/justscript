@@ -66,6 +66,11 @@ pub struct Realm {
     /// `%DatePrototype%`, used by GetPrototypeFromConstructor when a Date
     /// construction supplies a non-object `newTarget.prototype`.
     pub date_proto: Option<JsObject>,
+    /// `%WeakRefPrototype%`, used by GetPrototypeFromConstructor for WeakRef
+    /// allocations whose `newTarget.prototype` is not an object.
+    pub weak_ref_proto: Option<JsObject>,
+    /// `%FinalizationRegistryPrototype%`.
+    pub finalization_registry_proto: Option<JsObject>,
     /// `%IteratorPrototype%` and concrete iterator prototypes.
     pub iterator_proto: Option<JsObject>,
     pub array_iterator_proto: Option<JsObject>,
@@ -180,6 +185,8 @@ impl Realm {
             array_proto: None,
             regexp_proto: None,
             date_proto: None,
+            weak_ref_proto: None,
+            finalization_registry_proto: None,
             iterator_proto: None,
             array_iterator_proto: None,
             string_iterator_proto: None,

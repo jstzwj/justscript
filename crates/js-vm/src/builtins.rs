@@ -422,7 +422,13 @@ pub mod id {
     /// keeps its own spec name/length; the implementation selects the exact
     /// algorithm from that function name.
     pub const DATE_PROTO_METHOD: u16 = 310;
-    pub const COUNT: u16 = 311;
+    pub const AGGREGATE_ERROR_CTOR: u16 = 311;
+    pub const WEAK_REF_CTOR: u16 = 312;
+    pub const WEAK_REF_DEREF: u16 = 313;
+    pub const FINALIZATION_REGISTRY_CTOR: u16 = 314;
+    pub const FINALIZATION_REGISTRY_REGISTER: u16 = 315;
+    pub const FINALIZATION_REGISTRY_UNREGISTER: u16 = 316;
+    pub const COUNT: u16 = 317;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1295,6 +1301,30 @@ impl Builtin {
             EVAL_ERROR_CTOR => {
                 return Ok(NativeResult::Value(error_ctor(&this, &args, "EvalError")))
             }
+            AGGREGATE_ERROR_CTOR => {
+                let prototype = active_error_prototype("AggregateError");
+                return aggregate_error_create(interp, module, &args, prototype)
+                    .map(NativeResult::Value);
+            }
+            WEAK_REF_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "WeakRef constructor requires new",
+                )))
+            }
+            WEAK_REF_DEREF => return weak_ref_deref(&this).map(NativeResult::Value),
+            FINALIZATION_REGISTRY_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "FinalizationRegistry constructor requires new",
+                )))
+            }
+            FINALIZATION_REGISTRY_REGISTER => {
+                return finalization_registry_register(interp, &this, &args)
+                    .map(NativeResult::Value)
+            }
+            FINALIZATION_REGISTRY_UNREGISTER => {
+                return finalization_registry_unregister(interp, &this, &args)
+                    .map(NativeResult::Value)
+            }
             DATE_CTOR => Value::string(format_date_string(current_time_millis())),
             DATE_NOW => Value::number(current_time_millis()),
             DATE_PARSE => {
@@ -1917,6 +1947,141 @@ pub(crate) fn wire_date_constructor(realm: &mut js_runtime::Realm) {
         );
     }
     realm.date_proto = Some(prototype);
+}
+
+/// Create `%WeakRefPrototype%` and replace the constructor's generic
+/// placeholder with the non-writable intrinsic prototype property required by
+/// WeakRef. Instances carry their target only in `ObjectData.weak_ref_target`.
+pub(crate) fn wire_weak_ref_constructor(realm: &mut js_runtime::Realm) {
+    let Some(constructor) = realm.globals.get("WeakRef").cloned() else {
+        return;
+    };
+    let prototype = js_runtime::object::ObjectData::new_handle();
+    let method_attr = Attribute {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    };
+    {
+        let mut data = prototype.borrow_mut();
+        data.class = "WeakRef";
+        data.proto = realm.object_proto.clone().map(Value::object);
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor.clone(),
+                attr: method_attr,
+            },
+        );
+        data.insert_string_property(
+            "deref".into(),
+            PropertyDescriptor::Data {
+                value: native_fn_with_length("deref", id::WEAK_REF_DEREF, 0),
+                attr: method_attr,
+            },
+        );
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("WeakRef"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    if let Some(function) = constructor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    realm.weak_ref_proto = Some(prototype);
+}
+
+pub(crate) fn wire_finalization_registry_constructor(realm: &mut js_runtime::Realm) {
+    let Some(constructor) = realm.globals.get("FinalizationRegistry").cloned() else {
+        return;
+    };
+    let prototype = js_runtime::object::ObjectData::new_handle();
+    let method_attr = Attribute {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    };
+    {
+        let mut data = prototype.borrow_mut();
+        data.class = "FinalizationRegistry";
+        data.proto = realm.object_proto.clone().map(Value::object);
+        for (name, value) in [
+            ("constructor", constructor.clone()),
+            (
+                "register",
+                native_fn_with_length("register", id::FINALIZATION_REGISTRY_REGISTER, 2),
+            ),
+            (
+                "unregister",
+                native_fn_with_length("unregister", id::FINALIZATION_REGISTRY_UNREGISTER, 1),
+            ),
+        ] {
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value,
+                    attr: method_attr,
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("FinalizationRegistry"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    if let Some(function) = constructor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    realm.finalization_registry_proto = Some(prototype);
+}
+
+/// `%AggregateError%.[[Prototype]]` is `%Error%`, not
+/// `%FunctionPrototype%`. Run after `wire_function_constructor`, whose graph
+/// walk first assigns the common function prototype to every native callable.
+pub(crate) fn wire_aggregate_error_constructor_inheritance(realm: &mut js_runtime::Realm) {
+    let Some(error) = realm.globals.get("Error").cloned() else {
+        return;
+    };
+    let Some(aggregate) = realm.globals.get("AggregateError") else {
+        return;
+    };
+    if let Some(function) = aggregate.as_function() {
+        function.object.borrow_mut().proto = Some(error);
+    }
 }
 
 /// Create the realm's `%RegExpPrototype%`, wire `%RegExp%.prototype`, and
@@ -8188,6 +8353,9 @@ fn native_has_construct(id: u16) -> bool {
             | REGEXP_CTOR
             | ABSTRACT_MODULE_SOURCE_CTOR
             | SUPPRESSED_ERROR_CTOR
+            | AGGREGATE_ERROR_CTOR
+            | WEAK_REF_CTOR
+            | FINALIZATION_REGISTRY_CTOR
     )
 }
 
@@ -8648,21 +8816,30 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         }
     }
     globals.insert("Date".to_string(), date_ctor);
+    globals.insert(
+        "WeakRef".to_string(),
+        native_fn_with_length("WeakRef", WEAK_REF_CTOR, 1),
+    );
+    globals.insert(
+        "FinalizationRegistry".to_string(),
+        native_fn_with_length("FinalizationRegistry", FINALIZATION_REGISTRY_CTOR, 1),
+    );
     // Error constructors. Each constructor gets its `prototype.constructor`
     // back-link so `err.constructor === TypeError` resolves through the
     // prototype chain (ECMA-262 sec-error.prototype.constructor).
     let error_ctors = [
-        ("Error", ERROR_CTOR),
-        ("TypeError", TYPE_ERROR_CTOR),
-        ("RangeError", RANGE_ERROR_CTOR),
-        ("SyntaxError", SYNTAX_ERROR_CTOR),
-        ("ReferenceError", REF_ERROR_CTOR),
-        ("URIError", URI_ERROR_CTOR),
-        ("EvalError", EVAL_ERROR_CTOR),
-        ("SuppressedError", SUPPRESSED_ERROR_CTOR),
+        ("Error", ERROR_CTOR, 1),
+        ("TypeError", TYPE_ERROR_CTOR, 1),
+        ("RangeError", RANGE_ERROR_CTOR, 1),
+        ("SyntaxError", SYNTAX_ERROR_CTOR, 1),
+        ("ReferenceError", REF_ERROR_CTOR, 1),
+        ("URIError", URI_ERROR_CTOR, 1),
+        ("EvalError", EVAL_ERROR_CTOR, 1),
+        ("SuppressedError", SUPPRESSED_ERROR_CTOR, 3),
+        ("AggregateError", AGGREGATE_ERROR_CTOR, 2),
     ];
-    for (name, ctor_id) in error_ctors {
-        let ctor = native_fn(name, ctor_id);
+    for (name, ctor_id, length) in error_ctors {
+        let ctor = native_fn_with_length(name, ctor_id, length);
         if let Some(proto_value) = ctor
             .as_function()
             .and_then(|f| f.object.borrow().properties.get("prototype").cloned())
@@ -8716,10 +8893,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                     // [[Prototype]] is `%Error.prototype%` (set by the else
                     // branch above); the instance exposes `name`/`message`
                     // through the prototype chain rather than as own properties.
-                    if name == "SuppressedError" {
+                    if matches!(name, "SuppressedError" | "AggregateError") {
                         let mut proto_data = proto_handle.borrow_mut();
                         for (key, value) in [
-                            ("name", Value::string("SuppressedError")),
+                            ("name", Value::string(name)),
                             ("message", Value::string("")),
                         ] {
                             proto_data.properties.insert(
@@ -8735,6 +8912,22 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                             );
                         }
                     }
+                    if name == "AggregateError" {
+                        if let Some(PropertyDescriptor::Data { attr, .. }) =
+                            proto_handle.borrow_mut().properties.get_mut("constructor")
+                        {
+                            attr.writable = true;
+                        }
+                        if let Some(function) = ctor.as_function() {
+                            if let Some(PropertyDescriptor::Data { attr, .. }) =
+                                function.object.borrow_mut().properties.get_mut("prototype")
+                            {
+                                attr.writable = false;
+                                attr.enumerable = false;
+                                attr.configurable = false;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -8743,7 +8936,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     // Rebuild the name→prototype cache used by `error_ctor` to link instances.
     {
         let mut cache = std::collections::HashMap::new();
-        for (name, _) in &error_ctors {
+        for (name, _, _) in &error_ctors {
             if let Some(ctor) = globals.get(*name) {
                 let proto = crate::interp::get_property(ctor, &Value::string("prototype"));
                 cache.insert(name.to_string(), proto);
@@ -9323,6 +9516,183 @@ fn define_non_enumerable_data(obj: &Value, key: &str, value: Value) {
             },
         },
     );
+}
+
+fn active_error_prototype(name: &str) -> Option<Value> {
+    ERROR_PROTOTYPES.with(|cell| cell.borrow().get(name).cloned())
+}
+
+/// AggregateError(errors, message, options). Allocation/prototype selection is
+/// performed by the caller before this algorithm when invoked through
+/// [[Construct]]; a direct call supplies the active realm intrinsic prototype.
+/// Observable work follows the spec order: message, cause, then IteratorToList.
+pub(crate) fn aggregate_error_create(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    args: &[Value],
+    prototype: Option<Value>,
+) -> Result<Value, InterpError> {
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Error";
+        data.proto = prototype;
+    }
+    let result = Value::object(object);
+
+    if let Some(message) = args.get(1).filter(|value| !value.is_undefined()) {
+        let primitive = interp.to_primitive(
+            modules,
+            message.clone(),
+            crate::interp::ToPrimitiveHint::String,
+        )?;
+        let message = crate::interp::to_string_of_primitive(&primitive)?;
+        define_non_enumerable_data(&result, "message", Value::string(message));
+    }
+
+    if let Some(options) = args.get(2).filter(|value| value.is_object()) {
+        let cause_key = Value::string("cause");
+        if interp.has_property_observable(modules, options, &cause_key)? {
+            let cause = interp.get_property_value(modules, options, &cause_key, options)?;
+            define_non_enumerable_data(&result, "cause", cause);
+        }
+    }
+
+    let errors = args.first().cloned().unwrap_or_else(Value::undefined);
+    let errors = interp.iterable_to_list(modules, errors)?;
+    define_non_enumerable_data(
+        &result,
+        "errors",
+        make_array(errors, interp.array_prototype()),
+    );
+    Ok(result)
+}
+
+pub(crate) fn can_be_held_weakly(interp: &Interpreter, value: &Value) -> bool {
+    value.is_object()
+        || matches!(value.data(), ValueData::Symbol(symbol) if !interp.is_registered_symbol(symbol.id))
+}
+
+pub(crate) fn weak_ref_create(target: Value, prototype: Option<Value>) -> Value {
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "WeakRef";
+        data.proto = prototype;
+        data.weak_ref_target = Some(target);
+    }
+    Value::object(object)
+}
+
+fn weak_ref_deref(this: &Value) -> Result<Value, InterpError> {
+    let target = obj_as_object_value(this)
+        .and_then(|object| object.borrow().weak_ref_target.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "WeakRef.prototype.deref receiver has no [[WeakRefTarget]]",
+            ))
+        })?;
+    Ok(target)
+}
+
+pub(crate) fn finalization_registry_create(
+    cleanup_callback: Value,
+    prototype: Option<Value>,
+) -> Value {
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "FinalizationRegistry";
+        data.proto = prototype;
+        data.finalization_registry = Some(js_runtime::object::FinalizationRegistryData {
+            cleanup_callback,
+            registrations: Vec::new(),
+        });
+    }
+    Value::object(object)
+}
+
+fn finalization_registry_object(this: &Value) -> Result<JsObject, InterpError> {
+    let object = obj_as_object_value(this).cloned().ok_or_else(|| {
+        InterpError::Throw(type_error_value(
+            "FinalizationRegistry method receiver is not an object",
+        ))
+    })?;
+    if object.borrow().finalization_registry.is_none() {
+        return Err(InterpError::Throw(type_error_value(
+            "FinalizationRegistry method receiver has no [[Cells]]",
+        )));
+    }
+    Ok(object)
+}
+
+fn finalization_registry_register(
+    interp: &Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Value, InterpError> {
+    let object = finalization_registry_object(this)?;
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !can_be_held_weakly(interp, &target) {
+        return Err(InterpError::Throw(type_error_value(
+            "FinalizationRegistry target cannot be held weakly",
+        )));
+    }
+    let held_value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    if crate::interp::same_value_runtime(&target, &held_value) {
+        return Err(InterpError::Throw(type_error_value(
+            "FinalizationRegistry target and held value must differ",
+        )));
+    }
+    let unregister_token = args.get(2).filter(|value| !value.is_undefined()).cloned();
+    if unregister_token
+        .as_ref()
+        .is_some_and(|token| !can_be_held_weakly(interp, token))
+    {
+        return Err(InterpError::Throw(type_error_value(
+            "FinalizationRegistry unregister token cannot be held weakly",
+        )));
+    }
+    object
+        .borrow_mut()
+        .finalization_registry
+        .as_mut()
+        .expect("brand checked above")
+        .registrations
+        .push(js_runtime::object::FinalizationRegistration {
+            target,
+            held_value,
+            unregister_token,
+        });
+    Ok(Value::undefined())
+}
+
+fn finalization_registry_unregister(
+    interp: &Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Value, InterpError> {
+    let object = finalization_registry_object(this)?;
+    let token = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !can_be_held_weakly(interp, &token) {
+        return Err(InterpError::Throw(type_error_value(
+            "FinalizationRegistry unregister token cannot be held weakly",
+        )));
+    }
+    let mut data = object.borrow_mut();
+    let registrations = &mut data
+        .finalization_registry
+        .as_mut()
+        .expect("brand checked above")
+        .registrations;
+    let old_len = registrations.len();
+    registrations.retain(|registration| {
+        !registration
+            .unregister_token
+            .as_ref()
+            .is_some_and(|candidate| crate::interp::same_value_runtime(candidate, &token))
+    });
+    Ok(Value::boolean(registrations.len() != old_len))
 }
 
 /// ECMA-262 `%SuppressedError%` (Explicit Resource Management). Carries the
