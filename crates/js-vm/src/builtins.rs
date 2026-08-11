@@ -356,7 +356,28 @@ pub mod id {
     pub const TYPED_ARRAY_PROTO_SET: u16 = 249;
     pub const TYPED_ARRAY_FROM: u16 = 250;
     pub const TYPED_ARRAY_OF: u16 = 251;
-    pub const COUNT: u16 = 252;
+    pub const DATA_VIEW_PROTO_GET_INT8: u16 = 252;
+    pub const DATA_VIEW_PROTO_GET_INT16: u16 = 253;
+    pub const DATA_VIEW_PROTO_GET_UINT16: u16 = 254;
+    pub const DATA_VIEW_PROTO_GET_INT32: u16 = 255;
+    pub const DATA_VIEW_PROTO_GET_UINT32: u16 = 256;
+    pub const DATA_VIEW_PROTO_GET_FLOAT16: u16 = 257;
+    pub const DATA_VIEW_PROTO_GET_FLOAT32: u16 = 258;
+    pub const DATA_VIEW_PROTO_GET_FLOAT64: u16 = 259;
+    pub const DATA_VIEW_PROTO_GET_BIGINT64: u16 = 260;
+    pub const DATA_VIEW_PROTO_GET_BIGUINT64: u16 = 261;
+    pub const DATA_VIEW_PROTO_SET_INT8: u16 = 262;
+    pub const DATA_VIEW_PROTO_SET_UINT8: u16 = 263;
+    pub const DATA_VIEW_PROTO_SET_INT16: u16 = 264;
+    pub const DATA_VIEW_PROTO_SET_UINT16: u16 = 265;
+    pub const DATA_VIEW_PROTO_SET_INT32: u16 = 266;
+    pub const DATA_VIEW_PROTO_SET_UINT32: u16 = 267;
+    pub const DATA_VIEW_PROTO_SET_FLOAT16: u16 = 268;
+    pub const DATA_VIEW_PROTO_SET_FLOAT32: u16 = 269;
+    pub const DATA_VIEW_PROTO_SET_FLOAT64: u16 = 270;
+    pub const DATA_VIEW_PROTO_SET_BIGINT64: u16 = 271;
+    pub const DATA_VIEW_PROTO_SET_BIGUINT64: u16 = 272;
+    pub const COUNT: u16 = 273;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -580,6 +601,13 @@ impl NativeFn for Builtin {
         is_construct: bool,
     ) -> Result<NativeResult, InterpError> {
         use id::*;
+        if let Some((kind, write)) = data_view_element_from_native(self.id) {
+            return if write {
+                data_view_set(interp, module, &this, &args, kind)
+            } else {
+                data_view_get(interp, module, &this, &args, kind)
+            };
+        }
         match self.id {
             ASSERT_THROWS => assert_throws(interp, module, &args),
             TYPED_ARRAY_FROM => typed_array_from(interp, module, &this, &args),
@@ -1311,7 +1339,6 @@ impl Builtin {
             DATA_VIEW_PROTO_BUFFER => return data_view_slot_getter(&this, "buffer"),
             DATA_VIEW_PROTO_BYTE_LENGTH => return data_view_slot_getter(&this, "byteLength"),
             DATA_VIEW_PROTO_BYTE_OFFSET => return data_view_slot_getter(&this, "byteOffset"),
-            DATA_VIEW_PROTO_GET_UINT8 => return data_view_get_uint8(interp, module, &this, &args),
             TEST262_IS_PRIMITIVE => {
                 Value::boolean(is_primitive(args.first().unwrap_or(&Value::undefined())))
             }
@@ -3065,25 +3092,87 @@ fn data_view_data(this: &Value) -> Result<js_runtime::object::DataViewData, Inte
 
 fn data_view_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, InterpError> {
     let view = data_view_data(this)?;
-    let length = view.current_byte_length();
     let value = match slot {
         "buffer" => Value::object(view.viewed_buffer),
-        "byteLength" => Value::number(length.unwrap_or(0) as f64),
-        "byteOffset" => Value::number(if length.is_some() {
-            view.byte_offset
-        } else {
-            0
-        } as f64),
+        "byteLength" => Value::number(view.current_byte_length().ok_or_else(|| {
+            InterpError::Throw(type_error_value("DataView is detached or out of bounds"))
+        })? as f64),
+        "byteOffset" => {
+            view.current_byte_length().ok_or_else(|| {
+                InterpError::Throw(type_error_value("DataView is detached or out of bounds"))
+            })?;
+            Value::number(view.byte_offset as f64)
+        }
         _ => unreachable!(),
     };
     Ok(NativeResult::Value(value))
 }
 
-fn data_view_get_uint8(
+#[derive(Clone, Copy, Debug)]
+enum DataViewElement {
+    Int8,
+    Uint8,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float16,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl DataViewElement {
+    fn byte_length(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 => 1,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
+}
+
+fn data_view_element_from_native(native: u16) -> Option<(DataViewElement, bool)> {
+    use id::*;
+    Some(match native {
+        DATA_VIEW_PROTO_GET_INT8 => (DataViewElement::Int8, false),
+        DATA_VIEW_PROTO_GET_UINT8 => (DataViewElement::Uint8, false),
+        DATA_VIEW_PROTO_GET_INT16 => (DataViewElement::Int16, false),
+        DATA_VIEW_PROTO_GET_UINT16 => (DataViewElement::Uint16, false),
+        DATA_VIEW_PROTO_GET_INT32 => (DataViewElement::Int32, false),
+        DATA_VIEW_PROTO_GET_UINT32 => (DataViewElement::Uint32, false),
+        DATA_VIEW_PROTO_GET_FLOAT16 => (DataViewElement::Float16, false),
+        DATA_VIEW_PROTO_GET_FLOAT32 => (DataViewElement::Float32, false),
+        DATA_VIEW_PROTO_GET_FLOAT64 => (DataViewElement::Float64, false),
+        DATA_VIEW_PROTO_GET_BIGINT64 => (DataViewElement::BigInt64, false),
+        DATA_VIEW_PROTO_GET_BIGUINT64 => (DataViewElement::BigUint64, false),
+        DATA_VIEW_PROTO_SET_INT8 => (DataViewElement::Int8, true),
+        DATA_VIEW_PROTO_SET_UINT8 => (DataViewElement::Uint8, true),
+        DATA_VIEW_PROTO_SET_INT16 => (DataViewElement::Int16, true),
+        DATA_VIEW_PROTO_SET_UINT16 => (DataViewElement::Uint16, true),
+        DATA_VIEW_PROTO_SET_INT32 => (DataViewElement::Int32, true),
+        DATA_VIEW_PROTO_SET_UINT32 => (DataViewElement::Uint32, true),
+        DATA_VIEW_PROTO_SET_FLOAT16 => (DataViewElement::Float16, true),
+        DATA_VIEW_PROTO_SET_FLOAT32 => (DataViewElement::Float32, true),
+        DATA_VIEW_PROTO_SET_FLOAT64 => (DataViewElement::Float64, true),
+        DATA_VIEW_PROTO_SET_BIGINT64 => (DataViewElement::BigInt64, true),
+        DATA_VIEW_PROTO_SET_BIGUINT64 => (DataViewElement::BigUint64, true),
+        _ => return None,
+    })
+}
+
+fn data_view_get(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     this: &Value,
     args: &[Value],
+    kind: DataViewElement,
 ) -> Result<NativeResult, InterpError> {
     let view = data_view_data(this)?;
     let index = interp.to_index_value(
@@ -3093,13 +3182,177 @@ fn data_view_get_uint8(
     let length = view.current_byte_length().ok_or_else(|| {
         InterpError::Throw(type_error_value("DataView is detached or out of bounds"))
     })?;
-    if index >= length {
+    let size = kind.byte_length();
+    if index.checked_add(size).is_none_or(|end| end > length) {
         return Err(InterpError::Throw(range_error_value(
             "DataView byte offset is outside the view",
         )));
     }
-    let value = view.storage.borrow().bytes[view.byte_offset + index];
-    Ok(NativeResult::Value(Value::integer(value as i32)))
+    let start = view.byte_offset + index;
+    let mut bytes = view.storage.borrow().bytes[start..start + size].to_vec();
+    let little_endian = args.get(1).is_some_and(is_truthy);
+    if !little_endian && size > 1 {
+        bytes.reverse();
+    }
+    Ok(NativeResult::Value(decode_data_view_value(kind, &bytes)))
+}
+
+fn data_view_set(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    kind: DataViewElement,
+) -> Result<NativeResult, InterpError> {
+    let view = data_view_data(this)?;
+    let index = interp.to_index_value(
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let mut bytes = encode_data_view_value(interp, module, kind, value)?;
+
+    // Value conversion is observable and may resize the backing buffer. The
+    // view validity and range checks therefore happen only after conversion.
+    let length = view.current_byte_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value("DataView is detached or out of bounds"))
+    })?;
+    let size = kind.byte_length();
+    if index.checked_add(size).is_none_or(|end| end > length) {
+        return Err(InterpError::Throw(range_error_value(
+            "DataView byte offset is outside the view",
+        )));
+    }
+    let little_endian = args.get(2).is_some_and(is_truthy);
+    if !little_endian && size > 1 {
+        bytes.reverse();
+    }
+    let start = view.byte_offset + index;
+    view.storage.borrow_mut().bytes[start..start + size].copy_from_slice(&bytes);
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn decode_data_view_value(kind: DataViewElement, bytes: &[u8]) -> Value {
+    match kind {
+        DataViewElement::Int8 => Value::integer(i8::from_le_bytes([bytes[0]]) as i32),
+        DataViewElement::Uint8 => Value::integer(bytes[0] as i32),
+        DataViewElement::Int16 => Value::integer(i16::from_le_bytes([bytes[0], bytes[1]]) as i32),
+        DataViewElement::Uint16 => Value::integer(u16::from_le_bytes([bytes[0], bytes[1]]) as i32),
+        DataViewElement::Int32 => {
+            Value::integer(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        DataViewElement::Uint32 => {
+            Value::number(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64)
+        }
+        DataViewElement::Float16 => {
+            Value::number(decode_float16(u16::from_le_bytes([bytes[0], bytes[1]])))
+        }
+        DataViewElement::Float32 => {
+            Value::number(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64)
+        }
+        DataViewElement::Float64 => Value::number(f64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])),
+        DataViewElement::BigInt64 => Value::bigint(js_runtime::value::JsBigInt(
+            i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+            .to_string(),
+        )),
+        DataViewElement::BigUint64 => Value::bigint(js_runtime::value::JsBigInt(
+            u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+            .to_string(),
+        )),
+    }
+}
+
+fn encode_data_view_value(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    kind: DataViewElement,
+    value: Value,
+) -> Result<Vec<u8>, InterpError> {
+    if kind.is_bigint() {
+        let numeric = coerce_typed_array_element(interp, module, TypedArrayKind::BigInt64, value)?;
+        let ValueData::BigInt(bigint) = numeric.data() else {
+            unreachable!("BigInt element conversion yielded a non-BigInt")
+        };
+        return Ok(bigint.low_u64().to_le_bytes().to_vec());
+    }
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+    let number = crate::interp::to_number_of_primitive(&primitive)?;
+    let number = match number.data() {
+        ValueData::Integer(value) => *value as f64,
+        ValueData::Number(value) => *value,
+        _ => unreachable!("ToNumber yielded a non-Number"),
+    };
+    Ok(match kind {
+        DataViewElement::Int8 | DataViewElement::Uint8 => vec![to_uint_n(number, 8) as u8],
+        DataViewElement::Int16 | DataViewElement::Uint16 => {
+            (to_uint_n(number, 16) as u16).to_le_bytes().to_vec()
+        }
+        DataViewElement::Int32 | DataViewElement::Uint32 => {
+            (to_uint_n(number, 32) as u32).to_le_bytes().to_vec()
+        }
+        DataViewElement::Float16 => encode_float16(number).to_le_bytes().to_vec(),
+        DataViewElement::Float32 => (number as f32).to_le_bytes().to_vec(),
+        DataViewElement::Float64 => number.to_le_bytes().to_vec(),
+        DataViewElement::BigInt64 | DataViewElement::BigUint64 => unreachable!(),
+    })
+}
+
+fn to_uint_n(number: f64, bits: u32) -> u64 {
+    if !number.is_finite() || number == 0.0 {
+        return 0;
+    }
+    let modulo = (1u64 << bits) as f64;
+    number.trunc().rem_euclid(modulo) as u64
+}
+
+fn decode_float16(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let exponent = (bits >> 10) & 0x1f;
+    let fraction = bits & 0x03ff;
+    match exponent {
+        0 if fraction == 0 => sign * 0.0,
+        0 => sign * (fraction as f64) * 2f64.powi(-24),
+        0x1f if fraction == 0 => sign * f64::INFINITY,
+        0x1f => f64::NAN,
+        _ => sign * (1.0 + fraction as f64 / 1024.0) * 2f64.powi(exponent as i32 - 15),
+    }
+}
+
+fn encode_float16(number: f64) -> u16 {
+    let sign = if number.is_sign_negative() { 0x8000 } else { 0 };
+    let value = number.abs();
+    if value.is_nan() {
+        return sign | 0x7e00;
+    }
+    if value.is_infinite() {
+        return sign | 0x7c00;
+    }
+    if value == 0.0 {
+        return sign;
+    }
+    if value < 2f64.powi(-14) {
+        let fraction = (value * 2f64.powi(24)).round_ties_even() as u16;
+        return sign | fraction.min(0x0400);
+    }
+    let mut exponent = value.log2().floor() as i32;
+    if exponent > 15 {
+        return sign | 0x7c00;
+    }
+    let mut fraction = ((value / 2f64.powi(exponent) - 1.0) * 1024.0).round_ties_even() as u16;
+    if fraction == 0x0400 {
+        fraction = 0;
+        exponent += 1;
+        if exponent > 15 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | (((exponent + 15) as u16) << 10) | fraction
 }
 
 pub(crate) fn coerce_typed_array_element(
@@ -4280,7 +4533,7 @@ pub(crate) fn construct_builtin(
                 Some(length)
             }
             _ if storage.borrow().max_byte_length.is_some() => None,
-            _ => Some(buffer_length - byte_offset),
+            _ => Some(buffer_length.saturating_sub(byte_offset)),
         };
         let object = js_runtime::object::ObjectData::new_handle();
         {
@@ -8957,11 +9210,36 @@ pub fn install_iterator_builtins(
             },
         );
     }
-    install_method(
-        &data_view_proto,
-        "getUint8",
-        make_method("getUint8", id::DATA_VIEW_PROTO_GET_UINT8, 1),
-    );
+    for (name, native) in [
+        ("getInt8", id::DATA_VIEW_PROTO_GET_INT8),
+        ("getUint8", id::DATA_VIEW_PROTO_GET_UINT8),
+        ("getInt16", id::DATA_VIEW_PROTO_GET_INT16),
+        ("getUint16", id::DATA_VIEW_PROTO_GET_UINT16),
+        ("getInt32", id::DATA_VIEW_PROTO_GET_INT32),
+        ("getUint32", id::DATA_VIEW_PROTO_GET_UINT32),
+        ("getFloat16", id::DATA_VIEW_PROTO_GET_FLOAT16),
+        ("getFloat32", id::DATA_VIEW_PROTO_GET_FLOAT32),
+        ("getFloat64", id::DATA_VIEW_PROTO_GET_FLOAT64),
+        ("getBigInt64", id::DATA_VIEW_PROTO_GET_BIGINT64),
+        ("getBigUint64", id::DATA_VIEW_PROTO_GET_BIGUINT64),
+    ] {
+        install_method(&data_view_proto, name, make_method(name, native, 1));
+    }
+    for (name, native) in [
+        ("setInt8", id::DATA_VIEW_PROTO_SET_INT8),
+        ("setUint8", id::DATA_VIEW_PROTO_SET_UINT8),
+        ("setInt16", id::DATA_VIEW_PROTO_SET_INT16),
+        ("setUint16", id::DATA_VIEW_PROTO_SET_UINT16),
+        ("setInt32", id::DATA_VIEW_PROTO_SET_INT32),
+        ("setUint32", id::DATA_VIEW_PROTO_SET_UINT32),
+        ("setFloat16", id::DATA_VIEW_PROTO_SET_FLOAT16),
+        ("setFloat32", id::DATA_VIEW_PROTO_SET_FLOAT32),
+        ("setFloat64", id::DATA_VIEW_PROTO_SET_FLOAT64),
+        ("setBigInt64", id::DATA_VIEW_PROTO_SET_BIGINT64),
+        ("setBigUint64", id::DATA_VIEW_PROTO_SET_BIGUINT64),
+    ] {
+        install_method(&data_view_proto, name, make_method(name, native, 2));
+    }
     if let Some(constructor) = realm.globals.get("DataView").cloned() {
         if let Some(function) = constructor.as_function() {
             function.object.borrow_mut().insert_string_property(

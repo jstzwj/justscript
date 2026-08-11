@@ -248,6 +248,82 @@ fn data_view_uses_non_reflectable_slots_over_shared_and_resizable_storage() {
 }
 
 #[test]
+fn data_view_numeric_accessors_share_endian_and_numeric_conversion_semantics() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(24);
+         var view = new DataView(buffer);
+         var bytes = new Uint8Array(buffer);
+         view.setInt16(0, -2);
+         assert.sameValue(bytes[0], 255);
+         assert.sameValue(bytes[1], 254);
+         assert.sameValue(view.getInt16(0), -2);
+         assert.sameValue(view.getUint16(0), 65534);
+         view.setUint32(2, 0x12345678, true);
+         assert.compareArray(new Uint8Array(buffer, 2, 4), [0x78, 0x56, 0x34, 0x12]);
+         assert.sameValue(view.getUint32(2, true), 0x12345678);
+         view.setFloat16(6, 1.5);
+         assert.sameValue(view.getFloat16(6), 1.5);
+         view.setFloat32(8, -0, true);
+         assert.sameValue(1 / view.getFloat32(8, true), -Infinity);
+         view.setFloat64(12, Math.PI);
+         assert.sameValue(view.getFloat64(12), Math.PI);
+         view.setBigInt64(0, -1n, true);
+         assert.sameValue(view.getBigInt64(0, true), -1n);
+         assert.sameValue(view.getBigUint64(0, true), 18446744073709551615n);
+         assert.throws(TypeError, function () { view.setBigInt64(0, 1); });
+         assert.throws(TypeError, function () { view.setInt32(0, 1n); });"
+    ));
+}
+
+#[test]
+fn data_view_set_converts_value_before_rechecking_resizable_view_bounds() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(8, { maxByteLength: 8 });
+         var view = new DataView(buffer, 0, 8);
+         var calls = 0;
+         var value = { valueOf: function () {
+           calls++;
+           buffer.resize(0);
+           return 1;
+         } };
+         assert.throws(TypeError, function () { view.setInt32(0, value); });
+         assert.sameValue(calls, 1);
+         var poisoned = { valueOf: function () { throw new Test262Error('converted'); } };
+         assert.throws(Test262Error, function () { view.setInt32(100, poisoned); });"
+    ));
+}
+
+#[test]
+fn data_view_accessors_throw_when_resize_makes_view_out_of_bounds() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(4, { maxByteLength: 4 });
+         var view = new DataView(buffer, 1, 2);
+         buffer.resize(1);
+         assert.sameValue(view.buffer, buffer);
+         assert.throws(TypeError, function () { return view.byteLength; });
+         assert.throws(TypeError, function () { return view.byteOffset; });"
+    ));
+}
+
+#[test]
+fn data_view_constructor_revalidates_bounds_after_new_target_prototype_access() {
+    assert!(sync_pass(
+        "var buffer = new ArrayBuffer(3, { maxByteLength: 3 });
+         var calls = 0;
+         var C = function () {}.bind(null);
+         Object.defineProperty(C, 'prototype', { get: function () {
+           calls++;
+           buffer.resize(2);
+           return {};
+         } });
+         assert.throws(RangeError, function () {
+           Reflect.construct(DataView, [buffer, 1, 2], C);
+         });
+         assert.sameValue(calls, 1);"
+    ));
+}
+
+#[test]
 fn typed_array_from_and_of_use_typed_array_create_and_element_conversion() {
     assert!(sync_pass(
         "assert.sameValue(Uint8Array.from, Int16Array.from);

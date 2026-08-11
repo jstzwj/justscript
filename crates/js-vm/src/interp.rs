@@ -7303,6 +7303,27 @@ impl Interpreter {
                 object.borrow_mut().proto = Some(prototype);
             }
         }
+        if let Some(view) =
+            obj_as_object(&value).and_then(|object| object.borrow().data_view.clone())
+        {
+            let storage = view.storage.borrow();
+            if storage.detached {
+                return Err(InterpError::Throw(type_error(
+                    "cannot construct a DataView over a detached ArrayBuffer",
+                )));
+            }
+            let available = storage.bytes.len().checked_sub(view.byte_offset);
+            let in_bounds = match (available, view.fixed_byte_length) {
+                (Some(available), Some(length)) => length <= available,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !in_bounds {
+                return Err(InterpError::Throw(range_error(
+                    "DataView range exceeds the buffer",
+                )));
+            }
+        }
         let pending_buffer_allocation = obj_as_object(&value)
             .and_then(|object| object.borrow().array_buffer.clone())
             .is_some_and(|storage| storage.borrow().pending_allocation_error);
