@@ -394,7 +394,9 @@ pub mod id {
     pub const NUMBER_PROTO_TO_EXPONENTIAL: u16 = 287;
     pub const OBJECT_PROTO_IS_PROTOTYPE_OF: u16 = 288;
     pub const MATH_SIN: u16 = 289;
-    pub const COUNT: u16 = 290;
+    pub const REGEXP_CTOR: u16 = 290;
+    pub const MATH_EXP: u16 = 291;
+    pub const COUNT: u16 = 292;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -725,6 +727,7 @@ impl Builtin {
             MATH_ROUND => Value::number(math_round(arg_f64(&args, 0).unwrap_or(f64::NAN))),
             MATH_SQRT => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sqrt()),
             MATH_SIN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sin()),
+            MATH_EXP => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).exp()),
             MATH_POW => Value::number(
                 arg_f64(&args, 0)
                     .unwrap_or(0.0)
@@ -776,6 +779,15 @@ impl Builtin {
             BIGINT_FN => return bigint_coerce(interp, module, args.first().cloned()),
             ARRAY_CTOR => {
                 return array_constructor(&args, interp.array_prototype()).map(NativeResult::Value);
+            }
+            REGEXP_CTOR => {
+                if args.get(1).is_none_or(Value::is_undefined)
+                    && args.first().is_some_and(is_regexp_object)
+                {
+                    return Ok(NativeResult::Value(args[0].clone()));
+                }
+                return regexp_constructor(&args, interp.regexp_prototype())
+                    .map(NativeResult::Value);
             }
             MAP_CTOR
             | SET_CTOR
@@ -1742,6 +1754,56 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
     );
     realm.generator_proto = Some(generator_prototype);
     realm.generator_function_proto = Some(generator_function_prototype);
+}
+
+/// Create the realm's `%RegExpPrototype%`, wire `%RegExp%.prototype`, and
+/// install the brand-sensitive execution methods as ordinary prototype
+/// properties. Literal and constructor-created regexps share this handle.
+pub(crate) fn wire_regexp_constructor(realm: &mut js_runtime::Realm) {
+    let Some(constructor) = realm.globals.get("RegExp").cloned() else {
+        return;
+    };
+    let prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = prototype.borrow_mut();
+        data.class = "RegExp";
+        data.proto = realm.object_proto.clone().map(Value::object);
+        let attr = Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        for (name, native, length) in [("exec", id::REGEX_EXEC, 1), ("test", id::REGEX_TEST, 1)] {
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: native_fn_with_length(name, native, length),
+                    attr,
+                },
+            );
+        }
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor.clone(),
+                attr,
+            },
+        );
+    }
+    if let Some(object) = crate::interp::obj_as_object(&constructor) {
+        object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    realm.regexp_proto = Some(prototype);
 }
 
 fn wire_function_objects(value: &Value, function_prototype: &Value, visited: &mut HashSet<usize>) {
@@ -5351,6 +5413,7 @@ pub(crate) fn construct_builtin(
             Some(Value::boolean(args.first().map(is_truthy).unwrap_or(false))),
         ),
         ARRAY_CTOR => return array_constructor(args, array_proto).map(Some),
+        REGEXP_CTOR => return regexp_constructor(args, interp.regexp_prototype()).map(Some),
         MAP_CTOR => return Ok(Some(collection_object("Map"))),
         SET_CTOR => return Ok(Some(collection_object("Set"))),
         WEAK_MAP_CTOR => return Ok(Some(collection_object("WeakMap"))),
@@ -7117,6 +7180,7 @@ fn native_has_construct(id: u16) -> bool {
             | OBJECT_CTOR
             | FUNCTION_CTOR
             | PROXY_CTOR
+            | REGEXP_CTOR
             | ABSTRACT_MODULE_SOURCE_CTOR
             | SUPPRESSED_ERROR_CTOR
     )
@@ -7237,6 +7301,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("round", native_fn("round", MATH_ROUND)),
             ("sqrt", native_fn("sqrt", MATH_SQRT)),
             ("sin", native_fn("sin", MATH_SIN)),
+            ("exp", native_fn("exp", MATH_EXP)),
             ("pow", native_fn("pow", MATH_POW)),
             ("sign", native_fn("sign", MATH_SIGN)),
             ("PI", Value::number(std::f64::consts::PI)),
@@ -7501,6 +7566,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("Boolean".to_string(), native_fn("Boolean", BOOLEAN_FN));
     globals.insert("Promise".to_string(), native_fn("Promise", PROMISE_CTOR));
     globals.insert("Proxy".to_string(), native_fn("Proxy", PROXY_CTOR));
+    globals.insert("RegExp".to_string(), native_fn("RegExp", REGEXP_CTOR));
     let date_ctor = native_fn("Date", DATE_CTOR);
     if let Some(function) = date_ctor.as_function() {
         function.object.borrow_mut().properties.insert(
@@ -9108,6 +9174,106 @@ fn str_code_point_at(this: &Value, args: &[Value]) -> Result<NativeResult, Inter
 }
 
 // ---- Regex matching (.test / .exec / String.match / String.search) --------
+
+fn is_regexp_object(value: &Value) -> bool {
+    matches!(value.data(), ValueData::Object(object) if object.borrow().class == "RegExp")
+}
+
+fn regexp_constructor(args: &[Value], prototype: Option<Value>) -> Result<Value, InterpError> {
+    let pattern_arg = args.first().cloned().unwrap_or_else(Value::undefined);
+    let flags_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let (pattern, inherited_flags) = if is_regexp_object(&pattern_arg) {
+        (
+            to_string(&crate::interp::get_property(
+                &pattern_arg,
+                &Value::string("source"),
+            )),
+            to_string(&crate::interp::get_property(
+                &pattern_arg,
+                &Value::string("flags"),
+            )),
+        )
+    } else if pattern_arg.is_undefined() {
+        (String::new(), String::new())
+    } else {
+        (to_string(&pattern_arg), String::new())
+    };
+    let flags = if flags_arg.is_undefined() {
+        inherited_flags
+    } else {
+        to_string(&flags_arg)
+    };
+    regexp_object(pattern, flags, prototype)
+}
+
+pub(crate) fn regexp_object(
+    pattern: String,
+    flags: String,
+    prototype: Option<Value>,
+) -> Result<Value, InterpError> {
+    let mut seen = HashSet::new();
+    if flags.chars().any(|flag| {
+        !matches!(flag, 'd' | 'g' | 'i' | 'm' | 's' | 'u' | 'v' | 'y') || !seen.insert(flag)
+    }) {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string("invalid regular expression flags")],
+            "SyntaxError",
+        )));
+    }
+    crate::regex::compile(&pattern, &flags).map_err(|message| {
+        InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string(message)],
+            "SyntaxError",
+        ))
+    })?;
+
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "RegExp";
+        data.proto = prototype;
+        let readonly = Attribute {
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        };
+        for (name, value) in [
+            (
+                "source",
+                Value::string(if pattern.is_empty() { "(?:)" } else { &pattern }),
+            ),
+            ("flags", Value::string(flags.clone())),
+            ("global", Value::boolean(flags.contains('g'))),
+            ("ignoreCase", Value::boolean(flags.contains('i'))),
+            ("multiline", Value::boolean(flags.contains('m'))),
+            ("dotAll", Value::boolean(flags.contains('s'))),
+            ("sticky", Value::boolean(flags.contains('y'))),
+            ("unicode", Value::boolean(flags.contains('u'))),
+        ] {
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value,
+                    attr: readonly,
+                },
+            );
+        }
+        data.insert_string_property(
+            "lastIndex".into(),
+            PropertyDescriptor::Data {
+                value: Value::integer(0),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    Ok(Value::object(object))
+}
 
 /// Extract source+flags from a RegExp object and compile.
 fn compile_regex_obj(obj: &Value) -> Option<crate::regex::RegexProgram> {

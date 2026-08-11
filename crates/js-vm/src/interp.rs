@@ -629,6 +629,7 @@ impl Interpreter {
                     .get("Object")
                     .map(|ctor| get_property(ctor, &Value::string("prototype")));
                 realm.object_proto = object_proto_value.as_ref().and_then(obj_as_object).cloned();
+                crate::builtins::wire_regexp_constructor(&mut realm);
                 crate::builtins::wire_function_constructor(&mut realm);
                 // `%ArrayPrototype%` is a fresh ordinary object whose
                 // `[[Prototype]]` is `%ObjectPrototype%`
@@ -1071,6 +1072,15 @@ impl Interpreter {
             .array_proto
             .as_ref()
             .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub fn regexp_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .regexp_proto
+            .clone()
+            .map(Value::object)
     }
 
     /// The current realm's `%StringPrototype%`. Primitive-string wrappers link
@@ -3527,37 +3537,9 @@ impl Interpreter {
                     .split_once('\0')
                     .map(|(p, f)| (p.to_string(), f.to_string()))
                     .unwrap_or((combined.clone(), String::new()));
-                let global = flags.contains('g');
-                let ignore_case = flags.contains('i');
-                let multiline = flags.contains('m');
-                let dotall = flags.contains('s');
-                let sticky = flags.contains('y');
-                let unicode = flags.contains('u');
-                let o = js_runtime::object::ObjectData::new_handle();
-                {
-                    let mut b = o.borrow_mut();
-                    b.class = "RegExp";
-                    let pd = |v: Value| js_runtime::object::PropertyDescriptor::data(v);
-                    b.properties
-                        .insert("source".into(), pd(Value::string(pattern)));
-                    b.properties
-                        .insert("flags".into(), pd(Value::string(flags)));
-                    b.properties
-                        .insert("global".into(), pd(Value::boolean(global)));
-                    b.properties
-                        .insert("ignoreCase".into(), pd(Value::boolean(ignore_case)));
-                    b.properties
-                        .insert("multiline".into(), pd(Value::boolean(multiline)));
-                    b.properties
-                        .insert("dotAll".into(), pd(Value::boolean(dotall)));
-                    b.properties
-                        .insert("sticky".into(), pd(Value::boolean(sticky)));
-                    b.properties
-                        .insert("unicode".into(), pd(Value::boolean(unicode)));
-                    b.properties
-                        .insert("lastIndex".into(), pd(Value::integer(0)));
-                }
-                self.top().stack.push(Value::object(o));
+                let value =
+                    crate::builtins::regexp_object(pattern, flags, self.regexp_prototype())?;
+                self.top().stack.push(value);
             }
             Opcode::NewArray => {
                 let n = ins.operand as usize;

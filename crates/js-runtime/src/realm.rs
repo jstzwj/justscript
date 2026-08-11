@@ -48,6 +48,8 @@ pub struct Realm {
     pub generator_proto: Option<JsObject>,
     /// `%ArrayPrototype%`.
     pub array_proto: Option<JsObject>,
+    /// `%RegExpPrototype%`.
+    pub regexp_proto: Option<JsObject>,
     /// `%IteratorPrototype%` and concrete iterator prototypes.
     pub iterator_proto: Option<JsObject>,
     pub array_iterator_proto: Option<JsObject>,
@@ -158,6 +160,7 @@ impl Realm {
             generator_function_proto: None,
             generator_proto: None,
             array_proto: None,
+            regexp_proto: None,
             iterator_proto: None,
             array_iterator_proto: None,
             string_iterator_proto: None,
