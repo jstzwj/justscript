@@ -7153,6 +7153,26 @@ impl Interpreter {
             }
             return Ok(false);
         }
+        if !matches!(key.data(), ValueData::Symbol(_))
+            && prop_name(key) == "length"
+            && obj_as_object(receiver).is_some_and(|object| object.borrow().is_exotic_array)
+        {
+            let primitive = self.to_primitive(modules, value, ToPrimitiveHint::Number)?;
+            let number = to_number_of_primitive(&primitive)?;
+            let number = match number.data() {
+                ValueData::Integer(value) => *value as f64,
+                ValueData::Number(value) => *value,
+                _ => unreachable!("ToNumber returned a non-number"),
+            };
+            if !number.is_finite()
+                || number < 0.0
+                || number.fract() != 0.0
+                || number > u32::MAX as f64
+            {
+                return Err(InterpError::Throw(range_error("invalid array length")));
+            }
+            return Ok(set_array_length(receiver, number as u32));
+        }
         Ok(set_property_checked(receiver, key, value))
     }
 
@@ -12171,11 +12191,22 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
         }
     }
     let is_array = handle.borrow().is_exotic_array;
-    let new_len = if is_array {
-        name.parse::<usize>().ok()
-    } else {
-        None
-    };
+    if is_array && name == "length" {
+        let length = match value.data() {
+            ValueData::Integer(value) if *value >= 0 => Some(*value as u32),
+            ValueData::Number(value)
+                if value.is_finite()
+                    && *value >= 0.0
+                    && value.fract() == 0.0
+                    && *value <= u32::MAX as f64 =>
+            {
+                Some(*value as u32)
+            }
+            _ => None,
+        };
+        return length.is_some_and(|length| set_array_length(obj, length));
+    }
+    let new_len = if is_array { array_index(&name) } else { None };
     let mut b = handle.borrow_mut();
     if b.non_extensible && !b.properties.contains_key(&name) {
         return false;
@@ -12206,11 +12237,65 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
             })
             .unwrap_or(0);
         if idx >= cur {
-            b.insert_string_property(
-                "length".to_string(),
-                js_runtime::object::PropertyDescriptor::data(Value::integer((idx + 1) as i32)),
-            );
+            if let Some(PropertyDescriptor::Data { value, .. }) = b.properties.get_mut("length") {
+                *value = array_length_value((idx + 1) as u32);
+            }
         }
+    }
+    true
+}
+
+fn array_length_value(length: u32) -> Value {
+    if let Ok(length) = i32::try_from(length) {
+        Value::integer(length)
+    } else {
+        Value::number(length as f64)
+    }
+}
+
+fn set_array_length(array: &Value, new_length: u32) -> bool {
+    let Some(object) = obj_as_object(array) else {
+        return false;
+    };
+    let mut data = object.borrow_mut();
+    let Some(PropertyDescriptor::Data { value, attr }) = data.properties.get("length") else {
+        return false;
+    };
+    if !attr.writable {
+        return false;
+    }
+    let old_length = match value.data() {
+        ValueData::Integer(value) => (*value).max(0) as u32,
+        ValueData::Number(value) => *value as u32,
+        _ => 0,
+    };
+    if new_length < old_length {
+        let mut indices: Vec<u32> = data
+            .properties
+            .keys()
+            .filter_map(|name| array_index(name).map(|index| index as u32))
+            .filter(|index| *index >= new_length)
+            .collect();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        for index in indices {
+            let name = index.to_string();
+            if data
+                .properties
+                .get(&name)
+                .is_some_and(|descriptor| !descriptor.configurable())
+            {
+                if let Some(PropertyDescriptor::Data { value, .. }) =
+                    data.properties.get_mut("length")
+                {
+                    *value = array_length_value(index + 1);
+                }
+                return false;
+            }
+            data.remove_string_property(&name);
+        }
+    }
+    if let Some(PropertyDescriptor::Data { value, .. }) = data.properties.get_mut("length") {
+        *value = array_length_value(new_length);
     }
     true
 }
@@ -12427,6 +12512,16 @@ pub(crate) fn make_array(vals: Vec<Value>, array_proto: Option<Value>) -> Value 
         );
     }
     Value::object(o)
+}
+
+/// Allocate an Array exotic object with holes and the requested `length`.
+/// This is the one-numeric-argument branch of the Array constructor; unlike
+/// `make_array(vec![n], ...)`, it must not create an own property at index 0.
+pub(crate) fn make_array_with_length(length: u32, array_proto: Option<Value>) -> Value {
+    let value = make_array(Vec::new(), array_proto);
+    let updated = set_array_length(&value, length);
+    debug_assert!(updated, "fresh array length must be writable");
+    value
 }
 
 /// Read an array/object's numeric length (0 for non-arrays).

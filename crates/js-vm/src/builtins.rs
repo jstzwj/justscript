@@ -391,7 +391,8 @@ pub mod id {
     pub const ARRAY_BUFFER_PROTO_TRANSFER: u16 = 284;
     pub const ARRAY_BUFFER_PROTO_TRANSFER_TO_FIXED_LENGTH: u16 = 285;
     pub const REFLECT_SET_PROTO: u16 = 286;
-    pub const COUNT: u16 = 287;
+    pub const NUMBER_PROTO_TO_EXPONENTIAL: u16 = 287;
+    pub const COUNT: u16 = 288;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -696,7 +697,9 @@ impl Builtin {
             STR_INCLUDES => Value::boolean(str_index_of(&this, args) >= 0),
             STR_UPPER => str_map(&this, |s| s.to_uppercase()),
             STR_LOWER => str_map(&this, |s| s.to_lowercase()),
-            STR_TRIM => str_map(&this, |s| s.trim().to_string()),
+            STR_TRIM => {
+                return str_map_wrapper(&this, |s| s.trim().to_string()).map(NativeResult::Value);
+            }
             STR_REPEAT => str_repeat(&this, args),
             STR_SPLIT => str_split(&this, args, interp.array_prototype()),
             STR_CONCAT => str_concat(&this, args),
@@ -768,7 +771,9 @@ impl Builtin {
             }
             BOOLEAN_FN => Value::boolean(args.get(0).map(|v| is_truthy(v)).unwrap_or(false)),
             BIGINT_FN => return bigint_coerce(interp, module, args.first().cloned()),
-            ARRAY_CTOR => crate::interp::make_array(args, interp.array_prototype()),
+            ARRAY_CTOR => {
+                return array_constructor(&args, interp.array_prototype()).map(NativeResult::Value);
+            }
             MAP_CTOR
             | SET_CTOR
             | WEAK_MAP_CTOR
@@ -1227,6 +1232,7 @@ impl Builtin {
                 return json_parse(&args, interp.array_prototype(), interp.object_prototype())
             }
             NUM_TO_FIXED => return num_to_fixed(&this, &args),
+            NUMBER_PROTO_TO_EXPONENTIAL => return num_to_exponential(&this, &args),
             NUM_TO_STRING => {
                 let radix = resolve_radix(interp, module, &args)?;
                 return num_to_string(&this, radix);
@@ -1238,8 +1244,14 @@ impl Builtin {
             NUM_IS_NAN => Value::boolean(arg_f64(&args, 0).map(|n| n.is_nan()).unwrap_or(true)),
             NUM_PARSE_INT => parse_int(&args),
             NUM_PARSE_FLOAT => parse_float(&args),
-            STR_TRIM_START => str_map(&this, |s| s.trim_start().to_string()),
-            STR_TRIM_END => str_map(&this, |s| s.trim_end().to_string()),
+            STR_TRIM_START => {
+                return str_map_wrapper(&this, |s| s.trim_start().to_string())
+                    .map(NativeResult::Value);
+            }
+            STR_TRIM_END => {
+                return str_map_wrapper(&this, |s| s.trim_end().to_string())
+                    .map(NativeResult::Value);
+            }
             STR_FROM_CHAR_CODE => return str_from_char_code(&args),
             STR_CODE_POINT_AT => return str_code_point_at(&this, &args),
             REGEX_TEST => regex_test(&this, &args),
@@ -5330,7 +5342,7 @@ pub(crate) fn construct_builtin(
             "Boolean",
             Some(Value::boolean(args.first().map(is_truthy).unwrap_or(false))),
         ),
-        ARRAY_CTOR => return Ok(Some(crate::interp::make_array(args.to_vec(), array_proto))),
+        ARRAY_CTOR => return array_constructor(args, array_proto).map(Some),
         MAP_CTOR => return Ok(Some(collection_object("Map"))),
         SET_CTOR => return Ok(Some(collection_object("Set"))),
         WEAK_MAP_CTOR => return Ok(Some(collection_object("WeakMap"))),
@@ -5360,6 +5372,32 @@ pub(crate) fn construct_builtin(
         });
     }
     Ok(Some(Value::object(object)))
+}
+
+fn array_constructor(args: &[Value], array_proto: Option<Value>) -> Result<Value, InterpError> {
+    if let [length] = args {
+        let numeric_length = match length.data() {
+            ValueData::Integer(value) => Some(*value as f64),
+            ValueData::Number(value) => Some(*value),
+            _ => None,
+        };
+        if let Some(number) = numeric_length {
+            if !number.is_finite()
+                || number < 0.0
+                || number.fract() != 0.0
+                || number > u32::MAX as f64
+            {
+                return Err(InterpError::Throw(range_error_value(
+                    "invalid array length",
+                )));
+            }
+            return Ok(crate::interp::make_array_with_length(
+                number as u32,
+                array_proto,
+            ));
+        }
+    }
+    Ok(crate::interp::make_array(args.to_vec(), array_proto))
 }
 
 fn validate_namespace_bindings(value: &Value) -> Result<(), InterpError> {
@@ -6322,6 +6360,14 @@ fn str_map(this: &Value, f: impl Fn(&str) -> String) -> Value {
     }
 }
 
+fn str_map_wrapper(this: &Value, f: impl Fn(&str) -> String) -> Result<Value, InterpError> {
+    let string = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::String)?;
+    let ValueData::String(string) = string.data() else {
+        unreachable!("ThisStringValue returned a non-string")
+    };
+    Ok(Value::string(f(string.as_str())))
+}
+
 fn str_char_at(this: &Value, args: Vec<Value>) -> Value {
     let i = arg_int(&args, 0).unwrap_or(0);
     if let ValueData::String(s) = this.data() {
@@ -6969,7 +7015,10 @@ fn native_fn(name: &str, id: u16) -> Value {
     let mut f = JsFunction::new(name, 0, 0);
     f.native = Some(id);
     f.is_constructor = native_has_construct(id);
-    if !f.is_constructor {
+    // `%Proxy%` is constructable but deliberately has no own `prototype`.
+    // A class heritage expression therefore rejects it after observing
+    // `undefined`, while `new Proxy(target, handler)` remains valid.
+    if !f.is_constructor || id == id::PROXY_CTOR {
         f.object.borrow_mut().remove_string_property("prototype");
     }
     Value::function(f)
@@ -8892,11 +8941,29 @@ impl JsonParser {
 // ---- Number prototype + statics ----
 
 fn num_to_fixed(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
-    let n = arg_f64(&[this.clone()], 0).unwrap_or(f64::NAN);
+    let number = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::Number)?;
+    let n = arg_f64(&[number], 0).unwrap_or(f64::NAN);
     let digits = arg_int(args, 0).unwrap_or(0).max(0) as usize;
     Ok(NativeResult::Value(Value::string(format!(
         "{:.*}",
         digits, n
+    ))))
+}
+
+fn num_to_exponential(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
+    let number = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::Number)?;
+    let n = arg_f64(&[number], 0).unwrap_or(f64::NAN);
+    let digits = arg_int(args, 0).unwrap_or(0).max(0) as usize;
+    if !n.is_finite() {
+        return Ok(NativeResult::Value(Value::string(format_number_simple(n))));
+    }
+    let raw = format!("{:.*e}", digits, n);
+    let (mantissa, exponent) = raw
+        .split_once('e')
+        .expect("Rust exponential formatting always contains an exponent");
+    let exponent = exponent.parse::<i32>().unwrap_or(0);
+    Ok(NativeResult::Value(Value::string(format!(
+        "{mantissa}e{exponent:+}"
     ))))
 }
 
@@ -10360,6 +10427,38 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
             // slot) does NOT inherit a value — its `valueOf()` throws.
             if let Some(zero) = proto_zero {
                 b.primitive_slot = Some(js_runtime::object::PrimitiveSlot { brand, value: zero });
+            }
+            match brand {
+                PrimitiveBrand::Number => {
+                    b.insert_string_property(
+                        "toFixed".into(),
+                        PropertyDescriptor::Data {
+                            value: native_fn_with_length("toFixed", NUM_TO_FIXED, 1),
+                            attr: method_attr,
+                        },
+                    );
+                    b.insert_string_property(
+                        "toExponential".into(),
+                        PropertyDescriptor::Data {
+                            value: native_fn_with_length(
+                                "toExponential",
+                                NUMBER_PROTO_TO_EXPONENTIAL,
+                                1,
+                            ),
+                            attr: method_attr,
+                        },
+                    );
+                }
+                PrimitiveBrand::String => {
+                    b.insert_string_property(
+                        "trim".into(),
+                        PropertyDescriptor::Data {
+                            value: native_fn("trim", STR_TRIM),
+                            attr: method_attr,
+                        },
+                    );
+                }
+                _ => {}
             }
         }
 
