@@ -2349,8 +2349,8 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             }
         }
         Expr::Member(m) => {
-            if has_optional_member_chain(expr) {
-                compile_optional_member_chain(expr, func, ctx);
+            if has_optional_chain(expr) {
+                compile_optional_chain(expr, func, ctx);
             } else if matches!(m.object.as_ref(), Expr::Super(_)) {
                 let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
                     .expect("super member target must prepare");
@@ -2478,8 +2478,13 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             }
         }
         Expr::Call(call) => {
+            if has_optional_chain(expr) {
+                compile_optional_chain(expr, func, ctx);
+                func.annotate_since(start_pc, expr.span());
+                return;
+            }
             // Method call `obj.m(args)` / `obj[k](args)`: keep `obj` as `this`.
-            match call.callee.as_ref() {
+            match transparent_callee(call.callee.as_ref()) {
                 Expr::Super(_) => {
                     // GetNewTarget/GetSuperConstructor precede argument-list
                     // evaluation; IsConstructor/Construct follow it.
@@ -2511,7 +2516,13 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                     func.emit(Instruction::new(Opcode::CallSuper, count));
                 }
                 Expr::Member(m) => {
-                    if matches!(m.object.as_ref(), Expr::Super(_)) {
+                    if has_optional_chain(transparent_callee(call.callee.as_ref())) {
+                        compile_optional_chain_as_callee(
+                            transparent_callee(call.callee.as_ref()),
+                            func,
+                            ctx,
+                        );
+                    } else if matches!(m.object.as_ref(), Expr::Super(_)) {
                         let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
                             .expect("super call target must prepare");
                         let receiver = prepared_super_receiver(&target);
@@ -2730,66 +2741,190 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
     func.annotate_since(start_pc, expr.span());
 }
 
-fn has_optional_member_chain(expression: &Expr) -> bool {
+fn transparent_callee(expression: &Expr) -> &Expr {
     match expression {
-        Expr::Member(member) => {
-            member.optional || has_optional_member_chain(member.object.as_ref())
-        }
+        Expr::Paren { expr, .. } => transparent_callee(expr),
+        _ => expression,
+    }
+}
+
+fn has_optional_chain(expression: &Expr) -> bool {
+    match expression {
+        Expr::Member(member) => member.optional || has_optional_chain(member.object.as_ref()),
+        Expr::Call(call) => call.optional || has_optional_chain(call.callee.as_ref()),
         _ => false,
     }
 }
 
-fn collect_member_chain<'a>(expression: &'a Expr, members: &mut Vec<&'a MemberExpr>) -> &'a Expr {
-    if let Expr::Member(member) = expression {
-        let root = collect_member_chain(member.object.as_ref(), members);
-        members.push(member);
-        root
-    } else {
-        expression
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionalChainStack {
+    Value,
+    Reference,
 }
 
-fn compile_optional_member_chain(
+fn compile_optional_chain(expression: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    compile_optional_chain_with_reference(expression, func, ctx, false);
+}
+
+fn compile_optional_chain_as_callee(
     expression: &Expr,
     func: &mut BytecodeFunction,
     ctx: &mut CompilerCtx,
 ) {
-    let mut members = Vec::new();
-    let root = collect_member_chain(expression, &mut members);
-    let mut member_index = 0;
-    if matches!(root, Expr::Super(_)) {
-        let first = members
-            .first()
-            .expect("a super optional member chain has a property");
-        let target = prepare_assignment_target(&Pat::Member(Box::new((*first).clone())), func, ctx)
-            .expect("super optional-chain target must prepare");
-        load_prepared_assignment(&target, func, ctx);
-        member_index = 1;
-    } else {
-        compile_expr(root, func, ctx);
-    }
-    let mut nullish_jumps = Vec::new();
-    for member in members.into_iter().skip(member_index) {
-        if member.optional {
-            func.emit_bare(Opcode::Dup);
-            nullish_jumps.push(emit_placeholder(func, Opcode::JumpIfNullish));
-        }
-        if let MemberProp::Private(name) = &member.property {
-            let private = ctx.private_name_constant(name.as_str(), member.span);
-            func.emit(Instruction::new(Opcode::GetPrivate, private));
-        } else {
-            compile_member_key_push(&member.property, func, ctx);
-            func.emit_bare(Opcode::GetProp);
-        }
+    compile_optional_chain_with_reference(expression, func, ctx, true);
+}
+
+fn compile_optional_chain_with_reference(
+    expression: &Expr,
+    func: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+    preserve_reference: bool,
+) {
+    let mut nullish_jumps: Vec<(u16, usize)> = Vec::new();
+    let stack = compile_optional_chain_node(expression, func, ctx, &mut nullish_jumps);
+    if stack == OptionalChainStack::Reference && !preserve_reference {
+        // A MemberExpression leaves its base below the value so an enclosing
+        // CallExpression can preserve `this`. A chain used as a value discards
+        // that Reference base.
+        func.emit_bare(Opcode::Swap);
+        func.emit_bare(Opcode::Pop);
     }
     let completed = emit_placeholder(func, Opcode::Jump);
-    let nullish = func.here();
-    for jump in nullish_jumps {
-        patch(func, jump, nullish);
+    let mut exits = Vec::new();
+    for (jump, stack_values) in nullish_jumps {
+        patch(func, jump, func.here());
+        for _ in 0..stack_values {
+            func.emit_bare(Opcode::Pop);
+        }
+        if preserve_reference {
+            func.emit_bare(Opcode::LdaUndefined);
+        }
+        func.emit_bare(Opcode::LdaUndefined);
+        exits.push(emit_placeholder(func, Opcode::Jump));
     }
-    func.emit_bare(Opcode::Pop);
-    func.emit_bare(Opcode::LdaUndefined);
-    patch(func, completed, func.here());
+    let end = func.here();
+    patch(func, completed, end);
+    for exit in exits {
+        patch(func, exit, end);
+    }
+}
+
+fn compile_optional_chain_node(
+    expression: &Expr,
+    func: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+    nullish_jumps: &mut Vec<(u16, usize)>,
+) -> OptionalChainStack {
+    match expression {
+        Expr::Member(member) => {
+            if matches!(member.object.as_ref(), Expr::Super(_)) {
+                let target = prepare_assignment_target(
+                    &Pat::Member(Box::new(member.as_ref().clone())),
+                    func,
+                    ctx,
+                )
+                .expect("super optional-chain target must prepare");
+                let receiver = prepared_super_receiver(&target);
+                func.emit(Instruction::new(Opcode::LdaLocal, receiver));
+                load_prepared_assignment(&target, func, ctx);
+                return OptionalChainStack::Reference;
+            }
+
+            let object_stack = if has_optional_chain(member.object.as_ref()) {
+                compile_optional_chain_node(member.object.as_ref(), func, ctx, nullish_jumps)
+            } else {
+                compile_expr(member.object.as_ref(), func, ctx);
+                OptionalChainStack::Value
+            };
+            if object_stack == OptionalChainStack::Reference {
+                func.emit_bare(Opcode::Swap);
+                func.emit_bare(Opcode::Pop);
+            }
+            if member.optional {
+                func.emit_bare(Opcode::Dup);
+                nullish_jumps.push((emit_placeholder(func, Opcode::JumpIfNullish), 1));
+            }
+
+            // Retain the base below the property value. This is the Reference
+            // record needed if the next chain node is a call.
+            func.emit_bare(Opcode::Dup);
+            if let MemberProp::Private(name) = &member.property {
+                let private = ctx.private_name_constant(name, member.span);
+                func.emit(Instruction::new(Opcode::GetPrivate, private));
+            } else {
+                compile_member_key_push(&member.property, func, ctx);
+                func.emit_bare(Opcode::GetProp);
+            }
+            OptionalChainStack::Reference
+        }
+        Expr::Call(call) => {
+            let callee_stack = if has_optional_chain(call.callee.as_ref()) {
+                compile_optional_chain_node(call.callee.as_ref(), func, ctx, nullish_jumps)
+            } else if let Expr::Member(member) = transparent_callee(call.callee.as_ref()) {
+                compile_optional_chain_node(
+                    &Expr::Member(Box::new(member.as_ref().clone())),
+                    func,
+                    ctx,
+                    nullish_jumps,
+                )
+            } else {
+                compile_expr(call.callee.as_ref(), func, ctx);
+                OptionalChainStack::Value
+            };
+
+            if call.optional {
+                func.emit_bare(Opcode::Dup);
+                let stack_values = if callee_stack == OptionalChainStack::Reference {
+                    2
+                } else {
+                    1
+                };
+                nullish_jumps.push((emit_placeholder(func, Opcode::JumpIfNullish), stack_values));
+            }
+
+            let spread = call
+                .args
+                .iter()
+                .any(|argument| matches!(argument, CallArg::Spread(_)));
+            if spread {
+                compile_argument_list(&call.args, func, ctx);
+                let opcode = if callee_stack == OptionalChainStack::Reference {
+                    Opcode::CallMethodWithArgumentList
+                } else if !call.optional
+                    && matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
+                {
+                    record_direct_eval_environment(func, ctx);
+                    Opcode::CallDirectEvalWithArgumentList
+                } else {
+                    Opcode::CallWithArgumentList
+                };
+                func.emit_bare(opcode);
+            } else {
+                for argument in &call.args {
+                    match argument {
+                        CallArg::Expr(expression) => compile_expr(expression, func, ctx),
+                        CallArg::Spread(_) => unreachable!("spread was handled above"),
+                    }
+                }
+                let opcode = if callee_stack == OptionalChainStack::Reference {
+                    Opcode::CallMethod
+                } else if !call.optional
+                    && matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
+                {
+                    record_direct_eval_environment(func, ctx);
+                    Opcode::CallDirectEval
+                } else {
+                    Opcode::Call
+                };
+                func.emit(Instruction::new(opcode, call.args.len() as u16));
+            }
+            OptionalChainStack::Value
+        }
+        _ => {
+            compile_expr(expression, func, ctx);
+            OptionalChainStack::Value
+        }
+    }
 }
 
 /// Compile the specification's NamedEvaluation operation. The transparent
