@@ -37,6 +37,14 @@ pub enum Opcode {
     StaLocal,
     /// Pop the top of the stack (discard).
     Pop,
+    /// Pop an expression-statement value into the frame's ECMAScript
+    /// Completion Record register.
+    SetCompletionValue,
+    /// Set the frame's Completion Record value to `undefined`.
+    SetCompletionUndefined,
+    /// Push the current Completion Record value, substituting `undefined` for
+    /// the spec's empty value.
+    LoadCompletionValue,
     /// Duplicate the top of the operand stack.
     Dup,
     /// Swap the top two operands.
@@ -156,6 +164,8 @@ pub enum Opcode {
     // --- control flow ---------------------------------------------------
     /// Unconditional jump to instruction index `operand`.
     Jump,
+    /// A `break`/`continue` jump that may have to cross a source `finally`.
+    AbruptJump,
     /// Pop; jump if falsy.
     JumpIfFalse,
     /// Pop; jump if truthy.
@@ -448,6 +458,7 @@ pub enum OperandKind {
     JumpTarget,
     ArgumentCount,
     Handler,
+    AbruptJump,
     ClassField,
     TemplateSite,
     /// `RenewLocal`: low 14 bits = local slot, high 2 bits = `BindingKind` u8.
@@ -497,6 +508,7 @@ impl Opcode {
             Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue | Opcode::JumpIfNullish => {
                 JumpTarget
             }
+            Opcode::AbruptJump => AbruptJump,
             Opcode::Call
             | Opcode::CallDirectEval
             | Opcode::CallMethod

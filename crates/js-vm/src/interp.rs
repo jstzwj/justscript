@@ -2555,6 +2555,21 @@ impl Interpreter {
             Opcode::Pop => {
                 self.top().stack.pop();
             }
+            Opcode::SetCompletionValue => {
+                let value = self.top().stack.pop();
+                self.top().statement_completion = Some(value);
+            }
+            Opcode::SetCompletionUndefined => {
+                self.top().statement_completion = Some(Value::undefined());
+            }
+            Opcode::LoadCompletionValue => {
+                let value = self
+                    .top()
+                    .statement_completion
+                    .clone()
+                    .unwrap_or_else(Value::undefined);
+                self.top().stack.push(value);
+            }
             Opcode::Dup => {
                 let v = self.top().stack.peek().clone();
                 self.top().stack.push(v);
@@ -3113,6 +3128,14 @@ impl Interpreter {
             Opcode::Jump => {
                 self.top().pc = ins.operand as usize;
             }
+            Opcode::AbruptJump => {
+                let spec =
+                    func_ref(module, self.top().func_index).abrupt_jumps[ins.operand as usize];
+                // An abrupt completion originating inside a finally replaces
+                // the completion that entered that finally.
+                self.top().completion = None;
+                self.continue_abrupt_jump(spec.target_pc as usize, spec.handler_count)?;
+            }
             Opcode::JumpIfTrue => {
                 let v = self.top().stack.pop();
                 if is_truthy(&v) {
@@ -3194,6 +3217,12 @@ impl Interpreter {
                         } else {
                             return self.complete_return(modules, v);
                         }
+                    }
+                    Some(Completion::Jump {
+                        target_pc,
+                        remaining_handlers,
+                    }) => {
+                        self.continue_abrupt_jump(target_pc, remaining_handlers)?;
                     }
                     None => {}
                 }
@@ -4122,8 +4151,8 @@ impl Interpreter {
                         None => Some(v),
                     };
                 }
-                Some(ret @ js_runtime::value::Completion::Return(_)) => {
-                    self.top().completion = Some(ret);
+                Some(other) => {
+                    self.top().completion = Some(other);
                 }
                 None => {}
             }
@@ -4146,8 +4175,8 @@ impl Interpreter {
                     Some(js_runtime::value::Completion::Throw(v)) => {
                         return Err(InterpError::Throw(v));
                     }
-                    Some(ret @ js_runtime::value::Completion::Return(_)) => {
-                        self.top().completion = Some(ret);
+                    Some(other) => {
+                        self.top().completion = Some(other);
                     }
                     None => {}
                 }
@@ -4161,8 +4190,8 @@ impl Interpreter {
             // silently swallow an explicit `return` inside a `using` scope.
             accumulated = match self.top().completion.take() {
                 Some(js_runtime::value::Completion::Throw(prev)) => Some(prev),
-                Some(ret @ js_runtime::value::Completion::Return(_)) => {
-                    self.top().completion = Some(ret);
+                Some(other) => {
+                    self.top().completion = Some(other);
                     None
                 }
                 None => None,
@@ -4358,6 +4387,36 @@ impl Interpreter {
     /// (resolve its promise), `new` (substitute `this` for non-object results),
     /// and plain script/function (push to caller or top-level Done).
     ///
+    /// Continue a break/continue completion across exactly the protected
+    /// regions recorded by the compiler. Catch-only handlers are discarded;
+    /// the first finally is entered and carries the remaining count. When the
+    /// count reaches zero the jump lands without disturbing outer handlers.
+    fn continue_abrupt_jump(
+        &mut self,
+        target_pc: usize,
+        mut remaining_handlers: u16,
+    ) -> Result<(), InterpError> {
+        while remaining_handlers > 0 {
+            let handler = self.top().try_stack.pop().ok_or_else(|| {
+                InterpError::Internal("abrupt jump crosses more handlers than are active".into())
+            })?;
+            remaining_handlers -= 1;
+            if let Some(finally_pc) = handler.finally_pc {
+                let frame = self.top();
+                frame.completion = Some(Completion::Jump {
+                    target_pc,
+                    remaining_handlers,
+                });
+                frame.pc = finally_pc as usize;
+                return Ok(());
+            }
+        }
+        let frame = self.top();
+        frame.completion = None;
+        frame.pc = target_pc;
+        Ok(())
+    }
+
     /// This is shared by `Opcode::Return` and the `Return` arm of `FinallyEnd`
     /// so an abrupt return that crosses a `finally` produces the same effects
     /// as a direct return.
@@ -4510,6 +4569,7 @@ impl Interpreter {
         state.outer_dynamic_environments = frame.outer_dynamic_environments;
         state.with_environments = frame.with_environments;
         state.binding_references = frame.binding_references;
+        state.statement_completion = frame.statement_completion;
         state.private_brands = frame.private_brands;
         state.private_environment_stack = frame.private_environment_stack;
         state.this = frame.this;
@@ -4540,6 +4600,7 @@ impl Interpreter {
             outer_dynamic_environments,
             with_environments,
             binding_references,
+            statement_completion,
             private_brands,
             private_environment_stack,
             this,
@@ -4568,6 +4629,7 @@ impl Interpreter {
                 std::mem::take(&mut frame.outer_dynamic_environments),
                 std::mem::take(&mut frame.with_environments),
                 std::mem::take(&mut frame.binding_references),
+                frame.statement_completion.take(),
                 std::mem::take(&mut frame.private_brands),
                 std::mem::take(&mut frame.private_environment_stack),
                 frame.this.clone(),
@@ -4588,6 +4650,7 @@ impl Interpreter {
             state.outer_dynamic_environments = outer_dynamic_environments;
             state.with_environments = with_environments;
             state.binding_references = binding_references;
+            state.statement_completion = statement_completion;
             state.private_brands = private_brands;
             state.private_environment_stack = private_environment_stack;
             state.this = this;
@@ -7568,6 +7631,7 @@ impl Interpreter {
             outer_dynamic_environments,
             with_environments,
             binding_references,
+            statement_completion,
             private_brands,
             private_environment_stack,
             this,
@@ -7590,6 +7654,7 @@ impl Interpreter {
                 std::mem::take(&mut s.outer_dynamic_environments),
                 std::mem::take(&mut s.with_environments),
                 std::mem::take(&mut s.binding_references),
+                s.statement_completion.take(),
                 std::mem::take(&mut s.private_brands),
                 std::mem::take(&mut s.private_environment_stack),
                 s.this.clone(),
@@ -7619,6 +7684,7 @@ impl Interpreter {
         frame.outer_dynamic_environments = outer_dynamic_environments;
         frame.with_environments = with_environments;
         frame.binding_references = binding_references;
+        frame.statement_completion = statement_completion;
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;
         frame.this = this.clone();
@@ -9483,6 +9549,7 @@ impl Interpreter {
             outer_dynamic_environments: f.dynamic_environments.clone(),
             with_environments: f.with_environments.clone(),
             binding_references: HashMap::new(),
+            statement_completion: None,
             private_brands: f.private_brands.clone(),
             private_environment_stack: Vec::new(),
             this: if f.this_cell.is_some() {
@@ -9528,6 +9595,7 @@ impl Interpreter {
             outer_dynamic_environments,
             with_environments,
             binding_references,
+            statement_completion,
             private_brands,
             private_environment_stack,
             this,
@@ -9562,6 +9630,7 @@ impl Interpreter {
                 std::mem::take(&mut s.outer_dynamic_environments),
                 std::mem::take(&mut s.with_environments),
                 std::mem::take(&mut s.binding_references),
+                s.statement_completion.take(),
                 std::mem::take(&mut s.private_brands),
                 std::mem::take(&mut s.private_environment_stack),
                 std::mem::replace(&mut s.this, Value::undefined()),
@@ -9593,6 +9662,7 @@ impl Interpreter {
         frame.outer_dynamic_environments = outer_dynamic_environments;
         frame.with_environments = with_environments;
         frame.binding_references = binding_references;
+        frame.statement_completion = statement_completion;
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;
         frame.this = this.clone();

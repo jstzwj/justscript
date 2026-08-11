@@ -10,7 +10,7 @@ use std::fmt;
 
 /// Version of the in-memory bytecode contract. This is intentionally separate
 /// from any future serialized file-format version.
-pub const BYTECODE_FORMAT_VERSION: u32 = 17;
+pub const BYTECODE_FORMAT_VERSION: u32 = 18;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifyError {
@@ -130,6 +130,7 @@ fn verify_function(
             OperandKind::JumpTarget => operand <= function.code.len(),
             OperandKind::ArgumentCount => true,
             OperandKind::Handler => operand < function.handlers.len(),
+            OperandKind::AbruptJump => operand < function.abrupt_jumps.len(),
             OperandKind::ClassField => true,
             OperandKind::TemplateSite => operand < function.template_sites.len(),
             // RenewLocal packs (slot, BindingKind) into the operand; only the

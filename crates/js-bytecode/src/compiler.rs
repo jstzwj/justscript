@@ -172,6 +172,7 @@ fn compile_program_inner(
         function_dispose_bases: vec![0],
         in_parameter_initializer: false,
         eval_outer_var_names: std::collections::HashSet::new(),
+        handler_depth: 0,
     };
     // Direct eval has a synthetic outer scope whose slot indices correspond to
     // the caller-provided binding cells. It is marked `is_function` so that, on
@@ -241,8 +242,9 @@ fn compile_program_inner(
 
     compile_block(&program.body, &mut main, &mut ctx, true);
 
-    // Top-level completion value: the last expression statement leaves its
-    // value on the stack; `Return` pops it (or undefined if empty).
+    // Script/eval completion is VM control state, not an accidental operand-
+    // stack residue. Empty completion maps to undefined at the host boundary.
+    main.emit_bare_at(Opcode::LoadCompletionValue, program.span);
     main.emit_bare_at(Opcode::Return, program.span);
 
     main.upvalues = ctx
@@ -302,9 +304,9 @@ pub fn eval_var_declared_names(program: &Program) -> Vec<String> {
     names
 }
 
-/// Compile a sequence of [`ProgramItem`]s. When `top_level` is true (only the
-/// `<main>` script body), expression statements leave their value on the stack
-/// so the script's completion value is the last expression.
+/// Compile a sequence of [`ProgramItem`]s. Expression statements write the
+/// frame's Completion Record register at every nesting depth; Script/eval exit
+/// reads that register rather than depending on operand-stack residue.
 ///
 /// A statement list that directly contains a `using`/`await using` declaration
 /// is wrapped in a disposable scope: `EnterDisposableScope` at the start, the
@@ -335,6 +337,7 @@ fn compile_block(
         let try_begin_pc = func.code.len();
         ctx.dispose_depth += 1;
         func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+        ctx.handler_depth += 1;
         func.emit_bare(Opcode::EnterDisposableScope);
         for item in items {
             match item {
@@ -343,6 +346,7 @@ fn compile_block(
             }
         }
         ctx.dispose_depth -= 1;
+        ctx.handler_depth -= 1;
         func.emit_bare(Opcode::TryEnd); // normal exit → pop the handler
         let dispose_pc = func.code.len();
         func.emit_bare(Opcode::DisposeResources);
@@ -389,7 +393,7 @@ fn compile_stmt_with_labels(
     stmt: &Stmt,
     func: &mut BytecodeFunction,
     ctx: &mut CompilerCtx,
-    top_level: bool,
+    _top_level: bool,
     target_labels: &[String],
 ) {
     let start_pc = func.code.len();
@@ -414,10 +418,7 @@ fn compile_stmt_with_labels(
         }
         Stmt::Expr { expr, .. } => {
             compile_expr(expr, func, ctx);
-            // At top level the value is the script completion; elsewhere drop it.
-            if !top_level {
-                func.emit_bare(Opcode::Pop);
-            }
+            func.emit_bare(Opcode::SetCompletionValue);
         }
         Stmt::Return { arg, .. } => {
             match arg {
@@ -430,6 +431,7 @@ fn compile_stmt_with_labels(
         Stmt::If {
             test, cons, alt, ..
         } => {
+            func.emit_bare(Opcode::SetCompletionUndefined);
             compile_expr(test, func, ctx);
             let jmp_false = emit_placeholder(func, Opcode::JumpIfFalse);
             compile_stmt(cons, func, ctx, false);
@@ -447,6 +449,7 @@ fn compile_stmt_with_labels(
             }
         }
         Stmt::While { test, body, .. } => {
+            func.emit_bare(Opcode::SetCompletionUndefined);
             let start = func.here();
             compile_expr(test, func, ctx);
             let jmp_end = emit_placeholder(func, Opcode::JumpIfFalse);
@@ -460,6 +463,7 @@ fn compile_stmt_with_labels(
             patch(func, jmp_end, end);
         }
         Stmt::DoWhile { body, test, .. } => {
+            func.emit_bare(Opcode::SetCompletionUndefined);
             let start = func.here();
             ctx.push_loop(target_labels, true);
             compile_stmt(body, func, ctx, false);
@@ -476,6 +480,7 @@ fn compile_stmt_with_labels(
             body,
             ..
         } => {
+            func.emit_bare(Opcode::SetCompletionUndefined);
             // The whole `for (let i = ...; ...; ...)` is one lexical block
             // (target + body share it), matching `compile_for_of/in`. Pre-
             // allocate the init's lexical loop-variable bindings into this
@@ -498,6 +503,7 @@ fn compile_stmt_with_labels(
                 func.handlers.push(crate::module::HandlerSpec::default());
                 ctx.dispose_depth += 1;
                 func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+                ctx.handler_depth += 1;
                 func.emit_bare(Opcode::EnterDisposableScope);
                 Some(spec_idx)
             } else {
@@ -584,6 +590,7 @@ fn compile_stmt_with_labels(
                 // sequence (handler still active), leaving `completion` set for
                 // `FinallyEnd` to re-raise after disposal.
                 ctx.dispose_depth -= 1;
+                ctx.handler_depth -= 1;
                 func.emit_bare(Opcode::TryEnd);
                 let dispose_pc = func.code.len();
                 func.emit_bare(Opcode::DisposeResources);
@@ -596,6 +603,7 @@ fn compile_stmt_with_labels(
             ctx.leave_block(func);
         }
         Stmt::Switch { disc, cases, .. } => {
+            func.emit_bare(Opcode::SetCompletionUndefined);
             // ECMA-262: a `switch` evaluates the discriminant in the OUTER
             // (lexically enclosing) environment, then creates ONE shared
             // CaseBlock environment for all case-clause lexical declarations,
@@ -3008,9 +3016,14 @@ fn compile_try(
     func: &mut BytecodeFunction,
     ctx: &mut CompilerCtx,
 ) {
+    // TryStatement always applies UpdateEmpty(..., undefined), unlike a plain
+    // BlockStatement whose empty completion preserves the surrounding
+    // StatementList value.
+    func.emit_bare(Opcode::SetCompletionUndefined);
     let spec_idx = func.handlers.len() as u16;
     func.handlers.push(crate::module::HandlerSpec::default());
     func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+    ctx.handler_depth += 1;
     // Try body. This is a lexical BLOCK: a `let`/`const` declared here gets a
     // fresh binding (RenewLocal) exactly like `Stmt::Block`, so a module-level
     // hoisted slot is renewed rather than re-initialized over the
@@ -3026,6 +3039,7 @@ fn compile_try(
     ctx.enter_block_in_func(func, &try_lexical);
     compile_block(&items, func, ctx, false);
     func.emit_bare(Opcode::TryEnd); // normal try exit → pop handler
+    ctx.handler_depth -= 1;
     let jmp_past_catch = emit_placeholder(func, Opcode::Jump);
     ctx.leave_block(func);
 
@@ -3033,6 +3047,9 @@ fn compile_try(
     let catch_pc = if handler.is_some() {
         let pc = func.here();
         if let Some(h) = handler {
+            // CatchClauseEvaluation starts a fresh completion value; an empty
+            // catch must not retain an expression evaluated before the throw.
+            func.emit_bare(Opcode::SetCompletionUndefined);
             // The thrown value is on the stack: bind it to the catch param (or
             // discard if `catch {}`). The catch param plus the body's direct
             // lexical bindings are pre-allocated into the catch's block scope
@@ -3055,6 +3072,11 @@ fn compile_try(
                 }
             }
             ctx.enter_block_in_func(func, &catch_lexical);
+            if finalizer.is_some() {
+                // Exception dispatch re-arms a finally-only handler while the
+                // catch body executes.
+                ctx.handler_depth += 1;
+            }
             match &h.param {
                 Some(p) => lower_pattern(p, PatternMode::InitializeBinding, func, ctx),
                 None => func.emit_bare(Opcode::Pop),
@@ -3065,6 +3087,7 @@ fn compile_try(
             // finalizer; abrupt completion consumes it in the VM.
             if finalizer.is_some() {
                 func.emit_bare(Opcode::TryEnd);
+                ctx.handler_depth -= 1;
             }
             ctx.leave_block(func);
         }
@@ -3077,6 +3100,13 @@ fn compile_try(
     // Finally block (also the join point for normal + caught paths).
     let after_pc = func.here();
     if let Some(fin) = finalizer {
+        // A normally-completing finally is discarded and the preceding try /
+        // catch completion is restored. An abrupt exit skips the restore and
+        // therefore carries the finalizer's own UpdateEmpty value.
+        let saved_completion = fresh_temp(func, "finally-completion");
+        func.emit_bare(Opcode::LoadCompletionValue);
+        func.emit(Instruction::new(Opcode::StaLocal, saved_completion));
+        func.emit_bare(Opcode::SetCompletionUndefined);
         let items: Vec<_> = fin
             .iter()
             .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
@@ -3085,6 +3115,8 @@ fn compile_try(
         collect_scope_lexical(&items, &mut fin_lexical);
         ctx.enter_block_in_func(func, &fin_lexical);
         compile_block(&items, func, ctx, false);
+        func.emit(Instruction::new(Opcode::LdaLocal, saved_completion));
+        func.emit_bare(Opcode::SetCompletionValue);
         func.emit_bare(Opcode::FinallyEnd);
         ctx.leave_block(func);
     }
@@ -3193,6 +3225,7 @@ fn compile_for_of(
     target_labels: &[String],
     is_async: bool,
 ) {
+    func.emit_bare(Opcode::SetCompletionUndefined);
     // The whole `for (let x of ...)` is one lexical block. Pre-allocate the
     // head's lexical loop-variable bindings and entry-renew their cells so a
     // forward-capturing closure in the body shares the slot with the per-
@@ -3282,6 +3315,7 @@ fn compile_for_of(
         func.handlers.push(crate::module::HandlerSpec::default());
         ctx.dispose_depth += 1;
         func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+        ctx.handler_depth += 1;
         func.emit_bare(Opcode::EnterDisposableScope); // iteration scope
         assign_for_target(left, func, ctx); // [value] → AddDisposableResource + bind
 
@@ -3329,6 +3363,7 @@ fn compile_for_of(
         patch(func, break_exit, end);
         patch(func, jmp_end, end);
         ctx.pop_loop(func, break_target, continue_target);
+        ctx.handler_depth -= 1;
         func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
             catch_pc: None,
             finally_pc: Some(finally_pc),
@@ -3344,6 +3379,7 @@ fn compile_for_of(
     let spec_idx = func.handlers.len() as u16;
     func.handlers.push(crate::module::HandlerSpec::default());
     func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+    ctx.handler_depth += 1;
     ctx.push_loop(target_labels, true);
     compile_stmt(body, func, ctx, false);
 
@@ -3392,6 +3428,7 @@ fn compile_for_of(
     patch(func, break_exit, end);
     patch(func, jmp_end, end);
     ctx.pop_loop(func, break_target, continue_target);
+    ctx.handler_depth -= 1;
     func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
         catch_pc: None,
         finally_pc: Some(finally_pc),
@@ -3410,6 +3447,7 @@ fn compile_for_in(
     ctx: &mut CompilerCtx,
     target_labels: &[String],
 ) {
+    func.emit_bare(Opcode::SetCompletionUndefined);
     // `for (let x in ...)` shares the per-iteration rationale documented on
     // `compile_for_of`: the head's lexical slot is renewed explicitly before
     // each iteration's binding init. Pre-allocate the head's lexical loop-
@@ -3467,6 +3505,7 @@ fn compile_for_in(
         func.handlers.push(crate::module::HandlerSpec::default());
         ctx.dispose_depth += 1;
         func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+        ctx.handler_depth += 1;
         func.emit_bare(Opcode::EnterDisposableScope);
         assign_for_target(left, func, ctx);
 
@@ -3496,6 +3535,7 @@ fn compile_for_in(
         patch(func, break_exit, end);
         patch(func, jmp_end, end);
         ctx.pop_loop(func, break_target, continue_target);
+        ctx.handler_depth -= 1;
         func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
             catch_pc: None,
             finally_pc: Some(finally_pc),
@@ -5355,6 +5395,16 @@ fn patch(func: &mut BytecodeFunction, at: u16, target: u16) {
     func.code[at as usize].operand = target;
 }
 
+fn patch_control_jump(func: &mut BytecodeFunction, at: u16, target: u16) {
+    let instruction = func.code[at as usize];
+    if instruction.op == Opcode::AbruptJump {
+        func.abrupt_jumps[instruction.operand as usize].target_pc = target;
+    } else {
+        debug_assert_eq!(instruction.op, Opcode::Jump);
+        func.code[at as usize].operand = target;
+    }
+}
+
 /// Map a compound-assignment operator to the binary op it applies.
 fn compound_to_binop(op: AssignOp) -> BinOp {
     match op {
@@ -5448,6 +5498,11 @@ struct CompilerCtx {
     /// Hoisted `var`/function names whose binding cells were instantiated in
     /// the caller's VariableEnvironment before compiling sloppy direct eval.
     eval_outer_var_names: std::collections::HashSet<String>,
+    /// Number of runtime exception handlers active at this compile point.
+    /// Loop/label boundaries snapshot it so an abrupt jump can unwind exactly
+    /// the handlers it exits, running finally blocks but discarding catch-only
+    /// records.
+    handler_depth: usize,
 }
 
 /// One compile-time lexical scope frame on the unified chain of function and
@@ -5544,6 +5599,7 @@ struct LoopFrame {
     /// scopes (those opened inside the loop body) before jumping; the loop's own
     /// landing sequences dispose the boundary-level scope.
     dispose_boundary: usize,
+    handler_boundary: usize,
 }
 
 struct LabelFrame {
@@ -5553,6 +5609,7 @@ struct LabelFrame {
     /// depth at which this labelled statement's scope begins. A `break label`
     /// inline-unwinds the disposable scopes opened inside before jumping out.
     dispose_boundary: usize,
+    handler_boundary: usize,
 }
 
 /// Retain the complete visible lexical chain on function closures. Direct eval
@@ -6059,6 +6116,7 @@ impl CompilerCtx {
             labels: labels.to_vec(),
             is_iteration,
             dispose_boundary: self.dispose_depth,
+            handler_boundary: self.handler_depth,
             ..LoopFrame::default()
         });
     }
@@ -6067,10 +6125,10 @@ impl CompilerCtx {
     fn pop_loop(&mut self, func: &mut BytecodeFunction, break_target: u16, continue_target: u16) {
         if let Some(frame) = self.loops.pop() {
             for at in frame.breaks {
-                patch(func, at, break_target);
+                patch_control_jump(func, at, break_target);
             }
             for at in frame.continues {
-                patch(func, at, continue_target);
+                patch_control_jump(func, at, continue_target);
             }
         }
     }
@@ -6079,13 +6137,14 @@ impl CompilerCtx {
             labels,
             breaks: Vec::new(),
             dispose_boundary: self.dispose_depth,
+            handler_boundary: self.handler_depth,
         });
     }
 
     fn pop_label(&mut self, func: &mut BytecodeFunction, break_target: u16) {
         if let Some(frame) = self.labels.pop() {
             for at in frame.breaks {
-                patch(func, at, break_target);
+                patch_control_jump(func, at, break_target);
             }
         }
     }
@@ -6116,7 +6175,7 @@ impl CompilerCtx {
         // the disposable scopes opened between the target's boundary and the
         // current point; compute the count first so the mutable borrow on the
         // target frame is released before emitting the unwind.
-        let dispose_count = if let Some(label) = label {
+        let (dispose_count, handler_boundary) = if let Some(label) = label {
             // A labelled break may target a loop or a non-iteration labelled
             // statement.
             let loop_boundary = self
@@ -6124,25 +6183,32 @@ impl CompilerCtx {
                 .iter()
                 .rev()
                 .find(|frame| frame.labels.iter().any(|candidate| candidate == label))
-                .map(|frame| frame.dispose_boundary);
+                .map(|frame| (frame.dispose_boundary, frame.handler_boundary));
             let label_boundary = self
                 .labels
                 .iter()
                 .rev()
                 .find(|frame| frame.labels.iter().any(|candidate| candidate == label))
-                .map(|frame| frame.dispose_boundary);
+                .map(|frame| (frame.dispose_boundary, frame.handler_boundary));
             match (loop_boundary, label_boundary) {
-                (Some(b), _) | (_, Some(b)) => self.dispose_depth.saturating_sub(b),
+                (Some((dispose, handler)), _) | (_, Some((dispose, handler))) => {
+                    (self.dispose_depth.saturating_sub(dispose), handler)
+                }
                 (None, None) => return false,
             }
         } else {
             let Some(frame) = self.loops.last() else {
                 return false;
             };
-            self.dispose_depth.saturating_sub(frame.dispose_boundary)
+            (
+                self.dispose_depth.saturating_sub(frame.dispose_boundary),
+                frame.handler_boundary,
+            )
         };
         self.emit_dispose_unwind(func, dispose_count);
-        let at = emit_placeholder(func, Opcode::Jump);
+        let active_handlers = self.handler_depth.saturating_sub(dispose_count);
+        let handler_count = active_handlers.saturating_sub(handler_boundary);
+        let at = self.emit_control_jump(func, handler_count);
         if let Some(label) = label {
             if let Some(frame) = self
                 .loops
@@ -6172,7 +6238,7 @@ impl CompilerCtx {
     fn emit_continue(&mut self, func: &mut BytecodeFunction, label: Option<&str>) -> bool {
         // `continue` only targets iteration statements (a labelled continue to a
         // non-iteration statement is rejected by the caller).
-        let dispose_count = {
+        let (dispose_count, handler_boundary) = {
             let frame = match label {
                 Some(label) => self.loops.iter().rev().find(|frame| {
                     frame.is_iteration && frame.labels.iter().any(|candidate| candidate == label)
@@ -6182,10 +6248,15 @@ impl CompilerCtx {
             let Some(frame) = frame else {
                 return false;
             };
-            self.dispose_depth.saturating_sub(frame.dispose_boundary)
+            (
+                self.dispose_depth.saturating_sub(frame.dispose_boundary),
+                frame.handler_boundary,
+            )
         };
         self.emit_dispose_unwind(func, dispose_count);
-        let at = emit_placeholder(func, Opcode::Jump);
+        let active_handlers = self.handler_depth.saturating_sub(dispose_count);
+        let handler_count = active_handlers.saturating_sub(handler_boundary);
+        let at = self.emit_control_jump(func, handler_count);
         let frame = match label {
             Some(label) => self.loops.iter_mut().rev().find(|frame| {
                 frame.is_iteration && frame.labels.iter().any(|candidate| candidate == label)
@@ -6197,6 +6268,21 @@ impl CompilerCtx {
         };
         frame.continues.push(at);
         true
+    }
+
+    fn emit_control_jump(&mut self, func: &mut BytecodeFunction, handler_count: usize) -> u16 {
+        if handler_count == 0 {
+            emit_placeholder(func, Opcode::Jump)
+        } else {
+            let index = func.abrupt_jumps.len() as u16;
+            func.abrupt_jumps.push(crate::module::AbruptJumpSpec {
+                target_pc: 0,
+                handler_count: handler_count as u16,
+            });
+            let at = func.here();
+            func.emit(Instruction::new(Opcode::AbruptJump, index));
+            at
+        }
     }
 }
 

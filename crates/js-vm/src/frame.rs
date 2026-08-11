@@ -99,6 +99,9 @@ pub struct CallFrame {
     /// local. These are kept outside the JS operand stack so they cannot escape
     /// into observable values.
     pub binding_references: HashMap<u16, BindingReference>,
+    /// Most recent non-empty ECMAScript statement Completion value. `None`
+    /// represents an empty completion.
+    pub statement_completion: Option<Value>,
     /// The `this` binding for this frame (ordinary functions / `new`).
     pub this: Value,
     /// Environment-record this binding. It is uninitialized in a derived
@@ -215,6 +218,7 @@ impl CallFrame {
             outer_dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
             binding_references: HashMap::new(),
+            statement_completion: None,
             this: Value::undefined(),
             this_binding: Cell::mutable(Value::undefined()),
             captured_this: None,

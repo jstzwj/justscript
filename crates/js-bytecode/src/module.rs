@@ -109,6 +109,8 @@ pub struct BytecodeFunction {
     pub is_method: bool,
     /// Exception-handler specs, indexed by `TryBegin`'s operand.
     pub handlers: Vec<HandlerSpec>,
+    /// Abrupt break/continue targets, indexed by `AbruptJump`'s operand.
+    pub abrupt_jumps: Vec<AbruptJumpSpec>,
     /// Parsed template sites used by tagged-template evaluation. Each source
     /// site has a stable index within its function.
     pub template_sites: Vec<TemplateSite>,
@@ -147,6 +149,15 @@ pub struct HandlerSpec {
     pub finally_pc: Option<u16>,
 }
 
+/// A control-flow jump that leaves `handler_count` active protected regions.
+/// The VM discards catch-only handlers and executes each crossed finally before
+/// landing at `target_pc`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AbruptJumpSpec {
+    pub target_pc: u16,
+    pub handler_count: u16,
+}
+
 impl BytecodeFunction {
     pub fn new(span: Span, name: impl Into<String>, param_count: u16) -> BytecodeFunction {
         BytecodeFunction {
@@ -168,6 +179,7 @@ impl BytecodeFunction {
             is_class_constructor: false,
             is_method: false,
             handlers: Vec::new(),
+            abrupt_jumps: Vec::new(),
             template_sites: Vec::new(),
             prologue_end: 0,
             arguments_object_slot: None,

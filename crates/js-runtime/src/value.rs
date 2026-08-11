@@ -418,6 +418,9 @@ pub struct GeneratorState {
     /// Prepared identifier References that are live across a suspension in the
     /// RHS of an assignment/update expression.
     pub binding_references: HashMap<u16, BindingReference>,
+    /// Most recent non-empty ECMAScript statement completion value. This VM
+    /// control state survives suspension independently of the operand stack.
+    pub statement_completion: Option<Value>,
     pub private_brands: HashMap<u32, u64>,
     pub private_environment_stack: Vec<HashMap<u32, u64>>,
     pub this: Value,
@@ -532,6 +535,11 @@ pub enum Completion {
     Return(Value),
     /// A `throw value;` (or uncaught exception) crossing a `finally`.
     Throw(Value),
+    /// A `break`/`continue` crossing a source-level `finally`.
+    Jump {
+        target_pc: usize,
+        remaining_handlers: u16,
+    },
 }
 
 /// Whether a [`DisposableResourceRecord`] releases synchronously or via the
