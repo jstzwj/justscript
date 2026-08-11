@@ -40,6 +40,7 @@
 
 use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId, RealmId};
+use js_runtime::context::RealmContext;
 use js_runtime::value::{JsSymbol, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -142,6 +143,11 @@ pub struct PersistentVmState {
     /// the engine creates; it starts at 0 and the first allocated id is 1
     /// (checked allocation, never wraps).
     next_realm_id: u64,
+    /// Engine-owned realm registry. Functions carry only their stable
+    /// `RealmId`; a call boundary resolves that id here to the long-lived
+    /// `RealmContext`. Keeping contexts here also makes realms created by the
+    /// Test262 host survive after the temporary creating interpreter returns.
+    realms: HashMap<RealmId, RealmContext>,
     /// Tagged-template objects, keyed by `(RealmId, CodeId, function_id, site)`
     /// — the realm, the bytecode identity of the function that lexically
     /// contains the template literal (its `CodeId`), the function's index within
@@ -256,6 +262,18 @@ impl PersistentVmState {
         self.next_realm_id = next;
         Ok(RealmId::from_raw(next)
             .expect("checked_add from 0 guarantees the first id is 1 (non-zero), and each successor is larger"))
+    }
+
+    /// Register a long-lived realm context under its immutable identity.
+    pub fn register_realm(&mut self, context: RealmContext) {
+        let id = context.realm.borrow().realm_id;
+        self.realms.entry(id).or_insert(context);
+    }
+
+    /// Resolve a realm identity without retaining a borrow into persistent
+    /// state across VM dispatch.
+    pub fn resolve_realm(&self, id: RealmId) -> Option<RealmContext> {
+        self.realms.get(&id).cloned()
     }
 
     /// Look up the cached `import.meta` object for a module instance. Phase 1

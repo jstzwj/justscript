@@ -413,7 +413,10 @@ pub mod id {
     /// Test262 host hook: parse and execute the argument as a fresh classic
     /// Script in the current realm (not as eval code).
     pub const TEST262_EVAL_SCRIPT: u16 = 306;
-    pub const COUNT: u16 = 307;
+    /// Test262 host hook: allocate a new Realm Record sharing this agent's
+    /// persistent VM state and expose its global object/evalScript entry.
+    pub const TEST262_CREATE_REALM: u16 = 307;
+    pub const COUNT: u16 = 308;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1093,6 +1096,7 @@ impl Builtin {
                     .eval_script_value(module, value)
                     .map(NativeResult::Value);
             }
+            TEST262_CREATE_REALM => return interp.create_test262_realm().map(NativeResult::Value),
             OBJECT_HAS_OWN | OBJECT_PROP_ENUM => {
                 return object_prototype_query(&this, &args, self.id == OBJECT_PROP_ENUM)
             }
@@ -7963,6 +7967,38 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
 thread_local! {
     static ERROR_PROTOTYPES: std::cell::RefCell<std::collections::HashMap<String, Value>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static ACTIVE_ERROR_REALM: std::cell::RefCell<Option<std::rc::Weak<std::cell::RefCell<js_runtime::realm::Realm>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Snapshot the currently bootstrapped realm's native Error prototype map.
+/// Ownership is transferred to `Realm::error_prototypes`; the thread-local is
+/// retained only as the active view used by legacy free error constructors.
+pub(crate) fn snapshot_error_prototypes() -> std::collections::HashMap<String, Value> {
+    ERROR_PROTOTYPES.with(|cell| cell.borrow().clone())
+}
+
+/// Select one realm's Error prototype registry as the active view. The weak
+/// identity guard distinguishes separate engines whose local RealmId allocators
+/// both start at 1, while avoiding a HashMap clone on every VM instruction.
+pub(crate) fn activate_error_prototypes(
+    realm: &std::rc::Rc<std::cell::RefCell<js_runtime::realm::Realm>>,
+) {
+    let already_active = ACTIVE_ERROR_REALM.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            .is_some_and(|current| std::rc::Rc::ptr_eq(&current, realm))
+    });
+    if already_active {
+        return;
+    }
+    let prototypes = realm.borrow().error_prototypes.clone();
+    ERROR_PROTOTYPES.with(|cell| *cell.borrow_mut() = prototypes);
+    ACTIVE_ERROR_REALM.with(|active| {
+        *active.borrow_mut() = Some(std::rc::Rc::downgrade(realm));
+    });
 }
 
 fn math_min_max(args: Vec<Value>, is_min: bool) -> Value {
@@ -8977,6 +9013,14 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
             "evalScript",
             TEST262_EVAL_SCRIPT,
             1,
+        )),
+    );
+    dollar_262.borrow_mut().properties.insert(
+        "createRealm".into(),
+        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
+            "createRealm",
+            TEST262_CREATE_REALM,
+            0,
         )),
     );
     let dollar_262_value = Value::object(dollar_262);

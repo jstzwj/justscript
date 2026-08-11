@@ -44,6 +44,11 @@ pub struct Realm {
     /// reveal how it was created. GlobalDeclarationInstantiation consults this
     /// record for `HasVarDeclaration` before admitting a later lexical binding.
     pub global_var_names: RefCell<HashSet<String>>,
+    /// Per-realm native Error prototype registry. The VM's legacy free error
+    /// constructors consult an active thread-local view, but ownership lives
+    /// here and the interpreter swaps that view whenever execution crosses a
+    /// function `[[Realm]]` boundary.
+    pub error_prototypes: HashMap<String, Value>,
     /// `%ObjectPrototype%`.
     pub object_proto: Option<JsObject>,
     /// `%FunctionPrototype%`.
@@ -164,6 +169,7 @@ impl Realm {
             globals: HashMap::new(),
             global_lexical: RefCell::new(GlobalLexicalRecord::default()),
             global_var_names: RefCell::new(HashSet::new()),
+            error_prototypes: HashMap::new(),
             object_proto: None,
             function_proto: None,
             generator_function_proto: None,

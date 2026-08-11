@@ -440,6 +440,10 @@ pub enum ValueData {
 /// be a `Value` variant; the VM converts to/from its `CallFrame` on resume.
 #[derive(Debug)]
 pub struct GeneratorState {
+    /// Realm Record of the generator function. Resumption may happen from a
+    /// different realm or a later execution, so the suspended execution
+    /// context retains this independently of graph/code identity.
+    pub realm_id: crate::code::RealmId,
     /// The Module Record instance this generator was born in (`None` for a
     /// generator created from Script/eval code, which has no Module Record).
     /// Stable identity for the instance — NOT a graph slot (the graph is gone

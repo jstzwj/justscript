@@ -490,6 +490,11 @@ pub struct ObjectData {
     pub is_exotic_array: bool,
     /// True for callable objects.
     pub callable: bool,
+    /// The ECMAScript function object's `[[Realm]]`. Present only on callable
+    /// objects and shared by every clone of the corresponding `JsFunction`
+    /// through this stable object handle. Native and bytecode calls use it to
+    /// select the callee's Realm Record rather than the caller's realm.
+    pub function_realm: Option<crate::code::RealmId>,
     /// Ordinary objects start extensible; namespace objects set this false.
     pub non_extensible: bool,
     /// Sorted live bindings exposed by a Module Namespace Exotic Object.

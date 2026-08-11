@@ -8,7 +8,7 @@
 
 use crate::stack::OperandStack;
 use js_bytecode::BytecodeModule;
-use js_runtime::code::{CodeId, ModuleInstanceId};
+use js_runtime::code::{CodeId, ModuleInstanceId, RealmId};
 use js_runtime::value::{
     new_dynamic_environment, BindingReference, Cell, Completion, DisposableScope,
     DisposeContinuation, DynamicEnvironment, GeneratorResumeKind, PendingControl, Value,
@@ -46,6 +46,10 @@ pub enum FrameCodeSource {
 }
 
 pub struct CallFrame {
+    /// Realm Record active while this execution context is on top of the
+    /// stack. Every production frame sets it; `None` is retained only for
+    /// low-level tests that construct a deliberately incomplete frame.
+    pub realm_id: Option<RealmId>,
     /// Transient graph-slot index for the *current* execution's module graph —
     /// `Some(slot)` ONLY when this frame's [`module_instance`](Self::module_instance)
     /// is present in the active graph's instance→slot mapping, i.e. while the
@@ -204,6 +208,7 @@ impl CallFrame {
         span: Span,
     ) -> CallFrame {
         CallFrame {
+            realm_id: None,
             graph_slot,
             module_instance: None,
             code_source: FrameCodeSource::ModuleGraph,

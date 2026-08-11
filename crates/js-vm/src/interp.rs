@@ -551,6 +551,7 @@ impl Interpreter {
         // the per-realm template-cache key can read `self.realm_id` without
         // borrowing the (shared, sometimes mutably borrowed) realm.
         let realm_id = ctx.realm.borrow().realm_id;
+        persistent.borrow_mut().register_realm(ctx.clone());
         let interp = Interpreter {
             ctx,
             realm_id,
@@ -818,10 +819,31 @@ impl Interpreter {
                     }
                 }
                 drop(global_object);
+                realm.error_prototypes = crate::builtins::snapshot_error_prototypes();
+                stamp_realm_callables(&realm, realm_id);
                 realm.intrinsics_initialized = true;
             }
         }
+        crate::builtins::activate_error_prototypes(&interp.ctx.realm);
         interp
+    }
+
+    /// Make `id` the active Realm Record for operations performed outside the
+    /// ordinary one-instruction dispatch boundary (notably native calls and
+    /// function-frame construction). Bytecode dispatch also calls this from
+    /// the top frame, so returning to a caller deterministically restores its
+    /// realm on the next instruction.
+    fn activate_realm(&mut self, id: js_runtime::code::RealmId) -> Result<(), InterpError> {
+        if self.realm_id != id {
+            let context =
+                self.persistent.borrow().resolve_realm(id).ok_or_else(|| {
+                    InterpError::Internal(format!("realm {id:?} is not registered"))
+                })?;
+            self.ctx = context;
+            self.realm_id = id;
+        }
+        crate::builtins::activate_error_prototypes(&self.ctx.realm);
+        Ok(())
     }
 
     /// Construct an interpreter with a fresh realm.
@@ -1348,6 +1370,7 @@ impl Interpreter {
             function.param_count,
             function.function_length,
         );
+        value.object.borrow_mut().function_realm = Some(self.realm_id);
         value.module_instance = module_instance;
         value.code = code_id;
         value.upvalues = upvalues;
@@ -1827,6 +1850,7 @@ impl Interpreter {
             locals,
             module.main.span,
         );
+        frame.realm_id = Some(self.realm_id);
         // Set the top-level module frame's Module Record identity from the
         // current graph's forward mapping (`Some` for module frames; absent for
         // Script/eval runs, where module_instances is None → identity stays
@@ -2185,6 +2209,12 @@ impl Interpreter {
     /// One-instruction outcome of [`Self::step`]: keep going, or the running
     /// frame returned `Value` (the top-level script, in [`Self::dispatch`]).
     fn step(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
+        let frame_realm = self
+            .frames
+            .last()
+            .and_then(|frame| frame.realm_id)
+            .ok_or_else(|| InterpError::Internal("active frame has no realm identity".into()))?;
+        self.activate_realm(frame_realm)?;
         // Step budget: bound runaway loops so a stuck program surfaces as an
         // `Internal` error instead of hanging the runner.
         self.steps = self.steps.saturating_add(1);
@@ -3412,9 +3442,7 @@ impl Interpreter {
                 let args = argument_list_values(&arguments)?;
                 let callee = self.top().stack.pop();
                 let intrinsic_eval = ins.op == Opcode::CallDirectEvalWithArgumentList
-                    && callee
-                        .as_function()
-                        .is_some_and(|function| function.native == Some(crate::builtins::id::EVAL));
+                    && self.is_current_realm_eval(&callee);
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
                     let site_pc = self.top().pc.saturating_sub(1) as u32;
@@ -3426,9 +3454,7 @@ impl Interpreter {
             }
             Opcode::CallDirectEval => {
                 let (callee, args) = pop_args(self, ins.operand);
-                let intrinsic_eval = callee
-                    .as_function()
-                    .is_some_and(|function| function.native == Some(crate::builtins::id::EVAL));
+                let intrinsic_eval = self.is_current_realm_eval(&callee);
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
                     let site_pc = self.top().pc.saturating_sub(1) as u32;
@@ -7564,6 +7590,11 @@ impl Interpreter {
         args: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, InterpError> {
+        let target_realm = target
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        self.activate_realm(target_realm)?;
         let target_function = target
             .as_function()
             .cloned()
@@ -7654,7 +7685,7 @@ impl Interpreter {
         let prototype = if prototype.is_object() {
             prototype
         } else {
-            self.object_prototype().unwrap_or_else(Value::null)
+            self.function_realm_object_prototype(&new_target)?
         };
 
         let derived = target_function.superclass.is_some();
@@ -7791,6 +7822,43 @@ impl Interpreter {
         }
     }
 
+    /// Direct-eval syntax recognizes only the `%eval%` intrinsic of the
+    /// currently running realm. A foreign realm's native has the same dispatch
+    /// id but is a different function object and must take the ordinary
+    /// indirect-call path.
+    fn is_current_realm_eval(&self, candidate: &Value) -> bool {
+        self.ctx
+            .realm
+            .borrow()
+            .globals
+            .get("eval")
+            .is_some_and(|intrinsic| same_value_runtime(candidate, intrinsic))
+    }
+
+    /// GetPrototypeFromConstructor's intrinsic fallback uses the realm of the
+    /// `newTarget` function, not the currently executing constructor/caller.
+    fn function_realm_object_prototype(&self, constructor: &Value) -> Result<Value, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context
+            .realm
+            .borrow()
+            .object_proto
+            .clone()
+            .map(Value::object)
+            .unwrap_or_else(Value::null);
+        Ok(prototype)
+    }
+
     /// Call a JS `callee` with `args`/`this` and run it to completion
     /// synchronously (used by native builtins that take callbacks, e.g.
     /// `Array.map`). Runs a sub-dispatch loop until the callee's frame returns,
@@ -7814,6 +7882,7 @@ impl Interpreter {
         is_construct: bool,
         new_target: Option<Value>,
     ) -> Result<Value, InterpError> {
+        let caller_realm = self.realm_id;
         let host_frame = self.frames.is_empty();
         if host_frame {
             // A PromiseJob callback may be a Script/eval function (code !=
@@ -7868,6 +7937,7 @@ impl Interpreter {
                 ),
             };
             let mut frame = CallFrame::for_module(graph_slot, 0, 0, span);
+            frame.realm_id = Some(self.realm_id);
             frame.module_instance = instance;
             if let Some(module) = retained {
                 frame.set_stored_code(code, module);
@@ -7879,7 +7949,9 @@ impl Interpreter {
         // callee, the call-depth limit, or a missing module. Route it through
         // the same handler path as a step-time throw so an enclosing try/catch
         // catches it exactly once (no pending-error side channel).
-        if let Err(e) = self.invoke(modules, callee, args, this, is_construct, new_target) {
+        let invoke_result = self.invoke(modules, callee, args, this, is_construct, new_target);
+        self.activate_realm(caller_realm)?;
+        if let Err(e) = invoke_result {
             if let Err(e) = self.handle_exception(modules, e, target) {
                 if host_frame {
                     self.frames.clear();
@@ -7910,6 +7982,7 @@ impl Interpreter {
         if host_frame {
             self.frames.pop();
         }
+        self.activate_realm(caller_realm)?;
         Ok(value)
     }
 
@@ -8414,6 +8487,7 @@ impl Interpreter {
         gen: Rc<RefCell<GeneratorState>>,
     ) -> Result<CallFrame, InterpError> {
         let (
+            realm_id,
             module_instance,
             code,
             func_index,
@@ -8437,6 +8511,7 @@ impl Interpreter {
         ) = {
             let mut s = gen.borrow_mut();
             (
+                s.realm_id,
                 s.module_instance,
                 s.code,
                 s.func_index,
@@ -8467,6 +8542,7 @@ impl Interpreter {
         let graph_slot = module_instance.and_then(|id| self.slot_for(id));
         let mut frame =
             CallFrame::for_module(graph_slot, func_index as usize, 0, js_syntax::Span::DUMMY);
+        frame.realm_id = Some(realm_id);
         frame.module_instance = module_instance;
         if !code.is_null() {
             frame.set_stored_code(code, self.resolve_frame_code(code)?);
@@ -8820,6 +8896,7 @@ impl Interpreter {
         // could only "resolve" it by aliasing slot 0 — exactly the addressing
         // confusion `graph_slot: Option<usize>` removes.
         if let Some(frame) = self.frames.last_mut() {
+            frame.realm_id = Some(self.realm_id);
             frame.module_instance = self
                 .module_instances
                 .as_ref()
@@ -8918,6 +8995,7 @@ impl Interpreter {
             func.param_count,
             func.function_length,
         );
+        f.object.borrow_mut().function_realm = Some(self.realm_id);
         f.is_generator = func.is_generator;
         f.generator_default_proto = if func.is_generator {
             self.ctx.realm.borrow().generator_proto.clone()
@@ -9647,6 +9725,45 @@ impl Interpreter {
         )
     }
 
+    /// Test262 `$262.createRealm()`: allocate and bootstrap a distinct Realm
+    /// Record under the same agent/persistent state. The returned host object
+    /// exposes the realm's actual global object and that realm's own
+    /// `$262.evalScript` callable; both therefore route through ordinary
+    /// function `[[Realm]]` switching rather than a special caller-side shim.
+    pub(crate) fn create_test262_realm(&mut self) -> Result<Value, InterpError> {
+        let realm_id = self
+            .persistent
+            .borrow_mut()
+            .allocate_realm_id()
+            .map_err(|_| InterpError::Internal("realm id space exhausted".into()))?;
+        let context = RealmContext::fresh(realm_id);
+        // `Interpreter::new` bootstraps this realm's intrinsic graph exactly
+        // once and registers the long-lived context in PersistentVmState.
+        drop(Interpreter::new(context.clone(), self.persistent.clone()));
+        // Creating the child bootstrapped its Error intrinsics on this thread;
+        // restore the caller realm's active view before constructing/returning
+        // the host result object.
+        crate::builtins::activate_error_prototypes(&self.ctx.realm);
+
+        let (global, eval_script) = {
+            let realm = context.realm.borrow();
+            let global = Value::object(realm.global_object.clone());
+            let dollar_262 = realm.globals.get("$262").cloned().ok_or_else(|| {
+                InterpError::Internal("new realm has no Test262 host object".into())
+            })?;
+            let eval_script = get_property(&dollar_262, &Value::string("evalScript"));
+            (global, eval_script)
+        };
+        let result = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut data = result.borrow_mut();
+            data.proto = self.object_prototype();
+            data.insert_string_property("global".into(), PropertyDescriptor::data(global));
+            data.insert_string_property("evalScript".into(), PropertyDescriptor::data(eval_script));
+        }
+        Ok(Value::object(result))
+    }
+
     /// Parse, compile and execute ECMAScript eval code in the current realm.
     /// Direct eval additionally inherits `this`, class private brands and the
     /// syntactic permissions of the active class execution context. Lexical
@@ -9967,6 +10084,7 @@ impl Interpreter {
             eval_bytecode.main.locals.slot_count(),
             eval_bytecode.main.span,
         );
+        frame.realm_id = Some(self.realm_id);
         frame.set_stored_code(eval_code_id, eval_bytecode.clone());
         // An eval body runs in the global scope only when its declarations
         // leak to the global object (compiler's `is_global_body`): a sloppy
@@ -10161,6 +10279,8 @@ impl Interpreter {
         if is_construct && !f.is_constructor {
             return Err(InterpError::Throw(type_error("value is not a constructor")));
         }
+        let callee_realm = f.object.borrow().function_realm.unwrap_or(self.realm_id);
+        self.activate_realm(callee_realm)?;
         let mut args = args;
         if !f.bound_args.is_empty() {
             let mut combined = f.bound_args.clone();
@@ -10180,34 +10300,87 @@ impl Interpreter {
         }
         // Native (builtin) function: run it and handle the result.
         if let Some(nid) = f.native {
-            // A native call made from `finally` must not erase the stack of an
-            // exception already propagating through that finally block. Give
-            // the native invocation a clean trace, then restore the prior one
-            // only when the native call completes normally.
-            let prior_trace = std::mem::take(&mut self.error_trace);
-            // SAFETY: a native call never mutates `self.natives` (the table is
-            // fixed after construction), so a `*const` borrow is stable for the
-            // call's duration even though `self` is borrowed mutably inside it.
-            let nf_ptr: *const dyn NativeFn = self.natives[nid as usize].as_ref();
-            let result = unsafe { (&*nf_ptr).call(self, modules, this, &f, args, is_construct) };
-            match result {
-                Ok(NativeResult::Value(v)) => {
-                    self.error_trace = prior_trace;
-                    self.top().stack.push(v)
-                }
-                Ok(NativeResult::ResumeGenerator(gen, kind, arg)) => {
-                    self.error_trace = prior_trace;
-                    self.checkout_generator(gen, kind, arg)?;
-                }
-                Ok(NativeResult::ResumeAsyncGenerator(gen, kind, arg, promise)) => {
-                    self.error_trace = prior_trace;
-                    self.checkout_generator(gen, kind, arg)?;
-                    self.top().async_generator_promise = Some(promise);
-                }
-                Err(e) => return Err(e),
-            }
-            return Ok(());
+            return self.invoke_native_function(
+                modules,
+                nid,
+                f,
+                args,
+                this,
+                is_construct,
+                callee_realm,
+            );
         }
+        self.invoke_bytecode_function(
+            modules,
+            callee,
+            f,
+            args,
+            this,
+            is_construct,
+            new_target,
+            callee_realm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_native_function(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        native_id: u16,
+        function: JsFunction,
+        args: Vec<Value>,
+        this: Value,
+        is_construct: bool,
+        callee_realm: js_runtime::code::RealmId,
+    ) -> Result<(), InterpError> {
+        let caller_realm = self
+            .frames
+            .last()
+            .and_then(|frame| frame.realm_id)
+            .unwrap_or(callee_realm);
+        // A native call made from `finally` must not erase the stack of an
+        // exception already propagating through that finally block. Give the
+        // native invocation a clean trace, then restore the prior one only
+        // when the native call completes normally.
+        let prior_trace = std::mem::take(&mut self.error_trace);
+        // SAFETY: a native call never mutates `self.natives` (the table is
+        // fixed after construction), so a `*const` borrow is stable for the
+        // call's duration even though `self` is borrowed mutably inside it.
+        let native_ptr: *const dyn NativeFn = self.natives[native_id as usize].as_ref();
+        let result =
+            unsafe { (&*native_ptr).call(self, modules, this, &function, args, is_construct) };
+        self.activate_realm(caller_realm)?;
+        match result {
+            Ok(NativeResult::Value(value)) => {
+                self.error_trace = prior_trace;
+                self.top().stack.push(value)
+            }
+            Ok(NativeResult::ResumeGenerator(generator, kind, argument)) => {
+                self.error_trace = prior_trace;
+                self.checkout_generator(generator, kind, argument)?;
+            }
+            Ok(NativeResult::ResumeAsyncGenerator(generator, kind, argument, promise)) => {
+                self.error_trace = prior_trace;
+                self.checkout_generator(generator, kind, argument)?;
+                self.top().async_generator_promise = Some(promise);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_bytecode_function(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        callee: Value,
+        f: JsFunction,
+        args: Vec<Value>,
+        this: Value,
+        is_construct: bool,
+        new_target: Option<Value>,
+        callee_realm: js_runtime::code::RealmId,
+    ) -> Result<(), InterpError> {
         // Resolve the callee's Module Record identity to the active graph's
         // slot, propagating `None`: a Script/eval function (no Module Record),
         // or a module function whose instance was created by a prior
@@ -10346,6 +10519,7 @@ impl Interpreter {
         }
         let (slot_count, _param_count, span) = func_meta(module, id);
         let mut nf = CallFrame::for_module(module_index, id, slot_count, span);
+        nf.realm_id = Some(callee_realm);
         // Inherit the callee's Module Record identity: a function declared in a
         // module body always runs in that module's instance, regardless of where
         // it is invoked from. Script/eval functions carry `None`.
@@ -10652,6 +10826,7 @@ impl Interpreter {
             self.install_arguments_object(func, &callee, &args, &mut locals);
         }
         Ok(GeneratorState {
+            realm_id: self.realm_id,
             // Copy the JsFunction's Module Record identity into the suspended
             // generator state so the generator resumes in its declaring module
             // even after the active graph is rebuilt. Script/eval functions
@@ -10703,6 +10878,7 @@ impl Interpreter {
         let (
             done,
             started,
+            realm_id,
             module_instance,
             code,
             func_index,
@@ -10738,6 +10914,7 @@ impl Interpreter {
             (
                 false,
                 started,
+                s.realm_id,
                 s.module_instance,
                 s.code,
                 s.func_index,
@@ -10770,6 +10947,7 @@ impl Interpreter {
         let graph_slot = module_instance.and_then(|id| self.slot_for(id));
         let mut frame =
             CallFrame::for_module(graph_slot, func_index as usize, 0, js_syntax::Span::DUMMY);
+        frame.realm_id = Some(realm_id);
         frame.module_instance = module_instance;
         if !code.is_null() {
             frame.set_stored_code(code, self.resolve_frame_code(code)?);
@@ -10872,6 +11050,69 @@ fn inherit_method_context(receiver: &Value, callee: &mut Value) {
     target.superclass = receiver.superclass.clone();
     if target.name == "<class-static-initializer>" {
         target.home_object = Some(Box::new(Value::function(receiver.clone())));
+    }
+}
+
+/// Stamp every intrinsic callable reachable from a freshly bootstrapped realm
+/// with that realm's `[[Realm]]`. The traversal follows descriptor values and
+/// prototypes with cycle detection; it never overwrites an existing identity,
+/// so a foreign function later assigned into this realm keeps its origin.
+fn stamp_realm_callables(realm: &js_runtime::realm::Realm, realm_id: js_runtime::code::RealmId) {
+    let mut seen = std::collections::HashSet::new();
+    for value in realm.globals.values() {
+        stamp_value_callables(value, realm_id, &mut seen);
+    }
+    stamp_value_callables(
+        &Value::object(realm.global_object.clone()),
+        realm_id,
+        &mut seen,
+    );
+}
+
+fn stamp_value_callables(
+    value: &Value,
+    realm_id: js_runtime::code::RealmId,
+    seen: &mut std::collections::HashSet<usize>,
+) {
+    let object = match value.data() {
+        ValueData::Function(function) => {
+            let object = function.object.clone();
+            let unstamped = object.borrow().function_realm.is_none();
+            if unstamped {
+                object.borrow_mut().function_realm = Some(realm_id);
+            }
+            object
+        }
+        ValueData::Object(object) | ValueData::Generator(_, object) => object.clone(),
+        _ => return,
+    };
+    let identity = Rc::as_ptr(&object) as usize;
+    if !seen.insert(identity) {
+        return;
+    }
+    let children = {
+        let data = object.borrow();
+        let mut children = Vec::new();
+        if let Some(prototype) = data.proto.clone() {
+            children.push(prototype);
+        }
+        for descriptor in data
+            .properties
+            .values()
+            .chain(data.symbol_properties.values())
+        {
+            match descriptor {
+                PropertyDescriptor::Data { value, .. } => children.push(value.clone()),
+                PropertyDescriptor::Accessor { get, set, .. } => {
+                    children.extend(get.iter().cloned());
+                    children.extend(set.iter().cloned());
+                }
+            }
+        }
+        children
+    };
+    for child in children {
+        stamp_value_callables(&child, realm_id, seen);
     }
 }
 
