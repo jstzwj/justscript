@@ -408,7 +408,9 @@ pub mod id {
     pub const PROXY_REVOCABLE: u16 = 301;
     pub const PROXY_REVOKE: u16 = 302;
     pub const REGEX_TO_STRING: u16 = 303;
-    pub const COUNT: u16 = 304;
+    pub const OBJECT_SEAL: u16 = 304;
+    pub const OBJECT_IS_SEALED: u16 = 305;
+    pub const COUNT: u16 = 306;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1162,6 +1164,8 @@ impl Builtin {
             }
             OBJECT_FREEZE => return object_freeze(&args),
             OBJECT_IS_FROZEN => Value::boolean(object_is_frozen(&args)),
+            OBJECT_SEAL => return object_seal(&args),
+            OBJECT_IS_SEALED => Value::boolean(object_is_sealed(&args)),
             REFLECT_DEFINE_PROP => {
                 let args = to_property_key_arg(interp, module, args, 1)?;
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -5938,9 +5942,9 @@ fn object_prevent_extensions(args: &[Value], reflect: bool) -> Result<NativeResu
         return if reflect {
             Ok(NativeResult::Value(Value::boolean(false)))
         } else {
-            Err(InterpError::Throw(type_error_value(
-                "target is not an object",
-            )))
+            // Object.preventExtensions(nonObject) returns its argument;
+            // Reflect.preventExtensions(nonObject) returns false.
+            Ok(NativeResult::Value(target))
         };
     };
     object.borrow_mut().non_extensible = true;
@@ -6392,16 +6396,66 @@ fn object_freeze(args: &[Value]) -> Result<NativeResult, InterpError> {
 }
 
 fn object_is_frozen(args: &[Value]) -> bool {
-    args.first()
-        .and_then(crate::interp::obj_as_object)
-        .is_some_and(|object| {
-            object.borrow().non_extensible
-                && object
-                    .borrow()
-                    .module_namespace
-                    .as_ref()
-                    .is_none_or(|namespace| namespace.is_empty())
-        })
+    let Some(target) = args.first() else {
+        return true;
+    };
+    let Some(object) = crate::interp::obj_as_object(target) else {
+        return true;
+    };
+    let object = object.borrow();
+    object.non_extensible
+        && object
+            .module_namespace
+            .as_ref()
+            .is_none_or(|namespace| namespace.is_empty())
+        && object
+            .properties
+            .values()
+            .chain(object.symbol_properties.values())
+            .all(|descriptor| match descriptor {
+                PropertyDescriptor::Data { attr, .. } => !attr.configurable && !attr.writable,
+                PropertyDescriptor::Accessor { attr, .. } => !attr.configurable,
+            })
+}
+
+fn object_seal(args: &[Value]) -> Result<NativeResult, InterpError> {
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    if let Some(object) = crate::interp::obj_as_object(&target) {
+        let mut object = object.borrow_mut();
+        object.non_extensible = true;
+        for descriptor in object.properties.values_mut() {
+            match descriptor {
+                PropertyDescriptor::Data { attr, .. }
+                | PropertyDescriptor::Accessor { attr, .. } => attr.configurable = false,
+            }
+        }
+        for descriptor in object.symbol_properties.values_mut() {
+            match descriptor {
+                PropertyDescriptor::Data { attr, .. }
+                | PropertyDescriptor::Accessor { attr, .. } => attr.configurable = false,
+            }
+        }
+    }
+    Ok(NativeResult::Value(target))
+}
+
+fn object_is_sealed(args: &[Value]) -> bool {
+    let Some(target) = args.first() else {
+        return true;
+    };
+    let Some(object) = crate::interp::obj_as_object(target) else {
+        return true;
+    };
+    let object = object.borrow();
+    object.non_extensible
+        && object
+            .properties
+            .values()
+            .chain(object.symbol_properties.values())
+            .all(|descriptor| match descriptor {
+                PropertyDescriptor::Data { attr, .. }
+                | PropertyDescriptor::Accessor { attr, .. } => !attr.configurable,
+            })
 }
 
 fn reflect_delete_property(args: &[Value]) -> bool {
@@ -7604,6 +7658,11 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ),
             ("freeze", native_fn("freeze", OBJECT_FREEZE)),
             ("isFrozen", native_fn("isFrozen", OBJECT_IS_FROZEN)),
+            ("seal", native_fn_with_length("seal", OBJECT_SEAL, 1)),
+            (
+                "isSealed",
+                native_fn_with_length("isSealed", OBJECT_IS_SEALED, 1),
+            ),
         ],
     );
     // `%ObjectPrototype%.constructor === Object` (ECMA-262
