@@ -173,6 +173,7 @@ fn compile_program_inner(
         in_parameter_initializer: false,
         in_formal_parameter_initializer: false,
         eval_outer_var_names: std::collections::HashSet::new(),
+        preinitialized_block_functions: std::collections::HashSet::new(),
         handler_depth: 0,
     };
     // Direct eval has a synthetic outer scope whose slot indices correspond to
@@ -211,12 +212,14 @@ fn compile_program_inner(
         let mut hoisted = Vec::new();
         for item in &program.body {
             match item {
-                js_syntax::ast::ProgramItem::Stmt(s) => collect_stmt_hoisted(s, &mut hoisted),
+                js_syntax::ast::ProgramItem::Stmt(s) => {
+                    collect_stmt_hoisted(s, &mut hoisted, main_is_strict, true)
+                }
                 js_syntax::ast::ProgramItem::Decl(d) => collect_decl_hoisted(d, &mut hoisted),
             }
         }
         let mut lexical = Vec::new();
-        collect_scope_lexical(&program.body, &mut lexical);
+        collect_scope_lexical(&program.body, &mut lexical, false, main_is_strict);
         // var/function target the global Object Record for a Script OR an
         // indirect eval (both run in the global scope); a direct eval or a
         // module/func body keeps the slot model.
@@ -290,10 +293,19 @@ fn compile_program_inner(
 /// EvalDeclarationInstantiation in the caller's VariableEnvironment.
 pub fn eval_var_declared_names(program: &Program) -> Vec<String> {
     let mut names = Vec::new();
+    let strict = program.kind == js_syntax::ast::ProgramKind::Module
+        || program
+            .body
+            .iter()
+            .map_while(|item| match item {
+                js_syntax::ast::ProgramItem::Stmt(statement) => stmt_directive(statement),
+                js_syntax::ast::ProgramItem::Decl(_) => None,
+            })
+            .any(|directive| directive == "use strict");
     for item in &program.body {
         match item {
             js_syntax::ast::ProgramItem::Stmt(statement) => {
-                collect_stmt_hoisted(statement, &mut names)
+                collect_stmt_hoisted(statement, &mut names, strict, true)
             }
             js_syntax::ast::ProgramItem::Decl(declaration) => {
                 collect_decl_hoisted(declaration, &mut names)
@@ -321,6 +333,9 @@ fn compile_block(
     ctx: &mut CompilerCtx,
     top_level: bool,
 ) {
+    if !top_level {
+        compile_block_function_initializers(items, func, ctx);
+    }
     let has_using = items.iter().any(|item| match item {
         js_syntax::ast::ProgramItem::Stmt(s) => stmt_is_using_decl(s),
         js_syntax::ast::ProgramItem::Decl(d) => decl_is_using_decl(d),
@@ -412,7 +427,7 @@ fn compile_stmt_with_labels(
                 .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
                 .collect();
             let mut lexical = Vec::new();
-            collect_scope_lexical(&items, &mut lexical);
+            collect_scope_lexical(&items, &mut lexical, true, ctx.current_strict());
             ctx.enter_block_in_func(func, &lexical);
             compile_block(&items, func, ctx, false);
             ctx.leave_block(func);
@@ -627,9 +642,15 @@ fn compile_stmt_with_labels(
                     .iter()
                     .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
                     .collect();
-                collect_scope_lexical(&items, &mut caseblock_lexical);
+                collect_scope_lexical(&items, &mut caseblock_lexical, true, ctx.current_strict());
             }
             ctx.enter_block_in_func(func, &caseblock_lexical);
+            let caseblock_items: Vec<_> = cases
+                .iter()
+                .flat_map(|case| case.body.iter())
+                .map(|statement| js_syntax::ast::ProgramItem::Stmt(statement.clone()))
+                .collect();
+            compile_block_function_initializers(&caseblock_items, func, ctx);
             // First pass: emit comparisons jumping to each case body. The
             // discriminant is read from the scratch local INSIDE the CaseBlock
             // (it was stashed before entering — the scratch local is function-
@@ -983,6 +1004,9 @@ fn compile_function_decl(
     ctx: &mut CompilerCtx,
     module_level: bool,
 ) {
+    if ctx.preinitialized_block_functions.remove(&f.span) {
+        return;
+    }
     let id = compile_function_value(
         f.span,
         f.name.as_deref(),
@@ -1043,6 +1067,54 @@ fn compile_function_decl(
             // already-initialized slot).
             parent.emit(Instruction::new(Opcode::StaLocal, slot));
         }
+    }
+}
+
+fn is_lexical_block_function(function: &FunctionDecl, strict: bool) -> bool {
+    strict || function.is_async || function.is_generator
+}
+
+/// BlockDeclarationInstantiation for block-level function declarations. The
+/// lexical cells were preallocated and renewed by `enter_block_in_func`; this
+/// creates each closure before evaluating any statement in the block, so a
+/// textually earlier reference sees the initialized function binding.
+fn compile_block_function_initializers(
+    items: &[js_syntax::ast::ProgramItem],
+    function: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+) {
+    let strict = ctx.current_strict();
+    for item in items {
+        let declaration = match item {
+            js_syntax::ast::ProgramItem::Stmt(Stmt::Decl(declaration)) => declaration.as_ref(),
+            js_syntax::ast::ProgramItem::Decl(declaration) => declaration,
+            _ => continue,
+        };
+        let Decl::Function(declaration) = declaration else {
+            continue;
+        };
+        if !is_lexical_block_function(declaration, strict) {
+            continue;
+        }
+        let Some(name) = declaration.name.as_deref() else {
+            continue;
+        };
+        let id = compile_function_value(
+            declaration.span,
+            Some(name),
+            None,
+            &declaration.params,
+            FunctionBody::Block(&declaration.body),
+            false,
+            declaration.is_async,
+            declaration.is_generator,
+            function,
+            ctx,
+        );
+        let slot = ctx.declare_lexical(function, name);
+        function.emit(Instruction::new(Opcode::LdaFunction, id as u16));
+        function.emit(Instruction::new(Opcode::InitLocal, slot));
+        ctx.preinitialized_block_functions.insert(declaration.span);
     }
 }
 
@@ -1372,7 +1444,7 @@ fn preallocate_function_body_bindings(
     separate_from_parameters: bool,
 ) {
     let mut hoisted = Vec::new();
-    collect_hoisted(body, &mut hoisted);
+    collect_hoisted(body, &mut hoisted, ctx.current_strict());
     let mut seen = std::collections::HashSet::new();
     for name in hoisted {
         if !seen.insert(name.clone()) {
@@ -1413,7 +1485,7 @@ fn preallocate_function_body_bindings(
         .map(|statement| js_syntax::ast::ProgramItem::Stmt(statement.clone()))
         .collect();
     let mut lexical = Vec::new();
-    collect_scope_lexical(&items, &mut lexical);
+    collect_scope_lexical(&items, &mut lexical, false, ctx.current_strict());
     for (name, kind) in lexical {
         ctx.declare_lexical_with_kind(function, &name, kind);
     }
@@ -3313,7 +3385,7 @@ fn compile_try(
         .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
         .collect();
     let mut try_lexical = Vec::new();
-    collect_scope_lexical(&items, &mut try_lexical);
+    collect_scope_lexical(&items, &mut try_lexical, true, ctx.current_strict());
     ctx.enter_block_in_func(func, &try_lexical);
     compile_block(&items, func, ctx, false);
     func.emit_bare(Opcode::TryEnd); // normal try exit → pop handler
@@ -3338,7 +3410,7 @@ fn compile_try(
                 .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
                 .collect();
             let mut catch_lexical = Vec::new();
-            collect_scope_lexical(&catch_items, &mut catch_lexical);
+            collect_scope_lexical(&catch_items, &mut catch_lexical, true, ctx.current_strict());
             if let Some(p) = &h.param {
                 // The catch parameter is block-scoped to the catch body (a
                 // mutable `let`-like binding: TDZ until bound to the thrown
@@ -3390,7 +3462,7 @@ fn compile_try(
             .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
             .collect();
         let mut fin_lexical = Vec::new();
-        collect_scope_lexical(&items, &mut fin_lexical);
+        collect_scope_lexical(&items, &mut fin_lexical, true, ctx.current_strict());
         ctx.enter_block_in_func(func, &fin_lexical);
         compile_block(&items, func, ctx, false);
         func.emit(Instruction::new(Opcode::LdaLocal, saved_completion));
@@ -4905,38 +4977,52 @@ fn collect_pat_bindings(pat: &Pat, out: &mut Vec<String>) {
 /// `await using`/`class`) declarations are skipped here — they are gathered
 /// per-scope by [`collect_scope_lexical`] instead. Catch parameters are
 /// block-scoped and also skipped here.
-fn collect_hoisted(body: &[Stmt], out: &mut Vec<String>) {
+fn collect_hoisted(body: &[Stmt], out: &mut Vec<String>, strict: bool) {
     for s in body {
-        collect_stmt_hoisted(s, out);
+        collect_stmt_hoisted(s, out, strict, true);
     }
 }
 
-fn collect_stmt_hoisted(stmt: &Stmt, out: &mut Vec<String>) {
+fn collect_stmt_hoisted(stmt: &Stmt, out: &mut Vec<String>, strict: bool, direct: bool) {
     match stmt {
-        Stmt::Block { body, .. } => collect_hoisted(body, out),
-        Stmt::Decl(d) => collect_decl_hoisted(d, out),
-        Stmt::If { cons, alt, .. } => {
-            collect_stmt_hoisted(cons, out);
-            if let Some(a) = alt {
-                collect_stmt_hoisted(a, out);
+        Stmt::Block { body, .. } => {
+            for statement in body {
+                collect_stmt_hoisted(statement, out, strict, false);
             }
         }
-        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => collect_stmt_hoisted(body, out),
+        Stmt::Decl(d) => match d.as_ref() {
+            Decl::Function(function) if direct || !is_lexical_block_function(function, strict) => {
+                collect_decl_hoisted(d, out)
+            }
+            Decl::Function(_) => {}
+            _ => collect_decl_hoisted(d, out),
+        },
+        Stmt::If { cons, alt, .. } => {
+            collect_stmt_hoisted(cons, out, strict, false);
+            if let Some(a) = alt {
+                collect_stmt_hoisted(a, out, strict, false);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            collect_stmt_hoisted(body, out, strict, false)
+        }
         Stmt::For { init, body, .. } => {
             if let Some(ForInit::Var(d)) = init {
                 collect_decl_hoisted(d, out);
             }
-            collect_stmt_hoisted(body, out);
+            collect_stmt_hoisted(body, out, strict, false);
         }
         Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
             if let ForTarget::Var(d) = left {
                 collect_decl_hoisted(d, out);
             }
-            collect_stmt_hoisted(body, out);
+            collect_stmt_hoisted(body, out, strict, false);
         }
         Stmt::Switch { cases, .. } => {
             for c in cases {
-                collect_hoisted(&c.body, out);
+                for statement in &c.body {
+                    collect_stmt_hoisted(statement, out, strict, false);
+                }
             }
         }
         Stmt::Try {
@@ -4945,16 +5031,24 @@ fn collect_stmt_hoisted(stmt: &Stmt, out: &mut Vec<String>) {
             finalizer,
             ..
         } => {
-            collect_hoisted(&block.body, out);
+            for statement in &block.body {
+                collect_stmt_hoisted(statement, out, strict, false);
+            }
             if let Some(h) = handler {
                 // Catch param is block-scoped — not hoisted.
-                collect_hoisted(&h.body, out);
+                for statement in &h.body {
+                    collect_stmt_hoisted(statement, out, strict, false);
+                }
             }
             if let Some(f) = finalizer {
-                collect_hoisted(f, out);
+                for statement in f {
+                    collect_stmt_hoisted(statement, out, strict, false);
+                }
             }
         }
-        Stmt::Labeled { body, .. } | Stmt::With { body, .. } => collect_stmt_hoisted(body, out),
+        Stmt::Labeled { body, .. } | Stmt::With { body, .. } => {
+            collect_stmt_hoisted(body, out, strict, false)
+        }
         // Expression statements, return, throw, break, continue, etc. introduce
         // no hoisted bindings; nested functions are separate scopes.
         _ => {}
@@ -5020,21 +5114,32 @@ fn collect_decl_hoisted(decl: &Decl, out: &mut Vec<String>) {
 fn collect_scope_lexical(
     items: &[js_syntax::ast::ProgramItem],
     out: &mut Vec<(String, crate::local::BindingKind)>,
+    include_block_functions: bool,
+    strict: bool,
 ) {
     for item in items {
         match item {
-            js_syntax::ast::ProgramItem::Stmt(s) => collect_stmt_scope_lexical(s, out),
-            js_syntax::ast::ProgramItem::Decl(d) => collect_decl_scope_lexical(d, out),
+            js_syntax::ast::ProgramItem::Stmt(s) => {
+                collect_stmt_scope_lexical(s, out, include_block_functions, strict)
+            }
+            js_syntax::ast::ProgramItem::Decl(d) => {
+                collect_decl_scope_lexical(d, out, include_block_functions, strict)
+            }
         }
     }
 }
 
-fn collect_stmt_scope_lexical(stmt: &Stmt, out: &mut Vec<(String, crate::local::BindingKind)>) {
+fn collect_stmt_scope_lexical(
+    stmt: &Stmt,
+    out: &mut Vec<(String, crate::local::BindingKind)>,
+    include_block_functions: bool,
+    strict: bool,
+) {
     // Only a bare declaration statement contributes lexical bindings at this
     // level. Block/loop/try bodies are NOT recursed (their own scopes own those
     // bindings).
     if let Stmt::Decl(d) = stmt {
-        collect_decl_scope_lexical(d, out);
+        collect_decl_scope_lexical(d, out, include_block_functions, strict);
     }
 }
 
@@ -5052,7 +5157,12 @@ fn var_kind_binding_kind(kind: js_syntax::ast::stmt::VarKind) -> Option<crate::l
     }
 }
 
-fn collect_decl_scope_lexical(decl: &Decl, out: &mut Vec<(String, crate::local::BindingKind)>) {
+fn collect_decl_scope_lexical(
+    decl: &Decl,
+    out: &mut Vec<(String, crate::local::BindingKind)>,
+    include_block_functions: bool,
+    strict: bool,
+) {
     match decl {
         Decl::Var {
             kind, declarations, ..
@@ -5106,7 +5216,9 @@ fn collect_decl_scope_lexical(decl: &Decl, out: &mut Vec<(String, crate::local::
             }
         },
         Decl::Export { spec, .. } => match spec {
-            ExportSpec::Decl(inner) => collect_decl_scope_lexical(inner, out),
+            ExportSpec::Decl(inner) => {
+                collect_decl_scope_lexical(inner, out, include_block_functions, strict)
+            }
             ExportSpec::Default(_) => out.push((
                 crate::module::DEFAULT_EXPORT_LOCAL.to_string(),
                 crate::local::BindingKind::Let,
@@ -5120,11 +5232,17 @@ fn collect_decl_scope_lexical(decl: &Decl, out: &mut Vec<(String, crate::local::
                     crate::module::DEFAULT_EXPORT_LOCAL.to_string(),
                     crate::local::BindingKind::Let,
                 )),
-                inner => collect_decl_scope_lexical(inner, out),
+                inner => collect_decl_scope_lexical(inner, out, include_block_functions, strict),
             },
             ExportSpec::Named { .. } | ExportSpec::All { .. } | ExportSpec::ReExport { .. } => {}
         },
-        // Function declarations are function-scoped (not lexical) in this engine.
+        Decl::Function(function)
+            if include_block_functions && is_lexical_block_function(function, strict) =>
+        {
+            if let Some(name) = &function.name {
+                out.push((name.clone(), crate::local::BindingKind::Let));
+            }
+        }
         Decl::Function(_) => {}
     }
 }
@@ -5830,6 +5948,9 @@ struct CompilerCtx {
     /// Hoisted `var`/function names whose binding cells were instantiated in
     /// the caller's VariableEnvironment before compiling sloppy direct eval.
     eval_outer_var_names: std::collections::HashSet<String>,
+    /// Source spans of block-level function declarations already instantiated
+    /// at block entry. Their later statement position emits no second closure.
+    preinitialized_block_functions: std::collections::HashSet<js_syntax::Span>,
     /// Number of runtime exception handlers active at this compile point.
     /// Loop/label boundaries snapshot it so an abrupt jump can unwind exactly
     /// the handlers it exits, running finally blocks but discarding catch-only
