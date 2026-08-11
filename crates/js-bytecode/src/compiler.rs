@@ -1204,6 +1204,14 @@ fn compile_function_value(
             preallocate_function_body_bindings(stmts, &mut nested, ctx, true);
         }
     }
+    // FunctionDeclarationInstantiation creates direct body-level function
+    // declarations after parameter initialization but before the first body
+    // statement. Keep block-nested declarations on the ordinary statement
+    // path: they have separate lexical/Annex-B semantics and may capture a
+    // block cell that does not exist at function entry.
+    if let FunctionBody::Block(stmts) = &body {
+        compile_direct_function_initializers(stmts, &mut nested, ctx);
+    }
     // Mark the end of the parameter prologue for generators: a `function*` call
     // runs `[0, prologue_end)` synchronously (parameter destructuring / defaults
     // must throw at the call site, e.g. `f(null)` where `f` destructures an
@@ -1215,7 +1223,7 @@ fn compile_function_value(
 
     match &body {
         FunctionBody::Block(stmts) => {
-            compile_stmt_list_body(stmts, &mut nested, ctx);
+            compile_function_stmt_list_body(stmts, &mut nested, ctx);
             nested.emit_bare(Opcode::LdaUndefined);
             nested.emit_bare(Opcode::Return);
         }
@@ -1251,6 +1259,55 @@ fn compile_function_value(
     ctx.function_dispose_bases.pop();
     ctx.functions[id as usize - 1] = nested;
     id
+}
+
+fn compile_direct_function_initializers(
+    body: &[Stmt],
+    function: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+) {
+    // Reverse scan implements the spec's last-declaration-wins rule for
+    // duplicate names. Reversing the retained list restores source order for
+    // distinct declarations before their entry-time assignments are emitted.
+    let mut seen = std::collections::HashSet::new();
+    let mut declarations = Vec::new();
+    for statement in body.iter().rev() {
+        let Stmt::Decl(declaration) = statement else {
+            continue;
+        };
+        let Decl::Function(declaration) = declaration.as_ref() else {
+            continue;
+        };
+        let Some(name) = declaration.name.as_deref() else {
+            continue;
+        };
+        if seen.insert(name.to_string()) {
+            declarations.push(declaration);
+        }
+    }
+    declarations.reverse();
+
+    for declaration in declarations {
+        let id = compile_function_value(
+            declaration.span,
+            declaration.name.as_deref(),
+            None,
+            &declaration.params,
+            FunctionBody::Block(&declaration.body),
+            false,
+            declaration.is_async,
+            declaration.is_generator,
+            function,
+            ctx,
+        );
+        let name = declaration
+            .name
+            .as_deref()
+            .expect("direct function declaration has a name");
+        let slot = ctx.declare_local(function, name);
+        function.emit(Instruction::new(Opcode::LdaFunction, id as u16));
+        function.emit(Instruction::new(Opcode::StaLocal, slot));
+    }
 }
 
 fn declare_arguments_binding(
@@ -1950,6 +2007,23 @@ fn compile_stmt_list_body(body: &[Stmt], func: &mut BytecodeFunction, ctx: &mut 
     let items: Vec<_> = body
         .iter()
         .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
+        .collect();
+    compile_block(&items, func, ctx, false);
+}
+
+/// Compile a function body after its direct FunctionDeclarations have already
+/// been instantiated by `compile_direct_function_initializers`.
+fn compile_function_stmt_list_body(
+    body: &[Stmt],
+    func: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+) {
+    let items: Vec<_> = body
+        .iter()
+        .filter(|statement| {
+            !matches!(statement, Stmt::Decl(declaration) if matches!(declaration.as_ref(), Decl::Function(_)))
+        })
+        .map(|statement| js_syntax::ast::ProgramItem::Stmt(statement.clone()))
         .collect();
     compile_block(&items, func, ctx, false);
 }
