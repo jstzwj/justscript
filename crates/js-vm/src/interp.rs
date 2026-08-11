@@ -2520,8 +2520,9 @@ impl Interpreter {
             }
             Opcode::StaUpvalue => {
                 let v = self.top().stack.pop();
+                let strict = func_ref(module, self.top().func_index).is_strict || module.is_module;
                 self.top().upvalues[ins.operand as usize]
-                    .set_mutable(v)
+                    .set_mutable_with_strict(v, strict)
                     .map_err(binding_error_value)?;
             }
             Opcode::InitUpvalue => {
@@ -2538,8 +2539,9 @@ impl Interpreter {
             }
             Opcode::StaLocal => {
                 let v = self.top().stack.pop();
+                let strict = func_ref(module, self.top().func_index).is_strict || module.is_module;
                 self.top().locals[ins.operand as usize]
-                    .set_mutable(v)
+                    .set_mutable_with_strict(v, strict)
                     .map_err(binding_error_value)?;
             }
             Opcode::InitLocal => {
@@ -2570,6 +2572,9 @@ impl Interpreter {
                     }
                     js_bytecode::local::BindingKind::Const => {
                         js_runtime::value::Cell::uninitialized(false)
+                    }
+                    js_bytecode::local::BindingKind::FunctionName => {
+                        js_runtime::value::Cell::uninitialized_immutable(false)
                     }
                     // Var/Parameter: an already-initialized mutable cell. The
                     // compiler does not currently emit RenewLocal for these,
@@ -2919,6 +2924,10 @@ impl Interpreter {
                     ValueData::String(s) => s.as_str().to_string(),
                     _ => String::new(),
                 };
+                let strict = {
+                    let frame = self.top();
+                    func_ref(module, frame.func_index).is_strict
+                } || module.is_module;
                 // A top-level lexical binding (`global_lexical`) takes the
                 // assignment through its cell: `let` accepts, `const` rejects
                 // (TypeError), TDZ rejects (ReferenceError). This covers a
@@ -2928,7 +2937,8 @@ impl Interpreter {
                 // a global lexical does the assignment target the global object
                 // property (a `var`, or a sloppy implicit global).
                 if let Some(cell) = self.dynamic_binding_cell(&name) {
-                    cell.set_mutable(v).map_err(binding_error_value)?;
+                    cell.set_mutable_with_strict(v, strict)
+                        .map_err(binding_error_value)?;
                     return Ok(Step::More);
                 }
                 let lexical_cell = self
@@ -2940,7 +2950,8 @@ impl Interpreter {
                     .get(&name)
                     .cloned();
                 if let Some(cell) = lexical_cell {
-                    cell.set_mutable(v).map_err(binding_error_value)?;
+                    cell.set_mutable_with_strict(v, strict)
+                        .map_err(binding_error_value)?;
                 } else {
                     // PutValue on a global object property: [[Set]] respects the
                     // property's attributes. A non-writable data property (the
@@ -2955,11 +2966,6 @@ impl Interpreter {
                     // global — that is the separate identifier-Reference timing
                     // fix (step 2), not the restricted-global descriptor.
                     let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-                    let strict = {
-                        let frame = self.top();
-                        let f = func_ref(module, frame.func_index);
-                        f.is_strict
-                    } || module.is_module;
                     let wrote = set_property_checked(&global, &Value::string(name.as_str()), v);
                     if !wrote && strict {
                         let message = format!("Cannot assign to read only property '{name}'");
@@ -3013,7 +3019,12 @@ impl Interpreter {
                 })?;
                 // SetMutableBinding: `let` accepts, `const`/TDZ reject through
                 // the cell's own rules.
-                cell.set_mutable(value).map_err(binding_error_value)?;
+                let strict = {
+                    let frame = self.top();
+                    func_ref(module, frame.func_index).is_strict
+                } || module.is_module;
+                cell.set_mutable_with_strict(value, strict)
+                    .map_err(binding_error_value)?;
             }
             Opcode::InitGlobalLexical => {
                 let value = self.top().stack.pop();
@@ -6458,16 +6469,16 @@ impl Interpreter {
             )
         };
         if let Some(cell) = local {
-            return Ok(BindingReference::Declarative(cell));
+            return Ok(BindingReference::Declarative { cell, strict });
         }
         if let Some(cell) = self.current_dynamic_binding_cell(name) {
-            return Ok(BindingReference::Declarative(cell));
+            return Ok(BindingReference::Declarative { cell, strict });
         }
         if let Some(cell) = upvalue {
-            return Ok(BindingReference::Declarative(cell));
+            return Ok(BindingReference::Declarative { cell, strict });
         }
         if let Some(cell) = self.outer_dynamic_binding_cell(name) {
-            return Ok(BindingReference::Declarative(cell));
+            return Ok(BindingReference::Declarative { cell, strict });
         }
         let lexical = self
             .ctx
@@ -6478,7 +6489,7 @@ impl Interpreter {
             .get(name)
             .cloned();
         if let Some(cell) = lexical {
-            return Ok(BindingReference::Declarative(cell));
+            return Ok(BindingReference::Declarative { cell, strict });
         }
 
         let global = Value::object(self.ctx.realm.borrow().global_object.clone());
@@ -6505,7 +6516,7 @@ impl Interpreter {
         reference: &BindingReference,
     ) -> Result<Value, InterpError> {
         match reference {
-            BindingReference::Declarative(cell) => cell.get().map_err(binding_error_value),
+            BindingReference::Declarative { cell, .. } => cell.get().map_err(binding_error_value),
             BindingReference::Object { base, name, strict } => {
                 let key = Value::string(name.as_str());
                 if !self.has_property_value(modules, base, &key)? {
@@ -6537,9 +6548,9 @@ impl Interpreter {
         value: Value,
     ) -> Result<(), InterpError> {
         match reference {
-            BindingReference::Declarative(cell) => {
-                cell.set_mutable(value).map_err(binding_error_value)
-            }
+            BindingReference::Declarative { cell, strict } => cell
+                .set_mutable_with_strict(value, strict)
+                .map_err(binding_error_value),
             BindingReference::Object { base, name, strict } => {
                 let key = Value::string(name.as_str());
                 if strict && !self.has_property_value(modules, &base, &key)? {
@@ -6690,19 +6701,23 @@ impl Interpreter {
         };
         if let Some(slot) = local {
             return self.top().locals[slot as usize]
-                .set_mutable(value)
+                .set_mutable_with_strict(value, is_strict || module.is_module)
                 .map_err(binding_error_value);
         }
         if let Some(cell) = self.current_dynamic_binding_cell(name) {
-            return cell.set_mutable(value).map_err(binding_error_value);
+            return cell
+                .set_mutable_with_strict(value, is_strict || module.is_module)
+                .map_err(binding_error_value);
         }
         if let Some(index) = upvalue {
             return self.top().upvalues[index]
-                .set_mutable(value)
+                .set_mutable_with_strict(value, is_strict || module.is_module)
                 .map_err(binding_error_value);
         }
         if let Some(cell) = self.outer_dynamic_binding_cell(name) {
-            return cell.set_mutable(value).map_err(binding_error_value);
+            return cell
+                .set_mutable_with_strict(value, is_strict || module.is_module)
+                .map_err(binding_error_value);
         }
         // A top-level lexical binding (`global_lexical`) takes the assignment
         // through its cell: `let` accepts, `const` rejects (TypeError), TDZ
@@ -6718,7 +6733,9 @@ impl Interpreter {
             .get(name)
             .cloned();
         if let Some(cell) = lexical_cell {
-            return cell.set_mutable(value).map_err(binding_error_value);
+            return cell
+                .set_mutable_with_strict(value, is_strict || module.is_module)
+                .map_err(binding_error_value);
         }
         // A `var`/`function` global binding lives on the global object. A
         // dynamic (`with`-reached or compile-time-unresolved) name that matches
@@ -9269,7 +9286,7 @@ impl Interpreter {
                     callee.clone(),
                     args,
                     this,
-                );
+                )?;
                 let object = self.generator_instance_object(&f, func.is_async);
                 self.top().stack.push(Value::generator_with_object(
                     Rc::new(RefCell::new(state)),
@@ -9282,8 +9299,15 @@ impl Interpreter {
             // abrupt completion (e.g. `f(null)` where `f` destructures an
             // array) throws at the call site rather than being deferred to the
             // first `.next()`. The body itself stays lazy from `prologue_end`.
-            let state =
-                self.make_generator_state(module, module_index, id, &f, callee.clone(), args, this);
+            let state = self.make_generator_state(
+                module,
+                module_index,
+                id,
+                &f,
+                callee.clone(),
+                args,
+                this,
+            )?;
             let gen = Rc::new(RefCell::new(state));
             self.checkout_generator(gen.clone(), GeneratorResumeKind::Next, Value::undefined())?;
             let target = self.frames.len();
@@ -9338,6 +9362,7 @@ impl Interpreter {
         // gives a `let`/`const` binding its Temporal Dead Zone before the
         // declarator's `InitLocal` runs.
         nf.locals = build_locals(func, &args);
+        initialize_function_name_binding(func, &callee, &nf.locals)?;
         nf.upvalues = f.upvalues.clone();
         nf.outer_dynamic_environments = f.dynamic_environments.clone();
         nf.with_environments = f.with_environments.clone();
@@ -9615,20 +9640,21 @@ impl Interpreter {
         callee: Value,
         args: Vec<Value>,
         this: Value,
-    ) -> GeneratorState {
+    ) -> Result<GeneratorState, InterpError> {
         let func = func_ref(module, id);
         let slot_count = func.locals.slot_count();
         // Same BindingKind-aware instantiation as `invoke`: let/const begin in
         // the TDZ so a generator body reading them before the declarator runs
         // raises ReferenceError, and parameter slots receive their argument.
         let mut locals = build_locals(func, &args);
+        initialize_function_name_binding(func, &callee, &locals)?;
         let _ = slot_count;
         // Non-arrow generators get an Arguments exotic object too (arrow
         // generators resolve `arguments` lexically and never reach here).
         if !func.is_arrow {
             self.install_arguments_object(func, &callee, &args, &mut locals);
         }
-        GeneratorState {
+        Ok(GeneratorState {
             // Copy the JsFunction's Module Record identity into the suspended
             // generator state so the generator resumes in its declaring module
             // even after the active graph is rebuilt. Script/eval functions
@@ -9665,7 +9691,7 @@ impl Interpreter {
             async_state: None,
             done: false,
             started: false,
-        }
+        })
     }
 
     /// Resume a paused generator: check its frame state out into a live
@@ -9905,10 +9931,37 @@ fn build_locals(func: &BytecodeFunction, args: &[Value]) -> Vec<js_runtime::valu
             }
             BindingKind::Let => Cell::uninitialized(true),
             BindingKind::Const => Cell::uninitialized(false),
+            BindingKind::FunctionName => Cell::uninitialized_immutable(false),
         };
         locals[slot] = cell;
     }
     locals
+}
+
+/// Initialize the immutable name Environment Record of a named function
+/// expression before FunctionDeclarationInstantiation evaluates any parameter
+/// initializers. Bound calls still expose the original target through the
+/// inner name, not the bound exotic wrapper used at the call site.
+fn initialize_function_name_binding(
+    func: &BytecodeFunction,
+    callee: &Value,
+    locals: &[js_runtime::value::Cell],
+) -> Result<(), InterpError> {
+    let Some(slot) = func.function_name_slot else {
+        return Ok(());
+    };
+    let mut target = callee.clone();
+    while let Some(bound_target) = target
+        .as_function()
+        .and_then(|function| function.bound_target.as_deref())
+        .cloned()
+    {
+        target = bound_target;
+    }
+    let cell = locals.get(slot as usize).ok_or_else(|| {
+        InterpError::Internal(format!("function-name slot {slot} is out of range"))
+    })?;
+    cell.initialize(target).map_err(binding_error_value)
 }
 
 // ---- value semantics (milestone subset) ----------------------------------

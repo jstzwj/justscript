@@ -942,6 +942,7 @@ fn compile_default_decl(
             let id = compile_function_value(
                 function.span,
                 Some("default"),
+                None,
                 &function.params,
                 FunctionBody::Block(&function.body),
                 false,
@@ -984,6 +985,7 @@ fn compile_function_decl(
     let id = compile_function_value(
         f.span,
         f.name.as_deref(),
+        None,
         &f.params,
         FunctionBody::Block(&f.body),
         false,
@@ -1056,6 +1058,7 @@ enum FunctionBody<'a> {
 fn compile_function_value(
     span: js_syntax::Span,
     name: Option<&str>,
+    binding_name: Option<&str>,
     params: &[Pat],
     body: FunctionBody,
     is_arrow: bool,
@@ -1099,6 +1102,16 @@ fn compile_function_value(
     let mut function_scope = Scope::function();
     function_scope.has_direct_eval = has_direct_eval;
     ctx.scopes.push(function_scope);
+    if let Some(binding_name) = binding_name {
+        let slot = nested.locals.alloc_fresh(binding_name);
+        nested
+            .locals
+            .set_kind(slot, crate::local::BindingKind::FunctionName);
+        nested.function_name_slot = Some(slot);
+        let scope = ctx.scopes.last_mut().expect("function scope");
+        scope.locals.insert(binding_name.to_string(), slot);
+        scope.function_name_binding = Some((binding_name.to_string(), slot));
+    }
     ctx.strict_stack.push(this_strict);
     ctx.function_with_bases.push(ctx.with_depth);
     // A nested function starts with a fresh dispose baseline: disposable scopes
@@ -1309,7 +1322,18 @@ fn preallocate_function_body_bindings(
         }
         if separate_from_parameters {
             let function_scope = ctx.current_function_scope_idx();
-            let parameter_slot = ctx.scopes[function_scope].locals.get(&name).copied();
+            let parameter_slot = ctx.scopes[function_scope]
+                .locals
+                .get(&name)
+                .copied()
+                .filter(|slot| {
+                    !ctx.scopes[function_scope]
+                        .function_name_binding
+                        .as_ref()
+                        .is_some_and(|(binding_name, binding_slot)| {
+                            binding_name == &name && binding_slot == slot
+                        })
+                });
             let body_slot = function.locals.alloc_fresh(name.clone());
             function
                 .locals
@@ -1617,6 +1641,7 @@ fn compile_class_value(
                     let method_id = compile_function_value(
                         method.span,
                         method_name.as_deref(),
+                        None,
                         &method.params,
                         FunctionBody::Block(&method.body),
                         false,
@@ -2222,6 +2247,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                         let id = compile_function_value(
                             method.span,
                             name,
+                            None,
                             &method.params,
                             FunctionBody::Block(&method.body),
                             false,
@@ -2512,6 +2538,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
             let id = compile_function_value(
                 f.span,
                 f.name.as_deref(),
+                f.name.as_deref(),
                 &f.params,
                 FunctionBody::Block(&f.body),
                 false,
@@ -2528,7 +2555,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                 js_syntax::ast::expr::ArrowBody::Expr(e) => FunctionBody::Expr(e),
             };
             let id = compile_function_value(
-                a.span, None, &a.params, body, true, a.is_async, false, func, ctx,
+                a.span, None, None, &a.params, body, true, a.is_async, false, func, ctx,
             );
             func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
         }
@@ -2702,6 +2729,7 @@ fn compile_named_evaluation(
             let id = compile_function_value(
                 function.span,
                 Some(inferred_name),
+                None,
                 &function.params,
                 FunctionBody::Block(&function.body),
                 false,
@@ -2722,6 +2750,7 @@ fn compile_named_evaluation(
             let id = compile_function_value(
                 arrow.span,
                 Some(inferred_name),
+                None,
                 &arrow.params,
                 body,
                 true,
@@ -5329,7 +5358,9 @@ fn store_binding_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut Compil
             // declaration assigns over it. Let/Const: InitializeBinding — the
             // slot is TDZ-uninitialized until this declaration runs (one-shot).
             match kind {
-                crate::local::BindingKind::Var | crate::local::BindingKind::Parameter => {
+                crate::local::BindingKind::Var
+                | crate::local::BindingKind::Parameter
+                | crate::local::BindingKind::FunctionName => {
                     func.emit(Instruction::new(Opcode::StaLocal, slot));
                 }
                 crate::local::BindingKind::Let | crate::local::BindingKind::Const => {
@@ -5593,6 +5624,10 @@ struct Scope {
     locals: std::collections::HashMap<String, u16>,
     lexical_names: std::collections::HashSet<String>,
     parameter_names: std::collections::HashSet<String>,
+    /// Named function expressions have an immutable name Environment Record
+    /// outside their parameter/body environments. The slot remains allocated
+    /// when a parameter or body declaration shadows the source name.
+    function_name_binding: Option<(String, u16)>,
     /// Previous `LocalTable::by_name` entries displaced by this block's fresh
     /// lexical slots. Runtime slot indices remain allocated after block exit,
     /// but external name-to-slot consumers (notably module linking) must see
@@ -5806,7 +5841,19 @@ impl CompilerCtx {
     fn declare_local(&mut self, func: &mut BytecodeFunction, name: &str) -> u16 {
         let fn_idx = self.current_function_scope_idx();
         if let Some(&slot) = self.scopes[fn_idx].locals.get(name) {
-            return slot;
+            let is_function_name = self.scopes[fn_idx]
+                .function_name_binding
+                .as_ref()
+                .is_some_and(|(binding_name, binding_slot)| {
+                    binding_name == name && *binding_slot == slot
+                });
+            if !is_function_name {
+                return slot;
+            }
+            let fresh = func.locals.alloc_fresh(name);
+            func.locals.set_kind(fresh, crate::local::BindingKind::Var);
+            self.scopes[fn_idx].locals.insert(name.to_string(), fresh);
+            return fresh;
         }
         let slot = func.locals.intern(name);
         self.scopes[fn_idx].locals.insert(name.to_string(), slot);
@@ -5839,8 +5886,19 @@ impl CompilerCtx {
         // visible again when the block exits).
         let top = self.scopes.len() - 1;
         let slot = match self.scopes[top].locals.get(name).copied() {
-            Some(slot) => slot,
+            Some(slot)
+                if !self.scopes[top].function_name_binding.as_ref().is_some_and(
+                    |(binding_name, binding_slot)| binding_name == name && *binding_slot == slot,
+                ) =>
+            {
+                slot
+            }
             None => {
+                let slot = func.locals.alloc_fresh(name);
+                self.scopes[top].locals.insert(name.to_string(), slot);
+                slot
+            }
+            Some(_) => {
                 let slot = func.locals.alloc_fresh(name);
                 self.scopes[top].locals.insert(name.to_string(), slot);
                 slot

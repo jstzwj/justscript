@@ -131,6 +131,10 @@ pub struct BytecodeFunction {
     /// Arrows and arrows capturing an outer `arguments` upvalue also leave it
     /// `None`.
     pub arguments_object_slot: Option<u16>,
+    /// Frame-local slot for a named function expression's inner immutable
+    /// binding. The VM initializes it to the callee before parameter
+    /// initialization. Declarations and inferred names leave this as `None`.
+    pub function_name_slot: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -183,6 +187,7 @@ impl BytecodeFunction {
             template_sites: Vec::new(),
             prologue_end: 0,
             arguments_object_slot: None,
+            function_name_slot: None,
         }
     }
 

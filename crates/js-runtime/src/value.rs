@@ -44,7 +44,10 @@ pub fn new_dynamic_environment() -> DynamicEnvironment {
 /// eval mutates the environment chain before the write occurs.
 #[derive(Clone, Debug)]
 pub enum BindingReference {
-    Declarative(Cell),
+    Declarative {
+        cell: Cell,
+        strict: bool,
+    },
     Object {
         base: Value,
         name: String,
@@ -64,6 +67,11 @@ enum BindingCell {
 struct BindingState {
     value: Option<Value>,
     mutable: bool,
+    /// Declarative Environment Record binding [[Strict]]. This is distinct
+    /// from the strictness of the Reference performing a write. `const`
+    /// bindings set it, while a named function expression's inner immutable
+    /// name binding deliberately does not.
+    strict: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +88,18 @@ impl Cell {
         Self(Rc::new(BindingCell::Direct(RefCell::new(BindingState {
             value: Some(value),
             mutable,
+            strict: !mutable,
+        }))))
+    }
+
+    /// Create an initialized immutable binding with an explicit [[Strict]]
+    /// bit. Named function-expression bindings use `strict = false`; ordinary
+    /// lexical constants and imports use the default strict immutable helper.
+    pub fn initialized_immutable(value: Value, strict: bool) -> Self {
+        Self(Rc::new(BindingCell::Direct(RefCell::new(BindingState {
+            value: Some(value),
+            mutable: false,
+            strict,
         }))))
     }
 
@@ -91,6 +111,15 @@ impl Cell {
         Self(Rc::new(BindingCell::Direct(RefCell::new(BindingState {
             value: None,
             mutable,
+            strict: !mutable,
+        }))))
+    }
+
+    pub fn uninitialized_immutable(strict: bool) -> Self {
+        Self(Rc::new(BindingCell::Direct(RefCell::new(BindingState {
+            value: None,
+            mutable: false,
+            strict,
         }))))
     }
 
@@ -141,6 +170,19 @@ impl Cell {
     /// binding. Uninitialized (TDZ) bindings reject with `Uninitialized`;
     /// immutable bindings (a finalized `const`) reject with `Immutable`.
     pub fn set_mutable(&self, value: Value) -> Result<(), BindingError> {
+        self.set_mutable_with_strict(value, false)
+    }
+
+    /// SetMutableBinding with the strictness carried by the Reference. An
+    /// immutable binding rejects when either the binding's own [[Strict]] bit
+    /// or the Reference's strict flag is true; otherwise the assignment is a
+    /// silent no-op. This distinction is observable for named function
+    /// expression bindings (`function f(){ f = 1 }`), whose [[Strict]] is false.
+    pub fn set_mutable_with_strict(
+        &self,
+        value: Value,
+        reference_strict: bool,
+    ) -> Result<(), BindingError> {
         match self.0.as_ref() {
             BindingCell::Direct(state) => {
                 let mut state = state.borrow_mut();
@@ -148,7 +190,11 @@ impl Cell {
                     return Err(BindingError::Uninitialized);
                 }
                 if !state.mutable {
-                    return Err(BindingError::Immutable);
+                    return if state.strict || reference_strict {
+                        Err(BindingError::Immutable)
+                    } else {
+                        Ok(())
+                    };
                 }
                 state.value = Some(value);
                 Ok(())
@@ -1605,6 +1651,28 @@ mod tests {
             ValueData::String(s) => assert_eq!(s.as_str(), "hi"),
             other => panic!("expected string, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn immutable_binding_strictness_combines_binding_and_reference_flags() {
+        let function_name = Cell::initialized_immutable(Value::integer(1), false);
+        assert!(function_name
+            .set_mutable_with_strict(Value::integer(2), false)
+            .is_ok());
+        assert!(matches!(
+            function_name.get().unwrap().data(),
+            ValueData::Integer(1)
+        ));
+        assert!(matches!(
+            function_name.set_mutable_with_strict(Value::integer(2), true),
+            Err(BindingError::Immutable)
+        ));
+
+        let lexical_const = Cell::initialized(Value::integer(1), false);
+        assert!(matches!(
+            lexical_const.set_mutable_with_strict(Value::integer(2), false),
+            Err(BindingError::Immutable)
+        ));
     }
 
     #[test]

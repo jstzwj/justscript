@@ -28,6 +28,10 @@ pub enum BindingKind {
     Const = 2,
     /// Formal parameter slot (mutable; bound to the supplied argument).
     Parameter = 3,
+    /// The inner immutable name binding of a named function expression.
+    /// Unlike `Const`, its Environment Record [[Strict]] bit is false: sloppy
+    /// assignment silently does nothing while strict assignment throws.
+    FunctionName = 4,
 }
 
 impl BindingKind {
@@ -44,6 +48,7 @@ impl BindingKind {
             1 => BindingKind::Let,
             2 => BindingKind::Const,
             3 => BindingKind::Parameter,
+            4 => BindingKind::FunctionName,
             _ => BindingKind::Var,
         }
     }

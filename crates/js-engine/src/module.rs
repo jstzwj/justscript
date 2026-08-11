@@ -812,6 +812,7 @@ pub(crate) fn fresh_module_environment(
                 BindingKind::Parameter => Cell::mutable(Value::undefined()),
                 BindingKind::Let => Cell::uninitialized(true),
                 BindingKind::Const => Cell::uninitialized(false),
+                BindingKind::FunctionName => Cell::uninitialized_immutable(false),
             }
         })
         .collect();
