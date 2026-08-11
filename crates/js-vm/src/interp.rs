@@ -10902,6 +10902,18 @@ pub(crate) fn parse_str_to_number(v: &Value) -> Value {
             None => return Value::number(f64::NAN),
         }
     } else {
+        // Rust accepts case-insensitive `inf` / `infinity`; ECMAScript's
+        // StringNumericLiteral admits only the exact `Infinity` spelling
+        // (optionally preceded by `+` or `-`).
+        let unsigned = t
+            .strip_prefix('+')
+            .or_else(|| t.strip_prefix('-'))
+            .unwrap_or(t);
+        if unsigned.eq_ignore_ascii_case("infinity") && unsigned != "Infinity"
+            || unsigned.eq_ignore_ascii_case("inf")
+        {
+            return Value::number(f64::NAN);
+        }
         match t.parse::<f64>() {
             Ok(n) => n,
             Err(_) => return Value::number(f64::NAN),
@@ -10994,7 +11006,13 @@ fn numeric_rem(a: Value, b: Value) -> Value {
 }
 
 fn numeric_pow(a: Value, b: Value) -> Value {
-    Value::number(num_f64(&a).powf(num_f64(&b)))
+    let base = num_f64(&a);
+    let exponent = num_f64(&b);
+    if base.abs() == 1.0 && exponent.is_infinite() {
+        Value::number(f64::NAN)
+    } else {
+        Value::number(base.powf(exponent))
+    }
 }
 
 fn as_int(v: &Value) -> Option<i32> {
@@ -11003,6 +11021,7 @@ fn as_int(v: &Value) -> Option<i32> {
         ValueData::Number(n)
             if n.fract() == 0.0
                 && n.is_finite()
+                && !(*n == 0.0 && n.is_sign_negative())
                 && *n >= i32::MIN as f64
                 && *n <= i32::MAX as f64 =>
         {
