@@ -113,6 +113,65 @@ fn deferred_module_evaluated_at_most_once() {
     }
 }
 
+#[test]
+fn deferred_namespace_operations_trigger_only_when_the_spec_requires() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "ignored.js",
+        "globalThis.__ignoredRuns = 1; export const value = 1;",
+    );
+    loader.insert(
+        "prototype.js",
+        "globalThis.__prototypeRuns = 1; export const value = 2;",
+    );
+    loader.insert(
+        "keys.js",
+        "globalThis.__keysRuns = 1; export const value = 3;",
+    );
+    loader.insert(
+        "entry.js",
+        "import defer * as ignored from './ignored.js';
+         import defer * as prototypeNs from './prototype.js';
+         import defer * as keysNs from './keys.js';
+         ignored.then;
+         ignored[Symbol.toStringTag];
+         Reflect.set(ignored, 'value', 10);
+         Reflect.setPrototypeOf(ignored, {});
+         const stayedLazy = globalThis.__ignoredRuns === undefined;
+         Object.create(prototypeNs).value;
+         const prototypeTriggered = globalThis.__prototypeRuns === 1;
+         Reflect.ownKeys(keysNs);
+         stayedLazy && prototypeTriggered && globalThis.__keysRuns === 1;",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    assert!(matches!(data(&result.value), ValueData::Boolean(true)));
+}
+
+#[test]
+fn defining_a_class_field_on_deferred_namespace_triggers_evaluation() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "dep.js",
+        "globalThis.__fieldRuns = 1; export const value = 1;",
+    );
+    loader.insert(
+        "entry.js",
+        "import defer * as ns from './dep.js';
+         class Base { constructor() { return ns; } }
+         class Derived extends Base { missing = 1; }
+         try { new Derived(); } catch (_) {}
+         globalThis.__fieldRuns === 1;",
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    assert!(matches!(data(&result.value), ValueData::Boolean(true)));
+}
+
 /// A cycle of mutual `import defer` dependencies terminates: ReadyForSync's
 /// `seen` set and the `Evaluating` guard break the recursion, so accessing the
 /// namespace evaluates each module once and returns the export (no hang).

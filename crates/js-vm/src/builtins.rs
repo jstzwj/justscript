@@ -390,7 +390,8 @@ pub mod id {
     pub const ARRAY_BUFFER_PROTO_SLICE: u16 = 283;
     pub const ARRAY_BUFFER_PROTO_TRANSFER: u16 = 284;
     pub const ARRAY_BUFFER_PROTO_TRANSFER_TO_FIXED_LENGTH: u16 = 285;
-    pub const COUNT: u16 = 286;
+    pub const REFLECT_SET_PROTO: u16 = 286;
+    pub const COUNT: u16 = 287;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1070,37 +1071,54 @@ impl Builtin {
                 args.first().unwrap_or(&Value::undefined()),
                 args.get(1).unwrap_or(&Value::undefined()),
             )),
-            OBJECT_SET_PROTO => return object_set_prototype(&args),
+            OBJECT_SET_PROTO => return object_set_prototype(&args, false),
             OBJECT_IS_EXTENSIBLE => Value::boolean(object_is_extensible(&args)),
             OBJECT_PREVENT_EXTENSIONS => return object_prevent_extensions(&args, false),
             OBJECT_GET_OWN_DESC => {
-                return object_get_own_descriptor(&to_property_key_arg(interp, module, args, 1)?)
+                let args = to_property_key_arg(interp, module, args, 1)?;
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
+                return object_get_own_descriptor(&args);
             }
             OBJECT_DEFINE_PROP => {
                 let args = to_property_key_arg(interp, module, args, 1)?;
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
                 return object_define_property_value(interp, module, &args, false);
             }
             OBJECT_DEFINE_PROPS => {
                 return object_define_properties(interp, module, &args);
             }
             OBJECT_GET_OWN_NAMES => {
+                if let Some(target) = args.first() {
+                    interp.ensure_deferred_namespace(module, target)?;
+                }
                 object_own_keys(&args, OwnKeyKind::Strings, interp.array_prototype())
             }
             OBJECT_GET_OWN_SYMBOLS => {
+                if let Some(target) = args.first() {
+                    interp.ensure_deferred_namespace(module, target)?;
+                }
                 object_own_keys(&args, OwnKeyKind::Symbols, interp.array_prototype())
             }
             OBJECT_FREEZE => return object_freeze(&args),
             OBJECT_IS_FROZEN => Value::boolean(object_is_frozen(&args)),
             REFLECT_DEFINE_PROP => {
                 let args = to_property_key_arg(interp, module, args, 1)?;
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
                 return object_define_property_value(interp, module, &args, true);
             }
             REFLECT_DELETE_PROP => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
                 reflect_require_object(&target)?;
-                Value::boolean(reflect_delete_property(&to_property_key_arg(
-                    interp, module, args, 1,
-                )?))
+                let args = to_property_key_arg(interp, module, args, 1)?;
+                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
+                Value::boolean(reflect_delete_property(&args))
             }
             REFLECT_GET => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -1116,6 +1134,8 @@ impl Builtin {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
                 reflect_require_object(&target)?;
                 let args = to_property_key_arg(interp, module, args, 1)?;
+                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
                 return object_get_own_descriptor(&args);
             }
             REFLECT_CONSTRUCT => {
@@ -1161,7 +1181,13 @@ impl Builtin {
                     .set_property_value(module, &target, &key, value, &receiver)
                     .map(|written| NativeResult::Value(Value::boolean(written)));
             }
-            REFLECT_OWN_KEYS => object_own_keys(&args, OwnKeyKind::All, interp.array_prototype()),
+            REFLECT_OWN_KEYS => {
+                if let Some(target) = args.first() {
+                    interp.ensure_deferred_namespace(module, target)?;
+                }
+                object_own_keys(&args, OwnKeyKind::All, interp.array_prototype())
+            }
+            REFLECT_SET_PROTO => return object_set_prototype(&args, true),
             ARRAY_IS_ARRAY => Value::boolean(
                 matches!(args.get(0).map(|v| v.data().clone()), Some(ValueData::Object(o)) if o.borrow().is_exotic_array),
             ),
@@ -5576,7 +5602,7 @@ fn object_create(
     Ok(NativeResult::Value(result))
 }
 
-fn object_set_prototype(args: &[Value]) -> Result<NativeResult, InterpError> {
+fn object_set_prototype(args: &[Value], reflect: bool) -> Result<NativeResult, InterpError> {
     let target = args.first().cloned().unwrap_or_else(Value::undefined);
     let prototype = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let Some(object) = crate::interp::obj_as_object(&target) else {
@@ -5590,12 +5616,20 @@ fn object_set_prototype(args: &[Value]) -> Result<NativeResult, InterpError> {
         _ => false,
     };
     if same {
-        return Ok(NativeResult::Value(target));
+        return Ok(NativeResult::Value(if reflect {
+            Value::boolean(true)
+        } else {
+            target
+        }));
     }
     if object.borrow().module_namespace.is_some() || object.borrow().non_extensible {
-        return Err(InterpError::Throw(type_error_value(
-            "object prototype cannot be changed",
-        )));
+        return if reflect {
+            Ok(NativeResult::Value(Value::boolean(false)))
+        } else {
+            Err(InterpError::Throw(type_error_value(
+                "object prototype cannot be changed",
+            )))
+        };
     }
     if !prototype.is_null() && !prototype.is_object() {
         return Err(InterpError::Throw(type_error_value(
@@ -5603,7 +5637,11 @@ fn object_set_prototype(args: &[Value]) -> Result<NativeResult, InterpError> {
         )));
     }
     object.borrow_mut().proto = (!prototype.is_null()).then_some(prototype);
-    Ok(NativeResult::Value(target))
+    Ok(NativeResult::Value(if reflect {
+        Value::boolean(true)
+    } else {
+        target
+    }))
 }
 
 fn object_is_extensible(args: &[Value]) -> bool {
@@ -7300,6 +7338,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 native_fn("preventExtensions", REFLECT_PREVENT_EXTENSIONS),
             ),
             ("set", native_fn("set", REFLECT_SET)),
+            (
+                "setPrototypeOf",
+                native_fn("setPrototypeOf", REFLECT_SET_PROTO),
+            ),
             ("ownKeys", native_fn("ownKeys", REFLECT_OWN_KEYS)),
         ]),
     );

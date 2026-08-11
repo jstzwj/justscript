@@ -2827,7 +2827,6 @@ impl Interpreter {
             Opcode::In => {
                 let object = self.top().stack.pop();
                 let key = self.top().stack.pop();
-                self.ensure_deferred_namespace(modules, &object)?;
                 if !is_object_value(&object) {
                     return Err(InterpError::Throw(type_error(
                         "right-hand side of 'in' is not an object",
@@ -3637,7 +3636,6 @@ impl Interpreter {
             Opcode::GetProp => {
                 let key = self.top().stack.pop();
                 let obj = self.top().stack.pop();
-                self.ensure_deferred_namespace(modules, &obj)?;
                 // A null/undefined base raises TypeError BEFORE ToPropertyKey
                 // (the member-access ToObject check precedes property-key
                 // conversion), so `null[{ toString(){ throw 'x' } }]` throws
@@ -3658,7 +3656,6 @@ impl Interpreter {
                 let key = self.top().stack.pop();
                 let obj = self.top().stack.pop();
                 let value = self.top().stack.pop();
-                self.ensure_deferred_namespace(modules, &obj)?;
                 // A null/undefined base throws TypeError BEFORE ToPropertyKey
                 // (the reference's null-base check precedes key conversion), so
                 // `null[k] = v` throws regardless of strictness and never
@@ -3689,7 +3686,6 @@ impl Interpreter {
                 // already-converted key, so the user conversion runs once.
                 let key = self.top().stack.pop();
                 let obj = self.top().stack.pop();
-                self.ensure_deferred_namespace(modules, &obj)?;
                 if obj.is_nullish() {
                     return Err(InterpError::Throw(type_error(
                         "Cannot read properties of null or undefined (reading property)",
@@ -3711,7 +3707,6 @@ impl Interpreter {
                 // the user conversion runs exactly once, here).
                 let key = self.top().stack.pop();
                 let base = self.top().stack.peek().clone();
-                self.ensure_deferred_namespace(modules, &base)?;
                 if base.is_nullish() {
                     return Err(InterpError::Throw(type_error(
                         "Cannot read properties of null or undefined (preparing property key)",
@@ -3727,6 +3722,7 @@ impl Interpreter {
                 let key = self.to_property_key_value(modules, key)?;
                 let object = self.top().stack.pop();
                 let mut value = self.top().stack.pop();
+                self.ensure_deferred_namespace_for_key(modules, &object, &key)?;
                 let handle = obj_as_object(&object).cloned().ok_or_else(|| {
                     InterpError::Throw(type_error("class element base is not an object"))
                 })?;
@@ -3939,7 +3935,6 @@ impl Interpreter {
             Opcode::DeleteProp => {
                 let key = self.top().stack.pop();
                 let object = self.top().stack.pop();
-                self.ensure_deferred_namespace(modules, &object)?;
                 // A null/undefined base throws TypeError BEFORE ToPropertyKey
                 // (the reference's null-base check precedes key conversion), so
                 // `delete null[k]` throws and never converts the key.
@@ -3949,6 +3944,7 @@ impl Interpreter {
                     )));
                 }
                 let key = self.to_property_key_value(modules, key)?;
+                self.ensure_deferred_namespace_for_key(modules, &object, &key)?;
                 // Strict delete semantics are driven by the CURRENT function's
                 // strictness (a `"use strict"` directive may appear in a sloppy
                 // module's function body), not by the module's strictness alone.
@@ -5956,6 +5952,11 @@ impl Interpreter {
         }
         let mut current = Some(handle.clone());
         while let Some(candidate) = current {
+            self.ensure_deferred_namespace_for_key(
+                modules,
+                &Value::object(candidate.clone()),
+                key,
+            )?;
             let (descriptor, prototype) = {
                 let data = candidate.borrow();
                 if let ValueData::Symbol(symbol) = key.data() {
@@ -6123,6 +6124,7 @@ impl Interpreter {
             Ok(canonicalise_own_property_keys(keys))
         } else {
             // Ordinary object (or primitive wrapper once ToObject lands).
+            self.ensure_deferred_namespace(modules, source)?;
             let handle = obj_as_object(source)
                 .ok_or_else(|| InterpError::Throw(type_error("OwnPropertyKeys on a non-object")))?
                 .clone();
@@ -6231,13 +6233,31 @@ impl Interpreter {
             // can apply `validate_and_apply_property_descriptor` faithfully.
             Ok(self.descriptor_from_object(modules, &descriptor_obj)?)
         } else {
+            self.ensure_deferred_namespace_for_key(modules, source, &key.to_value())?;
             let handle = obj_as_object(source)
                 .ok_or_else(|| InterpError::Throw(type_error("GetOwnProperty on a non-object")))?
                 .clone();
             let borrowed = handle.borrow();
             Ok(match key {
                 js_runtime::object::PropertyKey::String(name) => {
-                    borrowed.properties.get(name).cloned()
+                    if let Some(namespace) = &borrowed.module_namespace {
+                        namespace
+                            .get(name)
+                            .map(|binding| {
+                                binding.get().map(|value| PropertyDescriptor::Data {
+                                    value,
+                                    attr: js_runtime::object::Attribute {
+                                        writable: true,
+                                        enumerable: true,
+                                        configurable: false,
+                                    },
+                                })
+                            })
+                            .transpose()
+                            .map_err(binding_error_value)?
+                    } else {
+                        borrowed.properties.get(name).cloned()
+                    }
                 }
                 js_runtime::object::PropertyKey::Symbol(symbol) => {
                     borrowed.symbol_properties.get(&symbol.id).cloned()
@@ -6318,11 +6338,12 @@ impl Interpreter {
     /// ordinary object created by the caller.
     pub(crate) fn create_data_property(
         &mut self,
-        _modules: &BytecodeGraph<'_>,
+        modules: &BytecodeGraph<'_>,
         target: &Value,
         key: &js_runtime::object::PropertyKey,
         value: Value,
     ) -> Result<(), InterpError> {
+        self.ensure_deferred_namespace_for_key(modules, target, &key.to_value())?;
         let handle = obj_as_object(target)
             .ok_or_else(|| {
                 InterpError::Internal("CreateDataProperty target is not an object".into())
@@ -6519,6 +6540,7 @@ impl Interpreter {
                 )
                 .map(|result| result.to_boolean());
         }
+        self.ensure_deferred_namespace_for_key(modules, object, key)?;
         let (has_own, prototype) = {
             let data = handle.borrow();
             let has_own = match key.data() {
@@ -7122,6 +7144,7 @@ impl Interpreter {
         if let Some(namespace) =
             obj_as_object(receiver).and_then(|object| object.borrow().module_namespace.clone())
         {
+            self.ensure_deferred_namespace_for_key(modules, receiver, key)?;
             let ValueData::String(name) = key.data() else {
                 return Ok(false);
             };
@@ -8297,6 +8320,27 @@ impl Interpreter {
         // suspend. This is the ONLY path that uses a nested `step` loop, and it
         // is gated so Suspend is unreachable.
         self.evaluate_deferred_sync(modules, module_index)
+    }
+
+    /// Deferred namespace operations treat symbols and the special `then`
+    /// lookup as ordinary namespace keys. Every other string key first obtains
+    /// the module's export list, which synchronously evaluates the deferred
+    /// module when possible.
+    pub(crate) fn ensure_deferred_namespace_for_key(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: &Value,
+        key: &Value,
+    ) -> Result<(), InterpError> {
+        let is_deferred =
+            obj_as_object(value).is_some_and(|object| object.borrow().deferred_module.is_some());
+        if !is_deferred
+            || matches!(key.data(), ValueData::Symbol(_))
+            || matches!(key.data(), ValueData::String(name) if name.as_str() == "then")
+        {
+            return Ok(());
+        }
+        self.ensure_deferred_namespace(modules, value)
     }
 
     /// The shared evaluation-state table, or `Internal` when no module graph is
