@@ -7385,6 +7385,24 @@ fn namespace(props: Vec<(&str, Value)>) -> Value {
     Value::object(o)
 }
 
+/// Construct a namespace whose named constant properties use intrinsic
+/// read-only attributes instead of ordinary assignment attributes.
+fn namespace_with_read_only_constants(props: Vec<(&str, Value)>, read_only: &[&str]) -> Value {
+    let o = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut b = o.borrow_mut();
+        for (key, value) in props {
+            let descriptor = if read_only.contains(&key) {
+                PropertyDescriptor::data_with(value, Attribute::read_only())
+            } else {
+                PropertyDescriptor::data(value)
+            };
+            b.properties.insert(key.to_string(), descriptor);
+        }
+    }
+    Value::object(o)
+}
+
 fn native_function_namespace(name: &str, native: u16, props: Vec<(&str, Value)>) -> Value {
     let mut value = native_fn(name, native);
     let object = &value
@@ -7422,35 +7440,40 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
 
     globals.insert(
         "Math".to_string(),
-        namespace(vec![
-            ("max", native_fn("max", MATH_MAX)),
-            ("min", native_fn("min", MATH_MIN)),
-            ("abs", native_fn("abs", MATH_ABS)),
-            ("floor", native_fn("floor", MATH_FLOOR)),
-            ("ceil", native_fn("ceil", MATH_CEIL)),
-            ("round", native_fn("round", MATH_ROUND)),
-            ("sqrt", native_fn("sqrt", MATH_SQRT)),
-            ("sin", native_fn("sin", MATH_SIN)),
-            ("exp", native_fn("exp", MATH_EXP)),
-            ("acos", native_fn("acos", MATH_ACOS)),
-            ("asin", native_fn("asin", MATH_ASIN)),
-            ("atan", native_fn("atan", MATH_ATAN)),
-            ("atan2", native_fn("atan2", MATH_ATAN2)),
-            ("cos", native_fn("cos", MATH_COS)),
-            ("log", native_fn("log", MATH_LOG)),
-            ("random", native_fn("random", MATH_RANDOM)),
-            ("tan", native_fn("tan", MATH_TAN)),
-            ("pow", native_fn("pow", MATH_POW)),
-            ("sign", native_fn("sign", MATH_SIGN)),
-            ("PI", Value::number(std::f64::consts::PI)),
-            ("E", Value::number(std::f64::consts::E)),
-            ("LN2", Value::number(std::f64::consts::LN_2)),
-            ("LN10", Value::number(std::f64::consts::LN_10)),
-            ("LOG2E", Value::number(std::f64::consts::LOG2_E)),
-            ("LOG10E", Value::number(std::f64::consts::LOG10_E)),
-            ("SQRT1_2", Value::number(std::f64::consts::FRAC_1_SQRT_2)),
-            ("SQRT2", Value::number(std::f64::consts::SQRT_2)),
-        ]),
+        namespace_with_read_only_constants(
+            vec![
+                ("max", native_fn("max", MATH_MAX)),
+                ("min", native_fn("min", MATH_MIN)),
+                ("abs", native_fn("abs", MATH_ABS)),
+                ("floor", native_fn("floor", MATH_FLOOR)),
+                ("ceil", native_fn("ceil", MATH_CEIL)),
+                ("round", native_fn("round", MATH_ROUND)),
+                ("sqrt", native_fn("sqrt", MATH_SQRT)),
+                ("sin", native_fn("sin", MATH_SIN)),
+                ("exp", native_fn("exp", MATH_EXP)),
+                ("acos", native_fn("acos", MATH_ACOS)),
+                ("asin", native_fn("asin", MATH_ASIN)),
+                ("atan", native_fn("atan", MATH_ATAN)),
+                ("atan2", native_fn("atan2", MATH_ATAN2)),
+                ("cos", native_fn("cos", MATH_COS)),
+                ("log", native_fn("log", MATH_LOG)),
+                ("random", native_fn("random", MATH_RANDOM)),
+                ("tan", native_fn("tan", MATH_TAN)),
+                ("pow", native_fn("pow", MATH_POW)),
+                ("sign", native_fn("sign", MATH_SIGN)),
+                ("PI", Value::number(std::f64::consts::PI)),
+                ("E", Value::number(std::f64::consts::E)),
+                ("LN2", Value::number(std::f64::consts::LN_2)),
+                ("LN10", Value::number(std::f64::consts::LN_10)),
+                ("LOG2E", Value::number(std::f64::consts::LOG2_E)),
+                ("LOG10E", Value::number(std::f64::consts::LOG10_E)),
+                ("SQRT1_2", Value::number(std::f64::consts::FRAC_1_SQRT_2)),
+                ("SQRT2", Value::number(std::f64::consts::SQRT_2)),
+            ],
+            &[
+                "E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2",
+            ],
+        ),
     );
 
     let object_prototype = namespace(vec![

@@ -57,3 +57,22 @@ fn es5_math_surface_is_present_and_operational() {
          assert.sameValue(Math.log(1), 0);"
     ));
 }
+
+#[test]
+fn math_constants_are_non_writable_non_enumerable_and_non_configurable() {
+    assert!(pass(
+        "for (var name of ['E','LN10','LN2','LOG10E','LOG2E','PI','SQRT1_2','SQRT2']) {
+           var descriptor = Object.getOwnPropertyDescriptor(Math, name);
+           assert.sameValue(descriptor.writable, false, name);
+           assert.sameValue(descriptor.enumerable, false, name);
+           assert.sameValue(descriptor.configurable, false, name);
+         }
+         var before = Math.E;
+         Math.E = 1;
+         assert.sameValue(Math.E, before);
+         assert.throws(TypeError, function() {
+           'use strict';
+           Math.PI = 20;
+         });"
+    ));
+}
