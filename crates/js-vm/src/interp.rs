@@ -2013,6 +2013,18 @@ impl Interpreter {
             .map_err(|error| self.runtime_error(modules, module_index, error))
     }
 
+    /// Run at most one Promise job. Module evaluation uses this narrow
+    /// checkpoint so a newly-settled top-level await can resume before an
+    /// unrelated promise chain drains its later reactions.
+    pub fn run_one_promise_job_report(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        module_index: usize,
+    ) -> Result<(), RuntimeError> {
+        self.drain_promise_jobs_up_to(modules, 1)
+            .map_err(|error| self.runtime_error(modules, module_index, error))
+    }
+
     fn runtime_error(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -8340,7 +8352,20 @@ impl Interpreter {
     }
 
     fn drain_jobs(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
-        while let Some(job) = self.jobs.pop_front() {
+        self.drain_promise_jobs_up_to(modules, usize::MAX)
+    }
+
+    fn drain_promise_jobs_up_to(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        limit: usize,
+    ) -> Result<(), InterpError> {
+        let mut remaining = limit;
+        while remaining > 0 {
+            let Some(job) = self.jobs.pop_front() else {
+                break;
+            };
+            remaining -= 1;
             match job {
                 PromiseJob::Reaction {
                     reaction,

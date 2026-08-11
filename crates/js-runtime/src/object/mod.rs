@@ -610,7 +610,11 @@ impl ObjectData {
         object.symbol_properties.insert(
             crate::value::JsSymbol::to_string_tag().id,
             PropertyDescriptor::Data {
-                value: Value::string("Module"),
+                value: Value::string(if deferred_module.is_some() {
+                    "Deferred Module"
+                } else {
+                    "Module"
+                }),
                 attr: Attribute::read_only(),
             },
         );

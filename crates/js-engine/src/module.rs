@@ -402,6 +402,9 @@ pub(crate) struct RuntimeModule {
     pub pending_async_dependencies: usize,
     pub async_parent_modules: Vec<usize>,
     pub async_evaluation_order: Option<u64>,
+    /// `[[CycleRoot]]` for a non-root member of a cyclic evaluation SCC. `None`
+    /// means this record is its own cycle root (including acyclic modules).
+    pub cycle_root: Option<usize>,
     pub evaluation_value: Option<Value>,
     /// Pre-parsed default export for synthetic JSON modules (`ParseJSONModule`):
     /// the value produced by the engine's intrinsic JSON parser at load time,

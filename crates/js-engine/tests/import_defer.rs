@@ -89,6 +89,45 @@ fn sync_deferred_module_evaluates_on_first_access() {
     }
 }
 
+#[test]
+fn reexported_deferred_namespace_preserves_identity_and_lazy_evaluation() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("setup.js", "globalThis.__reexportLog = [];");
+    loader.insert(
+        "dep.js",
+        "globalThis.__reexportLog.push('dep'); export let foo = 42;",
+    );
+    loader.insert(
+        "bridge.js",
+        r#"
+import './setup.js';
+import defer * as ns from './dep.js';
+globalThis.__reexportLog.push('bridge');
+export { ns };
+"#,
+    );
+    loader.insert(
+        "entry.js",
+        r#"
+import { ns } from './bridge.js';
+const before = globalThis.__reexportLog.join(',');
+const tag = ns[Symbol.toStringTag];
+const value = ns.foo;
+[before, tag, value, globalThis.__reexportLog.join(',')].join('|');
+"#,
+    );
+    let mut engine = engine();
+    let result = engine
+        .run_module("entry.js", &loader)
+        .expect("module graph");
+    match data(&result.value) {
+        ValueData::String(value) => {
+            assert_eq!(value.as_str(), "bridge|Deferred Module|42|bridge,dep")
+        }
+        other => panic!("expected String result, got {other:?}"),
+    }
+}
+
 /// A deferred module is evaluated AT MOST ONCE: repeat namespace `[[Get]]`
 /// hits the `Evaluated` status and never re-runs the body. The body records
 /// its run count on `globalThis`; three accesses must leave it at 1.

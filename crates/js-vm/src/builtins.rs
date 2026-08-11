@@ -434,7 +434,12 @@ pub mod id {
     pub const GENERATOR_FUNCTION_CTOR: u16 = 318;
     /// `%AsyncGeneratorFunction%` dynamic function constructor.
     pub const ASYNC_GENERATOR_FUNCTION_CTOR: u16 = 319;
-    pub const COUNT: u16 = 320;
+    pub const PROMISE_WITH_RESOLVERS: u16 = 320;
+    pub const PROMISE_CAPABILITY_EXECUTOR: u16 = 321;
+    pub const PROMISE_FINALLY: u16 = 322;
+    pub const PROMISE_FINALLY_HANDLER: u16 = 323;
+    pub const PROMISE_FINALLY_VALUE: u16 = 324;
+    pub const COUNT: u16 = 325;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1453,6 +1458,13 @@ impl Builtin {
                 let on_rejected = args.into_iter().next().unwrap_or_else(Value::undefined);
                 return promise_then(interp, &this, vec![Value::undefined(), on_rejected]);
             }
+            PROMISE_WITH_RESOLVERS => {
+                return promise_with_resolvers(interp, module, &this).map(NativeResult::Value)
+            }
+            PROMISE_CAPABILITY_EXECUTOR => return promise_capability_executor(_f, args),
+            PROMISE_FINALLY => return promise_finally(interp, module, &this, args),
+            PROMISE_FINALLY_HANDLER => return promise_finally_handler(interp, module, _f, args),
+            PROMISE_FINALLY_VALUE => return promise_finally_value(_f),
             PROMISE_RESOLVING_FULFILL | PROMISE_RESOLVING_REJECT => {
                 let promise = _f.bound_object.clone().ok_or_else(|| {
                     InterpError::Internal("Promise resolving function lost its promise".into())
@@ -1698,16 +1710,41 @@ pub(crate) fn wire_promise_constructor(realm: &mut js_runtime::Realm) {
             enumerable: false,
             configurable: true,
         };
+        let function_proto = realm.function_proto.clone();
         let mut proto = proto.borrow_mut();
         for (name, value) in [
             ("constructor", promise_ctor.clone()),
             ("then", native_fn("then", id::PROMISE_THEN)),
             ("catch", native_fn("catch", id::PROMISE_CATCH)),
+            (
+                "finally",
+                native_fn_with_length("finally", id::PROMISE_FINALLY, 1),
+            ),
         ] {
+            if let Some(function) = value.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
             proto
                 .properties
                 .insert(name.to_string(), PropertyDescriptor::Data { value, attr });
         }
+    }
+    if let Some(constructor) = promise_ctor.as_function() {
+        let with_resolvers = native_fn_with_length("withResolvers", id::PROMISE_WITH_RESOLVERS, 0);
+        if let Some(function) = with_resolvers.as_function() {
+            function.object.borrow_mut().proto = realm.function_proto.clone();
+        }
+        constructor.object.borrow_mut().insert_string_property(
+            "withResolvers".into(),
+            PropertyDescriptor::Data {
+                value: with_resolvers,
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
     }
     realm.promise_ctor = Some(promise_ctor);
 }
@@ -3080,16 +3117,143 @@ fn promise_then(
     Ok(NativeResult::Value(Value::object(reaction.result)))
 }
 
+/// NewPromiseCapability(C), exposed by `Promise.withResolvers`. The executor
+/// writes its two arguments into an otherwise ordinary result object, while
+/// `Construct(C, « executor »)` supplies the actual promise (including for a
+/// Promise subclass).
+fn promise_with_resolvers(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    constructor: &Value,
+) -> Result<Value, InterpError> {
+    let capability = js_runtime::object::ObjectData::new_handle();
+    capability.borrow_mut().proto = interp.object_prototype();
+
+    let mut executor = JsFunction::new("", 0, 2);
+    executor.native = Some(id::PROMISE_CAPABILITY_EXECUTOR);
+    executor.bound_object = Some(capability.clone());
+    let executor = Value::function(executor);
+    let promise = interp.construct_value(
+        modules,
+        constructor.clone(),
+        vec![executor],
+        constructor.clone(),
+    )?;
+
+    let has_resolve = capability.borrow().properties.contains_key("resolve");
+    let has_reject = capability.borrow().properties.contains_key("reject");
+    if !has_resolve || !has_reject {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise capability executor was not called",
+        )));
+    }
+    capability
+        .borrow_mut()
+        .insert_string_property("promise".into(), PropertyDescriptor::data(promise));
+    Ok(Value::object(capability))
+}
+
+fn promise_capability_executor(
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let capability = function.bound_object.clone().ok_or_else(|| {
+        InterpError::Internal("Promise capability executor lost its record".into())
+    })?;
+    let mut capability = capability.borrow_mut();
+    if capability.properties.contains_key("resolve") || capability.properties.contains_key("reject")
+    {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise capability executor was called more than once",
+        )));
+    }
+    let mut args = args.into_iter();
+    capability.insert_string_property(
+        "resolve".into(),
+        PropertyDescriptor::data(args.next().unwrap_or_else(Value::undefined)),
+    );
+    capability.insert_string_property(
+        "reject".into(),
+        PropertyDescriptor::data(args.next().unwrap_or_else(Value::undefined)),
+    );
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn promise_finally(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let on_finally = args.into_iter().next().unwrap_or_else(Value::undefined);
+    if !on_finally.is_function() {
+        return promise_then(interp, this, vec![on_finally.clone(), on_finally]);
+    }
+    let handler = |rejected: bool| {
+        let mut function = JsFunction::new("", 0, 1);
+        function.native = Some(id::PROMISE_FINALLY_HANDLER);
+        function.bound_args = vec![on_finally.clone(), Value::boolean(rejected)];
+        Value::function(function)
+    };
+    let _ = modules;
+    promise_then(interp, this, vec![handler(false), handler(true)])
+}
+
+fn promise_finally_handler(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let on_finally =
+        function.bound_args.first().cloned().ok_or_else(|| {
+            InterpError::Internal("Promise finally handler lost its callback".into())
+        })?;
+    let rejected = function
+        .bound_args
+        .get(1)
+        .is_some_and(|value| value.to_boolean());
+    // Native invocation prepends `bound_args` to the dynamic argument list;
+    // the Promise reaction's original value/reason follows that prefix.
+    let original = args
+        .get(function.bound_args.len())
+        .cloned()
+        .unwrap_or_else(Value::undefined);
+    let callback_result = interp.call_value(modules, on_finally, Vec::new(), Value::undefined())?;
+    let callback_promise = promise_resolved(interp, modules, callback_result)?;
+
+    let mut pass = JsFunction::new("", 0, 0);
+    pass.native = Some(id::PROMISE_FINALLY_VALUE);
+    pass.bound_args = vec![original, Value::boolean(rejected)];
+    promise_then(interp, &callback_promise, vec![Value::function(pass)])
+}
+
+fn promise_finally_value(function: &JsFunction) -> Result<NativeResult, InterpError> {
+    let original = function.bound_args.first().cloned().ok_or_else(|| {
+        InterpError::Internal("Promise finally value handler lost its completion".into())
+    })?;
+    if function
+        .bound_args
+        .get(1)
+        .is_some_and(|value| value.to_boolean())
+    {
+        return Err(InterpError::Throw(original));
+    }
+    Ok(NativeResult::Value(original))
+}
+
 pub(crate) fn resolving_functions(promise: &JsObject) -> (Value, Value) {
-    let resolving = |name: &str, id: u16| {
-        let mut function = JsFunction::new(name, 0, 1);
+    let resolving = |id: u16| {
+        // Promise resolving functions are anonymous built-ins (`name === ""`)
+        // with length 1, including those exposed by Promise.withResolvers.
+        let mut function = JsFunction::new("", 0, 1);
         function.native = Some(id);
         function.bound_object = Some(promise.clone());
         Value::function(function)
     };
     (
-        resolving("resolve", id::PROMISE_RESOLVING_FULFILL),
-        resolving("reject", id::PROMISE_RESOLVING_REJECT),
+        resolving(id::PROMISE_RESOLVING_FULFILL),
+        resolving(id::PROMISE_RESOLVING_REJECT),
     )
 }
 

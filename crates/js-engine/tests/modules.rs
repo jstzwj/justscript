@@ -261,6 +261,155 @@ ticks.join(',') + ':' + answer;
     }
 }
 
+fn run_module_then_read_global(source: &str, expression: &str) -> String {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("main.js", source);
+    let mut engine = Engine::default_interpreter();
+    engine.run_module("main.js", &loader).unwrap();
+    let result = engine.run(expression).unwrap();
+    match result.value.data() {
+        ValueData::String(value) => value.as_str().to_owned(),
+        other => panic!("expected a string, found {other:?}"),
+    }
+}
+
+#[test]
+fn top_level_await_interleaves_with_existing_promise_chain() {
+    let actual = run_module_then_read_global(
+        r#"
+globalThis.__tlaLog = [];
+Promise.resolve(0)
+  .then(() => __tlaLog.push('tick 1'))
+  .then(() => __tlaLog.push('tick 2'))
+  .then(() => __tlaLog.push('tick 3'))
+  .then(() => __tlaLog.push('tick 4'));
+await 1; __tlaLog.push('await 1');
+await 2; __tlaLog.push('await 2');
+await 3; __tlaLog.push('await 3');
+await 4; __tlaLog.push('await 4');
+"#,
+        "globalThis.__tlaLog.join('|')",
+    );
+    assert_eq!(
+        actual,
+        "tick 1|await 1|tick 2|await 2|tick 3|await 3|tick 4|await 4"
+    );
+}
+
+#[test]
+fn top_level_await_of_side_effect_interleaves_before_promise_chain() {
+    let actual = run_module_then_read_global(
+        r#"
+globalThis.__tlaLog = [];
+Promise.resolve(0)
+  .then(() => __tlaLog.push('tick 1'))
+  .then(() => __tlaLog.push('tick 2'))
+  .then(() => __tlaLog.push('tick 3'))
+  .then(() => __tlaLog.push('tick 4'));
+await __tlaLog.push('await 1');
+await __tlaLog.push('await 2');
+await __tlaLog.push('await 3');
+await __tlaLog.push('await 4');
+"#,
+        "globalThis.__tlaLog.join('|')",
+    );
+    assert_eq!(
+        actual,
+        "await 1|tick 1|await 2|tick 2|await 3|tick 3|await 4|tick 4"
+    );
+}
+
+#[test]
+fn promise_with_resolvers_and_finally_preserve_completion() {
+    let actual = run_module_then_read_global(
+        r#"
+globalThis.__promiseLog = [];
+const capability = Promise.withResolvers();
+const chained = capability.promise.finally(() => {
+  __promiseLog.push('finally');
+  return Promise.resolve('ignored');
+});
+capability.resolve(42);
+const value = await chained;
+globalThis.__promiseResult = [
+  value,
+  typeof capability.resolve,
+  typeof capability.reject,
+  __promiseLog.join(',')
+].join('|');
+"#,
+        "globalThis.__promiseResult",
+    );
+    assert_eq!(actual, "42|function|function|finally");
+}
+
+#[test]
+fn rejected_async_dependency_rejects_parent_dynamic_import_with_same_reason() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("dep.js", "await Promise.reject(globalThis.__moduleReason);");
+    loader.insert("parent.js", "import './dep.js';");
+    loader.insert(
+        "main.js",
+        r#"
+globalThis.__moduleReason = new Error('boom');
+globalThis.__moduleRejected = false;
+await import('./parent.js').catch(error => {
+  globalThis.__moduleRejected = error === globalThis.__moduleReason;
+});
+"#,
+    );
+    let mut engine = Engine::default_interpreter();
+    engine.run_module("main.js", &loader).unwrap();
+    let observed = engine.run("globalThis.__moduleRejected").unwrap();
+    assert!(matches!(observed.value.data(), ValueData::Boolean(true)));
+}
+
+#[test]
+fn importer_of_cycle_leaf_waits_for_async_cycle_root() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("setup.js", "globalThis.__cycleLog = [];");
+    loader.insert(
+        "root.js",
+        r#"
+import './leaf.js';
+__cycleLog.push('root start');
+await 1;
+__cycleLog.push('root end');
+"#,
+    );
+    loader.insert(
+        "leaf.js",
+        r#"
+import './root.js';
+__cycleLog.push('leaf start');
+await 1;
+__cycleLog.push('leaf end');
+"#,
+    );
+    loader.insert(
+        "outside.js",
+        "import './leaf.js'; __cycleLog.push('outside');",
+    );
+    loader.insert(
+        "main.js",
+        r#"
+import './setup.js';
+import './root.js';
+import './outside.js';
+"#,
+    );
+    let mut engine = Engine::default_interpreter();
+    engine.run_module("main.js", &loader).unwrap();
+    let result = engine.run("globalThis.__cycleLog.join('|')").unwrap();
+    match result.value.data() {
+        ValueData::String(value) => assert_eq!(
+            value.as_str(),
+            "leaf start|leaf end|root start|root end|outside"
+        ),
+        other => panic!("expected a string, found {other:?}"),
+    }
+}
+
 #[test]
 fn async_function_returns_a_promise_consumed_by_top_level_await() {
     let mut loader = MemoryModuleLoader::new();

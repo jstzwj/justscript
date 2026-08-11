@@ -681,6 +681,7 @@ impl Engine {
             pending_async_dependencies: 0,
             async_parent_modules: Vec::new(),
             async_evaluation_order: None,
+            cycle_root: None,
             evaluation_value: None,
             default_export_value,
             dynamic_import_waiters: Vec::new(),
@@ -1257,6 +1258,7 @@ struct ModuleEvaluator<'a, 'b> {
     code_ids: &'b [js_runtime::code::CodeId],
     interpreter: &'a mut js_vm::Interpreter,
     next_async_order: u64,
+    evaluation_stack: Vec<usize>,
 }
 
 impl<'a, 'b> ModuleEvaluator<'a, 'b> {
@@ -1278,6 +1280,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             code_ids,
             interpreter,
             next_async_order,
+            evaluation_stack: Vec::new(),
         }
     }
 
@@ -1298,10 +1301,13 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             }
             let mut progressed = self.process_dynamic_imports()?;
             progressed |= self.process_dynamic_deferred_waiters()?;
-            progressed |= self.interpreter.has_promise_jobs();
-            self.interpreter
-                .run_promise_jobs_report(self.bytecodes, entry.unwrap_or(0))
-                .map_err(EngineError::from)?;
+            let has_promise_job = self.interpreter.has_promise_jobs();
+            progressed |= has_promise_job;
+            if has_promise_job {
+                self.interpreter
+                    .run_one_promise_job_report(self.bytecodes, entry.unwrap_or(0))
+                    .map_err(EngineError::from)?;
+            }
             let mut ready: Vec<_> = self
                 .graph
                 .modules
@@ -1521,32 +1527,69 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             EngineError::Exception(exception) => exception.value,
             other => return Err(other),
         };
-        self.graph.set_errored(index, reason.clone());
-        let waiters = std::mem::take(&mut self.graph.modules[index].dynamic_import_waiters);
-        let awaited_by_defer = self
-            .graph
-            .dynamic_deferred_waiters
-            .iter()
-            .any(|waiter| waiter.dependencies.contains(&index));
-        if waiters.is_empty() && !awaited_by_defer {
+        let mut observed = false;
+        self.reject_async_module_and_parents(index, &reason, &mut HashSet::new(), &mut observed);
+        if !observed {
             return Err(EngineError::Exception(js_vm::JsException {
                 value: reason,
                 source: self.graph.modules[index].compiled.source.clone().into(),
                 stack: Vec::new(),
             }));
         }
+        Ok(())
+    }
+
+    /// AsyncModuleExecutionRejected: cache the same error on the failed module
+    /// and every async parent, rejecting each module's top-level/dynamic import
+    /// capability in leaf-to-root order. `visited` also protects malformed or
+    /// cyclic parent lists from duplicate settlement.
+    fn reject_async_module_and_parents(
+        &mut self,
+        index: usize,
+        reason: &Value,
+        visited: &mut HashSet<usize>,
+        observed: &mut bool,
+    ) {
+        if !visited.insert(index) {
+            return;
+        }
+        self.graph.set_errored(index, reason.clone());
+        let waiters = std::mem::take(&mut self.graph.modules[index].dynamic_import_waiters);
+        *observed |= !waiters.is_empty()
+            || self
+                .graph
+                .dynamic_deferred_waiters
+                .iter()
+                .any(|waiter| waiter.dependencies.contains(&index));
         for promise in waiters {
             self.interpreter
                 .reject_host_promise(promise, reason.clone());
         }
-        Ok(())
+        let parents = std::mem::take(&mut self.graph.modules[index].async_parent_modules);
+        for parent in parents {
+            self.reject_async_module_and_parents(parent, reason, visited, observed);
+        }
     }
 
     fn inner_evaluation(&mut self, index: usize) -> Result<(), EngineError> {
         match self.graph.status(index) {
-            ModuleStatus::Evaluated | ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => {
-                return Ok(())
+            ModuleStatus::Evaluating => {
+                // A back-edge into the active DFS stack identifies the SCC's
+                // CycleRoot. Every member after that root points at it; the
+                // root itself keeps `None` (self). This identity is later used
+                // when an OUTSIDE importer reaches a cycle leaf.
+                if let Some(root_pos) = self
+                    .evaluation_stack
+                    .iter()
+                    .position(|module| *module == index)
+                {
+                    for &member in &self.evaluation_stack[root_pos + 1..] {
+                        self.graph.modules[member].cycle_root = Some(index);
+                    }
+                }
+                return Ok(());
             }
+            ModuleStatus::Evaluated | ModuleStatus::EvaluatingAsync => return Ok(()),
             ModuleStatus::Linked => {}
             ModuleStatus::Errored => {
                 return Err(EngineError::Module(ModuleError::Link {
@@ -1562,6 +1605,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             }
         }
         self.graph.set_status(index, ModuleStatus::Evaluating);
+        self.evaluation_stack.push(index);
 
         // Build the evaluation dependency list in source order, dispatching on
         // each request's phase (ECMA-262 InnerModuleEvaluation as modified by
@@ -1608,18 +1652,31 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         }
         for dependency in dependency_order {
             self.inner_evaluation(dependency)?;
-            if self.graph.status(dependency) == ModuleStatus::EvaluatingAsync {
+            let cycle_root = self.graph.modules[dependency]
+                .cycle_root
+                .unwrap_or(dependency);
+            // Inside the SCC, its root must still wait for the concrete async
+            // leaf that suspended. Outside the SCC, importers wait for the
+            // root, whose completion represents the entire cycle.
+            let async_dependency = if cycle_root == index {
+                dependency
+            } else {
+                cycle_root
+            };
+            if self.graph.status(async_dependency) == ModuleStatus::EvaluatingAsync {
                 self.graph.modules[index].pending_async_dependencies += 1;
-                if !self.graph.modules[dependency]
+                if !self.graph.modules[async_dependency]
                     .async_parent_modules
                     .contains(&index)
                 {
-                    self.graph.modules[dependency]
+                    self.graph.modules[async_dependency]
                         .async_parent_modules
                         .push(index);
                 }
             }
         }
+        let popped = self.evaluation_stack.pop();
+        debug_assert_eq!(popped, Some(index));
 
         if self.graph.modules[index].pending_async_dependencies == 0 {
             self.start_module(index)
