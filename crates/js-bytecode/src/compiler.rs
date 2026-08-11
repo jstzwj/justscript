@@ -4224,6 +4224,7 @@ fn store_leaf_value(
 /// A Reference Record lowered into stable temporary slots. Destructuring must
 /// evaluate a non-pattern target before reading the source property/iterator,
 /// while PutValue happens afterwards.
+#[derive(Clone)]
 enum PreparedAssignmentTarget {
     Ident(String),
     DynamicIdent {
@@ -4590,6 +4591,13 @@ fn lower_array_pattern(
     // materialized after the loop.
     let n = elements.len();
     let mut exh_branch: Vec<Option<u16>> = vec![None; n];
+    // The live and exhausted continuations are mutually exclusive at runtime,
+    // but both must compile against the same Reference evaluated before
+    // IteratorStep. In particular, re-evaluating a member target in the
+    // exhaustion ladder can repeat side effects or call a base expression that
+    // changed itself during the first evaluation.
+    let mut prepared_targets: Vec<Option<PreparedAssignmentTarget>> = vec![None; n];
+    let mut prepared_ready: Vec<Option<u16>> = vec![None; n];
 
     for (i, element) in elements.iter().enumerate() {
         // Trailing rest consumes the remainder (IterCollect drives the
@@ -4644,6 +4652,13 @@ fn lower_array_pattern(
         } else {
             None
         };
+        prepared_targets[i] = prepared.clone();
+        if prepared.is_some() {
+            let ready = fresh_temp(func, "destr-ref-ready");
+            func.emit_bare(Opcode::LdaTrue);
+            func.emit(Instruction::new(Opcode::StaLocal, ready));
+            prepared_ready[i] = Some(ready);
+        }
         // IteratorStep. On `false` (exhausted) jump to this element's handler.
         // JumpIfFalse pops its operand, so stage the step result in a temp local
         // and reload it for IterValue on the live branch. This keeps every
@@ -4722,8 +4737,31 @@ fn lower_array_pattern(
                     Some(ArrayPatElement::Pat(p)) => p,
                     _ => unreachable!(),
                 };
-                func.emit_bare(Opcode::LdaUndefined);
-                lower_pattern(inner, mode, func, ctx);
+                if let (Some(prepared), Some(ready)) =
+                    (prepared_targets[pos].clone(), prepared_ready[pos])
+                {
+                    // This continuation is shared by two paths. A direct
+                    // exhaustion jump from this element has already evaluated
+                    // its Reference; fallthrough from an earlier exhausted
+                    // element skipped the main-loop preparation instructions.
+                    // Distinguish those cases so every Reference is evaluated
+                    // exactly once and before its own default initializer.
+                    func.emit(Instruction::new(Opcode::LdaLocal, ready));
+                    let prepare_here = emit_placeholder(func, Opcode::JumpIfFalse);
+
+                    func.emit_bare(Opcode::LdaUndefined);
+                    lower_pattern_value(inner, Some(prepared), mode, None, func, ctx);
+                    let next = emit_placeholder(func, Opcode::Jump);
+
+                    patch(func, prepare_here, func.here());
+                    let prepared_here = prepare_assignment_target(inner, func, ctx);
+                    func.emit_bare(Opcode::LdaUndefined);
+                    lower_pattern_value(inner, prepared_here, mode, None, func, ctx);
+                    patch(func, next, func.here());
+                } else {
+                    func.emit_bare(Opcode::LdaUndefined);
+                    lower_pattern_value(inner, None, mode, None, func, ctx);
+                }
             }
             // Holes bind nothing.
         }
@@ -4816,8 +4854,14 @@ fn lower_object_pattern(
                 // PropertyName evaluation precedes Reference evaluation, and
                 // the key is added to the exclusion list (once) for rest.
                 let property_key = fresh_temp(func, "destr-property-key");
+                // Evaluation of a computed PropertyName includes
+                // ToPropertyKey. Complete that conversion before evaluating
+                // the assignment target Reference, but retain the target's own
+                // raw computed key until its later PutValue.
+                func.emit(Instruction::new(Opcode::LdaLocal, source));
                 compile_prop_key_push(key, false, func, ctx);
-                func.emit(Instruction::new(Opcode::StaLocal, property_key));
+                func.emit(Instruction::new(Opcode::PrepareMemberRef, property_key));
+                func.emit_bare(Opcode::Pop);
 
                 // In PutValue mode, prepare the target Reference now (before
                 // the GetProp read). For binding mode this returns None for
@@ -4868,8 +4912,7 @@ fn lower_object_pattern(
                 func.emit_bare(Opcode::CopyDataProperties); // [target]
                                                             // For an identifier leaf we want to write the result object
                                                             // into the binding/reference; for a nested pattern we recurse.
-                lower_pattern(arg, mode, func, ctx);
-                let _ = prepared;
+                lower_pattern_value(arg, prepared, mode, None, func, ctx);
             }
         }
     }
