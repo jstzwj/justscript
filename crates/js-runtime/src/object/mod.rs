@@ -524,6 +524,11 @@ pub struct ObjectData {
     /// family's prototype methods (`Number.prototype.valueOf` etc.) via the
     /// brand-checked `ThisXxxValue` abstraction.
     pub primitive_slot: Option<PrimitiveSlot>,
+    /// `[[DateValue]]` in milliseconds since the ECMAScript epoch. This is a
+    /// true internal slot: `None` means the receiver is not a Date object;
+    /// `Some(NaN)` is the valid-but-invalid-time state carried by
+    /// `new Date(NaN)`. `%DatePrototype%` intentionally has no such slot.
+    pub date_value: Option<f64>,
     /// Map/Set ordered data. This is a true internal slot, never an ordinary
     /// property, so reflection cannot observe or replace collection state.
     pub collection: Option<CollectionData>,

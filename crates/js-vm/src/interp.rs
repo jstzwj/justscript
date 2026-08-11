@@ -634,6 +634,10 @@ impl Interpreter {
                     .map(|ctor| get_property(ctor, &Value::string("prototype")));
                 realm.object_proto = object_proto_value.as_ref().and_then(obj_as_object).cloned();
                 crate::builtins::wire_regexp_constructor(&mut realm);
+                crate::builtins::wire_date_constructor(&mut realm);
+                // Wire Function last among constructor families created so
+                // far: its graph walk assigns `%FunctionPrototype%` to every
+                // native method installed by those family-specific steps.
                 crate::builtins::wire_function_constructor(&mut realm);
                 // `%ArrayPrototype%` is a fresh ordinary object whose
                 // `[[Prototype]]` is `%ObjectPrototype%`
@@ -7521,6 +7525,10 @@ impl Interpreter {
             if let Some(object) = obj_as_object(&value) {
                 object.borrow_mut().proto = Some(prototype);
             }
+        } else if matches!(native, Some(crate::builtins::id::DATE_CTOR)) {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto = self.function_realm_date_prototype(new_target)?;
+            }
         }
         if let Some(view) =
             obj_as_object(&value).and_then(|object| object.borrow().data_view.clone())
@@ -7857,6 +7865,25 @@ impl Interpreter {
             .clone()
             .map(Value::object)
             .unwrap_or_else(Value::null);
+        Ok(prototype)
+    }
+
+    fn function_realm_date_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context.realm.borrow().date_proto.clone().map(Value::object);
         Ok(prototype)
     }
 
@@ -9223,7 +9250,7 @@ impl Interpreter {
     /// chain has neither callable method (e.g. `Object.create(null)`, or
     /// `%ObjectPrototype%` overwritten with non-functions) genuinely has no
     /// primitive conversion and throws, as the spec requires.
-    fn ordinary_to_primitive(
+    pub(crate) fn ordinary_to_primitive(
         &mut self,
         modules: &BytecodeGraph<'_>,
         input: Value,
@@ -9338,6 +9365,13 @@ impl Interpreter {
             return Ok(prim);
         }
         Ok(Value::string(to_string_of_primitive(&prim)?))
+    }
+
+    /// Spec ToObject using the active realm's intrinsic wrapper prototypes.
+    /// The borrow is contained entirely inside this leaf operation; callers
+    /// never hold the Realm RefCell across observable user code.
+    pub(crate) fn to_object_value(&self, value: &Value) -> Result<Value, InterpError> {
+        crate::builtins::to_object(value, &self.ctx.realm.borrow())
     }
 
     // ---- operator implementations (all route through shared ToPrimitive) ----
