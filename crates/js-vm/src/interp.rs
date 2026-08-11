@@ -1448,12 +1448,27 @@ impl Interpreter {
             ))
         };
 
-        // 1. var/function/lexical vs the existing Declarative sub-record.
+        // 1. Declaration conflicts against both halves of the existing Global
+        //    Environment Record. A lexical name conflicts with an earlier
+        //    global var/function declaration (`HasVarDeclaration`) and with a
+        //    non-configurable own property (`HasRestrictedGlobalProperty`), in
+        //    addition to the Declarative sub-record checks shared by var and
+        //    function declarations.
         {
             let realm = self.ctx.realm.borrow();
             let lex = realm.global_lexical.borrow();
+            let var_names = realm.global_var_names.borrow();
             for (name, _) in &decls.lexical {
-                if lex.contains(name) {
+                let restricted = realm
+                    .global_object
+                    .borrow()
+                    .properties
+                    .get(name)
+                    .is_some_and(|descriptor| match descriptor {
+                        PropertyDescriptor::Data { attr, .. }
+                        | PropertyDescriptor::Accessor { attr, .. } => !attr.configurable,
+                    });
+                if lex.contains(name) || var_names.contains(name) || restricted {
                     return Err(syntax_error(format!(
                         "Identifier '{name}' has already been declared"
                     )));
@@ -1595,6 +1610,18 @@ impl Interpreter {
                     },
                 },
             );
+            // Only Script declarations become persistent
+            // `[[VarDeclaredNames]]`. Non-strict global eval creates deletable
+            // object bindings and intentionally does not make a later Script
+            // lexical declaration conflict with them.
+            if !deletable {
+                self.ctx
+                    .realm
+                    .borrow()
+                    .global_var_names
+                    .borrow_mut()
+                    .insert(name.clone());
+            }
         }
 
         // 6. CreateGlobalVarBinding: a `var` name becomes an undefined
@@ -1618,6 +1645,14 @@ impl Interpreter {
                         },
                     },
                 );
+            }
+            if !deletable {
+                self.ctx
+                    .realm
+                    .borrow()
+                    .global_var_names
+                    .borrow_mut()
+                    .insert(name.clone());
             }
         }
         Ok(())
@@ -9547,6 +9582,69 @@ impl Interpreter {
             // Symbol-vs-other-type, etc. → false (no throw).
             _ => Ok(false),
         }
+    }
+
+    /// Parse, instantiate and execute a fresh classic Script in the current
+    /// realm. This is the Test262 host hook `$262.evalScript`; it deliberately
+    /// does not reuse PerformEval because Script GlobalDeclarationInstantiation
+    /// has different binding/deletability semantics from eval code.
+    pub(crate) fn eval_script_value(
+        &mut self,
+        enclosing_modules: &BytecodeGraph<'_>,
+        input: Value,
+    ) -> Result<Value, InterpError> {
+        let source_text = match input.data() {
+            ValueData::String(value) => value.as_str().to_string(),
+            _ => {
+                return Err(InterpError::Throw(type_error(
+                    "$262.evalScript source must be a string",
+                )))
+            }
+        };
+        let source = std::sync::Arc::new(js_syntax::SourceFile::new(
+            "<evalScript>",
+            std::sync::Arc::<str>::from(source_text.as_str()),
+        ));
+        let sess = js_parser::ParseSess::from_shared(source.clone());
+        let program = js_parser::Parser::new(&sess)
+            .parse(js_syntax::ProgramKind::Script)
+            .map_err(|errors| {
+                let message = errors
+                    .iter()
+                    .map(|diagnostic| diagnostic.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                InterpError::Throw(type_error_named("SyntaxError", &message))
+            })?;
+        let bytecode =
+            js_bytecode::compile_program_with_source(&program, source).map_err(|errors| {
+                let message = errors
+                    .iter()
+                    .map(|diagnostic| diagnostic.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                InterpError::Throw(type_error_named("SyntaxError", &message))
+            })?;
+        let bytecode = Rc::new(bytecode);
+        let code_id = self
+            .persistent
+            .borrow_mut()
+            .register_code(bytecode.clone())
+            .map_err(|_| InterpError::Internal("code store id space exhausted".into()))?;
+        self.global_declaration_instantiation(&bytecode, code_id, false)?;
+        let global = Value::object(self.ctx.realm.borrow().global_object.clone());
+        self.run_eval_bytecode(
+            enclosing_modules,
+            code_id,
+            bytecode,
+            global,
+            HashMap::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+        )
     }
 
     /// Parse, compile and execute ECMAScript eval code in the current realm.

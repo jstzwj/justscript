@@ -410,7 +410,10 @@ pub mod id {
     pub const REGEX_TO_STRING: u16 = 303;
     pub const OBJECT_SEAL: u16 = 304;
     pub const OBJECT_IS_SEALED: u16 = 305;
-    pub const COUNT: u16 = 306;
+    /// Test262 host hook: parse and execute the argument as a fresh classic
+    /// Script in the current realm (not as eval code).
+    pub const TEST262_EVAL_SCRIPT: u16 = 306;
+    pub const COUNT: u16 = 307;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1082,6 +1085,12 @@ impl Builtin {
                 let value = args.into_iter().next().unwrap_or_else(Value::undefined);
                 return interp
                     .eval_value(module, value, false, None)
+                    .map(NativeResult::Value);
+            }
+            TEST262_EVAL_SCRIPT => {
+                let value = args.into_iter().next().unwrap_or_else(Value::undefined);
+                return interp
+                    .eval_script_value(module, value)
                     .map(NativeResult::Value);
             }
             OBJECT_HAS_OWN | OBJECT_PROP_ENUM => {
@@ -8961,6 +8970,14 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     dollar_262.borrow_mut().properties.insert(
         "AbstractModuleSource".into(),
         js_runtime::object::PropertyDescriptor::data(abstract_module_source),
+    );
+    dollar_262.borrow_mut().properties.insert(
+        "evalScript".into(),
+        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
+            "evalScript",
+            TEST262_EVAL_SCRIPT,
+            1,
+        )),
     );
     let dollar_262_value = Value::object(dollar_262);
 

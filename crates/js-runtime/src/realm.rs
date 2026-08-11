@@ -9,7 +9,7 @@ use crate::code::RealmId;
 use crate::object::JsObject;
 use crate::value::{Cell, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct Realm {
     /// The stable, engine-scoped identity of this realm (allocated once by the
@@ -36,6 +36,14 @@ pub struct Realm {
     /// job, backed by [`global_object`](Self::global_object)); together the two
     /// sub-records form the spec's GlobalEnvironmentRecord.
     pub global_lexical: RefCell<GlobalLexicalRecord>,
+    /// Names recorded by the Object Environment Record's
+    /// `CreateGlobalVarBinding` / `CreateGlobalFunctionBinding`. This is
+    /// distinct from the global object's own-property set: an arbitrary
+    /// configurable property is not a var declaration, while a declared name
+    /// remains a declaration even if its property descriptor alone cannot
+    /// reveal how it was created. GlobalDeclarationInstantiation consults this
+    /// record for `HasVarDeclaration` before admitting a later lexical binding.
+    pub global_var_names: RefCell<HashSet<String>>,
     /// `%ObjectPrototype%`.
     pub object_proto: Option<JsObject>,
     /// `%FunctionPrototype%`.
@@ -155,6 +163,7 @@ impl Realm {
             global_object: crate::object::ObjectData::new_handle(),
             globals: HashMap::new(),
             global_lexical: RefCell::new(GlobalLexicalRecord::default()),
+            global_var_names: RefCell::new(HashSet::new()),
             object_proto: None,
             function_proto: None,
             generator_function_proto: None,
