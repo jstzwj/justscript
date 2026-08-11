@@ -428,7 +428,11 @@ pub mod id {
     pub const FINALIZATION_REGISTRY_CTOR: u16 = 314;
     pub const FINALIZATION_REGISTRY_REGISTER: u16 = 315;
     pub const FINALIZATION_REGISTRY_UNREGISTER: u16 = 316;
-    pub const COUNT: u16 = 317;
+    /// `Reflect.apply(target, thisArgument, argumentsList)`.
+    pub const REFLECT_APPLY: u16 = 317;
+    /// `%GeneratorFunction%` dynamic function constructor.
+    pub const GENERATOR_FUNCTION_CTOR: u16 = 318;
+    pub const COUNT: u16 = 319;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1095,6 +1099,9 @@ impl Builtin {
             FUNCTION_CTOR => {
                 return dynamic_function(interp, module, args).map(NativeResult::Value)
             }
+            GENERATOR_FUNCTION_CTOR => {
+                return dynamic_generator_function(interp, module, args).map(NativeResult::Value)
+            }
             FUNCTION_PROTO_CALL => Value::undefined(),
             EVAL => {
                 let value = args.into_iter().next().unwrap_or_else(Value::undefined);
@@ -1244,6 +1251,22 @@ impl Builtin {
                 let values = interp.create_list_from_array_like(module, arguments)?;
                 return interp
                     .construct_value(module, target, values, new_target)
+                    .map(NativeResult::Value);
+            }
+            REFLECT_APPLY => {
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                // IsCallable precedes CreateListFromArrayLike (§28.1.1), so a
+                // non-callable target must not observe argumentsList getters.
+                if !target.is_function() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Reflect.apply target is not callable",
+                    )));
+                }
+                let receiver = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let arguments = args.get(2).cloned().unwrap_or_else(Value::undefined);
+                let values = interp.create_list_from_array_like(module, arguments)?;
+                return interp
+                    .call_value(module, target, values, receiver)
                     .map(NativeResult::Value);
             }
             REFLECT_HAS => {
@@ -1834,6 +1857,36 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
             },
         );
     }
+    let mut generator_function_constructor =
+        native_fn_with_length("GeneratorFunction", id::GENERATOR_FUNCTION_CTOR, 1);
+    if let Some(function) = generator_function_constructor.as_function_mut() {
+        function.object.borrow_mut().function_realm = Some(realm.realm_id);
+        function.object.borrow_mut().proto = realm.function_proto.clone();
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(generator_function_prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    generator_function_prototype
+        .borrow_mut()
+        .insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: generator_function_constructor,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
     generator_prototype.borrow_mut().insert_string_property(
         "constructor".into(),
         PropertyDescriptor::Data {
@@ -6469,6 +6522,9 @@ pub(crate) fn construct_builtin(
         WEAK_MAP_CTOR => return Ok(Some(collection_object("WeakMap"))),
         WEAK_SET_CTOR => return Ok(Some(collection_object("WeakSet"))),
         FUNCTION_CTOR => return dynamic_function(interp, modules, args.to_vec()).map(Some),
+        GENERATOR_FUNCTION_CTOR => {
+            return dynamic_generator_function(interp, modules, args.to_vec()).map(Some)
+        }
         _ => return Ok(None),
     };
     // Borrow the realm ONLY here, after the user-code coercion above (which may
@@ -8349,6 +8405,7 @@ fn native_has_construct(id: u16) -> bool {
             | TYPED_ARRAY_CTOR
             | OBJECT_CTOR
             | FUNCTION_CTOR
+            | GENERATOR_FUNCTION_CTOR
             | PROXY_CTOR
             | REGEXP_CTOR
             | ABSTRACT_MODULE_SOURCE_CTOR
@@ -8397,6 +8454,23 @@ fn dynamic_function(
     module: &BytecodeGraph<'_>,
     args: Vec<Value>,
 ) -> Result<Value, InterpError> {
+    dynamic_function_kind(interp, module, args, false)
+}
+
+fn dynamic_generator_function(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: Vec<Value>,
+) -> Result<Value, InterpError> {
+    dynamic_function_kind(interp, module, args, true)
+}
+
+fn dynamic_function_kind(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: Vec<Value>,
+    generator: bool,
+) -> Result<Value, InterpError> {
     let mut strings = Vec::with_capacity(args.len());
     for value in args {
         let primitive =
@@ -8409,7 +8483,8 @@ fn dynamic_function(
     // but never closes over the caller. Indirect eval supplies exactly that
     // global environment and registers the resulting bytecode in CodeStore,
     // so the returned function remains callable across later executions.
-    let source = format!("(function anonymous({parameters}) {{\n{body}\n}})");
+    let star = if generator { "*" } else { "" };
+    let source = format!("(function{star} anonymous({parameters}) {{\n{body}\n}})");
     interp.eval_value(module, Value::string(source), false, None)
 }
 
@@ -8693,7 +8768,11 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert(
         "Reflect".to_string(),
         namespace(vec![
-            ("construct", native_fn("construct", REFLECT_CONSTRUCT)),
+            ("apply", native_fn_with_length("apply", REFLECT_APPLY, 3)),
+            (
+                "construct",
+                native_fn_with_length("construct", REFLECT_CONSTRUCT, 2),
+            ),
             (
                 "defineProperty",
                 native_fn("defineProperty", REFLECT_DEFINE_PROP),

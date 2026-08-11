@@ -72,3 +72,23 @@ fn proxy_is_constructable_without_a_prototype_property() {
          assert.sameValue(target.x, 1);"
     ));
 }
+
+#[test]
+fn generator_function_constructor_and_subclass_create_generators() {
+    assert!(pass(
+        r#"
+var GeneratorFunction = Object.getPrototypeOf(function*() {}).constructor;
+assert.sameValue(GeneratorFunction.name, "GeneratorFunction");
+assert.sameValue(GeneratorFunction.length, 1);
+var direct = GeneratorFunction("a", "yield a; yield a * 2;");
+var directIterator = direct(3);
+assert.sameValue(directIterator.next().value, 3);
+assert.sameValue(directIterator.next().value, 6);
+
+class Derived extends GeneratorFunction {}
+var derived = new Derived("a", "yield a + 1;");
+assert.sameValue(Object.getPrototypeOf(derived), Derived.prototype);
+assert.sameValue(derived(4).next().value, 5);
+"#,
+    ));
+}

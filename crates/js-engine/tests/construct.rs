@@ -135,6 +135,54 @@ assert.sameValue(Object.getPrototypeOf(instance), NewTarget.prototype);
 }
 
 #[test]
+fn reflect_apply_calls_without_new_target_and_checks_callable_first() {
+    assert!(sync_pass(
+        r#"
+var observed = false;
+var argumentsList = {};
+Object.defineProperty(argumentsList, "length", {
+  get: function() { observed = true; return 0; }
+});
+assert.throws(TypeError, function() {
+  Reflect.apply({}, null, argumentsList);
+});
+assert.sameValue(observed, false);
+
+var seenNewTarget = null;
+var seenThis;
+function target(a, b) {
+  seenNewTarget = new.target;
+  seenThis = this;
+  return a + b;
+}
+var receiver = {};
+assert.sameValue(Reflect.apply(target, receiver, [2, 3]), 5);
+assert.sameValue(seenNewTarget, undefined);
+assert.sameValue(seenThis, receiver);
+assert.sameValue(Reflect.apply.length, 3);
+"#,
+    ));
+}
+
+#[test]
+fn base_class_constructor_super_property_uses_class_prototype_home_object() {
+    assert!(sync_pass(
+        r#"
+class Base {
+  constructor() {
+    assert.sameValue(super.toString.call(this), "[object Object]");
+  }
+  write() { super.marker = 1; }
+}
+var instance = new Base();
+instance.write();
+assert.sameValue(instance.marker, 1);
+assert.sameValue(Object.prototype.marker, undefined);
+"#,
+    ));
+}
+
+#[test]
 fn arrow_captures_new_target_but_nested_function_does_not() {
     assert!(sync_pass(
         r#"
