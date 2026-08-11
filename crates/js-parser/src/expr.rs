@@ -1080,7 +1080,7 @@ fn parse_primary(tokens: &mut ParserTokenStream) -> Result<Expr, Vec<Diagnostic>
             )))
         }
         TokenKind::Regex { pattern, flags } => {
-            crate::regexp::validate_pattern(&pattern, &flags)
+            crate::regexp::validate_pattern(pattern.as_str(), &flags)
                 .map_err(|message| vec![Diagnostic::error(span, message)])?;
             Ok(Expr::Regex {
                 span,

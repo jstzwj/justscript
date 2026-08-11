@@ -10,9 +10,9 @@
 //! regex/backtracking disambiguation) are O(1).
 
 use js_diagnostics::Diagnostic;
-use js_lexer::{tokenize, Lexer};
+use js_lexer::Lexer;
 use js_syntax::keyword::Keyword;
-use js_syntax::source::Span;
+use js_syntax::source::{BytePos, SourceFile, Span};
 use js_syntax::token::{Token, TokenKind};
 
 /// One buffered token plus whether a line terminator preceded it.
@@ -42,6 +42,7 @@ pub struct ParserTokenStream {
     /// the grammar goal the parser demands (see [`Self::reslash_div`] /
     /// [`Self::reslash_regex`]).
     src: String,
+    lone_surrogates: Vec<(BytePos, u16)>,
     /// All non-trivia tokens, each tagged with whether a line terminator
     /// preceded it.
     tokens: Vec<Slot>,
@@ -54,10 +55,27 @@ pub struct ParserTokenStream {
 
 impl ParserTokenStream {
     pub fn new(src: &str) -> ParserTokenStream {
+        Self::new_with_surrogates(src, &[])
+    }
+
+    pub fn from_source(source: &SourceFile) -> ParserTokenStream {
+        Self::new_with_surrogates(&source.src, &source.lone_surrogates)
+    }
+
+    fn new_with_surrogates(src: &str, lone_surrogates: &[(BytePos, u16)]) -> ParserTokenStream {
         let src = src.to_string();
         let mut tokens = Vec::new();
         let mut pending_newline = false;
-        for tok in tokenize(&src) {
+        let mut lexer = Lexer::new_with_surrogates(&src, lone_surrogates);
+        loop {
+            let tok = lexer.advance_token();
+            if matches!(tok.kind, TokenKind::Eof) {
+                tokens.push(Slot {
+                    token: tok,
+                    preceded_by_newline: pending_newline,
+                });
+                break;
+            }
             if tok.kind.is_trivia() {
                 if matches!(tok.kind, TokenKind::LineTerminator) {
                     pending_newline = true;
@@ -86,6 +104,7 @@ impl ParserTokenStream {
         });
         ParserTokenStream {
             src,
+            lone_surrogates: lone_surrogates.to_vec(),
             tokens,
             pos: 0,
             ctx_stack: vec![FnCtx::default()],
@@ -323,7 +342,8 @@ impl ParserTokenStream {
     /// regex/division goal, producing non-trivia slots. `first_newline` is the
     /// line-terminator context inherited by the first slot (preserving ASI).
     fn lex_tail(&self, start: usize, regex_allowed: bool, first_newline: bool) -> Vec<Slot> {
-        let mut lexer = Lexer::new_at(&self.src, start, regex_allowed);
+        let mut lexer =
+            Lexer::new_at_with_surrogates(&self.src, start, regex_allowed, &self.lone_surrogates);
         let mut out = Vec::new();
         let mut pending_newline = first_newline;
         loop {

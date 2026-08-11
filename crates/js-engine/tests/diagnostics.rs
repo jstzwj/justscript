@@ -29,7 +29,14 @@ fn bytecode_has_an_instruction_source_map() {
 
     for function in std::iter::once(&compiled.bytecode.main).chain(&compiled.bytecode.functions) {
         assert_eq!(function.code.len(), function.source_map.len());
-        assert!(function.source_map.iter().all(|span| !span.is_dummy()));
+        for (index, span) in function.source_map.iter().enumerate() {
+            assert!(
+                !span.is_dummy(),
+                "{} instruction {index} {:?} has no source span",
+                function.name,
+                function.code[index].op
+            );
+        }
     }
 }
 

@@ -22,7 +22,7 @@ pub struct Parser {
 impl Parser {
     pub fn new(sess: &ParseSess) -> Parser {
         Parser {
-            tokens: ParserTokenStream::new(&sess.source.src),
+            tokens: ParserTokenStream::from_source(&sess.source),
         }
     }
 
@@ -123,6 +123,24 @@ mod tests {
     fn empty_script_parses() {
         let prog = parse("").expect("empty source should parse");
         assert!(prog.body.is_empty());
+    }
+
+    #[test]
+    fn eval_source_regex_token_preserves_lone_surrogate() {
+        let text = js_syntax::Utf16String::from_code_units(vec!['/' as u16, 0xd800, '/' as u16]);
+        let source = SourceFile::from_utf16("eval", &text);
+        let session = ParseSess::new(source);
+        let program = Parser::new(&session)
+            .parse_syntax(ProgramKind::Script)
+            .expect("regexp parses");
+        let js_syntax::ProgramItem::Stmt(js_syntax::Stmt::Expr { expr, .. }) = &program.body[0]
+        else {
+            panic!("expected expression statement");
+        };
+        let js_syntax::Expr::Regex { pattern, .. } = expr.as_ref() else {
+            panic!("expected regexp literal");
+        };
+        assert_eq!(pattern.code_units(), &[0xd800]);
     }
 
     #[test]

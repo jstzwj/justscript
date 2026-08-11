@@ -2801,10 +2801,17 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
         }
         Expr::ImportMeta(_) => func.emit_bare(Opcode::GetImportMeta),
         Expr::Regex { pattern, flags, .. } => {
-            // Length-prefix the payload: a sentinel cannot represent arbitrary
-            // RegExp source because U+0000 is a valid pattern character.
-            let combined = format!("{}:{}{}", pattern.len(), pattern, flags);
-            let idx = ctx.constants.intern_str(combined);
+            // Length-prefix the exact UTF-16 payload: a sentinel cannot
+            // represent arbitrary RegExp source because U+0000 (and lone
+            // surrogates) are valid pattern code units.
+            let mut combined = format!("{}:", pattern.len())
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            combined.extend_from_slice(pattern.code_units());
+            combined.extend(flags.encode_utf16());
+            let idx = ctx
+                .constants
+                .intern_str(js_syntax::Utf16String::from_code_units(combined));
             func.emit(Instruction::new(Opcode::NewRegex, idx));
         }
         _ => {

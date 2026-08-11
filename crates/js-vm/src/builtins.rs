@@ -1387,10 +1387,16 @@ impl Builtin {
             }
             STR_FROM_CHAR_CODE => return str_from_char_code(interp, module, &args),
             STR_CODE_POINT_AT => return str_code_point_at(&this, &args),
-            REGEX_TEST => regex_test(&this, &args),
-            REGEX_EXEC => return regex_exec(&this, &args, interp.array_prototype()),
+            REGEX_TEST => return regex_test(interp, module, &this, &args),
+            REGEX_EXEC => {
+                let array_prototype = interp.array_prototype();
+                return regex_exec(interp, module, &this, &args, array_prototype);
+            }
             REGEX_TO_STRING => return regexp_to_string(interp, module, &this),
-            STR_MATCH => return str_match(&this, &args, interp.array_prototype()),
+            STR_MATCH => {
+                let array_prototype = interp.array_prototype();
+                return str_match(interp, module, &this, &args, array_prototype);
+            }
             STR_SEARCH => Value::integer(str_search(&this, &args) as i32),
             // ---- test262 harness ----
             TEST262_ERROR_CTOR => {
@@ -10771,20 +10777,24 @@ fn regexp_constructor(args: &[Value], prototype: Option<Value>) -> Result<Value,
     let pattern_arg = args.first().cloned().unwrap_or_else(Value::undefined);
     let flags_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let (pattern, inherited_flags) = if is_regexp_object(&pattern_arg) {
-        (
-            to_string(&crate::interp::get_property(
-                &pattern_arg,
-                &Value::string("source"),
-            )),
-            to_string(&crate::interp::get_property(
-                &pattern_arg,
-                &Value::string("flags"),
-            )),
-        )
+        let source = crate::interp::get_property(&pattern_arg, &Value::string("source"));
+        let pattern = match source.data() {
+            ValueData::String(value) => value.clone(),
+            _ => js_runtime::value::JsString::from(to_string(&source)),
+        };
+        let flags = to_string(&crate::interp::get_property(
+            &pattern_arg,
+            &Value::string("flags"),
+        ));
+        (pattern, flags)
     } else if pattern_arg.is_undefined() {
-        (String::new(), String::new())
+        (js_runtime::value::JsString::default(), String::new())
     } else {
-        (to_string(&pattern_arg), String::new())
+        let pattern = match pattern_arg.data() {
+            ValueData::String(value) => value.clone(),
+            _ => js_runtime::value::JsString::from(to_string(&pattern_arg)),
+        };
+        (pattern, String::new())
     };
     let flags = if flags_arg.is_undefined() {
         inherited_flags
@@ -10795,7 +10805,7 @@ fn regexp_constructor(args: &[Value], prototype: Option<Value>) -> Result<Value,
 }
 
 pub(crate) fn regexp_object(
-    pattern: String,
+    pattern: js_runtime::value::JsString,
     flags: String,
     prototype: Option<Value>,
 ) -> Result<Value, InterpError> {
@@ -10809,7 +10819,7 @@ pub(crate) fn regexp_object(
             "SyntaxError",
         )));
     }
-    crate::regex::compile(&pattern, &flags).map_err(|message| {
+    crate::regex::compile(pattern.as_str(), &flags).map_err(|message| {
         InterpError::Throw(error_ctor(
             &Value::undefined(),
             &[Value::string(message)],
@@ -10830,7 +10840,11 @@ pub(crate) fn regexp_object(
         for (name, value) in [
             (
                 "source",
-                Value::string(if pattern.is_empty() { "(?:)" } else { &pattern }),
+                Value::string(if pattern.is_empty() {
+                    js_runtime::value::JsString::from("(?:)")
+                } else {
+                    pattern.clone()
+                }),
             ),
             ("flags", Value::string(flags.clone())),
             ("global", Value::boolean(flags.contains('g'))),
@@ -10882,13 +10896,94 @@ fn compile_regex_obj(obj: &Value) -> Option<crate::regex::RegexProgram> {
     crate::regex::compile(&src, &flags).ok()
 }
 
-fn regex_test(this: &Value, args: &[Value]) -> Value {
+fn regex_test(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let input = args.get(0).map(to_string).unwrap_or_default();
+    let matched = regexp_builtin_exec(interp, module, this, input)?.is_some();
+    Ok(NativeResult::Value(Value::boolean(matched)))
+}
+
+fn utf16_index_to_byte(input: &str, index: usize) -> Option<usize> {
+    let mut units = 0usize;
+    for (byte, character) in input.char_indices() {
+        if units == index {
+            return Some(byte);
+        }
+        units += character.len_utf16();
+        if units > index {
+            return None;
+        }
+    }
+    (units == index).then_some(input.len())
+}
+
+fn byte_index_to_utf16(input: &str, byte: usize) -> usize {
+    input[..byte].encode_utf16().count()
+}
+
+fn set_regexp_last_index(this: &Value, index: usize) -> Result<(), InterpError> {
+    let value = if index <= i32::MAX as usize {
+        Value::integer(index as i32)
+    } else {
+        Value::number(index as f64)
+    };
+    if crate::interp::set_property_checked(this, &Value::string("lastIndex"), value) {
+        Ok(())
+    } else {
+        Err(InterpError::Throw(type_error_value(
+            "cannot assign to RegExp lastIndex",
+        )))
+    }
+}
+
+fn regexp_builtin_exec(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    input: String,
+) -> Result<Option<(String, crate::regex::RegexMatch)>, InterpError> {
     let prog = match compile_regex_obj(this) {
         Some(p) => p,
-        None => return Value::boolean(false),
+        None => return Ok(None),
     };
-    let input = args.get(0).map(to_string).unwrap_or_default();
-    Value::boolean(prog.run(&input, 0).is_some())
+    let global = regex_flag(this, "global");
+    let sticky = regex_flag(this, "sticky");
+    let stateful = global || sticky;
+    let start_utf16 = if stateful {
+        let raw = crate::interp::get_property(this, &Value::string("lastIndex"));
+        interp.to_length_value(module, raw)?
+    } else {
+        0
+    };
+    let Some(start_byte) = utf16_index_to_byte(&input, start_utf16) else {
+        if stateful {
+            set_regexp_last_index(this, 0)?;
+        }
+        return Ok(None);
+    };
+
+    let matched = prog.run(&input, start_byte);
+    let matched = matched.filter(|result| {
+        !sticky
+            || result
+                .full_match()
+                .is_some_and(|(start, _)| start == start_byte)
+    });
+    let Some(result) = matched else {
+        if stateful {
+            set_regexp_last_index(this, 0)?;
+        }
+        return Ok(None);
+    };
+    if stateful {
+        let end = result.full_match().map_or(start_byte, |(_, end)| end);
+        set_regexp_last_index(this, byte_index_to_utf16(&input, end))?;
+    }
+    Ok(Some((input, result)))
 }
 
 fn regexp_to_string(
@@ -10915,17 +11010,15 @@ fn regexp_to_string(
 }
 
 fn regex_exec(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
     this: &Value,
     args: &[Value],
     array_proto: Option<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let prog = match compile_regex_obj(this) {
-        Some(p) => p,
-        None => return Ok(NativeResult::Value(Value::null())),
-    };
     let input = args.get(0).map(to_string).unwrap_or_default();
-    match prog.run(&input, 0) {
-        Some(m) => {
+    match regexp_builtin_exec(interp, module, this, input)? {
+        Some((input, m)) => {
             // Build result array: [fullMatch, group1, group2, ...]
             let mut items = Vec::new();
             for cap in &m.captures {
@@ -10941,7 +11034,7 @@ fn regex_exec(
                 crate::interp::set_property(
                     &arr,
                     &Value::string("index"),
-                    Value::integer(start as i32),
+                    Value::integer(byte_index_to_utf16(&input, start) as i32),
                 );
             }
             crate::interp::set_property(&arr, &Value::string("input"), Value::string(input));
@@ -10952,6 +11045,8 @@ fn regex_exec(
 }
 
 fn str_match(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
     this: &Value,
     args: &[Value],
     array_proto: Option<Value>,
@@ -10973,7 +11068,7 @@ fn str_match(
         }
         Value::object(o)
     };
-    regex_exec(&re_obj, &[this.clone()], array_proto)
+    regex_exec(interp, module, &re_obj, &[this.clone()], array_proto)
 }
 
 fn str_search(this: &Value, args: &[Value]) -> isize {

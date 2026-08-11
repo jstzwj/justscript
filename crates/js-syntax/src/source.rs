@@ -131,6 +131,12 @@ pub struct SourceFile {
     pub name: String,
     /// The full source text.
     pub src: Arc<str>,
+    /// Lone UTF-16 surrogate code units represented as U+FFFD in `src`, keyed
+    /// by that replacement character's byte offset. Ordinary source files have
+    /// no entries; dynamically parsed ECMAScript strings use this side table so
+    /// token payloads can recover the exact source code units without changing
+    /// the parser's byte-span model.
+    pub lone_surrogates: Vec<(BytePos, u16)>,
     /// Byte offset of each *line start* (line N starts at `line_starts[N-1]`).
     /// Always begins with `BytePos(0)` for line 1.
     pub line_starts: Vec<BytePos>,
@@ -154,8 +160,51 @@ impl SourceFile {
             id,
             name: name.into(),
             src,
+            lone_surrogates: Vec::new(),
             line_starts,
         }
+    }
+
+    /// Build a source snapshot from an exact ECMAScript UTF-16 string. Valid
+    /// surrogate pairs become their scalar UTF-8 representation; lone
+    /// surrogates use U+FFFD in the parser view and are retained in a side table
+    /// for the lexer to restore in literal token payloads.
+    pub fn from_utf16(name: impl Into<String>, source: &crate::Utf16String) -> SourceFile {
+        let units = source.code_units();
+        let mut text = String::new();
+        let mut lone_surrogates = Vec::new();
+        let mut index = 0;
+        while index < units.len() {
+            let unit = units[index];
+            if (0xd800..=0xdbff).contains(&unit)
+                && index + 1 < units.len()
+                && (0xdc00..=0xdfff).contains(&units[index + 1])
+            {
+                let high = u32::from(unit - 0xd800);
+                let low = u32::from(units[index + 1] - 0xdc00);
+                let scalar = 0x10000 + (high << 10) + low;
+                text.push(char::from_u32(scalar).expect("paired surrogate is a scalar"));
+                index += 2;
+                continue;
+            }
+            if (0xd800..=0xdfff).contains(&unit) {
+                lone_surrogates.push((BytePos(text.len() as u32), unit));
+                text.push('\u{fffd}');
+            } else {
+                text.push(char::from_u32(u32::from(unit)).expect("BMP non-surrogate is a scalar"));
+            }
+            index += 1;
+        }
+        let mut file = SourceFile::new(name, Arc::<str>::from(text));
+        file.lone_surrogates = lone_surrogates;
+        file
+    }
+
+    pub fn lone_surrogate_at(&self, position: BytePos) -> Option<u16> {
+        self.lone_surrogates
+            .binary_search_by_key(&position, |(offset, _)| *offset)
+            .ok()
+            .map(|index| self.lone_surrogates[index].1)
     }
 
     pub fn from_path(path: &Path, src: impl Into<Arc<str>>) -> SourceFile {
@@ -253,5 +302,16 @@ mod tests {
         assert_ne!(first.id, second.id);
         assert_eq!(map.get(first.id).unwrap().src.as_ref(), first.src.as_ref());
         assert_eq!(map.latest("module.js").unwrap().id, second.id);
+    }
+
+    #[test]
+    fn utf16_source_records_only_lone_surrogates() {
+        let text =
+            crate::Utf16String::from_code_units(vec!['a' as u16, 0xd800, 0xd834, 0xdf06, 0xdc00]);
+        let source = SourceFile::from_utf16("eval", &text);
+        assert_eq!(source.src.as_ref(), "a\u{fffd}\u{1d306}\u{fffd}");
+        assert_eq!(source.lone_surrogates.len(), 2);
+        assert_eq!(source.lone_surrogates[0].1, 0xd800);
+        assert_eq!(source.lone_surrogates[1].1, 0xdc00);
     }
 }

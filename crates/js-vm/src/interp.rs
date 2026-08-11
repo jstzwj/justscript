@@ -3629,27 +3629,35 @@ impl Interpreter {
                 self.top().stack.push(Value::object(o));
             }
             Opcode::NewRegex => {
-                // Constant holds "<pattern-byte-length>:<pattern><flags>".
-                // The length prefix keeps U+0000 available as pattern data.
+                // Constant holds exact UTF-16
+                // "<pattern-code-unit-length>:<pattern><flags>".
                 let combined = match module.constants.get(ins.operand).data() {
-                    ValueData::String(s) => s.as_str().to_string(),
-                    _ => String::new(),
+                    ValueData::String(s) => s.clone(),
+                    _ => js_runtime::value::JsString::default(),
                 };
-                let (length, payload) = combined.split_once(':').ok_or_else(|| {
-                    InterpError::Internal("malformed RegExp bytecode constant".into())
+                let colon = combined
+                    .code_units()
+                    .iter()
+                    .position(|unit| *unit == ':' as u16)
+                    .ok_or_else(|| {
+                        InterpError::Internal("malformed RegExp bytecode constant".into())
+                    })?;
+                let length = String::from_utf16(&combined.code_units()[..colon]).map_err(|_| {
+                    InterpError::Internal("malformed RegExp bytecode length".into())
                 })?;
                 let pattern_len = length.parse::<usize>().map_err(|_| {
                     InterpError::Internal("malformed RegExp bytecode length".into())
                 })?;
-                if pattern_len > payload.len() || !payload.is_char_boundary(pattern_len) {
+                let payload = &combined.code_units()[colon + 1..];
+                if pattern_len > payload.len() {
                     return Err(InterpError::Internal(
                         "RegExp bytecode length is out of bounds".into(),
                     ));
                 }
                 let (pattern, flags) = payload.split_at(pattern_len);
                 let value = crate::builtins::regexp_object(
-                    pattern.into(),
-                    flags.into(),
+                    js_runtime::value::JsString::from_code_units(pattern.to_vec()),
+                    String::from_utf16_lossy(flags),
                     self.regexp_prototype(),
                 )?;
                 self.top().stack.push(value);
@@ -9595,9 +9603,12 @@ impl Interpreter {
         let result = if matches!(lp.data(), ValueData::String(_))
             || matches!(rp.data(), ValueData::String(_))
         {
-            let ls = to_string_of_primitive(&lp)?;
-            let rs = to_string_of_primitive(&rp)?;
-            Value::string(ls + &rs)
+            let ls = to_js_string_of_primitive(&lp)?;
+            let rs = to_js_string_of_primitive(&rp)?;
+            let mut units = Vec::with_capacity(ls.len() + rs.len());
+            units.extend_from_slice(ls.code_units());
+            units.extend_from_slice(rs.code_units());
+            Value::string(js_runtime::value::JsString::from_code_units(units))
         } else {
             match (lp.data(), rp.data()) {
                 (ValueData::BigInt(x), ValueData::BigInt(y)) => Value::bigint(x.add(y)),
@@ -9914,16 +9925,16 @@ impl Interpreter {
         input: Value,
     ) -> Result<Value, InterpError> {
         let source_text = match input.data() {
-            ValueData::String(value) => value.as_str().to_string(),
+            ValueData::String(value) => value.clone(),
             _ => {
                 return Err(InterpError::Throw(type_error(
                     "$262.evalScript source must be a string",
                 )))
             }
         };
-        let source = std::sync::Arc::new(js_syntax::SourceFile::new(
+        let source = std::sync::Arc::new(js_syntax::SourceFile::from_utf16(
             "<evalScript>",
-            std::sync::Arc::<str>::from(source_text.as_str()),
+            &source_text,
         ));
         let sess = js_parser::ParseSess::from_shared(source.clone());
         let program = js_parser::Parser::new(&sess)
@@ -10019,7 +10030,7 @@ impl Interpreter {
         direct_site_pc: Option<u32>,
     ) -> Result<Value, InterpError> {
         let source_text = match input.data() {
-            ValueData::String(value) => value.as_str().to_string(),
+            ValueData::String(value) => value.clone(),
             _ => return Ok(input),
         };
 
@@ -10162,10 +10173,7 @@ impl Interpreter {
             reject_var_arguments: direct && site_reject_var_arguments,
             var_declared_name_conflicts: site_var_conflicts,
         };
-        let source = std::sync::Arc::new(js_syntax::SourceFile::new(
-            "<eval>",
-            std::sync::Arc::<str>::from(source_text.as_str()),
-        ));
+        let source = std::sync::Arc::new(js_syntax::SourceFile::from_utf16("<eval>", &source_text));
         let sess = js_parser::ParseSess::from_shared(source.clone());
         let program = js_parser::Parser::new(&sess)
             .parse_syntax(js_syntax::ProgramKind::Script)
@@ -11515,6 +11523,15 @@ pub(crate) fn to_string_of_primitive(prim: &Value) -> Result<String, InterpError
             "cannot convert a Symbol to a string",
         ))),
         _ => Ok(to_string(prim)),
+    }
+}
+
+fn to_js_string_of_primitive(
+    primitive: &Value,
+) -> Result<js_runtime::value::JsString, InterpError> {
+    match primitive.data() {
+        ValueData::String(value) => Ok(value.clone()),
+        _ => to_string_of_primitive(primitive).map(js_runtime::value::JsString::from),
     }
 }
 

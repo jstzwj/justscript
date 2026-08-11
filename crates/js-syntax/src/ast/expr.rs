@@ -3,7 +3,7 @@
 use crate::ast::lit::Lit;
 use crate::ast::op::{AssignOp, BinOp, UnaryOp, UpdateOp};
 use crate::ast::pat::PropKey;
-use crate::Span;
+use crate::{Span, Utf16String};
 
 /// A boxed expression, used pervasively to break recursive type sizes.
 pub type BoxExpr = Box<Expr>;
@@ -58,7 +58,7 @@ pub enum Expr {
     /// A regular expression literal.
     Regex {
         span: Span,
-        pattern: String,
+        pattern: Utf16String,
         flags: String,
     },
     /// A parenthesized expression (transparent; kept for spans).

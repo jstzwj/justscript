@@ -38,7 +38,7 @@ pub enum TokenKind {
     /// A bigint literal as raw text (e.g. `123n`).
     Bigint(String),
     /// A regex literal: the full `patternflags` source between slashes.
-    Regex { pattern: String, flags: String },
+    Regex { pattern: Utf16String, flags: String },
     /// One chunk of a template literal. Template literals are tokenized in
     /// several parts: a `head` (`` `...${ ``), zero or more `middle` chunks
     /// (`}...${ `), and a `tail` (`}...` `` ` ``). `tail` is true only for a

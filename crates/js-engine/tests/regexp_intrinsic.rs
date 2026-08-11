@@ -63,6 +63,46 @@ fn regexp_literals_preserve_nul_and_decode_unicode_escapes() {
 }
 
 #[test]
+fn eval_regexp_source_preserves_lone_utf16_surrogates() {
+    assert!(pass(
+        "for (var code of [0xd800, 0xdbff, 0xdc00, 0xdfff]) {\n\
+           var unit = String.fromCharCode(code);\n\
+           var pattern = eval('/' + unit + '/');\n\
+           assert.sameValue(pattern.source, unit);\n\
+           assert.sameValue(pattern.source.charCodeAt(0), code);\n\
+           assert.sameValue(new RegExp(pattern).source, unit);\n\
+           assert.sameValue(new RegExp(unit).source, unit);\n\
+         }"
+    ));
+}
+
+#[test]
+fn regexp_exec_and_test_share_stateful_last_index_semantics() {
+    assert!(pass(
+        "var global = /a/g;\n\
+         var first = global.exec('ba');\n\
+         assert.sameValue(first.index, 1);\n\
+         assert.sameValue(global.lastIndex, 2);\n\
+         assert.sameValue(global.test('ba'), false);\n\
+         assert.sameValue(global.lastIndex, 0);\n\
+         var sticky = /a/y;\n\
+         sticky.lastIndex = 1;\n\
+         assert.sameValue(sticky.test('ba'), true);\n\
+         assert.sameValue(sticky.lastIndex, 2);\n\
+         sticky.lastIndex = 0;\n\
+         assert.sameValue(sticky.test('ba'), false);\n\
+         assert.sameValue(sticky.lastIndex, 0);\n\
+         var unicodeIndex = /a/g;\n\
+         var unicodeMatch = unicodeIndex.exec(String.fromCharCode(0xd83d, 0xde00) + 'a');\n\
+         assert.sameValue(unicodeMatch.index, 2);\n\
+         assert.sameValue(unicodeIndex.lastIndex, 3);\n\
+         var fixed = /a/g;\n\
+         Object.defineProperty(fixed, 'lastIndex', { writable: false });\n\
+         assert.throws(TypeError, function () { fixed.exec('a'); });"
+    ));
+}
+
+#[test]
 fn unicode_case_folding_and_forward_named_backreferences_work() {
     assert!(pass(
         "assert.sameValue(/\\u212a/i.test('k'), false);\n\

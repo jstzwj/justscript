@@ -15,6 +15,7 @@ use std::str::FromStr;
 pub struct Lexer<'a> {
     src: &'a str,
     cursor: Cursor<'a>,
+    lone_surrogates: &'a [(BytePos, u16)],
     /// Whether a leading `/` at the current position should be scanned as a
     /// regex literal rather than the division operator. Updated after each
     /// significant (non-trivia) token — see [`Self::update_regex_state`].
@@ -33,9 +34,14 @@ pub struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Lexer<'a> {
+        Self::new_with_surrogates(src, &[])
+    }
+
+    pub fn new_with_surrogates(src: &'a str, lone_surrogates: &'a [(BytePos, u16)]) -> Lexer<'a> {
         Lexer {
             src,
             cursor: Cursor::new(src),
+            lone_surrogates,
             regex_allowed: true,
             tmpl_stack: Vec::new(),
             tmpl_pending: false,
@@ -51,12 +57,34 @@ impl<'a> Lexer<'a> {
     /// header). Template-substitution state is empty, which is correct: a
     /// re-lexed `/` range never straddles a template boundary.
     pub fn new_at(src: &'a str, byte_offset: usize, regex_allowed: bool) -> Lexer<'a> {
+        Self::new_at_with_surrogates(src, byte_offset, regex_allowed, &[])
+    }
+
+    pub fn new_at_with_surrogates(
+        src: &'a str,
+        byte_offset: usize,
+        regex_allowed: bool,
+        lone_surrogates: &'a [(BytePos, u16)],
+    ) -> Lexer<'a> {
         Lexer {
             src,
             cursor: Cursor::new_at(src, byte_offset),
+            lone_surrogates,
             regex_allowed,
             tmpl_stack: Vec::new(),
             tmpl_pending: false,
+        }
+    }
+
+    fn current_utf16(&self) -> Vec<u16> {
+        let position = self.cursor.byte_offset();
+        if let Ok(index) = self
+            .lone_surrogates
+            .binary_search_by_key(&position, |(offset, _)| *offset)
+        {
+            vec![self.lone_surrogates[index].1]
+        } else {
+            self.cursor.first().encode_utf16(&mut [0; 2]).to_vec()
         }
     }
 
@@ -301,7 +329,7 @@ impl<'a> Lexer<'a> {
     /// surfaces a SyntaxError (the whole token's span covers the offense).
     fn eat_regex(&mut self) -> TokenKind {
         self.cursor.bump(); // opening '/'
-        let mut pattern = String::new();
+        let mut pattern = Vec::new();
         let mut in_class = false;
         let mut first_body = true;
         let mut invalid = false;
@@ -334,7 +362,7 @@ impl<'a> Lexer<'a> {
                         match self.read_regex_name() {
                             Some(n) => {
                                 backrefs.push(n.clone());
-                                pattern.push_str(&format!("\\k<{}>", n));
+                                pattern.extend(format!("\\k<{}>", n).encode_utf16());
                             }
                             None => {
                                 invalid = true;
@@ -346,28 +374,28 @@ impl<'a> Lexer<'a> {
                         // has no named groups; once named groups are in play it
                         // is a SyntaxError.
                         saw_bare_k = true;
-                        pattern.push('\\');
-                        pattern.push('k');
+                        pattern.push('\\' as u16);
+                        pattern.push('k' as u16);
                     }
                     first_body = false;
                     continue;
                 }
-                pattern.push('\\');
-                pattern.push(e);
+                pattern.push('\\' as u16);
+                pattern.extend(self.current_utf16());
                 self.cursor.bump();
                 first_body = false;
                 continue;
             }
             if c == '[' {
                 in_class = true;
-                pattern.push(c);
+                pattern.push(c as u16);
                 self.cursor.bump();
                 first_body = false;
                 continue;
             }
             if c == ']' {
                 in_class = false;
-                pattern.push(c);
+                pattern.push(c as u16);
                 self.cursor.bump();
                 continue;
             }
@@ -400,7 +428,7 @@ impl<'a> Lexer<'a> {
                                     break;
                                 }
                                 defined_names.push(n.clone());
-                                pattern.push_str(&format!("(?<{}>", n));
+                                pattern.extend(format!("(?<{}>", n).encode_utf16());
                             }
                             None => {
                                 invalid = true; // empty / incomplete / invalid name
@@ -421,7 +449,7 @@ impl<'a> Lexer<'a> {
                 }
                 paren_depth -= 1;
             }
-            pattern.push(c);
+            pattern.extend(self.current_utf16());
             self.cursor.bump();
             first_body = false;
         }
@@ -470,7 +498,10 @@ impl<'a> Lexer<'a> {
         if invalid {
             TokenKind::Unknown('/')
         } else {
-            TokenKind::Regex { pattern, flags }
+            TokenKind::Regex {
+                pattern: js_syntax::Utf16String::from_code_units(pattern),
+                flags,
+            }
         }
     }
 
@@ -889,7 +920,7 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-            push_utf16(&mut out, c);
+            out.extend(self.current_utf16());
             self.cursor.bump();
         }
         if valid && terminated {

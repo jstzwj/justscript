@@ -32,6 +32,9 @@ enum Ast {
     Star(Box<Ast>, bool), // greedy?
     Plus(Box<Ast>, bool),
     Quest(Box<Ast>, bool),
+    /// A bounded repetition kept compact when eagerly expanding it would
+    /// create an unreasonably large AST/instruction stream.
+    Repeat(Box<Ast>, usize, Option<usize>, bool),
     Group(Box<Ast>, usize), // (capturing group number; 0 = non-capturing)
     /// `(?=)`/`(?!)`/`(?<=)`/`(?<!)`: `(ahead, positive)`.
     Look(Box<Ast>, bool, bool),
@@ -208,7 +211,7 @@ impl<'a> Parser<'a> {
                     if !greedy {
                         self.bump();
                     }
-                    Ok(expand_repeat(atom, min, max, greedy))
+                    Ok(make_repeat(atom, min, max, greedy))
                 } else {
                     // Not a valid `{n,m}` — treat '{' as a literal.
                     self.pos = save;
@@ -603,6 +606,7 @@ fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<()
         Ast::Star(node, _)
         | Ast::Plus(node, _)
         | Ast::Quest(node, _)
+        | Ast::Repeat(node, ..)
         | Ast::Group(node, _)
         | Ast::Look(node, _, _) => resolve_named_backrefs(node, names)?,
         _ => {}
@@ -616,7 +620,14 @@ fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<()
 /// - `{min}`  → `atom` × min
 /// - `{min,}` → `atom` × min, then `atom*` (greedy or lazy)
 /// - `{min,max}` → `atom` × min, then `(max - min)` optional `atom`
-fn expand_repeat(atom: Ast, min: usize, max: Option<usize>, greedy: bool) -> Ast {
+const MAX_EXPANDED_REPEAT: usize = 1_024;
+
+fn make_repeat(atom: Ast, min: usize, max: Option<usize>, greedy: bool) -> Ast {
+    let expansion = max.unwrap_or_else(|| min.saturating_add(1));
+    if expansion > MAX_EXPANDED_REPEAT {
+        return Ast::Repeat(Box::new(atom), min, max, greedy);
+    }
+
     let mut parts = Vec::new();
     for _ in 0..min {
         parts.push(atom.clone());
@@ -652,7 +663,52 @@ fn needs_backtrack(ast: &Ast) -> bool {
         | Ast::NotWordBoundary => false,
         Ast::Concat(xs) | Ast::Alt(xs) => xs.iter().any(needs_backtrack),
         Ast::Star(x, _) | Ast::Plus(x, _) | Ast::Quest(x, _) => needs_backtrack(x),
+        // Large bounded repetitions use the compact continuation matcher. The
+        // common small form is expanded above and remains on the Pike path.
+        Ast::Repeat(..) => true,
         Ast::Group(x, _) => needs_backtrack(x),
+    }
+}
+
+/// Conservative lower bound on the number of input code points consumed by
+/// a successful match. It is used only to reject impossible compact repeats;
+/// underestimating is safe, while all arithmetic saturates for hostile input.
+fn min_match_width(ast: &Ast) -> usize {
+    match ast {
+        Ast::Char(_) | Ast::Dot | Ast::Class(..) => 1,
+        Ast::Empty
+        | Ast::Start
+        | Ast::End
+        | Ast::WordBoundary
+        | Ast::NotWordBoundary
+        | Ast::Look(..)
+        | Ast::Backref(_)
+        | Ast::NamedBackref(_) => 0,
+        Ast::Concat(parts) => parts.iter().fold(0usize, |width, part| {
+            width.saturating_add(min_match_width(part))
+        }),
+        Ast::Alt(parts) => parts.iter().map(min_match_width).min().unwrap_or(0),
+        Ast::Star(..) | Ast::Quest(..) => 0,
+        Ast::Plus(body, _) | Ast::Group(body, _) => min_match_width(body),
+        Ast::Repeat(body, min, ..) => min_match_width(body).saturating_mul(*min),
+    }
+}
+
+fn is_always_zero_width(ast: &Ast) -> bool {
+    match ast {
+        Ast::Empty
+        | Ast::Start
+        | Ast::End
+        | Ast::WordBoundary
+        | Ast::NotWordBoundary
+        | Ast::Look(..) => true,
+        Ast::Concat(parts) | Ast::Alt(parts) => parts.iter().all(is_always_zero_width),
+        Ast::Star(body, _)
+        | Ast::Plus(body, _)
+        | Ast::Quest(body, _)
+        | Ast::Group(body, _)
+        | Ast::Repeat(body, ..) => is_always_zero_width(body),
+        Ast::Char(_) | Ast::Dot | Ast::Class(..) | Ast::Backref(_) | Ast::NamedBackref(_) => false,
     }
 }
 
@@ -766,7 +822,7 @@ impl Compiler {
             }
             // Lookaround / backreferences are unreachable on the Pike VM path
             // (needs_backtrack ⇒ backtracking simulator is used instead).
-            Ast::Look(..) | Ast::Backref(_) | Ast::NamedBackref(_) => {}
+            Ast::Repeat(..) | Ast::Look(..) | Ast::Backref(_) | Ast::NamedBackref(_) => {}
         }
     }
 }
@@ -1085,6 +1141,13 @@ impl RegexProgram {
                     self.match_at(body, chars, pos, caps, cont)
                 }
             }
+            Ast::Repeat(body, min, max, greedy) => {
+                let body_width = min_match_width(body);
+                if body_width > 0 && *min > chars.len().saturating_sub(pos) / body_width {
+                    return None;
+                }
+                self.m_repeat(body, *min, *max, *greedy, chars, pos, caps, cont)
+            }
             Ast::Group(inner, n) => {
                 let slot = 2 * n;
                 let save_start = caps.get(slot).copied().flatten();
@@ -1197,6 +1260,109 @@ impl RegexProgram {
                 }
             })
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn m_repeat(
+        &self,
+        body: &Ast,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        chars: &[char],
+        pos: usize,
+        caps: &mut Vec<Option<usize>>,
+        cont: &dyn Fn(usize, &mut Vec<Option<usize>>) -> Option<usize>,
+    ) -> Option<usize> {
+        if is_always_zero_width(body) {
+            if min == 0 && max == Some(0) {
+                return cont(pos, caps);
+            }
+            return self.match_at(body, chars, pos, caps, cont);
+        }
+        self.m_repeat_from(body, 0, min, max, greedy, chars, pos, caps, cont)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn m_repeat_from(
+        &self,
+        body: &Ast,
+        count: usize,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        chars: &[char],
+        pos: usize,
+        caps: &mut Vec<Option<usize>>,
+        cont: &dyn Fn(usize, &mut Vec<Option<usize>>) -> Option<usize>,
+    ) -> Option<usize> {
+        if count < min {
+            return self.match_at(body, chars, pos, caps, &|next, next_caps| {
+                if next == pos && count + 1 < min {
+                    return None;
+                }
+                self.m_repeat_from(
+                    body,
+                    count + 1,
+                    min,
+                    max,
+                    greedy,
+                    chars,
+                    next,
+                    next_caps,
+                    cont,
+                )
+            });
+        }
+
+        let can_repeat = max.map_or(true, |limit| count < limit);
+        let saved = caps.clone();
+        if greedy && can_repeat {
+            if let Some(result) = self.match_at(body, chars, pos, caps, &|next, next_caps| {
+                if next == pos {
+                    return None;
+                }
+                self.m_repeat_from(
+                    body,
+                    count + 1,
+                    min,
+                    max,
+                    true,
+                    chars,
+                    next,
+                    next_caps,
+                    cont,
+                )
+            }) {
+                return Some(result);
+            }
+            *caps = saved.clone();
+        }
+
+        if let Some(result) = cont(pos, caps) {
+            return Some(result);
+        }
+
+        *caps = saved;
+        if !greedy && can_repeat {
+            return self.match_at(body, chars, pos, caps, &|next, next_caps| {
+                if next == pos {
+                    return None;
+                }
+                self.m_repeat_from(
+                    body,
+                    count + 1,
+                    min,
+                    max,
+                    false,
+                    chars,
+                    next,
+                    next_caps,
+                    cont,
+                )
+            });
+        }
+        None
     }
 
     fn m_look(
@@ -1476,6 +1642,21 @@ mod tests {
         assert!(!m("ab+c", "ac"));
         assert!(m("ab?c", "ac"));
         assert!(m("ab?c", "abc"));
+    }
+
+    #[test]
+    fn enormous_bounded_quantifiers_remain_compact_and_fail_fast() {
+        let exact = compile("b{9007199254740991}", "u").unwrap();
+        assert!(exact.insns.is_empty());
+        assert!(exact.run("", 0).is_none());
+
+        let unbounded = compile("b{9007199254740991,}?", "").unwrap();
+        assert!(unbounded.insns.is_empty());
+        assert!(unbounded.run("a", 0).is_none());
+
+        let range = compile("b{9007199254740991,9007199254740991}", "").unwrap();
+        assert!(range.insns.is_empty());
+        assert!(range.run("b", 0).is_none());
     }
 
     #[test]

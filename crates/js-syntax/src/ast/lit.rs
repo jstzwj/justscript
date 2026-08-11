@@ -21,7 +21,7 @@ pub enum Lit {
     /// A regex literal: `pattern` + `flags`.
     Regex {
         span: Span,
-        pattern: String,
+        pattern: Utf16String,
         flags: String,
     },
     /// A template literal with no interpolation: `` `cooked` ``.
