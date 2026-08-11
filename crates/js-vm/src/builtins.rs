@@ -392,7 +392,9 @@ pub mod id {
     pub const ARRAY_BUFFER_PROTO_TRANSFER_TO_FIXED_LENGTH: u16 = 285;
     pub const REFLECT_SET_PROTO: u16 = 286;
     pub const NUMBER_PROTO_TO_EXPONENTIAL: u16 = 287;
-    pub const COUNT: u16 = 288;
+    pub const OBJECT_PROTO_IS_PROTOTYPE_OF: u16 = 288;
+    pub const MATH_SIN: u16 = 289;
+    pub const COUNT: u16 = 290;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -722,6 +724,7 @@ impl Builtin {
             MATH_CEIL => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).ceil()),
             MATH_ROUND => Value::number(math_round(arg_f64(&args, 0).unwrap_or(f64::NAN))),
             MATH_SQRT => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sqrt()),
+            MATH_SIN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sin()),
             MATH_POW => Value::number(
                 arg_f64(&args, 0)
                     .unwrap_or(0.0)
@@ -897,6 +900,11 @@ impl Builtin {
                     "[object {}]",
                     tag
                 ))));
+            }
+            OBJECT_PROTO_IS_PROTOTYPE_OF => {
+                return Ok(NativeResult::Value(Value::boolean(
+                    object_proto_is_prototype_of(interp, &this, args.first())?,
+                )));
             }
             OBJECT_PROTO_PROTO_GET => {
                 if this.is_nullish() {
@@ -5577,6 +5585,40 @@ fn object_prototype_query(
     Ok(NativeResult::Value(Value::boolean(result)))
 }
 
+fn object_proto_is_prototype_of(
+    interp: &mut Interpreter,
+    this: &Value,
+    value: Option<&Value>,
+) -> Result<bool, InterpError> {
+    let receiver = interp.to_object(this)?;
+    let prototype = crate::interp::obj_as_object(&receiver)
+        .expect("ToObject must return an object")
+        .clone();
+    let Some(mut current) = value.and_then(crate::interp::obj_as_object).cloned() else {
+        return Ok(false);
+    };
+    let mut seen = HashSet::new();
+    loop {
+        let Some(parent) = current
+            .borrow()
+            .proto
+            .as_ref()
+            .and_then(crate::interp::obj_as_object)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if Rc::ptr_eq(&parent, &prototype) {
+            return Ok(true);
+        }
+        let address = Rc::as_ptr(&parent) as usize;
+        if !seen.insert(address) {
+            return Ok(false);
+        }
+        current = parent;
+    }
+}
+
 fn object_lookup_getter(this: &Value, args: &[Value]) -> Value {
     object_lookup_accessor(this, args, true)
 }
@@ -7194,6 +7236,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("ceil", native_fn("ceil", MATH_CEIL)),
             ("round", native_fn("round", MATH_ROUND)),
             ("sqrt", native_fn("sqrt", MATH_SQRT)),
+            ("sin", native_fn("sin", MATH_SIN)),
             ("pow", native_fn("pow", MATH_POW)),
             ("sign", native_fn("sign", MATH_SIGN)),
             ("PI", Value::number(std::f64::consts::PI)),
@@ -7213,6 +7256,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             native_fn("propertyIsEnumerable", OBJECT_PROP_ENUM),
         ),
         (
+            "isPrototypeOf",
+            native_fn("isPrototypeOf", OBJECT_PROTO_IS_PROTOTYPE_OF),
+        ),
+        (
             "__lookupGetter__",
             native_fn("__lookupGetter__", OBJECT_LOOKUP_GETTER),
         ),
@@ -7226,6 +7273,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         for name in [
             "hasOwnProperty",
             "propertyIsEnumerable",
+            "isPrototypeOf",
             "__lookupGetter__",
             "__lookupSetter__",
         ] {
