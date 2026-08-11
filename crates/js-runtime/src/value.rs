@@ -983,6 +983,13 @@ impl JsSymbol {
             description: Some("Symbol.hasInstance".into()),
         }
     }
+
+    pub fn species() -> JsSymbol {
+        JsSymbol {
+            id: 9,
+            description: Some("Symbol.species".into()),
+        }
+    }
 }
 
 /// ECMA-262 §11.2 `StrWhiteSpace` predicate (the union of `WhiteSpace`

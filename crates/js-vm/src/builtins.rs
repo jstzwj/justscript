@@ -342,7 +342,19 @@ pub mod id {
     pub const REFLECT_GET_OWN_DESC: u16 = 235;
     pub const TYPED_ARRAY_PROTO_SUBARRAY: u16 = 236;
     pub const ARRAY_FROM: u16 = 237;
-    pub const COUNT: u16 = 238;
+    pub const SHARED_ARRAY_BUFFER_CTOR: u16 = 238;
+    pub const SHARED_ARRAY_BUFFER_PROTO_BYTE_LENGTH: u16 = 239;
+    pub const SHARED_ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH: u16 = 240;
+    pub const SHARED_ARRAY_BUFFER_PROTO_GROWABLE: u16 = 241;
+    pub const SHARED_ARRAY_BUFFER_PROTO_GROW: u16 = 242;
+    pub const SHARED_ARRAY_BUFFER_PROTO_SLICE: u16 = 243;
+    pub const DATA_VIEW_CTOR: u16 = 244;
+    pub const DATA_VIEW_PROTO_BUFFER: u16 = 245;
+    pub const DATA_VIEW_PROTO_BYTE_LENGTH: u16 = 246;
+    pub const DATA_VIEW_PROTO_BYTE_OFFSET: u16 = 247;
+    pub const DATA_VIEW_PROTO_GET_UINT8: u16 = 248;
+    pub const TYPED_ARRAY_PROTO_SET: u16 = 249;
+    pub const COUNT: u16 = 250;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -422,6 +434,7 @@ pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
             "dispose" => Some(Value::symbol(js_runtime::value::JsSymbol::dispose())),
             "asyncDispose" => Some(Value::symbol(js_runtime::value::JsSymbol::async_dispose())),
             "hasInstance" => Some(Value::symbol(js_runtime::value::JsSymbol::has_instance())),
+            "species" => Some(Value::symbol(js_runtime::value::JsSymbol::species())),
             _ => None,
         };
     }
@@ -673,6 +686,8 @@ impl NativeFn for Builtin {
             | WEAK_MAP_CTOR
             | WEAK_SET_CTOR
             | ARRAY_BUFFER_CTOR
+            | SHARED_ARRAY_BUFFER_CTOR
+            | DATA_VIEW_CTOR
             | INT8_ARRAY_CTOR
             | UINT8_ARRAY_CTOR
             | UINT8_CLAMPED_ARRAY_CTOR
@@ -1249,12 +1264,32 @@ impl NativeFn for Builtin {
             TYPED_ARRAY_PROTO_SUBARRAY => {
                 return typed_array_subarray(interp, module, &this, &args)
             }
+            TYPED_ARRAY_PROTO_SET => return typed_array_set(interp, module, &this, &args),
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
             }
             ARRAY_BUFFER_PROTO_RESIZABLE => return array_buffer_slot_getter(&this, "resizable"),
             ARRAY_BUFFER_PROTO_RESIZE => return array_buffer_resize(interp, module, &this, &args),
+            SHARED_ARRAY_BUFFER_PROTO_BYTE_LENGTH => {
+                return shared_array_buffer_slot_getter(&this, "byteLength")
+            }
+            SHARED_ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
+                return shared_array_buffer_slot_getter(&this, "maxByteLength")
+            }
+            SHARED_ARRAY_BUFFER_PROTO_GROWABLE => {
+                return shared_array_buffer_slot_getter(&this, "growable")
+            }
+            SHARED_ARRAY_BUFFER_PROTO_GROW => {
+                return shared_array_buffer_grow(interp, module, &this, &args)
+            }
+            SHARED_ARRAY_BUFFER_PROTO_SLICE => {
+                return shared_array_buffer_slice(interp, module, &this, &args)
+            }
+            DATA_VIEW_PROTO_BUFFER => return data_view_slot_getter(&this, "buffer"),
+            DATA_VIEW_PROTO_BYTE_LENGTH => return data_view_slot_getter(&this, "byteLength"),
+            DATA_VIEW_PROTO_BYTE_OFFSET => return data_view_slot_getter(&this, "byteOffset"),
+            DATA_VIEW_PROTO_GET_UINT8 => return data_view_get_uint8(interp, module, &this, &args),
             TEST262_IS_PRIMITIVE => {
                 Value::boolean(is_primitive(args.first().unwrap_or(&Value::undefined())))
             }
@@ -2424,6 +2459,99 @@ fn typed_array_subarray(
     Ok(NativeResult::Value(Value::object(result)))
 }
 
+fn typed_array_set(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let target = crate::interp::obj_as_object(this)
+        .and_then(|object| object.borrow().typed_array.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "TypedArray.prototype.set called on incompatible receiver",
+            ))
+        })?;
+    let initial_target_length = target
+        .current_length()
+        .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
+    let offset_number = to_integer_or_infinity(
+        interp,
+        module,
+        args.get(1).cloned().unwrap_or_else(Value::undefined),
+    )?;
+    if offset_number < 0.0 || !offset_number.is_finite() || offset_number > usize::MAX as f64 {
+        return Err(InterpError::Throw(range_error_value(
+            "TypedArray set offset is outside the valid range",
+        )));
+    }
+    let offset = offset_number as usize;
+    let source = args.first().cloned().unwrap_or_else(Value::undefined);
+    if source.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray set source cannot be null or undefined",
+        )));
+    }
+
+    let typed_source = crate::interp::obj_as_object(&source)
+        .and_then(|object| object.borrow().typed_array.clone());
+    if let Some(source_view) = typed_source {
+        let source_length = source_view.current_length().ok_or_else(|| {
+            InterpError::Throw(type_error_value("source TypedArray is out of bounds"))
+        })?;
+        if source_view.kind.is_bigint() != target.kind.is_bigint() {
+            return Err(InterpError::Throw(type_error_value(
+                "TypedArray source and target have different numeric domains",
+            )));
+        }
+        if offset
+            .checked_add(source_length)
+            .is_none_or(|end| end > initial_target_length)
+        {
+            return Err(InterpError::Throw(range_error_value(
+                "TypedArray source does not fit in target",
+            )));
+        }
+        // Snapshot first: overlapping views, including differently-sized views
+        // over the same store, must not observe writes from earlier iterations.
+        let values = (0..source_length)
+            .map(|index| {
+                source_view.get(index).ok_or_else(|| {
+                    InterpError::Throw(type_error_value("source TypedArray became out of bounds"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (index, value) in values.into_iter().enumerate() {
+            let numeric = coerce_typed_array_element(interp, module, target.kind, value)?;
+            let _ = write_typed_array_element(&target, offset + index, &numeric);
+        }
+        return Ok(NativeResult::Value(Value::undefined()));
+    }
+
+    let length_value =
+        interp.get_property_value(module, &source, &Value::string("length"), &source)?;
+    let source_length = interp.to_length_value(module, length_value)?;
+    if offset
+        .checked_add(source_length)
+        .is_none_or(|end| end > initial_target_length)
+    {
+        return Err(InterpError::Throw(range_error_value(
+            "TypedArray source does not fit in target",
+        )));
+    }
+    for index in 0..source_length {
+        let value = interp.get_property_value(
+            module,
+            &source,
+            &Value::string(index.to_string()),
+            &source,
+        )?;
+        let numeric = coerce_typed_array_element(interp, module, target.kind, value)?;
+        let _ = write_typed_array_element(&target, offset + index, &numeric);
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
 fn array_from(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -2475,6 +2603,11 @@ fn array_buffer_storage(this: &Value) -> Result<js_runtime::object::ArrayBufferS
 fn array_buffer_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, InterpError> {
     let storage = array_buffer_storage(this)?;
     let storage = storage.borrow();
+    if storage.shared {
+        return Err(InterpError::Throw(type_error_value(
+            "ArrayBuffer accessor receiver is a SharedArrayBuffer",
+        )));
+    }
     let value = match slot {
         "byteLength" => Value::number(if storage.detached {
             0.0
@@ -2501,7 +2634,7 @@ fn array_buffer_resize(
     let storage = array_buffer_storage(this)?;
     {
         let data = storage.borrow();
-        if data.max_byte_length.is_none() {
+        if data.shared || data.max_byte_length.is_none() {
             return Err(InterpError::Throw(type_error_value(
                 "ArrayBuffer is not resizable",
             )));
@@ -2535,38 +2668,274 @@ fn array_buffer_resize(
     Ok(NativeResult::Value(Value::undefined()))
 }
 
+fn shared_array_buffer_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, InterpError> {
+    let storage = array_buffer_storage(this)?;
+    let storage = storage.borrow();
+    if !storage.shared {
+        return Err(InterpError::Throw(type_error_value(
+            "SharedArrayBuffer accessor receiver is not shared",
+        )));
+    }
+    let value = match slot {
+        "byteLength" => Value::number(storage.bytes.len() as f64),
+        "maxByteLength" => {
+            Value::number(storage.max_byte_length.unwrap_or(storage.bytes.len()) as f64)
+        }
+        "growable" => Value::boolean(storage.max_byte_length.is_some()),
+        _ => unreachable!(),
+    };
+    Ok(NativeResult::Value(value))
+}
+
+fn shared_array_buffer_grow(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let storage = array_buffer_storage(this)?;
+    {
+        let data = storage.borrow();
+        if !data.shared || data.max_byte_length.is_none() {
+            return Err(InterpError::Throw(type_error_value(
+                "SharedArrayBuffer is not growable",
+            )));
+        }
+    }
+    let new_length = interp.to_index_value(
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let data = storage.borrow();
+    let current_length = data.bytes.len();
+    let max_byte_length = data.max_byte_length.unwrap();
+    drop(data);
+    if new_length < current_length || new_length > max_byte_length {
+        return Err(InterpError::Throw(range_error_value(
+            "new SharedArrayBuffer length is outside the growable range",
+        )));
+    }
+    let mut data = storage.borrow_mut();
+    if new_length > data.bytes.len() {
+        let additional = new_length - data.bytes.len();
+        data.bytes
+            .try_reserve_exact(additional)
+            .map_err(|_| InterpError::Throw(range_error_value("SharedArrayBuffer grow failed")))?;
+        data.bytes.resize(new_length, 0);
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn to_integer_or_infinity(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<f64, InterpError> {
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+    let number = crate::interp::to_number_of_primitive(&primitive)?;
+    let number = match number.data() {
+        ValueData::Integer(value) => *value as f64,
+        ValueData::Number(value) => *value,
+        _ => unreachable!("ToNumber returned a non-number"),
+    };
+    Ok(if number.is_nan() || number == 0.0 {
+        0.0
+    } else {
+        number.trunc()
+    })
+}
+
+fn relative_index(index: f64, length: usize) -> usize {
+    if index == f64::NEG_INFINITY {
+        return 0;
+    }
+    if index < 0.0 {
+        return (length as f64 + index).max(0.0) as usize;
+    }
+    if index == f64::INFINITY {
+        length
+    } else {
+        index.min(length as f64) as usize
+    }
+}
+
+fn shared_array_buffer_slice(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let source = array_buffer_storage(this)?;
+    if !source.borrow().shared {
+        return Err(InterpError::Throw(type_error_value(
+            "SharedArrayBuffer.prototype.slice receiver is not shared",
+        )));
+    }
+    let source_length = source.borrow().bytes.len();
+    let start = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let first = relative_index(start, source_length);
+    let end = match args.get(1) {
+        None => source_length,
+        Some(value) if value.is_undefined() => source_length,
+        Some(value) => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            source_length,
+        ),
+    };
+    let new_length = end.saturating_sub(first);
+
+    let constructor =
+        interp.get_property_value(module, this, &Value::string("constructor"), this)?;
+    let species = if constructor.is_undefined() {
+        Value::undefined()
+    } else {
+        if !constructor.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "SharedArrayBuffer constructor property is not an object",
+            )));
+        }
+        interp.get_property_value(
+            module,
+            &constructor,
+            &Value::symbol(js_runtime::value::JsSymbol::species()),
+            &constructor,
+        )?
+    };
+    let target = if species.is_undefined() || species.is_null() {
+        array_buffer_object(
+            new_length,
+            None,
+            interp.shared_array_buffer_prototype(),
+            true,
+            false,
+        )?
+        .0
+    } else {
+        interp.construct_value(
+            module,
+            species.clone(),
+            vec![Value::number(new_length as f64)],
+            species,
+        )?
+    };
+    let target_storage = array_buffer_storage(&target)?;
+    if !target_storage.borrow().shared {
+        return Err(InterpError::Throw(type_error_value(
+            "SharedArrayBuffer species did not create a shared buffer",
+        )));
+    }
+    let same_buffer = match (
+        crate::interp::obj_as_object(this),
+        crate::interp::obj_as_object(&target),
+    ) {
+        (Some(source), Some(target)) => Rc::ptr_eq(source, target),
+        _ => false,
+    };
+    if same_buffer || target_storage.borrow().bytes.len() < new_length {
+        return Err(InterpError::Throw(type_error_value(
+            "SharedArrayBuffer species returned an invalid buffer",
+        )));
+    }
+    let bytes = source.borrow().bytes[first..first + new_length].to_vec();
+    target_storage.borrow_mut().bytes[..new_length].copy_from_slice(&bytes);
+    Ok(NativeResult::Value(target))
+}
+
 const MAX_ARRAY_BUFFER_BYTES: usize = 1 << 28;
 
 fn array_buffer_object(
     byte_length: usize,
     max_byte_length: Option<usize>,
     prototype: Option<Value>,
+    shared: bool,
+    defer_host_limit: bool,
 ) -> Result<(Value, js_runtime::object::ArrayBufferStore), InterpError> {
-    if byte_length > MAX_ARRAY_BUFFER_BYTES
-        || max_byte_length.is_some_and(|max| max > MAX_ARRAY_BUFFER_BYTES)
-    {
+    let exceeds_host_limit = byte_length > MAX_ARRAY_BUFFER_BYTES
+        || max_byte_length.is_some_and(|max| max > MAX_ARRAY_BUFFER_BYTES);
+    if exceeds_host_limit && !defer_host_limit {
         return Err(InterpError::Throw(range_error_value(
             "ArrayBuffer allocation exceeds the host limit",
         )));
     }
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(byte_length)
-        .map_err(|_| InterpError::Throw(range_error_value("ArrayBuffer allocation failed")))?;
-    bytes.resize(byte_length, 0);
+    if !exceeds_host_limit {
+        bytes
+            .try_reserve_exact(byte_length)
+            .map_err(|_| InterpError::Throw(range_error_value("ArrayBuffer allocation failed")))?;
+        bytes.resize(byte_length, 0);
+    }
     let storage = Rc::new(RefCell::new(ArrayBufferData {
         bytes,
         detached: false,
+        shared,
+        pending_allocation_error: exceeds_host_limit,
         max_byte_length,
     }));
     let object = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = object.borrow_mut();
-        data.class = "ArrayBuffer";
+        data.class = if shared {
+            "SharedArrayBuffer"
+        } else {
+            "ArrayBuffer"
+        };
         data.proto = prototype;
         data.array_buffer = Some(storage.clone());
     }
     Ok((Value::object(object), storage))
+}
+
+fn data_view_data(this: &Value) -> Result<js_runtime::object::DataViewData, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| object.borrow().data_view.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "DataView receiver has no DataView internal slots",
+            ))
+        })
+}
+
+fn data_view_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, InterpError> {
+    let view = data_view_data(this)?;
+    let length = view.current_byte_length();
+    let value = match slot {
+        "buffer" => Value::object(view.viewed_buffer),
+        "byteLength" => Value::number(length.unwrap_or(0) as f64),
+        "byteOffset" => Value::number(if length.is_some() {
+            view.byte_offset
+        } else {
+            0
+        } as f64),
+        _ => unreachable!(),
+    };
+    Ok(NativeResult::Value(value))
+}
+
+fn data_view_get_uint8(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let view = data_view_data(this)?;
+    let index = interp.to_index_value(
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let length = view.current_byte_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value("DataView is detached or out of bounds"))
+    })?;
+    if index >= length {
+        return Err(InterpError::Throw(range_error_value(
+            "DataView byte offset is outside the view",
+        )));
+    }
+    let value = view.storage.borrow().bytes[view.byte_offset + index];
+    Ok(NativeResult::Value(Value::integer(value as i32)))
 }
 
 pub(crate) fn coerce_typed_array_element(
@@ -2730,8 +3099,13 @@ fn typed_array_object(
         let byte_length = length.checked_mul(bpe).ok_or_else(|| {
             InterpError::Throw(range_error_value("TypedArray length is too large"))
         })?;
-        let (buffer, storage) =
-            array_buffer_object(byte_length, None, interp.array_buffer_prototype())?;
+        let (buffer, storage) = array_buffer_object(
+            byte_length,
+            None,
+            interp.array_buffer_prototype(),
+            false,
+            false,
+        )?;
         (buffer, storage, 0, Some(length), values)
     } else {
         let length = if first.is_undefined() {
@@ -2742,8 +3116,13 @@ fn typed_array_object(
         let byte_length = length.checked_mul(bpe).ok_or_else(|| {
             InterpError::Throw(range_error_value("TypedArray length is too large"))
         })?;
-        let (buffer, storage) =
-            array_buffer_object(byte_length, None, interp.array_buffer_prototype())?;
+        let (buffer, storage) = array_buffer_object(
+            byte_length,
+            None,
+            interp.array_buffer_prototype(),
+            false,
+            false,
+        )?;
         (buffer, storage, 0, Some(length), Vec::new())
     };
 
@@ -3608,7 +3987,7 @@ pub(crate) fn construct_builtin(
     if let Some(kind) = typed_array_kind_from_native(native) {
         return typed_array_object(interp, modules, kind, args).map(Some);
     }
-    if native == ARRAY_BUFFER_CTOR {
+    if matches!(native, ARRAY_BUFFER_CTOR | SHARED_ARRAY_BUFFER_CTOR) {
         let byte_length = match args.first() {
             Some(value) => interp.to_index_value(modules, value.clone())?,
             None => 0,
@@ -3630,17 +4009,69 @@ pub(crate) fn construct_builtin(
         };
         if max_byte_length.is_some_and(|max| byte_length > max) {
             return Err(InterpError::Throw(range_error_value(
-                "ArrayBuffer byteLength exceeds maxByteLength",
+                "buffer byteLength exceeds maxByteLength",
             )));
         }
         return Ok(Some(
             array_buffer_object(
                 byte_length,
                 max_byte_length,
-                interp.array_buffer_prototype(),
+                if native == SHARED_ARRAY_BUFFER_CTOR {
+                    interp.shared_array_buffer_prototype()
+                } else {
+                    interp.array_buffer_prototype()
+                },
+                native == SHARED_ARRAY_BUFFER_CTOR,
+                true,
             )?
             .0,
         ));
+    }
+    if native == DATA_VIEW_CTOR {
+        let buffer = args.first().cloned().unwrap_or_else(Value::undefined);
+        let buffer_object = crate::interp::obj_as_object(&buffer)
+            .filter(|object| object.borrow().array_buffer.is_some())
+            .cloned()
+            .ok_or_else(|| {
+                InterpError::Throw(type_error_value("DataView buffer is not an ArrayBuffer"))
+            })?;
+        let storage = buffer_object.borrow().array_buffer.clone().unwrap();
+        let byte_offset = match args.get(1) {
+            Some(value) => interp.to_index_value(modules, value.clone())?,
+            None => 0,
+        };
+        let buffer_length = storage.borrow().bytes.len();
+        if byte_offset > buffer_length {
+            return Err(InterpError::Throw(range_error_value(
+                "DataView byteOffset exceeds the buffer",
+            )));
+        }
+        let fixed_byte_length = match args.get(2) {
+            Some(value) if !value.is_undefined() => {
+                let length = interp.to_index_value(modules, value.clone())?;
+                if length > buffer_length - byte_offset {
+                    return Err(InterpError::Throw(range_error_value(
+                        "DataView byteLength exceeds the buffer",
+                    )));
+                }
+                Some(length)
+            }
+            _ if storage.borrow().max_byte_length.is_some() => None,
+            _ => Some(buffer_length - byte_offset),
+        };
+        let object = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut data = object.borrow_mut();
+            data.class = "DataView";
+            data.proto = interp.data_view_prototype();
+            data.data_view = Some(js_runtime::object::DataViewData {
+                viewed_buffer: buffer_object,
+                storage,
+                byte_offset,
+                fixed_byte_length,
+            });
+        }
+        return Ok(Some(Value::object(object)));
     }
     let (class, primitive) = match native {
         NUMBER_FN => {
@@ -5344,6 +5775,8 @@ fn native_has_construct(id: u16) -> bool {
             | WEAK_MAP_CTOR
             | WEAK_SET_CTOR
             | ARRAY_BUFFER_CTOR
+            | SHARED_ARRAY_BUFFER_CTOR
+            | DATA_VIEW_CTOR
             | INT8_ARRAY_CTOR
             | UINT8_ARRAY_CTOR
             | UINT8_CLAMPED_ARRAY_CTOR
@@ -5666,7 +6099,15 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("WeakSet".to_string(), native_fn("WeakSet", WEAK_SET_CTOR));
     globals.insert(
         "ArrayBuffer".to_string(),
-        native_fn("ArrayBuffer", ARRAY_BUFFER_CTOR),
+        native_fn_with_length("ArrayBuffer", ARRAY_BUFFER_CTOR, 1),
+    );
+    globals.insert(
+        "SharedArrayBuffer".to_string(),
+        native_fn_with_length("SharedArrayBuffer", SHARED_ARRAY_BUFFER_CTOR, 1),
+    );
+    globals.insert(
+        "DataView".to_string(),
+        native_fn_with_length("DataView", DATA_VIEW_CTOR, 1),
     );
     for (name, native) in [
         ("Int8Array", INT8_ARRAY_CTOR),
@@ -8006,6 +8447,16 @@ pub fn install_iterator_builtins(
         "subarray",
         make_method("subarray", id::TYPED_ARRAY_PROTO_SUBARRAY, 2),
     );
+    install_method(
+        &typed_array_proto,
+        "set",
+        make_method("set", id::TYPED_ARRAY_PROTO_SET, 1),
+    );
+    install_method(
+        &typed_array_proto,
+        "join",
+        make_method("join", id::ARR_JOIN, 1),
+    );
     typed_array_proto.borrow_mut().insert_symbol_property(
         js_runtime::value::JsSymbol::iterator().id,
         PropertyDescriptor::Data {
@@ -8176,6 +8627,127 @@ pub fn install_iterator_builtins(
         );
     }
 
+    let shared_array_buffer_proto = js_runtime::object::ObjectData::new_handle();
+    shared_array_buffer_proto.borrow_mut().proto = realm.object_proto.clone().map(Value::object);
+    for (name, native) in [
+        ("byteLength", id::SHARED_ARRAY_BUFFER_PROTO_BYTE_LENGTH),
+        (
+            "maxByteLength",
+            id::SHARED_ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH,
+        ),
+        ("growable", id::SHARED_ARRAY_BUFFER_PROTO_GROWABLE),
+    ] {
+        shared_array_buffer_proto
+            .borrow_mut()
+            .insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(make_method(&format!("get {name}"), native, 0)),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+    }
+    install_method(
+        &shared_array_buffer_proto,
+        "grow",
+        make_method("grow", id::SHARED_ARRAY_BUFFER_PROTO_GROW, 1),
+    );
+    install_method(
+        &shared_array_buffer_proto,
+        "slice",
+        make_method("slice", id::SHARED_ARRAY_BUFFER_PROTO_SLICE, 2),
+    );
+    shared_array_buffer_proto
+        .borrow_mut()
+        .insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("SharedArrayBuffer"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    if let Some(constructor) = realm.globals.get("SharedArrayBuffer").cloned() {
+        if let Some(function) = constructor.as_function() {
+            function.object.borrow_mut().insert_string_property(
+                "prototype".into(),
+                PropertyDescriptor::Data {
+                    value: Value::object(shared_array_buffer_proto.clone()),
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: false,
+                    },
+                },
+            );
+        }
+        shared_array_buffer_proto
+            .borrow_mut()
+            .insert_string_property(
+                "constructor".into(),
+                PropertyDescriptor::Data {
+                    value: constructor,
+                    attr: method_attr,
+                },
+            );
+    }
+
+    let data_view_proto = js_runtime::object::ObjectData::new_handle();
+    data_view_proto.borrow_mut().proto = realm.object_proto.clone().map(Value::object);
+    for (name, native) in [
+        ("buffer", id::DATA_VIEW_PROTO_BUFFER),
+        ("byteLength", id::DATA_VIEW_PROTO_BYTE_LENGTH),
+        ("byteOffset", id::DATA_VIEW_PROTO_BYTE_OFFSET),
+    ] {
+        data_view_proto.borrow_mut().insert_string_property(
+            name.into(),
+            PropertyDescriptor::Accessor {
+                get: Some(make_method(&format!("get {name}"), native, 0)),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    install_method(
+        &data_view_proto,
+        "getUint8",
+        make_method("getUint8", id::DATA_VIEW_PROTO_GET_UINT8, 1),
+    );
+    if let Some(constructor) = realm.globals.get("DataView").cloned() {
+        if let Some(function) = constructor.as_function() {
+            function.object.borrow_mut().insert_string_property(
+                "prototype".into(),
+                PropertyDescriptor::Data {
+                    value: Value::object(data_view_proto.clone()),
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: false,
+                    },
+                },
+            );
+        }
+        data_view_proto.borrow_mut().insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor,
+                attr: method_attr,
+            },
+        );
+    }
+
     realm.iterator_proto = Some(iterator_proto);
     realm.array_iterator_proto = Some(array_iterator_proto);
     realm.string_iterator_proto = Some(string_iterator_proto);
@@ -8188,6 +8760,8 @@ pub fn install_iterator_builtins(
     realm.typed_array_proto = Some(typed_array_proto);
     realm.typed_array_protos = typed_array_protos;
     realm.array_buffer_proto = Some(array_buffer_proto);
+    realm.shared_array_buffer_proto = Some(shared_array_buffer_proto);
+    realm.data_view_proto = Some(data_view_proto);
     array_values
 }
 

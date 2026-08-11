@@ -177,6 +177,77 @@ fn fixed_and_length_tracking_views_follow_resize_bounds() {
 }
 
 #[test]
+fn shared_array_buffer_views_share_storage_and_keep_distinct_intrinsics() {
+    assert!(sync_pass(
+        "var buffer = new SharedArrayBuffer(4);
+         var bytes = new Uint8Array(buffer);
+         var words = new Uint16Array(buffer);
+         bytes[0] = 9;
+         assert.sameValue(words.buffer, buffer);
+         assert.sameValue(new Uint8Array(buffer)[0], 9);
+         assert.sameValue(buffer.byteLength, 4);
+         assert.sameValue(buffer.maxByteLength, 4);
+         assert.sameValue(buffer.growable, false);
+         assert.sameValue(Object.getPrototypeOf(buffer), SharedArrayBuffer.prototype);
+         assert.sameValue(buffer[Symbol.toStringTag], 'SharedArrayBuffer');
+         assert.throws(TypeError, function () {
+           return Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call(buffer);
+         });
+         assert.throws(TypeError, function () {
+           return Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get.call(new ArrayBuffer(1));
+         });"
+    ));
+}
+
+#[test]
+fn growable_shared_array_buffer_updates_tracking_views_without_shrinking() {
+    assert!(sync_pass(
+        "var buffer = new SharedArrayBuffer(2, { maxByteLength: 8 });
+         var tracking = new Uint8Array(buffer);
+         var fixed = new Uint8Array(buffer, 0, 2);
+         tracking[0] = 7;
+         assert.sameValue(buffer.growable, true);
+         assert.sameValue(buffer.maxByteLength, 8);
+         buffer.grow(5);
+         assert.sameValue(buffer.byteLength, 5);
+         assert.sameValue(tracking.length, 5);
+         assert.sameValue(fixed.length, 2);
+         assert.sameValue(tracking[0], 7);
+         assert.sameValue(tracking[4], 0);
+         assert.throws(RangeError, function () { buffer.grow(4); });
+         assert.throws(RangeError, function () { buffer.grow(9); });
+         assert.throws(TypeError, function () { new SharedArrayBuffer(1).grow(2); });
+         assert.throws(TypeError, function () {
+           SharedArrayBuffer.prototype.grow.call(new ArrayBuffer(1, { maxByteLength: 2 }), 2);
+         });"
+    ));
+}
+
+#[test]
+fn data_view_uses_non_reflectable_slots_over_shared_and_resizable_storage() {
+    assert!(sync_pass(
+        "var shared = new SharedArrayBuffer(2, { maxByteLength: 4 });
+         var bytes = new Uint8Array(shared);
+         bytes[1] = 23;
+         var view = new DataView(shared, 1);
+         assert.sameValue(view.buffer, shared);
+         assert.sameValue(view.byteOffset, 1);
+         assert.sameValue(view.byteLength, 1);
+         assert.sameValue(view.getUint8(0), 23);
+         shared.grow(4);
+         assert.sameValue(view.byteLength, 3);
+         assert.sameValue(view.getUint8(2), 0);
+         var fixed = new DataView(new ArrayBuffer(4), 1, 2);
+         assert.sameValue(fixed.byteLength, 2);
+         assert.compareArray(Object.getOwnPropertyNames(view), []);
+         assert.throws(TypeError, function () {
+           return DataView.prototype.getUint8.call({}, 0);
+         });
+         assert.throws(RangeError, function () { return fixed.getUint8(2); });"
+    ));
+}
+
+#[test]
 fn typed_array_buffer_constructor_checks_offset_alignment_and_length() {
     assert!(sync_pass(
         "var buffer = new ArrayBuffer(8, { maxByteLength: 16 });

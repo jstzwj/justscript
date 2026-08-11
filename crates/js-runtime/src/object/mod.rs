@@ -214,6 +214,13 @@ impl TypedArrayKind {
 pub struct ArrayBufferData {
     pub bytes: Vec<u8>,
     pub detached: bool,
+    /// SharedArrayBuffer and ArrayBuffer use the same backing-store model;
+    /// this bit selects the host-visible buffer kind and its allowed mutation.
+    pub shared: bool,
+    /// Host allocation failure deferred until after
+    /// OrdinaryCreateFromConstructor has observed `newTarget.prototype`.
+    /// The partially-created object never escapes the constructor.
+    pub pending_allocation_error: bool,
     /// `Some(max)` identifies a resizable ArrayBuffer. Fixed-length buffers
     /// keep this slot absent; the current byte length always comes from
     /// `bytes.len()` so every view observes resize atomically.
@@ -221,6 +228,31 @@ pub struct ArrayBufferData {
 }
 
 pub type ArrayBufferStore = Rc<RefCell<ArrayBufferData>>;
+
+/// Non-reflectable DataView slots. An omitted constructor byteLength creates a
+/// length-tracking view over a resizable/growable backing store.
+#[derive(Clone, Debug)]
+pub struct DataViewData {
+    pub viewed_buffer: JsObject,
+    pub storage: ArrayBufferStore,
+    pub byte_offset: usize,
+    pub fixed_byte_length: Option<usize>,
+}
+
+impl DataViewData {
+    pub fn current_byte_length(&self) -> Option<usize> {
+        let storage = self.storage.borrow();
+        if storage.detached || self.byte_offset > storage.bytes.len() {
+            return None;
+        }
+        let available = storage.bytes.len() - self.byte_offset;
+        match self.fixed_byte_length {
+            Some(length) if length <= available => Some(length),
+            Some(_) => None,
+            None => Some(available),
+        }
+    }
+}
 
 /// Non-reflectable TypedArray view slots. The `viewed_buffer` object preserves
 /// JavaScript identity for `.buffer`; `storage` is shared with that object's
@@ -487,6 +519,8 @@ pub struct ObjectData {
     pub array_buffer: Option<ArrayBufferStore>,
     /// Integer-indexed exotic view state, present only on TypedArray instances.
     pub typed_array: Option<TypedArrayData>,
+    /// Byte-oriented view state, present only on DataView instances.
+    pub data_view: Option<DataViewData>,
     /// `%AsyncFromSyncIterator%` internal slot: the SYNCHRONOUS `IteratorRecord`
     /// this async-from-sync iterator wrapper adapts (ECMA-262 25.1.4.2
     /// `CreateAsyncFromSyncIterator`). Present only on wrapper objects whose

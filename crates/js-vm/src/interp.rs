@@ -1100,6 +1100,24 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    pub(crate) fn shared_array_buffer_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .shared_array_buffer_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn data_view_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .data_view_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
     pub(crate) fn collection_iterator_prototype(&self, map: bool) -> Option<Value> {
         let realm = self.ctx.realm.borrow();
         let prototype = if map {
@@ -7251,6 +7269,65 @@ impl Interpreter {
         Ok(())
     }
 
+    fn construct_builtin_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        target: &Value,
+        args: &[Value],
+        new_target: &Value,
+        native: Option<u16>,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm = self.ctx.realm.clone();
+        let array_proto = self.array_prototype();
+        let Some(value) =
+            crate::builtins::construct_builtin(self, modules, target, args, array_proto, &realm)?
+        else {
+            return Ok(None);
+        };
+        let prototype =
+            self.get_property_value(modules, new_target, &Value::string("prototype"), new_target)?;
+        if prototype.is_object() {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto = Some(prototype);
+            }
+        }
+        let pending_buffer_allocation = obj_as_object(&value)
+            .and_then(|object| object.borrow().array_buffer.clone())
+            .is_some_and(|storage| storage.borrow().pending_allocation_error);
+        if pending_buffer_allocation {
+            return Err(InterpError::Throw(crate::builtins::error_ctor(
+                &Value::undefined(),
+                &[Value::string(
+                    "ArrayBuffer allocation exceeds the host limit",
+                )],
+                "RangeError",
+            )));
+        }
+        set_constructor_chain(&value, target);
+        if matches!(
+            native,
+            Some(
+                crate::builtins::id::MAP_CTOR
+                    | crate::builtins::id::SET_CTOR
+                    | crate::builtins::id::WEAK_MAP_CTOR
+                    | crate::builtins::id::WEAK_SET_CTOR
+            )
+        ) {
+            if let Some(iterable) = args.first().filter(|value| !value.is_nullish()) {
+                self.initialize_collection_from_iterable(
+                    modules,
+                    &value,
+                    iterable.clone(),
+                    matches!(
+                        native,
+                        Some(crate::builtins::id::MAP_CTOR | crate::builtins::id::WEAK_MAP_CTOR)
+                    ),
+                )?;
+            }
+        }
+        Ok(Some(value))
+    }
+
     /// ECMAScript Construct(target, argumentsList, newTarget). All constructor
     /// entry points (`new`, `super()`, and `Reflect.construct`) share this path
     /// so allocation uses `newTarget.prototype` and the active frame observes
@@ -7293,6 +7370,22 @@ impl Interpreter {
             return self.construct_value(modules, bound_target, combined, effective_new_target);
         }
 
+        // Wrapper/collection constructors create branded exotic values in the
+        // builtin layer. Their allocation algorithms validate/coerce arguments
+        // before OrdinaryCreateFromConstructor observes `newTarget.prototype`,
+        // so create the branded value first and only then re-home it. When the
+        // observed prototype is not an Object, retain the intrinsic prototype
+        // selected by the builtin rather than falling back to Object.prototype.
+        if let Some(value) = self.construct_builtin_value(
+            modules,
+            &target,
+            &args,
+            &new_target,
+            target_function.native,
+        )? {
+            return Ok(value);
+        }
+
         let prototype = self.get_property_value(
             modules,
             &new_target,
@@ -7304,45 +7397,6 @@ impl Interpreter {
         } else {
             self.object_prototype().unwrap_or_else(Value::null)
         };
-
-        // Wrapper/collection constructors create branded exotic values in the
-        // builtin layer. Re-home that freshly-created value under
-        // newTarget.prototype so subclass construction shares the same
-        // allocation semantics as ordinary constructors.
-        let realm = self.ctx.realm.clone();
-        let array_proto = self.array_prototype();
-        if let Some(value) =
-            crate::builtins::construct_builtin(self, modules, &target, &args, array_proto, &realm)?
-        {
-            if let Some(object) = obj_as_object(&value) {
-                object.borrow_mut().proto = Some(prototype);
-            }
-            set_constructor_chain(&value, &target);
-            if matches!(
-                target_function.native,
-                Some(
-                    crate::builtins::id::MAP_CTOR
-                        | crate::builtins::id::SET_CTOR
-                        | crate::builtins::id::WEAK_MAP_CTOR
-                        | crate::builtins::id::WEAK_SET_CTOR
-                )
-            ) {
-                if let Some(iterable) = args.first().filter(|value| !value.is_nullish()) {
-                    self.initialize_collection_from_iterable(
-                        modules,
-                        &value,
-                        iterable.clone(),
-                        matches!(
-                            target_function.native,
-                            Some(
-                                crate::builtins::id::MAP_CTOR | crate::builtins::id::WEAK_MAP_CTOR
-                            )
-                        ),
-                    )?;
-                }
-            }
-            return Ok(value);
-        }
 
         let derived = target_function.superclass.is_some();
         let this = if derived {
@@ -12155,6 +12209,9 @@ pub(crate) fn array_len(arr: &Value) -> usize {
     match arr.data() {
         ValueData::Object(o) => {
             let b = o.borrow();
+            if let Some(view) = &b.typed_array {
+                return view.current_length().unwrap_or(0);
+            }
             b.properties
                 .get("length")
                 .and_then(|d| match d {

@@ -64,6 +64,8 @@ pub struct Realm {
     pub typed_array_proto: Option<JsObject>,
     pub typed_array_protos: HashMap<&'static str, JsObject>,
     pub array_buffer_proto: Option<JsObject>,
+    pub shared_array_buffer_proto: Option<JsObject>,
+    pub data_view_proto: Option<JsObject>,
     /// `%StringPrototype%`.
     pub string_proto: Option<JsObject>,
     /// `%NumberPrototype%`.
@@ -168,6 +170,8 @@ impl Realm {
             typed_array_proto: None,
             typed_array_protos: HashMap::new(),
             array_buffer_proto: None,
+            shared_array_buffer_proto: None,
+            data_view_proto: None,
             string_proto: None,
             number_proto: None,
             boolean_proto: None,
