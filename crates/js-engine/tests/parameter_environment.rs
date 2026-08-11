@@ -7,6 +7,32 @@ fn sync_pass(source: &str) -> bool {
 }
 
 #[test]
+fn direct_eval_var_cannot_redeclare_parameter_during_initialization() {
+    assert!(sync_pass(
+        "var bodyRan = false;
+         function ordinary(value = eval('var value = 1')) { bodyRan = true; }
+         var arrow = (value = eval('var value = 1')) => { bodyRan = true; };
+         var method = { m(value = eval('var value = 1')) { bodyRan = true; } }.m;
+         for (var fn of [ordinary, arrow, method]) {
+           var threw = false;
+           try { fn(); } catch (error) { threw = error instanceof SyntaxError; }
+           assert.sameValue(threw, true);
+         }
+         assert.sameValue(bodyRan, false);"
+    ));
+}
+
+#[test]
+fn direct_eval_var_with_distinct_name_remains_visible_from_body() {
+    assert!(sync_pass(
+        "function ordinary(value = eval('var introduced = 7; 3')) {
+           return introduced + value;
+         }
+         assert.sameValue(ordinary(), 10);"
+    ));
+}
+
+#[test]
 fn non_simple_parameters_observe_self_and_later_tdz() {
     assert!(sync_pass(
         r#"

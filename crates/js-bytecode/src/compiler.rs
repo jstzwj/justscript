@@ -171,6 +171,7 @@ fn compile_program_inner(
         dispose_depth: 0,
         function_dispose_bases: vec![0],
         in_parameter_initializer: false,
+        in_formal_parameter_initializer: false,
         eval_outer_var_names: std::collections::HashSet::new(),
         handler_depth: 0,
     };
@@ -1185,13 +1186,16 @@ fn compile_function_value(
     // Destructure pattern parameters at function entry: each scratch slot
     // holds the passed argument; spread its contents into the inner bindings.
     let previous_parameter_initializer = ctx.in_parameter_initializer;
+    let previous_formal_parameter_initializer = ctx.in_formal_parameter_initializer;
     let parameter_binds_arguments = ctx
         .scopes
         .last()
         .is_some_and(|scope| scope.parameter_names.contains("arguments"));
     ctx.in_parameter_initializer = !is_arrow || parameter_binds_arguments;
+    ctx.in_formal_parameter_initializer = true;
     lower_parameter_patterns(&pattern_params, &mut nested, ctx);
     ctx.in_parameter_initializer = previous_parameter_initializer;
+    ctx.in_formal_parameter_initializer = previous_formal_parameter_initializer;
     // A parameter expression closes over the parameter Environment Record,
     // outside the function body's var/lexical environments. Install body
     // bindings only after compiling those expressions, using fresh slots when
@@ -1567,9 +1571,12 @@ fn compile_class_value(
     // the shared walker spreads it into the inner bindings via
     // IteratorBindingInitialization (array patterns) / object property reads.
     let previous_parameter_initializer = ctx.in_parameter_initializer;
+    let previous_formal_parameter_initializer = ctx.in_formal_parameter_initializer;
     ctx.in_parameter_initializer = true;
+    ctx.in_formal_parameter_initializer = true;
     lower_parameter_patterns(&ctor_pattern_params, &mut ctor, ctx);
     ctx.in_parameter_initializer = previous_parameter_initializer;
+    ctx.in_formal_parameter_initializer = previous_formal_parameter_initializer;
     if ctor_has_parameter_expressions {
         preallocate_function_body_bindings(&ctor_body, &mut ctor, ctx, true);
     }
@@ -5680,6 +5687,11 @@ struct CompilerCtx {
     /// Whether expressions currently compile inside a non-arrow parameter
     /// initializer. Direct-eval sites snapshot this state.
     in_parameter_initializer: bool,
+    /// Whether expressions currently compile inside any formal parameter
+    /// initializer. Unlike `in_parameter_initializer`, this also covers arrow
+    /// functions and exists to snapshot parameter-name conflicts for
+    /// EvalDeclarationInstantiation.
+    in_formal_parameter_initializer: bool,
     /// Hoisted `var`/function names whose binding cells were instantiated in
     /// the caller's VariableEnvironment before compiling sloppy direct eval.
     eval_outer_var_names: std::collections::HashSet<String>,
@@ -5851,6 +5863,9 @@ fn record_direct_eval_environment(func: &mut BytecodeFunction, ctx: &mut Compile
         } else {
             var_conflicts.extend(scope.locals.keys().cloned());
         }
+    }
+    if ctx.in_formal_parameter_initializer {
+        var_conflicts.extend(ctx.scopes[current_function].parameter_names.iter().cloned());
     }
     let mut var_conflicts: Vec<_> = var_conflicts.into_iter().collect();
     var_conflicts.sort();
