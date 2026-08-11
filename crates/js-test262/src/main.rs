@@ -4,7 +4,7 @@
 //!   js-test262 run <test262-root> [--dir test/language/asi] [--show-fails N]
 //!   js-test262 false-accepts <test262-root>   # list only false-accept bugs
 
-use js_test262::{run, run_runtime, Outcome, TestResult, Variant};
+use js_test262::{run, run_runtime_with_jobs, Outcome, TestResult, Variant};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,7 +12,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage:\n  {} run <test262-root> [--dir <sub>] [--show-fails <N>] [--list-false-accepts] [--cluster] [--json <path>]\n  {} execute <test262-root> [--dir <sub>] [--show-fails <N>] [--cluster] [--json <path>]\n  {} false-accepts <test262-root>",
+            "usage:\n  {} run <test262-root> [--dir <sub>] [--show-fails <N>] [--list-false-accepts] [--cluster] [--json <path>]\n  {} execute <test262-root> [--dir <sub>] [--jobs <N>] [--show-fails <N>] [--cluster] [--json <path>]\n  {} false-accepts <test262-root>",
             args[0], args[0], args[0]
         );
         return ExitCode::from(2);
@@ -185,6 +185,10 @@ fn run_execute_mode(args: &[String], root: &std::path::Path) -> ExitCode {
     let mut show_fails: usize = 0;
     let mut cluster = false;
     let mut json_path: Option<String> = None;
+    let mut jobs = std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get())
+        .unwrap_or(1)
+        .min(8);
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -204,6 +208,14 @@ fn run_execute_mode(args: &[String], root: &std::path::Path) -> ExitCode {
                 json_path = args.get(i + 1).cloned();
                 i += 2;
             }
+            "--jobs" => {
+                jobs = args
+                    .get(i + 1)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|value| *value > 0)
+                    .unwrap_or(1);
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -217,7 +229,7 @@ fn run_execute_mode(args: &[String], root: &std::path::Path) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let (results, stats) = run_runtime(&scan_root, &root);
+    let (results, stats) = run_runtime_with_jobs(&scan_root, &root, jobs);
 
     println!(
         "files: {} | variants: {} | executed: {} | pass: {} | fail: {} | incomplete: {} | skip: {}",

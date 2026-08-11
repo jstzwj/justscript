@@ -5,6 +5,7 @@ use crate::frontmatter::{FrontMatter, NegativePhase};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -412,6 +413,21 @@ impl js_engine::ModuleLoader for Test262ModuleLoader {
 /// helpers are skipped up front (no child spawned). Module tests execute with
 /// a filesystem-backed host rooted at the test file's directory.
 pub fn run_runtime(root: &Path, test262_root: &Path) -> (Vec<RuntimeResult>, RuntimeStats) {
+    let jobs = std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get())
+        .unwrap_or(1)
+        .min(8);
+    run_runtime_with_jobs(root, test262_root, jobs)
+}
+
+/// Runtime runner with an explicit bound on simultaneously executing isolated
+/// child processes. Results are always returned in source/variant order,
+/// independent of completion order.
+pub fn run_runtime_with_jobs(
+    root: &Path,
+    test262_root: &Path,
+    jobs: usize,
+) -> (Vec<RuntimeResult>, RuntimeStats) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("js-test262"));
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     // `test262_root` is the top-level Test262 checkout (with `harness/`), which
@@ -421,6 +437,7 @@ pub fn run_runtime(root: &Path, test262_root: &Path) -> (Vec<RuntimeResult>, Run
         .canonicalize()
         .unwrap_or_else(|_| test262_root.to_path_buf());
     let mut results = Vec::new();
+    let mut tasks = Vec::new();
     let mut stats = RuntimeStats::default();
     let mut files: Vec<PathBuf> = Vec::new();
     collect_js(&root, &mut files);
@@ -431,7 +448,6 @@ pub fn run_runtime(root: &Path, test262_root: &Path) -> (Vec<RuntimeResult>, Run
         let src = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(_) => {
-                stats.skip += 1;
                 stats.total += 1;
                 results.push(RuntimeResult {
                     path,
@@ -447,7 +463,6 @@ pub fn run_runtime(root: &Path, test262_root: &Path) -> (Vec<RuntimeResult>, Run
             Ok(fm) => fm.unwrap_or_default(),
             Err(reason) => {
                 stats.total += 1;
-                stats.incomplete += 1;
                 results.push(RuntimeResult {
                     path,
                     variant: Variant::Sloppy,
@@ -461,19 +476,14 @@ pub fn run_runtime(root: &Path, test262_root: &Path) -> (Vec<RuntimeResult>, Run
         let (expect, skip_reason) = classify_runtime(&Some(fm.clone()));
         for variant in variants(&fm) {
             stats.total += 1;
-            let outcome = match &skip_reason {
-                Some(reason) => RuntimeOutcome::Skip(reason.clone()),
-                None => {
+            let outcome = skip_reason.as_ref().map_or_else(
+                || {
                     stats.executed += 1;
-                    spawn_execute_one(&exe, &test262_root, &path, variant)
-                }
-            };
-            match &outcome {
-                RuntimeOutcome::Pass => stats.pass += 1,
-                RuntimeOutcome::Fail(_) => stats.fail += 1,
-                RuntimeOutcome::Incomplete(_) => stats.incomplete += 1,
-                RuntimeOutcome::Skip(_) => stats.skip += 1,
-            }
+                    RuntimeOutcome::Incomplete("runtime worker has not completed".into())
+                },
+                |reason| RuntimeOutcome::Skip(reason.clone()),
+            );
+            let result_index = results.len();
             results.push(RuntimeResult {
                 path: path.clone(),
                 variant,
@@ -481,10 +491,70 @@ pub fn run_runtime(root: &Path, test262_root: &Path) -> (Vec<RuntimeResult>, Run
                 expect: expect.clone(),
                 outcome,
             });
+            if skip_reason.is_none() {
+                tasks.push((result_index, path.clone(), variant));
+            }
+        }
+    }
+
+    let outcomes = parallel_map_ordered(&tasks, jobs, |(_, path, variant)| {
+        spawn_execute_one(&exe, &test262_root, path, *variant)
+    });
+    for ((result_index, _, _), outcome) in tasks.into_iter().zip(outcomes) {
+        results[result_index].outcome = outcome;
+    }
+    for result in &results {
+        match &result.outcome {
+            RuntimeOutcome::Pass => stats.pass += 1,
+            RuntimeOutcome::Fail(_) => stats.fail += 1,
+            RuntimeOutcome::Incomplete(_) => stats.incomplete += 1,
+            RuntimeOutcome::Skip(_) => stats.skip += 1,
         }
     }
 
     (results, stats)
+}
+
+fn parallel_map_ordered<T, R, F>(items: &[T], jobs: usize, operation: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    // Keep an explicit hard ceiling even for programmatic callers or a typo
+    // such as `--jobs 100000`; process isolation is valuable only while the
+    // parent stays below ordinary file-descriptor and scheduler limits.
+    let worker_count = jobs.max(1).min(64).min(items.len());
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let operation = &operation;
+            let next = &next;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(index) else {
+                    break;
+                };
+                if sender.send((index, operation(item))).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(sender);
+        let mut ordered: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+        for (index, result) in receiver {
+            ordered[index] = Some(result);
+        }
+        ordered
+            .into_iter()
+            .map(|result| result.expect("runtime worker did not return an outcome"))
+            .collect()
+    })
 }
 
 /// Spawn `<exe> execute-one <root> <relpath>` with a per-test timeout, and parse
@@ -1030,6 +1100,34 @@ function asyncTest(testFunc) {
         assert!(
             matches!(outcome, RuntimeOutcome::Pass),
             "expected Pass, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_map_preserves_input_order_and_executes_each_item_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let items: Vec<usize> = (0..32).collect();
+        let counts: Vec<AtomicUsize> = (0..items.len()).map(|_| AtomicUsize::new(0)).collect();
+        let output = parallel_map_ordered(&items, 4, |item| {
+            // Later inputs finish first, forcing completion order to differ
+            // from report order.
+            std::thread::sleep(std::time::Duration::from_micros(
+                (items.len() - *item) as u64 * 20,
+            ));
+            counts[*item].fetch_add(1, Ordering::Relaxed);
+            item * 2
+        });
+
+        assert_eq!(
+            output,
+            items.iter().map(|item| item * 2).collect::<Vec<_>>()
+        );
+        assert!(
+            counts
+                .iter()
+                .all(|count| count.load(Ordering::Relaxed) == 1),
+            "each runtime variant must execute exactly once"
         );
     }
 }

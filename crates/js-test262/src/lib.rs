@@ -17,6 +17,6 @@ pub mod runner;
 pub use frontmatter::{FrontMatter, NegativePhase};
 pub use runner::{
     classify_runtime, execute_test_file, execute_test_source, is_preamble_include, run,
-    run_runtime, Expect, Outcome, RuntimeExpect, RuntimeOutcome, RuntimeResult, RuntimeStats,
-    Stats, TestResult, Variant,
+    run_runtime, run_runtime_with_jobs, Expect, Outcome, RuntimeExpect, RuntimeOutcome,
+    RuntimeResult, RuntimeStats, Stats, TestResult, Variant,
 };
