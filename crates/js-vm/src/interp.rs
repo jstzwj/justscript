@@ -3693,7 +3693,13 @@ impl Interpreter {
                     let f = func_ref(module, frame.func_index);
                     f.is_strict
                 } || module.is_module;
-                if !self.set_property_value(modules, &obj, &key, value, &obj)? && strict {
+                // PutValue on a primitive-base Reference performs [[Set]] on
+                // ToObject(base), but preserves the original primitive as the
+                // receiver. This lets inherited setters / Proxy traps observe
+                // the write while preventing creation of a property on the
+                // ephemeral wrapper itself.
+                let target = self.to_object(&obj)?;
+                if !self.set_property_value(modules, &target, &key, value, &obj)? && strict {
                     return Err(InterpError::Throw(type_error("property assignment failed")));
                 }
             }
@@ -7166,8 +7172,14 @@ impl Interpreter {
         let name = prop_name(key);
         let mut current = Some(handle);
         while let Some(candidate) = current {
+            let candidate_value = Value::object(candidate.clone());
+            // Prototype traversal crosses an internal-method boundary. A
+            // Proxy found anywhere on the chain must receive [[Set]] rather
+            // than being inspected as though it were an ordinary object.
+            if self.active_proxy(&candidate_value)?.is_some() {
+                return self.set_property_value(modules, &candidate_value, key, value, receiver);
+            }
             if let Some(view) = candidate.borrow().typed_array.clone() {
-                let candidate_value = Value::object(candidate.clone());
                 let index = typed_array_index(&view, &name);
                 if !matches!(index, TypedArrayIndex::Ordinary) {
                     return self.set_typed_array_target_property(
@@ -7262,6 +7274,12 @@ impl Interpreter {
         key: &Value,
         value: Value,
     ) -> Result<bool, InterpError> {
+        // OrdinarySetWithOwnDescriptor cannot create a data property when the
+        // receiver is a primitive. PutValue turns this false result into a
+        // TypeError only for a strict Reference; sloppy assignment ignores it.
+        if obj_as_object(receiver).is_none() {
+            return Ok(false);
+        }
         if let Some(proxy) = self.active_proxy(receiver)? {
             return self.define_proxy_receiver_property(modules, proxy, key, value);
         }
