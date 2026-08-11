@@ -42,6 +42,32 @@ fn lex_string_unescapes() {
 }
 
 #[test]
+fn template_raw_normalizes_cr_and_crlf_to_lf() {
+    let tokens = nontrivia("`a\rb\r\nc`");
+    match tokens.as_slice() {
+        [TokenKind::Template {
+            raw,
+            cooked: Some(cooked),
+            tail: true,
+        }] => {
+            assert_eq!(raw, "a\nb\nc");
+            assert_eq!(cooked, "a\nb\nc");
+        }
+        other => panic!("unexpected template tokens: {other:?}"),
+    }
+
+    let tokens = nontrivia("`\\\r\\\r\n\\\n`");
+    assert!(matches!(
+        tokens.as_slice(),
+        [TokenKind::Template {
+            raw,
+            cooked: Some(cooked),
+            tail: true,
+        }] if raw == "\\\n\\\n\\\n" && cooked.is_empty()
+    ));
+}
+
+#[test]
 fn lex_comments() {
     let toks = nontrivia("// hi\n/* block */ x");
     assert!(matches!(toks[0], TokenKind::Ident(_)));

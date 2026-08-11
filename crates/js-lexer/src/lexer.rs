@@ -526,10 +526,14 @@ impl<'a> Lexer<'a> {
                 raw.push('\\');
                 self.cursor.bump();
                 let e = self.cursor.first();
-                raw.push(e);
                 if self.cursor.is_eof() {
                     return None;
                 }
+                // Template Raw Values normalize CR and CRLF to LF just like
+                // cooked Template Values. The leading backslash remains part
+                // of TRV for a LineContinuation; only its terminator spelling
+                // is normalized.
+                raw.push(if e == '\r' { '\n' } else { e });
                 self.cursor.bump();
                 match e {
                     'n' => cooked.push('\n'),
@@ -612,7 +616,6 @@ impl<'a> Lexer<'a> {
                     // LineContinuation: `\` + line terminator → nothing in cooked.
                     lc if is_line_terminator(lc) => {
                         if lc == '\r' && self.cursor.first() == '\n' {
-                            raw.push('\n');
                             self.cursor.bump();
                         }
                     }
@@ -622,11 +625,10 @@ impl<'a> Lexer<'a> {
             }
             // CR/LF normalization in cooked (per spec, <CR><LF> and <CR> → <LF>).
             if c == '\r' {
-                raw.push(c);
+                raw.push('\n');
                 cooked.push('\n');
                 self.cursor.bump();
                 if self.cursor.first() == '\n' {
-                    raw.push('\n');
                     self.cursor.bump();
                 }
                 continue;
