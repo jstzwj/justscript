@@ -6096,13 +6096,9 @@ impl Interpreter {
         get_property_checked(object, key).map_err(binding_error_value)
     }
 
-    /// Convert a `Value` into a `PropertyKey` using ToPropertyKey semantics.
-    /// Strings and integers map to `PropertyKey::String`; symbols map to
-    /// `PropertyKey::Symbol`; other primitives are stringified. Returns `None`
-    /// for values that cannot be a property key (objects whose `toString` does
-    /// not yield a primitive in the milestone subset — these are dropped by the
-    /// caller, matching the silent-drop behaviour of CopyDataProperties' trap
-    /// result handling).
+    /// Convert an already evaluated exclusion-list entry into a property key.
+    /// CopyDataProperties' exclusions are produced by the compiler's
+    /// ToPropertyKey path, so this helper only needs to preserve those values.
     fn value_to_property_key(&self, value: &Value) -> Option<js_runtime::object::PropertyKey> {
         match value.data() {
             ValueData::String(s) => Some(js_runtime::object::PropertyKey::String(
@@ -6115,9 +6111,8 @@ impl Interpreter {
             ValueData::Symbol(symbol) => {
                 Some(js_runtime::object::PropertyKey::Symbol(symbol.clone()))
             }
-            // null/undefined/objects: not a valid property key in the contexts
-            // this helper serves (CopyDataProperties trap results, exclusion
-            // lists). Drop silently rather than throw.
+            // Invalid exclusion entries cannot be emitted by compiled object
+            // rest patterns. Keep the helper defensive for VM-internal callers.
             _ => None,
         }
     }
@@ -6126,11 +6121,9 @@ impl Interpreter {
     /// `ownKeys` trap is invoked when present; otherwise the call delegates to
     /// the ordinary `OwnPropertyKeys` algorithm (`own_property_keys_ordered`).
     ///
-    /// Returns the keys in spec order: array indices ascending, then string
-    /// keys in creation order, then symbols. For a Proxy trap result we apply
-    /// the spec's de-duplication and re-ordering (integers ascending, then new
-    /// strings, then symbols) so downstream consumers see a canonical order
-    /// regardless of what the trap returned.
+    /// Ordinary objects return canonical property order. A Proxy must preserve
+    /// its trap result order exactly; invalid or duplicate entries are abrupt
+    /// completions, not values to normalise or discard.
     fn own_property_keys(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -6154,6 +6147,11 @@ impl Interpreter {
                 )));
             }
             let trap_result = self.call_value(modules, trap, vec![proxy.target], proxy.handler)?;
+            if obj_as_object(&trap_result).is_none() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy ownKeys trap must return an object",
+                )));
+            }
             // The trap must return an object (Array exotic). Iterate via the
             // observed `length` and integer indices.
             let length = self.get_property_value(
@@ -6175,15 +6173,27 @@ impl Interpreter {
                     &Value::string(i.to_string()),
                     &trap_result,
                 )?;
-                if let Some(key) = self.value_to_property_key(&element) {
-                    keys.push(key);
+                let key = match element.data() {
+                    ValueData::String(value) => {
+                        js_runtime::object::PropertyKey::String(value.as_str().to_string())
+                    }
+                    ValueData::Symbol(value) => {
+                        js_runtime::object::PropertyKey::Symbol(value.clone())
+                    }
+                    _ => {
+                        return Err(InterpError::Throw(type_error(
+                            "Proxy ownKeys trap returned a non-property key",
+                        )))
+                    }
+                };
+                if keys.iter().any(|existing| existing.same_key(&key)) {
+                    return Err(InterpError::Throw(type_error(
+                        "Proxy ownKeys trap returned duplicate entries",
+                    )));
                 }
+                keys.push(key);
             }
-            // Canonicalise the order per `[[OwnPropertyKeys]]` for proxy exotic
-            // objects: integer-index strings ascending, then non-index strings
-            // in trap order, then symbols in trap order; drop exact-duplicate
-            // keys (SameValue property-key comparison).
-            Ok(canonicalise_own_property_keys(keys))
+            Ok(keys)
         } else {
             // Ordinary object (or primitive wrapper once ToObject lands).
             self.ensure_deferred_namespace(modules, source)?;
@@ -6477,8 +6487,8 @@ impl Interpreter {
             .filter_map(|v| self.value_to_property_key(v))
             .collect();
 
-        // 4. source.[[OwnPropertyKeys]]() in spec order (Proxy ownKeys trap
-        //    honoured; the helper canonicalises the order).
+        // 4. source.[[OwnPropertyKeys]]() in observable order. Proxy trap order
+        //    is preserved exactly.
         let keys = self.own_property_keys(modules, &source_obj)?;
 
         // 5. For each nextKey, in order:
@@ -12496,48 +12506,6 @@ fn iterator_record_value(record: IteratorRecord) -> Value {
         data.iterator_record = Some(record);
     }
     Value::object(object)
-}
-
-/// Canonicalise the order of property keys returned by a Proxy `ownKeys` trap
-/// to match `[[OwnPropertyKeys]]` for proxy exotic objects: array-index strings
-/// ascending, then non-index strings in trap order, then symbols in trap order.
-/// Exact-duplicate keys (SameValue property-key comparison) are dropped, keeping
-/// the first occurrence.
-fn canonicalise_own_property_keys(
-    keys: Vec<js_runtime::object::PropertyKey>,
-) -> Vec<js_runtime::object::PropertyKey> {
-    use js_runtime::object::PropertyKey;
-    let mut seen: Vec<PropertyKey> = Vec::new();
-    let mut indices: Vec<PropertyKey> = Vec::new();
-    let mut strings: Vec<PropertyKey> = Vec::new();
-    let mut symbols: Vec<PropertyKey> = Vec::new();
-    for key in keys {
-        if seen.iter().any(|s| s.same_key(&key)) {
-            continue;
-        }
-        seen.push(key.clone());
-        match &key {
-            PropertyKey::String(name) => {
-                if js_runtime::object::is_array_index_string(name) {
-                    indices.push(key);
-                } else {
-                    strings.push(key);
-                }
-            }
-            PropertyKey::Symbol(_) => symbols.push(key),
-        }
-    }
-    indices.sort_by(|a, b| match (a, b) {
-        (PropertyKey::String(x), PropertyKey::String(y)) => {
-            let xi: u64 = x.parse().unwrap_or(u64::MAX);
-            let yi: u64 = y.parse().unwrap_or(u64::MAX);
-            xi.cmp(&yi)
-        }
-        _ => std::cmp::Ordering::Equal,
-    });
-    indices.extend(strings);
-    indices.extend(symbols);
-    indices
 }
 
 /// Construct an array-object from a vec of values (sets numeric indices + length).
