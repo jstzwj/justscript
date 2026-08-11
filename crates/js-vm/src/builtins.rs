@@ -439,7 +439,9 @@ pub mod id {
     pub const PROMISE_FINALLY: u16 = 322;
     pub const PROMISE_FINALLY_HANDLER: u16 = 323;
     pub const PROMISE_FINALLY_VALUE: u16 = 324;
-    pub const COUNT: u16 = 325;
+    pub const ARR_REDUCE_RIGHT: u16 = 325;
+    pub const ARR_LAST_INDEX_OF: u16 = 326;
+    pub const COUNT: u16 = 327;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -705,7 +707,8 @@ impl Builtin {
             ARR_JOIN => arr_join(&this, args),
             ARR_SLICE => return array_proto_slice(interp, module, &this, &args),
             ARR_CONCAT => arr_concat(&this, args, interp.array_prototype()),
-            ARR_INDEX_OF => arr_index_of(&this, args),
+            ARR_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, false),
+            ARR_LAST_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, true),
             ARR_INCLUDES => Value::boolean(arr_find(&this, &args).is_some()),
             ARR_REVERSE => arr_reverse(&this),
             // Callback methods — drive the JS callback via call_value.
@@ -713,6 +716,7 @@ impl Builtin {
             ARR_FILTER => return arr_filter(interp, module, &this, args),
             ARR_FOR_EACH => return arr_for_each(interp, module, &this, args),
             ARR_REDUCE => return arr_reduce(interp, module, &this, args),
+            ARR_REDUCE_RIGHT => return arr_reduce_right(interp, module, &this, args),
             ARR_FIND => return arr_find_cb(interp, module, &this, args),
             ARR_SOME => return arr_some_every(interp, module, &this, args, false),
             ARR_EVERY => return arr_some_every(interp, module, &this, args, true),
@@ -4690,8 +4694,7 @@ fn array_species_create(
     original: &Value,
     length: usize,
 ) -> Result<Value, InterpError> {
-    let is_array = crate::interp::obj_as_object(original)
-        .is_some_and(|object| object.borrow().is_exotic_array);
+    let is_array = interp.is_array_value(original)?;
     if !is_array {
         return array_create_with_length(interp, length);
     }
@@ -7808,11 +7811,13 @@ fn value_eq_strict(a: &Value, b: &Value) -> bool {
         (ValueData::Number(x), ValueData::Integer(y)) => *x == (*y as f64),
         (ValueData::String(x), ValueData::String(y)) => x == y,
         (ValueData::Boolean(x), ValueData::Boolean(y)) => x == y,
+        (ValueData::BigInt(x), ValueData::BigInt(y)) => x == y,
         (ValueData::Symbol(x), ValueData::Symbol(y)) => x.id == y.id,
         (ValueData::Object(x), ValueData::Object(y)) => std::rc::Rc::ptr_eq(x, y),
         (ValueData::Function(x), ValueData::Function(y)) => {
             std::rc::Rc::ptr_eq(&x.object, &y.object)
         }
+        (ValueData::Generator(_, x), ValueData::Generator(_, y)) => std::rc::Rc::ptr_eq(x, y),
         (ValueData::Undefined, ValueData::Undefined) | (ValueData::Null, ValueData::Null) => true,
         _ => false,
     }
@@ -7822,6 +7827,55 @@ fn arr_find(this: &Value, args: &[Value]) -> Option<usize> {
     let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
     let len = array_len(this);
     (0..len).find(|&i| value_eq_strict(&array_get(this, i), &target))
+}
+
+fn arr_index_of_spec(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    from_right: bool,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    if len == 0 {
+        return Ok(NativeResult::Value(Value::integer(-1)));
+    }
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    let n = match args.get(1) {
+        None if from_right => len as f64 - 1.0,
+        None => 0.0,
+        Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
+    };
+    let len_i = len as i128;
+    let mut index = if from_right {
+        if n == f64::NEG_INFINITY {
+            return Ok(NativeResult::Value(Value::integer(-1)));
+        } else if n == f64::INFINITY {
+            len_i - 1
+        } else if n >= 0.0 {
+            (n as i128).min(len_i - 1)
+        } else {
+            len_i + n as i128
+        }
+    } else if n == f64::INFINITY {
+        return Ok(NativeResult::Value(Value::integer(-1)));
+    } else if n == f64::NEG_INFINITY {
+        0
+    } else if n >= 0.0 {
+        n as i128
+    } else {
+        (len_i + n as i128).max(0)
+    };
+    let step = if from_right { -1 } else { 1 };
+    while index >= 0 && index < len_i {
+        if let Some(element) = array_like_element(interp, module, &object, index as usize)? {
+            if value_eq_strict(&element, &target) {
+                return Ok(NativeResult::Value(array_length_value(index as usize)));
+            }
+        }
+        index += step;
+    }
+    Ok(NativeResult::Value(Value::integer(-1)))
 }
 
 // ---- Array methods --------------------------------------------------------
@@ -7914,10 +7968,6 @@ fn arr_concat(this: &Value, args: Vec<Value>, array_proto: Option<Value>) -> Val
         }
     }
     make_array(out, array_proto)
-}
-
-fn arr_index_of(this: &Value, args: Vec<Value>) -> Value {
-    Value::integer(arr_find(this, &args).map(|i| i as i32).unwrap_or(-1))
 }
 
 fn arr_reverse(this: &Value) -> Value {
@@ -8466,9 +8516,45 @@ fn str_at(this: &Value, args: Vec<Value>) -> Value {
 
 // ---- Callback Array methods ----------------------------------------------
 //
-// These invoke a user-supplied JS callback via `Interpreter::call_value`, which
-// runs a sub-dispatch loop until the callback returns. The callback is called
-// with `(element, index, array)` (reduce gets `(acc, element, index, array)`).
+// These methods deliberately share the observable ArrayLike primitives rather
+// than reading ObjectData directly.  That preserves ToObject/length ordering,
+// inherited sparse elements, accessor and Proxy traps, and abrupt completion.
+
+fn array_like_object_and_length(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<(Value, usize), InterpError> {
+    let object = interp.to_object_value(this)?;
+    let length = interp.get_property_value(module, &object, &Value::string("length"), &object)?;
+    let length = interp.to_length_value(module, length)?;
+    Ok((object, length))
+}
+
+fn require_array_callback(interp: &Interpreter, callback: Value) -> Result<Value, InterpError> {
+    if interp.is_callable_value(&callback)? {
+        Ok(callback)
+    } else {
+        Err(InterpError::Throw(type_error_value(
+            "Array callback is not callable",
+        )))
+    }
+}
+
+fn array_like_element(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+    index: usize,
+) -> Result<Option<Value>, InterpError> {
+    let key = array_index_value(index);
+    if !interp.has_property_value(module, object, &key)? {
+        return Ok(None);
+    }
+    interp
+        .get_property_value(module, object, &key, object)
+        .map(Some)
+}
 
 /// Call `cb(element, index, array)` and return its result.
 fn call_cb(
@@ -8477,13 +8563,13 @@ fn call_cb(
     cb: &Value,
     arr: &Value,
     element: Value,
-    index: i32,
+    index: usize,
     this_arg: Value,
 ) -> Result<Value, InterpError> {
     interp.call_value(
         module,
         cb.clone(),
-        vec![element, Value::integer(index), arr.clone()],
+        vec![element, array_length_value(index), arr.clone()],
         this_arg,
     )
 }
@@ -8494,26 +8580,21 @@ fn arr_map(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let cb = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let cb = require_array_callback(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
     let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let len = array_len(this);
-    let mut out = Vec::with_capacity(len);
+    let result = array_species_create(interp, module, &object, len)?;
     for i in 0..len {
-        let elt = array_get(this, i);
-        out.push(call_cb(
-            interp,
-            module,
-            &cb,
-            this,
-            elt,
-            i as i32,
-            this_arg.clone(),
-        )?);
+        let Some(element) = array_like_element(interp, module, &object, i)? else {
+            continue;
+        };
+        let mapped = call_cb(interp, module, &cb, &object, element, i, this_arg.clone())?;
+        create_index_data_property_or_throw(interp, module, &result, i, mapped)?;
     }
-    Ok(NativeResult::Value(make_array(
-        out,
-        interp.array_prototype(),
-    )))
+    Ok(NativeResult::Value(result))
 }
 
 fn arr_filter(
@@ -8522,29 +8603,33 @@ fn arr_filter(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let cb = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let cb = require_array_callback(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
     let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let len = array_len(this);
-    let mut out = Vec::new();
+    let result = array_species_create(interp, module, &object, 0)?;
+    let mut to = 0;
     for i in 0..len {
-        let elt = array_get(this, i);
+        let Some(element) = array_like_element(interp, module, &object, i)? else {
+            continue;
+        };
         let keep = call_cb(
             interp,
             module,
             &cb,
-            this,
-            elt.clone(),
-            i as i32,
+            &object,
+            element.clone(),
+            i,
             this_arg.clone(),
         )?;
         if is_truthy(&keep) {
-            out.push(elt);
+            create_index_data_property_or_throw(interp, module, &result, to, element)?;
+            to += 1;
         }
     }
-    Ok(NativeResult::Value(make_array(
-        out,
-        interp.array_prototype(),
-    )))
+    Ok(NativeResult::Value(result))
 }
 
 fn arr_for_each(
@@ -8553,12 +8638,17 @@ fn arr_for_each(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let cb = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let cb = require_array_callback(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
     let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let len = array_len(this);
     for i in 0..len {
-        let elt = array_get(this, i);
-        call_cb(interp, module, &cb, this, elt, i as i32, this_arg.clone())?;
+        let Some(element) = array_like_element(interp, module, &object, i)? else {
+            continue;
+        };
+        call_cb(interp, module, &cb, &object, element, i, this_arg.clone())?;
     }
     Ok(NativeResult::Value(Value::undefined()))
 }
@@ -8569,20 +8659,62 @@ fn arr_reduce(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let cb = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    arr_reduce_direction(interp, module, this, args, false)
+}
+
+fn arr_reduce_right(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    arr_reduce_direction(interp, module, this, args, true)
+}
+
+fn arr_reduce_direction(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    from_right: bool,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let cb = require_array_callback(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
     let has_init = args.len() > 1;
     let mut acc = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let len = array_len(this);
-    let start = if has_init { 0 } else { 1 };
-    if !has_init && len > 0 {
-        acc = array_get(this, 0);
+    let mut cursor = if from_right { len as i128 - 1 } else { 0 };
+    let step = if from_right { -1 } else { 1 };
+    let in_range = |index: i128| index >= 0 && index < len as i128;
+    if !has_init {
+        let mut found = false;
+        while in_range(cursor) {
+            if let Some(element) = array_like_element(interp, module, &object, cursor as usize)? {
+                acc = element;
+                cursor += step;
+                found = true;
+                break;
+            }
+            cursor += step;
+        }
+        if !found {
+            return Err(InterpError::Throw(type_error_value(
+                "Reduce of empty array with no initial value",
+            )));
+        }
     }
-    for i in start..len {
-        let elt = array_get(this, i);
+    while in_range(cursor) {
+        let index = cursor as usize;
+        cursor += step;
+        let Some(element) = array_like_element(interp, module, &object, index)? else {
+            continue;
+        };
         acc = interp.call_value(
             module,
             cb.clone(),
-            vec![acc, elt, Value::integer(i as i32), this.clone()],
+            vec![acc, element, array_length_value(index), object.clone()],
             Value::undefined(),
         )?;
     }
@@ -8600,15 +8732,7 @@ fn arr_find_cb(
     let len = array_len(this);
     for i in 0..len {
         let elt = array_get(this, i);
-        let found = call_cb(
-            interp,
-            module,
-            &cb,
-            this,
-            elt.clone(),
-            i as i32,
-            this_arg.clone(),
-        )?;
+        let found = call_cb(interp, module, &cb, this, elt.clone(), i, this_arg.clone())?;
         if is_truthy(&found) {
             return Ok(NativeResult::Value(elt));
         }
@@ -8625,13 +8749,18 @@ fn arr_some_every(
     args: Vec<Value>,
     is_every: bool,
 ) -> Result<NativeResult, InterpError> {
-    let cb = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let cb = require_array_callback(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
     let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let len = array_len(this);
     let default = is_every; // every([]) = true, some([]) = false
     for i in 0..len {
-        let elt = array_get(this, i);
-        let r = call_cb(interp, module, &cb, this, elt, i as i32, this_arg.clone())?;
+        let Some(element) = array_like_element(interp, module, &object, i)? else {
+            continue;
+        };
+        let r = call_cb(interp, module, &cb, &object, element, i, this_arg.clone())?;
         let truthy = is_truthy(&r);
         if is_every && !truthy {
             return Ok(NativeResult::Value(Value::boolean(false)));
@@ -8831,6 +8960,26 @@ fn namespace(props: Vec<(&str, Value)>) -> Value {
     Value::object(o)
 }
 
+fn tagged_namespace(tag: &'static str, props: Vec<(&str, Value)>) -> Value {
+    let value = namespace(props);
+    let object = obj_as_object(&value).expect("namespace must be an object");
+    let mut object = object.borrow_mut();
+    object.class = tag;
+    object.symbol_properties.insert(
+        js_runtime::value::JsSymbol::to_string_tag().id,
+        PropertyDescriptor::Data {
+            value: Value::string(tag),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    drop(object);
+    value
+}
+
 /// Construct a namespace whose named constant properties use intrinsic
 /// read-only attributes instead of ordinary assignment attributes.
 fn namespace_with_read_only_constants(props: Vec<(&str, Value)>, read_only: &[&str]) -> Value {
@@ -8884,9 +9033,8 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         ]),
     );
 
-    globals.insert(
-        "Math".to_string(),
-        namespace_with_read_only_constants(
+    globals.insert("Math".to_string(), {
+        let value = namespace_with_read_only_constants(
             vec![
                 ("max", native_fn("max", MATH_MAX)),
                 ("min", native_fn("min", MATH_MIN)),
@@ -8919,8 +9067,24 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             &[
                 "E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2",
             ],
-        ),
-    );
+        );
+        let object = obj_as_object(&value).expect("Math namespace must be an object");
+        let mut object = object.borrow_mut();
+        object.class = "Math";
+        object.symbol_properties.insert(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Math"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        drop(object);
+        value
+    });
 
     let object_prototype = namespace(vec![
         (
@@ -9130,10 +9294,13 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
 
     globals.insert(
         "JSON".to_string(),
-        namespace(vec![
-            ("stringify", native_fn("stringify", JSON_STRINGIFY)),
-            ("parse", native_fn("parse", JSON_PARSE)),
-        ]),
+        tagged_namespace(
+            "JSON",
+            vec![
+                ("stringify", native_fn("stringify", JSON_STRINGIFY)),
+                ("parse", native_fn("parse", JSON_PARSE)),
+            ],
+        ),
     );
 
     globals.insert("Array".to_string(), native_fn("Array", ARRAY_CTOR));
@@ -11822,25 +11989,19 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
             },
         },
     );
-    // This method historically came from the virtual array-method fallback.
-    // Materialize it on the real prototype so assignment preserves the
-    // standard non-enumerable descriptor instead of creating an enumerable
-    // own property.
-    prototype.insert_string_property(
-        "reduce".to_string(),
-        PropertyDescriptor::Data {
-            value: native_fn_with_length("reduce", id::ARR_REDUCE, 1),
-            attr: Attribute {
-                writable: true,
-                enumerable: false,
-                configurable: true,
-            },
-        },
-    );
     for (name, native, length) in [
         ("join", id::ARR_JOIN, 1),
         ("reverse", id::ARR_REVERSE, 0),
         ("sort", id::ARR_SORT, 1),
+        ("indexOf", id::ARR_INDEX_OF, 1),
+        ("lastIndexOf", id::ARR_LAST_INDEX_OF, 1),
+        ("map", id::ARR_MAP, 1),
+        ("filter", id::ARR_FILTER, 1),
+        ("forEach", id::ARR_FOR_EACH, 1),
+        ("reduce", id::ARR_REDUCE, 1),
+        ("reduceRight", id::ARR_REDUCE_RIGHT, 1),
+        ("some", id::ARR_SOME, 1),
+        ("every", id::ARR_EVERY, 1),
     ] {
         prototype.insert_string_property(
             name.into(),

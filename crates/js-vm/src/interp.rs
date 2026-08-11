@@ -6100,6 +6100,40 @@ impl Interpreter {
         }
     }
 
+    /// ECMAScript IsCallable, including callable Proxy exotic objects.  Native
+    /// built-ins use this before entering loops so an empty collection still
+    /// rejects a non-callable callback at the algorithm's specified point.
+    pub(crate) fn is_callable_value(&self, value: &Value) -> Result<bool, InterpError> {
+        let mut current = value.clone();
+        loop {
+            // IsCallable observes whether the Proxy exotic object has a
+            // [[Call]] internal method; revocation does not remove [[Call]].
+            // The revoked-handler TypeError is raised only if invocation is
+            // actually attempted. IsArray differs and intentionally routes
+            // through active_proxy below because its algorithm checks the
+            // revoked slot immediately.
+            let proxy = obj_as_object(&current).and_then(|object| object.borrow().proxy.clone());
+            let Some(proxy) = proxy else {
+                return Ok(current.is_function());
+            };
+            current = proxy.target;
+        }
+    }
+
+    /// ECMAScript IsArray, recursively unwrapping Proxy exotic objects and
+    /// preserving the revoked-Proxy TypeError.
+    pub(crate) fn is_array_value(&self, value: &Value) -> Result<bool, InterpError> {
+        let mut current = value.clone();
+        loop {
+            let Some(proxy) = self.active_proxy(&current)? else {
+                return Ok(
+                    obj_as_object(&current).is_some_and(|object| object.borrow().is_exotic_array)
+                );
+            };
+            current = proxy.target;
+        }
+    }
+
     pub(crate) fn get_property_value(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -6630,6 +6664,51 @@ impl Interpreter {
                 InterpError::Internal("CreateDataProperty target is not an object".into())
             })?
             .clone();
+        // ArraySetLength is part of an Array exotic object's
+        // [[DefineOwnProperty]], not a convenience performed by callers.  A
+        // successful definition of an index at or beyond the current length
+        // grows `length`; a non-writable length rejects the definition before
+        // mutating the indexed property.
+        let array_length_after = if handle.borrow().is_exotic_array {
+            let index = match key {
+                js_runtime::object::PropertyKey::String(name) => array_index(name),
+                js_runtime::object::PropertyKey::Symbol(_) => None,
+            };
+            if let Some(index) = index {
+                let data = handle.borrow();
+                let (old_length, writable) = data
+                    .properties
+                    .get("length")
+                    .and_then(|descriptor| match descriptor {
+                        PropertyDescriptor::Data { value, attr } => {
+                            let length = match value.data() {
+                                ValueData::Integer(length) => *length as u32,
+                                ValueData::Number(length) => *length as u32,
+                                _ => return None,
+                            };
+                            Some((length, attr.writable))
+                        }
+                        PropertyDescriptor::Accessor { .. } => None,
+                    })
+                    .ok_or_else(|| {
+                        InterpError::Internal("Array exotic object lost its length".into())
+                    })?;
+                if index as u32 >= old_length {
+                    if !writable {
+                        return Err(InterpError::Throw(type_error(
+                            "cannot define an array index with non-writable length",
+                        )));
+                    }
+                    Some(index as u32 + 1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let extensible = !handle.borrow().non_extensible;
         let descriptor = PropertyDescriptor::Data {
             value,
@@ -6649,6 +6728,13 @@ impl Interpreter {
             },
             extensible,
         )?;
+        if let Some(length) = array_length_after {
+            if !set_array_length(target, length) {
+                return Err(InterpError::Internal(
+                    "Array index definition could not update length".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
