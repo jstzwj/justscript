@@ -735,6 +735,20 @@ fn compile_stmt_with_labels(
         Stmt::With { obj, body, .. } => {
             compile_expr(obj, func, ctx);
             func.emit_bare(Opcode::EnterWith);
+            // WithStatement applies UpdateEmpty to the body's completion. An
+            // empty body therefore produces undefined instead of inheriting a
+            // preceding StatementList value.
+            func.emit_bare(Opcode::SetCompletionUndefined);
+
+            // Restoring the lexical environment is unconditional. Model that
+            // obligation as a finally-only protected region so throw, return,
+            // break, and continue all remove the object Environment Record.
+            // A control-flow jump whose target remains inside the with body
+            // does not cross this handler and therefore keeps the environment.
+            let spec_idx = func.handlers.len() as u16;
+            func.handlers.push(crate::module::HandlerSpec::default());
+            func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+            ctx.handler_depth += 1;
             ctx.with_depth += 1;
             // Push a `with` scope-chain marker so `uses_dynamic_name` can detect
             // that this `with`'s object environment sits on the chain at this
@@ -749,7 +763,20 @@ fn compile_stmt_with_labels(
                 ctx.scopes.pop();
             }
             ctx.with_depth -= 1;
+            ctx.handler_depth -= 1;
+            func.emit_bare(Opcode::TryEnd);
             func.emit_bare(Opcode::LeaveWith);
+            let jump_end = emit_placeholder(func, Opcode::Jump);
+
+            let finally_pc = func.here();
+            func.emit_bare(Opcode::LeaveWith);
+            func.emit_bare(Opcode::FinallyEnd);
+            let end = func.here();
+            patch(func, jump_end, end);
+            func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
+                catch_pc: None,
+                finally_pc: Some(finally_pc),
+            };
         }
     }
     func.annotate_since(start_pc, stmt.span());
@@ -825,7 +852,17 @@ fn compile_decl(
                             dispose_kind_operand,
                         ));
                     }
-                    lower_pattern(&d.name, PatternMode::InitializeBinding, func, ctx);
+                    // A `var` binding is instantiated in the VariableEnvironment,
+                    // but its initializer performs PutValue after ResolveBinding.
+                    // In a `with` body the intervening object Environment Record
+                    // can therefore receive the write. Lexical declarations use
+                    // InitializeBinding against their pre-created cell instead.
+                    let mode = if matches!(kind, js_syntax::ast::stmt::VarKind::Var) {
+                        PatternMode::PutValue
+                    } else {
+                        PatternMode::InitializeBinding
+                    };
+                    lower_pattern(&d.name, mode, func, ctx);
                 // consumes
                 } else if !matches!(kind, js_syntax::ast::stmt::VarKind::Var) {
                     // `let x;` (no initializer): per spec this initializes `x`
@@ -3199,12 +3236,16 @@ fn assign_for_target(target: &ForTarget, func: &mut BytecodeFunction, ctx: &mut 
         func.emit(Instruction::new(Opcode::AddDisposableResource, operand));
     }
     match target {
-        ForTarget::Var(_) => lower_pattern(
-            for_target_pat(target),
-            PatternMode::InitializeBinding,
-            func,
-            ctx,
-        ),
+        ForTarget::Var(decl) => {
+            let mode = match decl.as_ref() {
+                Decl::Var {
+                    kind: js_syntax::ast::stmt::VarKind::Var,
+                    ..
+                } => PatternMode::PutValue,
+                _ => PatternMode::InitializeBinding,
+            };
+            lower_pattern(for_target_pat(target), mode, func, ctx);
+        }
         ForTarget::Pat(pattern) => lower_pattern(pattern, PatternMode::PutValue, func, ctx),
     }
 }

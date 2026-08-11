@@ -3012,12 +3012,8 @@ impl Interpreter {
                 cell.initialize(value).map_err(binding_error_value)?;
             }
             Opcode::EnterWith => {
-                let object = self.top().stack.pop();
-                if object.is_nullish() {
-                    return Err(InterpError::Throw(type_error(
-                        "with object cannot be null or undefined",
-                    )));
-                }
+                let value = self.top().stack.pop();
+                let object = self.to_object(&value)?;
                 self.top().with_environments.push(object);
             }
             Opcode::LeaveWith => {
@@ -3028,11 +3024,17 @@ impl Interpreter {
             Opcode::GetName | Opcode::TypeofName => {
                 let name = constant_string(module, ins.operand);
                 let value = if let Some(object) = self.with_binding_object(modules, &name)? {
-                    self.get_property_value(
+                    let strict = {
+                        let frame = self.frames.last().expect("active frame");
+                        func_ref(module, frame.func_index).is_strict || module.is_module
+                    };
+                    self.get_binding_reference_value(
                         modules,
-                        &object,
-                        &Value::string(name.as_str()),
-                        &object,
+                        &BindingReference::Object {
+                            base: object,
+                            name: name.clone(),
+                            strict,
+                        },
                     )?
                 } else {
                     match self.static_name_value(module, &name) {
@@ -3054,12 +3056,18 @@ impl Interpreter {
                 let value = self.top().stack.pop();
                 let name = constant_string(module, ins.operand);
                 if let Some(object) = self.with_binding_object(modules, &name)? {
-                    self.set_property_value(
+                    let strict = {
+                        let frame = self.frames.last().expect("active frame");
+                        func_ref(module, frame.func_index).is_strict || module.is_module
+                    };
+                    self.put_binding_reference_value(
                         modules,
-                        &object,
-                        &Value::string(name.as_str()),
+                        BindingReference::Object {
+                            base: object,
+                            name,
+                            strict,
+                        },
                         value,
-                        &object,
                     )?;
                 } else {
                     self.set_static_name(module, &name, value)?;
@@ -6469,8 +6477,19 @@ impl Interpreter {
     ) -> Result<Value, InterpError> {
         match reference {
             BindingReference::Declarative(cell) => cell.get().map_err(binding_error_value),
-            BindingReference::Object { base, name, .. } => {
-                self.get_property_value(modules, base, &Value::string(name.as_str()), base)
+            BindingReference::Object { base, name, strict } => {
+                let key = Value::string(name.as_str());
+                if !self.has_property_value(modules, base, &key)? {
+                    if *strict {
+                        return Err(InterpError::Throw(crate::builtins::error_ctor(
+                            &Value::undefined(),
+                            &[Value::string(format!("{name} is not defined"))],
+                            "ReferenceError",
+                        )));
+                    }
+                    return Ok(Value::undefined());
+                }
+                self.get_property_value(modules, base, &key, base)
             }
             BindingReference::Unresolvable { name, .. } => {
                 Err(InterpError::Throw(crate::builtins::error_ctor(
