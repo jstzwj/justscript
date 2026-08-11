@@ -787,6 +787,34 @@ impl Interpreter {
                         }
                     }
                 }
+                // The Object Record of the global environment is the actual
+                // global object, not merely the `realm.globals` lookup cache.
+                // Materialize every intrinsic binding so `this.Array`,
+                // `globalThis.parseInt`, accessor definition, and identifier
+                // lookup all observe the same property identity. Restricted
+                // globals installed above keep their non-writable descriptor.
+                let intrinsic_globals: Vec<_> = realm
+                    .globals
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+                let mut global_object = realm.global_object.borrow_mut();
+                for (name, value) in intrinsic_globals {
+                    if !global_object.properties.contains_key(&name) {
+                        global_object.insert_string_property(
+                            name,
+                            PropertyDescriptor::Data {
+                                value,
+                                attr: js_runtime::object::Attribute {
+                                    writable: true,
+                                    enumerable: false,
+                                    configurable: true,
+                                },
+                            },
+                        );
+                    }
+                }
+                drop(global_object);
                 realm.intrinsics_initialized = true;
             }
         }

@@ -396,7 +396,16 @@ pub mod id {
     pub const MATH_SIN: u16 = 289;
     pub const REGEXP_CTOR: u16 = 290;
     pub const MATH_EXP: u16 = 291;
-    pub const COUNT: u16 = 292;
+    pub const MATH_ACOS: u16 = 292;
+    pub const MATH_ASIN: u16 = 293;
+    pub const MATH_ATAN: u16 = 294;
+    pub const MATH_ATAN2: u16 = 295;
+    pub const MATH_COS: u16 = 296;
+    pub const MATH_LOG: u16 = 297;
+    pub const MATH_RANDOM: u16 = 298;
+    pub const MATH_TAN: u16 = 299;
+    pub const STR_LAST_INDEX_OF: u16 = 300;
+    pub const COUNT: u16 = 301;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -693,11 +702,12 @@ impl Builtin {
                     _ => false,
                 }))
             }
-            STR_CHAR_AT => str_char_at(&this, args),
+            STR_CHAR_AT => return str_char_at(&this, args).map(NativeResult::Value),
             STR_CHAR_CODE_AT => str_char_code_at(&this, args),
             STR_SLICE => str_slice(&this, args),
             STR_SUBSTRING => str_substring(&this, args),
             STR_INDEX_OF => Value::integer(str_index_of(&this, args) as i32),
+            STR_LAST_INDEX_OF => Value::integer(str_last_index_of(&this, args) as i32),
             STR_INCLUDES => Value::boolean(str_index_of(&this, args) >= 0),
             STR_UPPER => str_map(&this, |s| s.to_uppercase()),
             STR_LOWER => str_map(&this, |s| s.to_lowercase()),
@@ -728,6 +738,24 @@ impl Builtin {
             MATH_SQRT => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sqrt()),
             MATH_SIN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sin()),
             MATH_EXP => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).exp()),
+            MATH_ACOS => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).acos()),
+            MATH_ASIN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).asin()),
+            MATH_ATAN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).atan()),
+            MATH_ATAN2 => Value::number(
+                arg_f64(&args, 0)
+                    .unwrap_or(f64::NAN)
+                    .atan2(arg_f64(&args, 1).unwrap_or(f64::NAN)),
+            ),
+            MATH_COS => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).cos()),
+            MATH_LOG => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).ln()),
+            MATH_RANDOM => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.subsec_nanos())
+                    .unwrap_or(0);
+                Value::number(nanos as f64 / (u32::MAX as f64 + 1.0))
+            }
+            MATH_TAN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).tan()),
             MATH_POW => Value::number(
                 arg_f64(&args, 0)
                     .unwrap_or(0.0)
@@ -5437,10 +5465,33 @@ pub(crate) fn construct_builtin(
         // constructor's `.prototype` is the same handle by identity).
         b.proto = proto;
         // The [[XxxData]] internal slot — non-reflectable, family-branded.
+        let primitive = primitive.unwrap();
         b.primitive_slot = Some(js_runtime::object::PrimitiveSlot {
             brand: brand_for_class(class).expect("construct_builtin: known family"),
-            value: primitive.unwrap(),
+            value: primitive.clone(),
         });
+        if let ValueData::String(string) = primitive.data() {
+            for (index, character) in string.as_str().chars().enumerate() {
+                b.insert_string_property(
+                    index.to_string(),
+                    PropertyDescriptor::Data {
+                        value: Value::string(character.to_string()),
+                        attr: Attribute {
+                            writable: false,
+                            enumerable: true,
+                            configurable: false,
+                        },
+                    },
+                );
+            }
+            b.insert_string_property(
+                "length".into(),
+                PropertyDescriptor::Data {
+                    value: Value::integer(string.as_str().encode_utf16().count() as i32),
+                    attr: Attribute::read_only(),
+                },
+            );
+        }
     }
     Ok(Some(Value::object(object)))
 }
@@ -6473,14 +6524,15 @@ fn str_map_wrapper(this: &Value, f: impl Fn(&str) -> String) -> Result<Value, In
     Ok(Value::string(f(string.as_str())))
 }
 
-fn str_char_at(this: &Value, args: Vec<Value>) -> Value {
+fn str_char_at(this: &Value, args: Vec<Value>) -> Result<Value, InterpError> {
     let i = arg_int(&args, 0).unwrap_or(0);
-    if let ValueData::String(s) = this.data() {
+    let string = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::String)?;
+    if let ValueData::String(s) = string.data() {
         if let Some(c) = s.as_str().chars().nth(i as usize) {
-            return Value::string(c.to_string());
+            return Ok(Value::string(c.to_string()));
         }
     }
-    Value::string(String::new())
+    Ok(Value::string(String::new()))
 }
 
 fn str_char_code_at(this: &Value, args: Vec<Value>) -> Value {
@@ -6546,6 +6598,22 @@ fn str_index_of(this: &Value, args: Vec<Value>) -> isize {
             let char_idx = hay[..byte].chars().count();
             return char_idx as isize;
         }
+    }
+    -1
+}
+
+fn str_last_index_of(this: &Value, args: Vec<Value>) -> isize {
+    let needle = arg_str(&args, 0);
+    if let ValueData::String(string) = this.data() {
+        let haystack = string.as_str();
+        let end = arg_int(&args, 1)
+            .map(|index| index.max(0) as usize)
+            .unwrap_or_else(|| haystack.len())
+            .min(haystack.len());
+        return haystack[..end]
+            .rfind(&needle)
+            .map(|byte| haystack[..byte].chars().count() as isize)
+            .unwrap_or(-1);
     }
     -1
 }
@@ -7302,12 +7370,24 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("sqrt", native_fn("sqrt", MATH_SQRT)),
             ("sin", native_fn("sin", MATH_SIN)),
             ("exp", native_fn("exp", MATH_EXP)),
+            ("acos", native_fn("acos", MATH_ACOS)),
+            ("asin", native_fn("asin", MATH_ASIN)),
+            ("atan", native_fn("atan", MATH_ATAN)),
+            ("atan2", native_fn("atan2", MATH_ATAN2)),
+            ("cos", native_fn("cos", MATH_COS)),
+            ("log", native_fn("log", MATH_LOG)),
+            ("random", native_fn("random", MATH_RANDOM)),
+            ("tan", native_fn("tan", MATH_TAN)),
             ("pow", native_fn("pow", MATH_POW)),
             ("sign", native_fn("sign", MATH_SIGN)),
             ("PI", Value::number(std::f64::consts::PI)),
             ("E", Value::number(std::f64::consts::E)),
             ("LN2", Value::number(std::f64::consts::LN_2)),
             ("LN10", Value::number(std::f64::consts::LN_10)),
+            ("LOG2E", Value::number(std::f64::consts::LOG2_E)),
+            ("LOG10E", Value::number(std::f64::consts::LOG10_E)),
+            ("SQRT1_2", Value::number(std::f64::consts::FRAC_1_SQRT_2)),
+            ("SQRT2", Value::number(std::f64::consts::SQRT_2)),
         ]),
     );
 
@@ -9784,6 +9864,23 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
             },
         },
     );
+    for (name, native, length) in [
+        ("join", id::ARR_JOIN, 1),
+        ("reverse", id::ARR_REVERSE, 0),
+        ("sort", id::ARR_SORT, 1),
+    ] {
+        prototype.insert_string_property(
+            name.into(),
+            PropertyDescriptor::Data {
+                value: native_fn_with_length(name, native, length),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
 }
 
 pub fn install_iterator_builtins(
@@ -10664,11 +10761,30 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                     );
                 }
                 PrimitiveBrand::String => {
+                    for (name, native, length) in [
+                        ("charAt", STR_CHAR_AT, 1),
+                        ("charCodeAt", STR_CHAR_CODE_AT, 1),
+                        ("indexOf", STR_INDEX_OF, 1),
+                        ("lastIndexOf", STR_LAST_INDEX_OF, 1),
+                        ("split", STR_SPLIT, 2),
+                        ("substring", STR_SUBSTRING, 2),
+                        ("toLowerCase", STR_LOWER, 0),
+                        ("toUpperCase", STR_UPPER, 0),
+                        ("trim", STR_TRIM, 0),
+                    ] {
+                        b.insert_string_property(
+                            name.into(),
+                            PropertyDescriptor::Data {
+                                value: native_fn_with_length(name, native, length),
+                                attr: method_attr,
+                            },
+                        );
+                    }
                     b.insert_string_property(
-                        "trim".into(),
+                        "length".into(),
                         PropertyDescriptor::Data {
-                            value: native_fn("trim", STR_TRIM),
-                            attr: method_attr,
+                            value: Value::integer(0),
+                            attr: Attribute::read_only(),
                         },
                     );
                 }
