@@ -92,6 +92,10 @@ pub struct PromiseData {
 pub struct ProxyData {
     pub target: Value,
     pub handler: Value,
+    /// Revocation is an internal slot on the Proxy exotic object. The revoke
+    /// function retains the same object handle, so every internal method sees
+    /// this transition without exposing mutable state as a JavaScript property.
+    pub revoked: bool,
 }
 
 /// Which primitive family owns a wrapper object's `primitive_value` internal

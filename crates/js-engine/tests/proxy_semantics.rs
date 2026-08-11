@@ -62,3 +62,67 @@ fn proxy_own_keys_rejects_non_property_keys() {
          assert.sameValue(threw, true);"
     ));
 }
+
+#[test]
+fn callable_proxy_dispatches_apply_trap_and_preserves_typeof() {
+    assert!(sync_pass(
+        "var calls = 0;
+         function target(value) { return value + 1; }
+         var proxy = new Proxy(target, {
+           apply: function (fn, receiver, args) {
+             calls++;
+             assert.sameValue(fn, target);
+             return fn.call(receiver, args[0]) + 10;
+           }
+         });
+         assert.sameValue(typeof proxy, 'function');
+         assert.sameValue(proxy(2), 13);
+         assert.sameValue(calls, 1);"
+    ));
+}
+
+#[test]
+fn constructable_proxy_dispatches_construct_trap() {
+    assert!(sync_pass(
+        "function Target(value) { this.value = value; }
+         var proxy = new Proxy(Target, {
+           construct: function (fn, args, newTarget) {
+             assert.sameValue(fn, Target);
+             assert.sameValue(newTarget, proxy);
+             return { value: args[0] + 10 };
+           }
+         });
+         assert.sameValue(new proxy(2).value, 12);"
+    ));
+}
+
+#[test]
+fn revocation_keeps_callability_identity_but_disables_internal_methods() {
+    assert!(sync_pass(
+        "var record = Proxy.revocable(function () { return 1; }, {});
+         assert.sameValue(typeof record.proxy, 'function');
+         record.revoke();
+         record.revoke();
+         assert.sameValue(typeof record.proxy, 'function');
+         for (var operation of [
+           function () { record.proxy(); },
+           function () { record.proxy.x; },
+           function () { record.proxy.x = 1; },
+           function () { 'x' in record.proxy; },
+           function () { ({ ...record.proxy }); }
+         ]) {
+           var threw = false;
+           try { operation(); } catch (error) { threw = error instanceof TypeError; }
+           assert.sameValue(threw, true);
+         }"
+    ));
+}
+
+#[test]
+fn non_callable_proxy_stays_object_after_revocation() {
+    assert!(sync_pass(
+        "var record = Proxy.revocable({}, {});
+         record.revoke();
+         assert.sameValue(typeof record.proxy, 'object');"
+    ));
+}

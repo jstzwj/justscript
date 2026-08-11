@@ -3745,7 +3745,7 @@ impl Interpreter {
                         configurable: true,
                     },
                 };
-                let proxy = { handle.borrow().proxy.clone() };
+                let proxy = self.active_proxy(&object)?;
                 let defined = if let Some(proxy) = proxy {
                     let trap = self.get_property_value(
                         modules,
@@ -5888,6 +5888,22 @@ impl Interpreter {
         self.call_value(modules, method, vec![argument], iterator.clone())
     }
 
+    /// Read a Proxy's shared internal slots. Revocation is checked at every
+    /// exotic-object entry point so property access, calls and construction
+    /// cannot diverge after the revoke function flips the slot.
+    fn active_proxy(
+        &self,
+        value: &Value,
+    ) -> Result<Option<js_runtime::object::ProxyData>, InterpError> {
+        let proxy = obj_as_object(value).and_then(|object| object.borrow().proxy.clone());
+        match proxy {
+            Some(proxy) if proxy.revoked => Err(InterpError::Throw(type_error(
+                "operation on a revoked Proxy",
+            ))),
+            proxy => Ok(proxy),
+        }
+    }
+
     pub(crate) fn get_property_value(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -5895,8 +5911,7 @@ impl Interpreter {
         key: &Value,
         receiver: &Value,
     ) -> Result<Value, InterpError> {
-        if let Some(proxy) = obj_as_object(object).and_then(|object| object.borrow().proxy.clone())
-        {
+        if let Some(proxy) = self.active_proxy(object)? {
             let trap = self.get_property_value(
                 modules,
                 &proxy.handler,
@@ -6130,8 +6145,7 @@ impl Interpreter {
         source: &Value,
     ) -> Result<Vec<js_runtime::object::PropertyKey>, InterpError> {
         // Proxy exotic object: route through the `ownKeys` trap.
-        if let Some(proxy) = obj_as_object(source).and_then(|object| object.borrow().proxy.clone())
-        {
+        if let Some(proxy) = self.active_proxy(source)? {
             let trap = self.get_property_value(
                 modules,
                 &proxy.handler,
@@ -6276,8 +6290,7 @@ impl Interpreter {
         source: &Value,
         key: &js_runtime::object::PropertyKey,
     ) -> Result<Option<PropertyDescriptor>, InterpError> {
-        if let Some(proxy) = obj_as_object(source).and_then(|object| object.borrow().proxy.clone())
-        {
+        if let Some(proxy) = self.active_proxy(source)? {
             let trap = self.get_property_value(
                 modules,
                 &proxy.handler,
@@ -6535,8 +6548,7 @@ impl Interpreter {
         object: &Value,
         key: &Value,
     ) -> Result<bool, InterpError> {
-        if let Some(proxy) = obj_as_object(object).and_then(|object| object.borrow().proxy.clone())
-        {
+        if let Some(proxy) = self.active_proxy(object)? {
             let trap = self.get_property_value(
                 modules,
                 &proxy.handler,
@@ -6587,8 +6599,7 @@ impl Interpreter {
             return Ok(false);
         }
         seen.push(identity);
-        if let Some(proxy) = obj_as_object(object).and_then(|object| object.borrow().proxy.clone())
-        {
+        if let Some(proxy) = self.active_proxy(object)? {
             let trap = self.get_property_value(
                 modules,
                 &proxy.handler,
@@ -7050,8 +7061,7 @@ impl Interpreter {
         value: Value,
         receiver: &Value,
     ) -> Result<bool, InterpError> {
-        if let Some(proxy) = obj_as_object(object).and_then(|object| object.borrow().proxy.clone())
-        {
+        if let Some(proxy) = self.active_proxy(object)? {
             let trap = self.get_property_value(
                 modules,
                 &proxy.handler,
@@ -7196,9 +7206,7 @@ impl Interpreter {
         key: &Value,
         value: Value,
     ) -> Result<bool, InterpError> {
-        if let Some(proxy) =
-            obj_as_object(receiver).and_then(|object| object.borrow().proxy.clone())
-        {
+        if let Some(proxy) = self.active_proxy(receiver)? {
             return self.define_proxy_receiver_property(modules, proxy, key, value);
         }
         if let Some(view) =
@@ -7443,6 +7451,40 @@ impl Interpreter {
                 .is_some_and(|function| function.is_constructor)
         {
             return Err(InterpError::Throw(type_error("value is not a constructor")));
+        }
+
+        // Proxy exotic [[Construct]] delegates to the target or invokes the
+        // handler's `construct` trap. The Proxy's own function payload exists
+        // only to carry callability/constructability; target execution always
+        // flows through this internal-method boundary.
+        if let Some(proxy) = self.active_proxy(&target)? {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("construct"),
+                &proxy.handler,
+            )?;
+            if trap.is_undefined() {
+                return self.construct_value(modules, proxy.target, args, new_target);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy construct trap is not callable",
+                )));
+            }
+            let arguments = make_array(args, self.array_prototype());
+            let result = self.call_value(
+                modules,
+                trap,
+                vec![proxy.target, arguments, new_target],
+                proxy.handler,
+            )?;
+            if !result.is_object() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy construct trap must return an object",
+                )));
+            }
+            return Ok(result);
         }
 
         // BoundFunctionExoticObject.[[Construct]] delegates to its target,
@@ -9882,6 +9924,44 @@ impl Interpreter {
         is_construct: bool,
         new_target: Option<Value>,
     ) -> Result<(), InterpError> {
+        if let Some(proxy) = self.active_proxy(&callee)? {
+            if !proxy.target.is_function() {
+                return Err(InterpError::Throw(type_error(if is_construct {
+                    "value is not a constructor"
+                } else {
+                    "value is not callable"
+                })));
+            }
+            if is_construct {
+                return Err(InterpError::Internal(
+                    "Proxy construction bypassed construct_value".into(),
+                ));
+            }
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("apply"),
+                &proxy.handler,
+            )?;
+            let result = if trap.is_undefined() {
+                self.call_value(modules, proxy.target, args, this)?
+            } else {
+                if !trap.is_function() {
+                    return Err(InterpError::Throw(type_error(
+                        "Proxy apply trap is not callable",
+                    )));
+                }
+                let arguments = make_array(args, self.array_prototype());
+                self.call_value(
+                    modules,
+                    trap,
+                    vec![proxy.target, this, arguments],
+                    proxy.handler,
+                )?
+            };
+            self.top().stack.push(result);
+            return Ok(());
+        }
         let f = match callee.as_function() {
             Some(f) => f.clone(),
             None => {

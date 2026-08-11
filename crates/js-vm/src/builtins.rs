@@ -405,7 +405,9 @@ pub mod id {
     pub const MATH_RANDOM: u16 = 298;
     pub const MATH_TAN: u16 = 299;
     pub const STR_LAST_INDEX_OF: u16 = 300;
-    pub const COUNT: u16 = 301;
+    pub const PROXY_REVOCABLE: u16 = 301;
+    pub const PROXY_REVOKE: u16 = 302;
+    pub const COUNT: u16 = 303;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1336,7 +1338,9 @@ impl Builtin {
                     interp.perform_promise_all(module, iterable)?,
                 ));
             }
-            PROXY_CTOR => return proxy_constructor(&args),
+            PROXY_CTOR => return proxy_constructor(&args, is_construct),
+            PROXY_REVOCABLE => return proxy_revocable(interp, &args),
+            PROXY_REVOKE => return proxy_revoke(_f),
             // Test262 `%AbstractModuleSource%` host constructor. Returns a fresh
             // ModuleSource object tagged with this constructor identity so the
             // existing `instanceof` machinery recognises it.
@@ -2402,9 +2406,7 @@ fn promise_resolve(
     promise_resolved(interp, modules, value)
 }
 
-fn proxy_constructor(args: &[Value]) -> Result<NativeResult, InterpError> {
-    let target = args.first().cloned().unwrap_or_else(Value::undefined);
-    let handler = args.get(1).cloned().unwrap_or_else(Value::undefined);
+fn create_proxy(target: Value, handler: Value) -> Result<Value, InterpError> {
     if crate::interp::obj_as_object(&target).is_none()
         || crate::interp::obj_as_object(&handler).is_none()
     {
@@ -2416,9 +2418,69 @@ fn proxy_constructor(args: &[Value]) -> Result<NativeResult, InterpError> {
     {
         let mut data = object.borrow_mut();
         data.class = "Proxy";
-        data.proxy = Some(js_runtime::object::ProxyData { target, handler });
+        data.callable = target.is_function();
+        data.proxy = Some(js_runtime::object::ProxyData {
+            target: target.clone(),
+            handler,
+            revoked: false,
+        });
     }
-    Ok(NativeResult::Value(Value::object(object)))
+    if let Some(target_function) = target.as_function() {
+        let mut proxy_function = target_function.clone();
+        proxy_function.object = object;
+        Ok(Value::function(proxy_function))
+    } else {
+        Ok(Value::object(object))
+    }
+}
+
+fn proxy_constructor(args: &[Value], is_construct: bool) -> Result<NativeResult, InterpError> {
+    if !is_construct {
+        return Err(InterpError::Throw(type_error_value(
+            "Proxy constructor requires new",
+        )));
+    }
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    let handler = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    Ok(NativeResult::Value(create_proxy(target, handler)?))
+}
+
+fn proxy_revocable(interp: &Interpreter, args: &[Value]) -> Result<NativeResult, InterpError> {
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    let handler = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let proxy = create_proxy(target, handler)?;
+    let proxy_object = crate::interp::obj_as_object(&proxy)
+        .cloned()
+        .ok_or_else(|| InterpError::Internal("created Proxy has no object identity".into()))?;
+
+    let mut revoke = JsFunction::new_with_length("", 0, 0, 0);
+    revoke.native = Some(id::PROXY_REVOKE);
+    revoke.bound_object = Some(proxy_object);
+    revoke
+        .object
+        .borrow_mut()
+        .remove_string_property("prototype");
+
+    let result = js_runtime::object::ObjectData::new_handle();
+    result.borrow_mut().proto = interp.object_prototype();
+    result.borrow_mut().insert_string_property(
+        "proxy".into(),
+        js_runtime::object::PropertyDescriptor::data(proxy),
+    );
+    result.borrow_mut().insert_string_property(
+        "revoke".into(),
+        js_runtime::object::PropertyDescriptor::data(Value::function(revoke)),
+    );
+    Ok(NativeResult::Value(Value::object(result)))
+}
+
+fn proxy_revoke(function: &JsFunction) -> Result<NativeResult, InterpError> {
+    if let Some(object) = &function.bound_object {
+        if let Some(proxy) = object.borrow_mut().proxy.as_mut() {
+            proxy.revoked = true;
+        }
+    }
+    Ok(NativeResult::Value(Value::undefined()))
 }
 
 fn promise_constructor(
@@ -7645,7 +7707,21 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("String".to_string(), native_fn("String", STRING_FN));
     globals.insert("Boolean".to_string(), native_fn("Boolean", BOOLEAN_FN));
     globals.insert("Promise".to_string(), native_fn("Promise", PROMISE_CTOR));
-    globals.insert("Proxy".to_string(), native_fn("Proxy", PROXY_CTOR));
+    let proxy_ctor = native_fn("Proxy", PROXY_CTOR);
+    if let Some(function) = proxy_ctor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "revocable".into(),
+            js_runtime::object::PropertyDescriptor::Data {
+                value: native_fn_with_length("revocable", PROXY_REVOCABLE, 2),
+                attr: js_runtime::object::Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    globals.insert("Proxy".to_string(), proxy_ctor);
     globals.insert("RegExp".to_string(), native_fn("RegExp", REGEXP_CTOR));
     let date_ctor = native_fn("Date", DATE_CTOR);
     if let Some(function) = date_ctor.as_function() {
