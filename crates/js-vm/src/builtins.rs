@@ -715,9 +715,15 @@ impl Builtin {
             STR_CHAR_CODE_AT => str_char_code_at(&this, args),
             STR_SLICE => str_slice(&this, args),
             STR_SUBSTRING => str_substring(&this, args),
-            STR_INDEX_OF => Value::integer(str_index_of(&this, args) as i32),
-            STR_LAST_INDEX_OF => Value::integer(str_last_index_of(&this, args) as i32),
-            STR_INCLUDES => Value::boolean(str_index_of(&this, args) >= 0),
+            STR_INDEX_OF => return str_index_of(interp, module, &this, args, false),
+            STR_LAST_INDEX_OF => return str_index_of(interp, module, &this, args, true),
+            STR_INCLUDES => {
+                let NativeResult::Value(index) = str_index_of(interp, module, &this, args, false)?
+                else {
+                    unreachable!("string search never suspends")
+                };
+                Value::boolean(!matches!(index.data(), ValueData::Integer(-1)))
+            }
             STR_UPPER => str_map(&this, |s| s.to_uppercase()),
             STR_LOWER => str_map(&this, |s| s.to_lowercase()),
             STR_TRIM => {
@@ -728,8 +734,8 @@ impl Builtin {
             STR_CONCAT => str_concat(&this, args),
             STR_PAD_START => str_pad(&this, args, true),
             STR_PAD_END => str_pad(&this, args, false),
-            STR_STARTS_WITH => str_starts_ends(&this, args, true),
-            STR_ENDS_WITH => str_starts_ends(&this, args, false),
+            STR_STARTS_WITH => return str_starts_ends(interp, module, &this, args, true),
+            STR_ENDS_WITH => return str_starts_ends(interp, module, &this, args, false),
             STR_REPLACE => return str_replace(interp, module, &this, args),
             STR_AT => str_at(&this, args),
             // ---- globals ----
@@ -8104,36 +8110,76 @@ fn str_substring(this: &Value, args: Vec<Value>) -> Value {
     Value::undefined()
 }
 
-fn str_index_of(this: &Value, args: Vec<Value>) -> isize {
-    let needle = arg_str(&args, 0);
-    let from = arg_int(&args, 1).unwrap_or(0).max(0) as usize;
-    if let ValueData::String(s) = this.data() {
-        // Byte-based substring search suffices for BMP; convert found offset to
-        // char index.
-        let hay: &str = s.as_str();
-        if let Some(rel) = hay[from..].find(&needle) {
-            let byte = from + rel;
-            let char_idx = hay[..byte].chars().count();
-            return char_idx as isize;
-        }
-    }
-    -1
+fn string_search_value(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<Vec<u16>, InterpError> {
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    Ok(crate::interp::to_string_of_primitive(&primitive)?
+        .encode_utf16()
+        .collect())
 }
 
-fn str_last_index_of(this: &Value, args: Vec<Value>) -> isize {
-    let needle = arg_str(&args, 0);
-    if let ValueData::String(string) = this.data() {
-        let haystack = string.as_str();
-        let end = arg_int(&args, 1)
-            .map(|index| index.max(0) as usize)
-            .unwrap_or_else(|| haystack.len())
-            .min(haystack.len());
-        return haystack[..end]
-            .rfind(&needle)
-            .map(|byte| haystack[..byte].chars().count() as isize)
-            .unwrap_or(-1);
+fn string_position(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Option<&Value>,
+    default: usize,
+    length: usize,
+) -> Result<usize, InterpError> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let position = to_integer_or_infinity(interp, module, value.clone())?;
+    Ok(if position <= 0.0 {
+        0
+    } else if position >= length as f64 {
+        length
+    } else {
+        position as usize
+    })
+}
+
+fn str_index_of(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    from_end: bool,
+) -> Result<NativeResult, InterpError> {
+    if this.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "String search receiver is null or undefined",
+        )));
     }
-    -1
+    let haystack = string_search_value(interp, module, this.clone())?;
+    let needle = string_search_value(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let start = string_position(
+        interp,
+        module,
+        args.get(1),
+        if from_end { haystack.len() } else { 0 },
+        haystack.len(),
+    )?;
+    let result = if needle.len() > haystack.len() {
+        None
+    } else if from_end {
+        let latest = start.min(haystack.len() - needle.len());
+        (0..=latest)
+            .rev()
+            .find(|&index| haystack[index..].starts_with(&needle))
+    } else {
+        (start..=haystack.len() - needle.len())
+            .find(|&index| haystack[index..].starts_with(&needle))
+    };
+    Ok(NativeResult::Value(Value::integer(
+        result.map_or(-1, |index| index as i32),
+    )))
 }
 
 fn str_repeat(this: &Value, args: Vec<Value>) -> Value {
@@ -8307,23 +8353,40 @@ fn str_pad(this: &Value, args: Vec<Value>, is_start: bool) -> Value {
     }
 }
 
-fn str_starts_ends(this: &Value, args: Vec<Value>, is_starts: bool) -> Value {
-    if let ValueData::String(s) = this.data() {
-        let needle = arg_str(&args, 0);
-        let hay = s.as_str();
-        let res = if is_starts {
-            let start = arg_int(&args, 1).unwrap_or(0).max(0) as usize;
-            hay[start..].starts_with(&needle)
-        } else {
-            let end = match arg_int(&args, 1) {
-                Some(e) => (e.max(0) as usize).min(hay.len()),
-                None => hay.len(),
-            };
-            hay[..end].ends_with(&needle)
-        };
-        return Value::boolean(res);
+fn str_starts_ends(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    is_starts: bool,
+) -> Result<NativeResult, InterpError> {
+    if this.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "String search receiver is null or undefined",
+        )));
     }
-    Value::boolean(false)
+    let haystack = string_search_value(interp, module, this.clone())?;
+    let needle = string_search_value(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let position = string_position(
+        interp,
+        module,
+        args.get(1),
+        if is_starts { 0 } else { haystack.len() },
+        haystack.len(),
+    )?;
+    let matches = if is_starts {
+        haystack
+            .get(position..position.saturating_add(needle.len()))
+            .is_some_and(|candidate| candidate == needle)
+    } else {
+        let start = position.saturating_sub(needle.len());
+        position >= needle.len() && haystack.get(start..position) == Some(needle.as_slice())
+    };
+    Ok(NativeResult::Value(Value::boolean(matches)))
 }
 
 /// `String.prototype.replace(search, replacement)` — supports:
