@@ -662,7 +662,8 @@ pub mod id {
     pub const TEMPORAL_INSTANT_TO_LOCALE_STRING: u16 = 544;
     pub const TEMPORAL_INSTANT_VALUE_OF: u16 = 545;
     pub const TEMPORAL_ZONED_DATE_TIME_TO_INSTANT: u16 = 546;
-    pub const COUNT: u16 = 547;
+    pub const MATH_TRUNC: u16 = 547;
+    pub const COUNT: u16 = 548;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -976,6 +977,17 @@ impl Builtin {
             MATH_FLOOR => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).floor()),
             MATH_CEIL => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).ceil()),
             MATH_ROUND => Value::number(math_round(arg_f64(&args, 0).unwrap_or(f64::NAN))),
+            MATH_TRUNC => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let primitive =
+                    interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+                let number = crate::interp::to_number_of_primitive(&primitive)?;
+                Value::number(match number.data() {
+                    ValueData::Integer(value) => f64::from(*value),
+                    ValueData::Number(value) => value.trunc(),
+                    _ => unreachable!("ToNumber returned a non-number"),
+                })
+            }
             MATH_SQRT => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sqrt()),
             MATH_SIN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sin()),
             MATH_EXP => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).exp()),
@@ -13627,6 +13639,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 ("floor", native_fn("floor", MATH_FLOOR)),
                 ("ceil", native_fn("ceil", MATH_CEIL)),
                 ("round", native_fn("round", MATH_ROUND)),
+                ("trunc", native_fn_with_length("trunc", MATH_TRUNC, 1)),
                 ("sqrt", native_fn("sqrt", MATH_SQRT)),
                 ("sin", native_fn("sin", MATH_SIN)),
                 ("exp", native_fn("exp", MATH_EXP)),

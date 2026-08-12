@@ -45,3 +45,23 @@ assert.sameValue((1e21).toFixed(100), "1e+21");
 "#,
     ));
 }
+
+#[test]
+fn math_trunc_uses_observable_to_number_and_preserves_special_values() {
+    assert!(pass(
+        r#"
+let calls = 0;
+const value = { valueOf() { calls++; return -3.75; } };
+assert.sameValue(Math.trunc(value), -3);
+assert.sameValue(calls, 1);
+assert.sameValue(Math.trunc.length, 1);
+assert.sameValue(Math.trunc.name, "trunc");
+assert.sameValue(Object.is(Math.trunc(-0), -0), true);
+assert.sameValue(Number.isNaN(Math.trunc(NaN)), true);
+assert.sameValue(Math.trunc(Infinity), Infinity);
+assert.sameValue(Math.trunc(-Infinity), -Infinity);
+assert.throws(TypeError, () => Math.trunc(Symbol()));
+assert.throws(TypeError, () => Math.trunc(1n));
+"#,
+    ));
+}
