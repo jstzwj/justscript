@@ -488,7 +488,9 @@ pub mod id {
     pub const TYPED_ARRAY_PROTO_REDUCE_RIGHT: u16 = 370;
     pub const TYPED_ARRAY_PROTO_FILL: u16 = 371;
     pub const ARR_UNSHIFT: u16 = 372;
-    pub const COUNT: u16 = 373;
+    pub const TYPED_ARRAY_PROTO_MAP: u16 = 373;
+    pub const TYPED_ARRAY_PROTO_FILTER: u16 = 374;
+    pub const COUNT: u16 = 375;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1739,6 +1741,8 @@ impl Builtin {
                 return typed_array_reduce(interp, module, &this, &args, true)
             }
             TYPED_ARRAY_PROTO_FILL => return typed_array_fill(interp, module, &this, &args),
+            TYPED_ARRAY_PROTO_MAP => return typed_array_map(interp, module, &this, &args),
+            TYPED_ARRAY_PROTO_FILTER => return typed_array_filter(interp, module, &this, &args),
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
@@ -4512,6 +4516,70 @@ fn typed_array_fill(
     Ok(NativeResult::Value(this.clone()))
 }
 
+fn typed_array_map(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    let callback = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&callback)? {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray map callback is not callable",
+        )));
+    }
+    let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let (target, target_view) =
+        typed_array_species_create(interp, module, this, view.kind, length)?;
+    for index in 0..length {
+        let value = view.get(index).unwrap_or_else(Value::undefined);
+        let mapped = interp.call_value(
+            module,
+            callback.clone(),
+            vec![value, Value::number(index as f64), this.clone()],
+            this_arg.clone(),
+        )?;
+        store_typed_array_element(interp, module, &target_view, index, mapped)?;
+    }
+    Ok(NativeResult::Value(target))
+}
+
+fn typed_array_filter(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    let callback = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&callback)? {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray filter callback is not callable",
+        )));
+    }
+    let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let mut kept = Vec::new();
+    for index in 0..length {
+        let value = view.get(index).unwrap_or_else(Value::undefined);
+        let selected = interp.call_value(
+            module,
+            callback.clone(),
+            vec![value.clone(), Value::number(index as f64), this.clone()],
+            this_arg.clone(),
+        )?;
+        if is_truthy(&selected) {
+            kept.push(value);
+        }
+    }
+    let (target, target_view) =
+        typed_array_species_create(interp, module, this, view.kind, kept.len())?;
+    for (index, value) in kept.into_iter().enumerate() {
+        store_typed_array_element(interp, module, &target_view, index, value)?;
+    }
+    Ok(NativeResult::Value(target))
+}
+
 fn typed_array_subarray(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -6261,14 +6329,19 @@ fn typed_array_from_buffer(
         Some(length)
     } else {
         let data = storage.borrow();
-        if byte_offset > data.bytes.len() || (data.bytes.len() - byte_offset) % bpe != 0 {
+        if byte_offset > data.bytes.len() {
             return Err(InterpError::Throw(range_error_value(
-                "ArrayBuffer byte length is not aligned for this TypedArray",
+                "TypedArray byteOffset is outside the ArrayBuffer",
             )));
         }
         if data.max_byte_length.is_some() {
             None
         } else {
+            if (data.bytes.len() - byte_offset) % bpe != 0 {
+                return Err(InterpError::Throw(range_error_value(
+                    "ArrayBuffer byte length is not aligned for this TypedArray",
+                )));
+            }
             Some((data.bytes.len() - byte_offset) / bpe)
         }
     };
@@ -15884,6 +15957,8 @@ pub fn install_iterator_builtins(
         ("reduce", id::TYPED_ARRAY_PROTO_REDUCE, 1),
         ("reduceRight", id::TYPED_ARRAY_PROTO_REDUCE_RIGHT, 1),
         ("fill", id::TYPED_ARRAY_PROTO_FILL, 1),
+        ("map", id::TYPED_ARRAY_PROTO_MAP, 1),
+        ("filter", id::TYPED_ARRAY_PROTO_FILTER, 1),
     ] {
         install_method(&typed_array_proto, name, make_method(name, native, length));
     }
@@ -15944,6 +16019,22 @@ pub fn install_iterator_builtins(
             PropertyDescriptor::Data {
                 value: make_method("of", id::TYPED_ARRAY_OF, 0),
                 attr: method_attr,
+            },
+        );
+        object.insert_symbol_property(
+            js_runtime::value::JsSymbol::species().id,
+            PropertyDescriptor::Accessor {
+                get: Some(make_method(
+                    "get [Symbol.species]",
+                    id::ARRAY_BUFFER_SPECIES,
+                    0,
+                )),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
             },
         );
     }
