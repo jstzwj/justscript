@@ -684,7 +684,43 @@ pub mod id {
     pub const TEMPORAL_PLAIN_DATE_TIME_WITH: u16 = 566;
     pub const TEMPORAL_ZONED_DATE_TIME_WITH: u16 = 567;
     pub const TEMPORAL_PLAIN_DATE_TO_ZONED_DATE_TIME: u16 = 568;
-    pub const COUNT: u16 = 569;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_CTOR: u16 = 569;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_FROM: u16 = 570;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_MONTH_CODE: u16 = 571;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_DAY: u16 = 572;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_CALENDAR_ID: u16 = 573;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_EQUALS: u16 = 574;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_TO_PLAIN_DATE: u16 = 575;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_TO_STRING: u16 = 576;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_TO_JSON: u16 = 577;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_TO_LOCALE_STRING: u16 = 578;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_VALUE_OF: u16 = 579;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_CTOR: u16 = 580;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_FROM: u16 = 581;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_COMPARE: u16 = 582;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_YEAR: u16 = 583;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_MONTH: u16 = 584;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_MONTH_CODE: u16 = 585;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_DAYS_IN_MONTH: u16 = 586;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_DAYS_IN_YEAR: u16 = 587;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_MONTHS_IN_YEAR: u16 = 588;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_IN_LEAP_YEAR: u16 = 589;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_CALENDAR_ID: u16 = 590;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_ERA: u16 = 591;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_ERA_YEAR: u16 = 592;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_EQUALS: u16 = 593;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_TO_PLAIN_DATE: u16 = 594;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_TO_STRING: u16 = 595;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_TO_JSON: u16 = 596;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_TO_LOCALE_STRING: u16 = 597;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_VALUE_OF: u16 = 598;
+    pub const TEMPORAL_PLAIN_MONTH_DAY_WITH: u16 = 599;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_WITH: u16 = 600;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_ADD: u16 = 601;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_SUBTRACT: u16 = 602;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_UNTIL: u16 = 603;
+    pub const TEMPORAL_PLAIN_YEAR_MONTH_SINCE: u16 = 604;
+    pub const COUNT: u16 = 605;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -2102,6 +2138,261 @@ impl Builtin {
                     )
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_zoned_date_time_object(interp, zoned).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.PlainMonthDay constructor requires new",
+                )))
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_FROM => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let options = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let month_day = to_temporal_plain_month_day(interp, module, value, options)?;
+                return temporal_plain_month_day_object(interp, month_day).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_MONTH_CODE
+            | TEMPORAL_PLAIN_MONTH_DAY_DAY
+            | TEMPORAL_PLAIN_MONTH_DAY_CALENDAR_ID => {
+                let month_day = temporal_plain_month_day_value(&this)?;
+                match self.id {
+                    TEMPORAL_PLAIN_MONTH_DAY_MONTH_CODE => {
+                        Value::string(month_day.month_code().as_str())
+                    }
+                    TEMPORAL_PLAIN_MONTH_DAY_DAY => Value::integer(i32::from(month_day.day())),
+                    TEMPORAL_PLAIN_MONTH_DAY_CALENDAR_ID => Value::string(month_day.calendar_id()),
+                    _ => unreachable!(),
+                }
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_EQUALS => {
+                let month_day = temporal_plain_month_day_value(&this)?;
+                let other = to_temporal_plain_month_day(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                Value::boolean(month_day == other)
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_TO_PLAIN_DATE => {
+                let month_day = temporal_plain_month_day_value(&this)?;
+                let fields = args.first().cloned().unwrap_or_else(Value::undefined);
+                if !fields.is_object() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Temporal.PlainMonthDay.toPlainDate requires an object",
+                    )));
+                }
+                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let result = month_day
+                    .to_plain_date(Some(
+                        temporal_rs::fields::CalendarFields::new().with_optional_year(year),
+                    ))
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_date_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_TO_STRING => {
+                let month_day = temporal_plain_month_day_value(&this)?;
+                let display = temporal_display_calendar_option(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                Value::string(month_day.to_ixdtf_string(display))
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_TO_JSON | TEMPORAL_PLAIN_MONTH_DAY_TO_LOCALE_STRING => {
+                let month_day = temporal_plain_month_day_value(&this)?;
+                Value::string(
+                    month_day.to_ixdtf_string(temporal_rs::options::DisplayCalendar::Auto),
+                )
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_VALUE_OF => {
+                temporal_plain_month_day_value(&this)?;
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.PlainMonthDay cannot be converted to a primitive value",
+                )));
+            }
+            TEMPORAL_PLAIN_MONTH_DAY_WITH => {
+                let month_day = temporal_plain_month_day_value(&this)?;
+                let fields = args.first().cloned().unwrap_or_else(Value::undefined);
+                temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
+                let day = temporal_positive_u8_field(
+                    temporal_integer_field(interp, module, &fields, "day")?,
+                    "day",
+                )?;
+                let month = temporal_positive_u8_field(
+                    temporal_integer_field(interp, module, &fields, "month")?,
+                    "month",
+                )?;
+                let month_code = temporal_month_code_field(interp, module, &fields)?;
+                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let overflow = temporal_overflow_option(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let calendar_fields = temporal_rs::fields::CalendarFields::new()
+                    .with_optional_year(year)
+                    .with_optional_month(month)
+                    .with_optional_month_code(month_code)
+                    .with_optional_day(day);
+                let result = month_day
+                    .with(calendar_fields, Some(overflow))
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_month_day_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.PlainYearMonth constructor requires new",
+                )))
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_FROM => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let options = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let year_month = to_temporal_plain_year_month(interp, module, value, options)?;
+                return temporal_plain_year_month_object(interp, year_month)
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_COMPARE => {
+                let one = to_temporal_plain_year_month(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                let two = to_temporal_plain_year_month(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                Value::integer(match one.compare_iso(&two) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_YEAR
+            | TEMPORAL_PLAIN_YEAR_MONTH_MONTH
+            | TEMPORAL_PLAIN_YEAR_MONTH_MONTH_CODE
+            | TEMPORAL_PLAIN_YEAR_MONTH_DAYS_IN_MONTH
+            | TEMPORAL_PLAIN_YEAR_MONTH_DAYS_IN_YEAR
+            | TEMPORAL_PLAIN_YEAR_MONTH_MONTHS_IN_YEAR
+            | TEMPORAL_PLAIN_YEAR_MONTH_IN_LEAP_YEAR
+            | TEMPORAL_PLAIN_YEAR_MONTH_CALENDAR_ID
+            | TEMPORAL_PLAIN_YEAR_MONTH_ERA
+            | TEMPORAL_PLAIN_YEAR_MONTH_ERA_YEAR => {
+                return temporal_plain_year_month_getter(&this, self.id).map(NativeResult::Value)
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_EQUALS => {
+                let year_month = temporal_plain_year_month_value(&this)?;
+                let other = to_temporal_plain_year_month(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                Value::boolean(year_month == other)
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_TO_PLAIN_DATE => {
+                let year_month = temporal_plain_year_month_value(&this)?;
+                let fields = args.first().cloned().unwrap_or_else(Value::undefined);
+                if !fields.is_object() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Temporal.PlainYearMonth.toPlainDate requires an object",
+                    )));
+                }
+                let day = temporal_small_integer_field::<u8>(interp, module, &fields, "day")?;
+                let result = year_month
+                    .to_plain_date(Some(
+                        temporal_rs::fields::CalendarFields::new().with_optional_day(day),
+                    ))
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_date_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_TO_STRING => {
+                let year_month = temporal_plain_year_month_value(&this)?;
+                let display = temporal_display_calendar_option(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                Value::string(year_month.to_ixdtf_string(display))
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_TO_JSON | TEMPORAL_PLAIN_YEAR_MONTH_TO_LOCALE_STRING => {
+                let year_month = temporal_plain_year_month_value(&this)?;
+                Value::string(
+                    year_month.to_ixdtf_string(temporal_rs::options::DisplayCalendar::Auto),
+                )
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_VALUE_OF => {
+                temporal_plain_year_month_value(&this)?;
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.PlainYearMonth cannot be converted to a primitive value",
+                )));
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_WITH => {
+                let year_month = temporal_plain_year_month_value(&this)?;
+                let fields = args.first().cloned().unwrap_or_else(Value::undefined);
+                temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
+                let month = temporal_positive_u8_field(
+                    temporal_integer_field(interp, module, &fields, "month")?,
+                    "month",
+                )?;
+                let month_code = temporal_month_code_field(interp, module, &fields)?;
+                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let overflow = temporal_overflow_option(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let fields = temporal_rs::fields::YearMonthCalendarFields::new()
+                    .with_optional_year(year)
+                    .with_optional_month(month)
+                    .with_optional_month_code(month_code);
+                let result = year_month
+                    .with(fields, Some(overflow))
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_year_month_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_ADD | TEMPORAL_PLAIN_YEAR_MONTH_SUBTRACT => {
+                let year_month = temporal_plain_year_month_value(&this)?;
+                let duration = to_temporal_duration(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let overflow = temporal_overflow_option(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_PLAIN_YEAR_MONTH_ADD {
+                    year_month.add(&duration, overflow)
+                } else {
+                    year_month.subtract(&duration, overflow)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_year_month_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_YEAR_MONTH_UNTIL | TEMPORAL_PLAIN_YEAR_MONTH_SINCE => {
+                let year_month = temporal_plain_year_month_value(&this)?;
+                let other = to_temporal_plain_year_month(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                let settings = temporal_difference_settings(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_PLAIN_YEAR_MONTH_UNTIL {
+                    year_month.until(&other, settings)
+                } else {
+                    year_month.since(&other, settings)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_duration_object(interp, result).map(NativeResult::Value);
             }
             TEMPORAL_DURATION_CTOR => {
                 return Err(InterpError::Throw(type_error_value(
@@ -4452,6 +4743,11 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
     }
     realm.temporal_zoned_date_time_proto = Some(zoned_prototype);
 
+    let plain_month_day_constructor =
+        install_temporal_plain_month_day_intrinsic(realm, &function_proto, method_attr);
+    let plain_year_month_constructor =
+        install_temporal_plain_year_month_intrinsic(realm, &function_proto, method_attr);
+
     let temporal = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = temporal.borrow_mut();
@@ -4464,6 +4760,8 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
             ("Instant", instant_constructor),
             ("Duration", duration_constructor),
             ("ZonedDateTime", zoned_constructor),
+            ("PlainMonthDay", plain_month_day_constructor),
+            ("PlainYearMonth", plain_year_month_constructor),
         ] {
             data.insert_string_property(
                 name.into(),
@@ -4488,6 +4786,236 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
     realm
         .globals
         .insert("Temporal".into(), Value::object(temporal));
+}
+
+fn install_temporal_plain_month_day_intrinsic(
+    realm: &mut js_runtime::Realm,
+    function_proto: &Option<Value>,
+    method_attr: Attribute,
+) -> Value {
+    use id::*;
+    let prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = prototype.borrow_mut();
+        data.class = "Temporal.PlainMonthDay";
+        data.proto = realm.object_proto.clone().map(Value::object);
+    }
+    let constructor = native_fn_with_length("PlainMonthDay", TEMPORAL_PLAIN_MONTH_DAY_CTOR, 2);
+    if let Some(function) = constructor.as_function() {
+        let mut object = function.object.borrow_mut();
+        object.proto = function_proto.clone();
+        object.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(prototype.clone()),
+                attr: Attribute::read_only(),
+            },
+        );
+        let from = native_fn_with_length("from", TEMPORAL_PLAIN_MONTH_DAY_FROM, 1);
+        if let Some(function) = from.as_function() {
+            function.object.borrow_mut().proto = function_proto.clone();
+        }
+        object.insert_string_property(
+            "from".into(),
+            PropertyDescriptor::Data {
+                value: from,
+                attr: method_attr,
+            },
+        );
+    }
+    {
+        let mut data = prototype.borrow_mut();
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor.clone(),
+                attr: method_attr,
+            },
+        );
+        for (name, native, length) in [
+            ("equals", TEMPORAL_PLAIN_MONTH_DAY_EQUALS, 1),
+            ("with", TEMPORAL_PLAIN_MONTH_DAY_WITH, 1),
+            ("toPlainDate", TEMPORAL_PLAIN_MONTH_DAY_TO_PLAIN_DATE, 1),
+            ("toString", TEMPORAL_PLAIN_MONTH_DAY_TO_STRING, 0),
+            ("toJSON", TEMPORAL_PLAIN_MONTH_DAY_TO_JSON, 0),
+            (
+                "toLocaleString",
+                TEMPORAL_PLAIN_MONTH_DAY_TO_LOCALE_STRING,
+                0,
+            ),
+            ("valueOf", TEMPORAL_PLAIN_MONTH_DAY_VALUE_OF, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        for (name, native) in [
+            ("monthCode", TEMPORAL_PLAIN_MONTH_DAY_MONTH_CODE),
+            ("day", TEMPORAL_PLAIN_MONTH_DAY_DAY),
+            ("calendarId", TEMPORAL_PLAIN_MONTH_DAY_CALENDAR_ID),
+        ] {
+            let getter = native_fn_with_length(&format!("get {name}"), native, 0);
+            if let Some(function) = getter.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(getter),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Temporal.PlainMonthDay"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    realm.temporal_plain_month_day_proto = Some(prototype);
+    constructor
+}
+
+fn install_temporal_plain_year_month_intrinsic(
+    realm: &mut js_runtime::Realm,
+    function_proto: &Option<Value>,
+    method_attr: Attribute,
+) -> Value {
+    use id::*;
+    let prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = prototype.borrow_mut();
+        data.class = "Temporal.PlainYearMonth";
+        data.proto = realm.object_proto.clone().map(Value::object);
+    }
+    let constructor = native_fn_with_length("PlainYearMonth", TEMPORAL_PLAIN_YEAR_MONTH_CTOR, 2);
+    if let Some(function) = constructor.as_function() {
+        let mut object = function.object.borrow_mut();
+        object.proto = function_proto.clone();
+        object.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(prototype.clone()),
+                attr: Attribute::read_only(),
+            },
+        );
+        for (name, native, length) in [
+            ("from", TEMPORAL_PLAIN_YEAR_MONTH_FROM, 1),
+            ("compare", TEMPORAL_PLAIN_YEAR_MONTH_COMPARE, 2),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            object.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+    }
+    {
+        let mut data = prototype.borrow_mut();
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor.clone(),
+                attr: method_attr,
+            },
+        );
+        for (name, native, length) in [
+            ("equals", TEMPORAL_PLAIN_YEAR_MONTH_EQUALS, 1),
+            ("with", TEMPORAL_PLAIN_YEAR_MONTH_WITH, 1),
+            ("add", TEMPORAL_PLAIN_YEAR_MONTH_ADD, 1),
+            ("subtract", TEMPORAL_PLAIN_YEAR_MONTH_SUBTRACT, 1),
+            ("until", TEMPORAL_PLAIN_YEAR_MONTH_UNTIL, 1),
+            ("since", TEMPORAL_PLAIN_YEAR_MONTH_SINCE, 1),
+            ("toPlainDate", TEMPORAL_PLAIN_YEAR_MONTH_TO_PLAIN_DATE, 1),
+            ("toString", TEMPORAL_PLAIN_YEAR_MONTH_TO_STRING, 0),
+            ("toJSON", TEMPORAL_PLAIN_YEAR_MONTH_TO_JSON, 0),
+            (
+                "toLocaleString",
+                TEMPORAL_PLAIN_YEAR_MONTH_TO_LOCALE_STRING,
+                0,
+            ),
+            ("valueOf", TEMPORAL_PLAIN_YEAR_MONTH_VALUE_OF, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        for (name, native) in [
+            ("year", TEMPORAL_PLAIN_YEAR_MONTH_YEAR),
+            ("month", TEMPORAL_PLAIN_YEAR_MONTH_MONTH),
+            ("monthCode", TEMPORAL_PLAIN_YEAR_MONTH_MONTH_CODE),
+            ("daysInMonth", TEMPORAL_PLAIN_YEAR_MONTH_DAYS_IN_MONTH),
+            ("daysInYear", TEMPORAL_PLAIN_YEAR_MONTH_DAYS_IN_YEAR),
+            ("monthsInYear", TEMPORAL_PLAIN_YEAR_MONTH_MONTHS_IN_YEAR),
+            ("inLeapYear", TEMPORAL_PLAIN_YEAR_MONTH_IN_LEAP_YEAR),
+            ("calendarId", TEMPORAL_PLAIN_YEAR_MONTH_CALENDAR_ID),
+            ("era", TEMPORAL_PLAIN_YEAR_MONTH_ERA),
+            ("eraYear", TEMPORAL_PLAIN_YEAR_MONTH_ERA_YEAR),
+        ] {
+            let getter = native_fn_with_length(&format!("get {name}"), native, 0);
+            if let Some(function) = getter.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(getter),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Temporal.PlainYearMonth"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    realm.temporal_plain_year_month_proto = Some(prototype);
+    constructor
 }
 
 /// Create `%WeakRefPrototype%` and replace the constructor's generic
@@ -7217,6 +7745,104 @@ fn temporal_plain_date_object(
     Ok(Value::object(object))
 }
 
+fn temporal_plain_month_day_value(this: &Value) -> Result<temporal_rs::PlainMonthDay, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| match &object.borrow().temporal {
+            Some(js_runtime::object::TemporalValue::PlainMonthDay(month_day)) => {
+                Some(month_day.clone())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Temporal.PlainMonthDay method called on incompatible receiver",
+            ))
+        })
+}
+
+fn temporal_plain_month_day_object(
+    interp: &Interpreter,
+    month_day: temporal_rs::PlainMonthDay,
+) -> Result<Value, InterpError> {
+    let prototype = interp.temporal_plain_month_day_prototype().ok_or_else(|| {
+        InterpError::Internal("Temporal.PlainMonthDay prototype is missing".into())
+    })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Temporal.PlainMonthDay";
+        data.proto = Some(prototype);
+        data.temporal = Some(js_runtime::object::TemporalValue::PlainMonthDay(month_day));
+    }
+    Ok(Value::object(object))
+}
+
+fn temporal_plain_year_month_value(
+    this: &Value,
+) -> Result<temporal_rs::PlainYearMonth, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| match &object.borrow().temporal {
+            Some(js_runtime::object::TemporalValue::PlainYearMonth(year_month)) => {
+                Some(year_month.clone())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Temporal.PlainYearMonth method called on incompatible receiver",
+            ))
+        })
+}
+
+fn temporal_plain_year_month_object(
+    interp: &Interpreter,
+    year_month: temporal_rs::PlainYearMonth,
+) -> Result<Value, InterpError> {
+    let prototype = interp
+        .temporal_plain_year_month_prototype()
+        .ok_or_else(|| {
+            InterpError::Internal("Temporal.PlainYearMonth prototype is missing".into())
+        })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Temporal.PlainYearMonth";
+        data.proto = Some(prototype);
+        data.temporal = Some(js_runtime::object::TemporalValue::PlainYearMonth(
+            year_month,
+        ));
+    }
+    Ok(Value::object(object))
+}
+
+fn temporal_plain_year_month_getter(this: &Value, native: u16) -> Result<Value, InterpError> {
+    use id::*;
+    let year_month = temporal_plain_year_month_value(this)?;
+    Ok(match native {
+        TEMPORAL_PLAIN_YEAR_MONTH_YEAR => Value::integer(year_month.year()),
+        TEMPORAL_PLAIN_YEAR_MONTH_MONTH => Value::integer(i32::from(year_month.month())),
+        TEMPORAL_PLAIN_YEAR_MONTH_MONTH_CODE => Value::string(year_month.month_code().as_str()),
+        TEMPORAL_PLAIN_YEAR_MONTH_DAYS_IN_MONTH => {
+            Value::integer(i32::from(year_month.days_in_month()))
+        }
+        TEMPORAL_PLAIN_YEAR_MONTH_DAYS_IN_YEAR => {
+            Value::integer(i32::from(year_month.days_in_year()))
+        }
+        TEMPORAL_PLAIN_YEAR_MONTH_MONTHS_IN_YEAR => {
+            Value::integer(i32::from(year_month.months_in_year()))
+        }
+        TEMPORAL_PLAIN_YEAR_MONTH_IN_LEAP_YEAR => Value::boolean(year_month.in_leap_year()),
+        TEMPORAL_PLAIN_YEAR_MONTH_CALENDAR_ID => Value::string(year_month.calendar_id()),
+        TEMPORAL_PLAIN_YEAR_MONTH_ERA => year_month
+            .era()
+            .map_or_else(Value::undefined, |value| Value::string(value.to_string())),
+        TEMPORAL_PLAIN_YEAR_MONTH_ERA_YEAR => year_month
+            .era_year()
+            .map_or_else(Value::undefined, Value::integer),
+        _ => unreachable!("unknown Temporal.PlainYearMonth getter"),
+    })
+}
+
 fn temporal_plain_date_time_value(this: &Value) -> Result<temporal_rs::PlainDateTime, InterpError> {
     crate::interp::obj_as_object(this)
         .and_then(|object| match &object.borrow().temporal {
@@ -7388,6 +8014,161 @@ fn temporal_overflow_option(
             "Temporal overflow must be either 'constrain' or 'reject'",
         ))
     })
+}
+
+fn temporal_display_calendar_option(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<temporal_rs::options::DisplayCalendar, InterpError> {
+    let options = temporal_options_object(value, "toString")?;
+    temporal_option_string(interp, module, &options, "calendarName")?
+        .map(|value| value.parse())
+        .transpose()
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+        .map(|value| value.unwrap_or_default())
+}
+
+fn temporal_calendar_slot_or_iso(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: &Value,
+) -> Result<temporal_rs::Calendar, InterpError> {
+    let calendar = interp.get_property_value(module, value, &Value::string("calendar"), value)?;
+    if calendar.is_undefined() {
+        Ok(temporal_rs::Calendar::ISO)
+    } else {
+        to_temporal_calendar_identifier(interp, module, calendar)
+    }
+}
+
+fn temporal_month_code_field(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+) -> Result<Option<temporal_rs::MonthCode>, InterpError> {
+    let value = interp.get_property_value(module, object, &Value::string("monthCode"), object)?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    let ValueData::String(string) = primitive.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal monthCode must be a string",
+        )));
+    };
+    string
+        .parse::<temporal_rs::MonthCode>()
+        .map(Some)
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn temporal_positive_u8_field(value: Option<i32>, name: &str) -> Result<Option<u8>, InterpError> {
+    value
+        .map(|value| {
+            u8::try_from(value)
+                .ok()
+                .filter(|value| *value != 0)
+                .ok_or_else(|| {
+                    InterpError::Throw(range_error_value(&format!(
+                        "Temporal {name} field is outside the supported range"
+                    )))
+                })
+        })
+        .transpose()
+}
+
+fn to_temporal_plain_month_day(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+    options: Value,
+) -> Result<temporal_rs::PlainMonthDay, InterpError> {
+    if let Ok(month_day) = temporal_plain_month_day_value(&value) {
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(month_day);
+    }
+    if let ValueData::String(source) = value.data() {
+        let result = temporal_rs::PlainMonthDay::from_utf8(source.as_bytes())
+            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(result);
+    }
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.PlainMonthDay input must be a string or object",
+        )));
+    }
+    let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
+    let day = temporal_positive_u8_field(
+        temporal_integer_field(interp, module, &value, "day")?,
+        "day",
+    )?;
+    let month = temporal_positive_u8_field(
+        temporal_integer_field(interp, module, &value, "month")?,
+        "month",
+    )?;
+    let month_code = temporal_month_code_field(interp, module, &value)?;
+    let year = temporal_integer_field(interp, module, &value, "year")?;
+    let overflow = temporal_overflow_option(interp, module, options)?;
+    if day.is_none() || (month.is_none() && month_code.is_none()) {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.PlainMonthDay property bag is missing a required field",
+        )));
+    }
+    let partial = temporal_rs::partial::PartialDate::new()
+        .with_calendar(calendar)
+        .with_year(year)
+        .with_month(month)
+        .with_month_code(month_code)
+        .with_day(day);
+    temporal_rs::PlainMonthDay::from_partial(partial, Some(overflow))
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn to_temporal_plain_year_month(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+    options: Value,
+) -> Result<temporal_rs::PlainYearMonth, InterpError> {
+    if let Ok(year_month) = temporal_plain_year_month_value(&value) {
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(year_month);
+    }
+    if let ValueData::String(source) = value.data() {
+        let result = temporal_rs::PlainYearMonth::from_utf8(source.as_bytes())
+            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(result);
+    }
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.PlainYearMonth input must be a string or object",
+        )));
+    }
+    let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
+    let month = temporal_positive_u8_field(
+        temporal_integer_field(interp, module, &value, "month")?,
+        "month",
+    )?;
+    let month_code = temporal_month_code_field(interp, module, &value)?;
+    let year = temporal_integer_field(interp, module, &value, "year")?;
+    let overflow = temporal_overflow_option(interp, module, options)?;
+    if year.is_none() || (month.is_none() && month_code.is_none()) {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.PlainYearMonth property bag is missing a required field",
+        )));
+    }
+    let partial = temporal_rs::partial::PartialYearMonth {
+        calendar_fields: temporal_rs::fields::YearMonthCalendarFields::new()
+            .with_optional_year(year)
+            .with_optional_month(month)
+            .with_optional_month_code(month_code),
+        calendar,
+    };
+    temporal_rs::PlainYearMonth::from_partial(partial, Some(overflow))
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
 
 fn to_temporal_plain_date(
@@ -7868,6 +8649,12 @@ fn to_temporal_calendar_identifier(
     if let Ok(date) = temporal_plain_date_value(&value) {
         return Ok(date.calendar().clone());
     }
+    if let Ok(month_day) = temporal_plain_month_day_value(&value) {
+        return Ok(month_day.calendar().clone());
+    }
+    if let Ok(year_month) = temporal_plain_year_month_value(&value) {
+        return Ok(year_month.calendar().clone());
+    }
     if let Ok(date_time) = temporal_plain_date_time_value(&value) {
         return Ok(date_time.calendar().clone());
     }
@@ -8203,6 +8990,12 @@ fn temporal_reject_calendar_or_time_zone(
     if !fields.is_object() {
         return Err(InterpError::Throw(type_error_value(
             "Temporal fields must be an object",
+        )));
+    }
+    if crate::interp::obj_as_object(fields).is_some_and(|object| object.borrow().temporal.is_some())
+    {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal fields must be a partial property bag",
         )));
     }
     let calendar = interp.get_property_value(module, fields, &Value::string("calendar"), fields)?;
@@ -11551,6 +12344,91 @@ pub(crate) fn construct_builtin(
             .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
         return temporal_plain_date_object(interp, date).map(Some);
     }
+    if native == TEMPORAL_PLAIN_MONTH_DAY_CTOR {
+        let month = to_integer_or_infinity(
+            interp,
+            modules,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?;
+        let day = to_integer_or_infinity(
+            interp,
+            modules,
+            args.get(1).cloned().unwrap_or_else(Value::undefined),
+        )?;
+        if !month.is_finite()
+            || !day.is_finite()
+            || month <= 0.0
+            || month > u8::MAX as f64
+            || day <= 0.0
+            || day > u8::MAX as f64
+        {
+            return Err(InterpError::Throw(range_error_value(
+                "Temporal.PlainMonthDay fields are outside the supported range",
+            )));
+        }
+        let calendar = temporal_calendar_identifier_from_value(args.get(2))?;
+        let reference_year = match args.get(3).filter(|value| !value.is_undefined()) {
+            Some(value) => {
+                let year = to_integer_or_infinity(interp, modules, value.clone())?;
+                if !year.is_finite() || year < i32::MIN as f64 || year > i32::MAX as f64 {
+                    return Err(InterpError::Throw(range_error_value(
+                        "Temporal.PlainMonthDay reference year is outside the supported range",
+                    )));
+                }
+                Some(year as i32)
+            }
+            None => None,
+        };
+        let month_day = temporal_rs::PlainMonthDay::new_with_overflow(
+            month as u8,
+            day as u8,
+            calendar,
+            temporal_rs::options::Overflow::Reject,
+            reference_year,
+        )
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        return temporal_plain_month_day_object(interp, month_day).map(Some);
+    }
+    if native == TEMPORAL_PLAIN_YEAR_MONTH_CTOR {
+        let year = to_integer_or_infinity(
+            interp,
+            modules,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?;
+        let month = to_integer_or_infinity(
+            interp,
+            modules,
+            args.get(1).cloned().unwrap_or_else(Value::undefined),
+        )?;
+        if !year.is_finite()
+            || !month.is_finite()
+            || year < i32::MIN as f64
+            || year > i32::MAX as f64
+            || month <= 0.0
+            || month > u8::MAX as f64
+        {
+            return Err(InterpError::Throw(range_error_value(
+                "Temporal.PlainYearMonth fields are outside the supported range",
+            )));
+        }
+        let calendar = temporal_calendar_identifier_from_value(args.get(2))?;
+        let reference_day = match args.get(3).filter(|value| !value.is_undefined()) {
+            Some(value) => {
+                let day = to_integer_or_infinity(interp, modules, value.clone())?;
+                if !day.is_finite() || day <= 0.0 || day > u8::MAX as f64 {
+                    return Err(InterpError::Throw(range_error_value(
+                        "Temporal.PlainYearMonth reference day is outside the supported range",
+                    )));
+                }
+                Some(day as u8)
+            }
+            None => None,
+        };
+        let year_month =
+            temporal_rs::PlainYearMonth::try_new(year as i32, month as u8, reference_day, calendar)
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        return temporal_plain_year_month_object(interp, year_month).map(Some);
+    }
     if native == TEMPORAL_DURATION_CTOR {
         let mut fields = [0_i64; 10];
         for (index, field) in fields.iter_mut().enumerate() {
@@ -14319,6 +15197,8 @@ fn native_has_construct(id: u16) -> bool {
             | FINALIZATION_REGISTRY_CTOR
             | ITERATOR_CTOR
             | TEMPORAL_PLAIN_DATE_CTOR
+            | TEMPORAL_PLAIN_MONTH_DAY_CTOR
+            | TEMPORAL_PLAIN_YEAR_MONTH_CTOR
             | TEMPORAL_DURATION_CTOR
             | TEMPORAL_PLAIN_DATE_TIME_CTOR
             | TEMPORAL_PLAIN_TIME_CTOR

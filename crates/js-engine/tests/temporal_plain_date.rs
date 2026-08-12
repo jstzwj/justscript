@@ -567,3 +567,37 @@ assert.sameValue(Temporal.ZonedDateTime.from(bag).timeZoneId, "+01:00");
 "#,
     ));
 }
+
+#[test]
+fn temporal_month_day_and_year_month_use_internal_slots_and_calendar_algorithms() {
+    assert!(pass(
+        r#"
+const monthDay = new Temporal.PlainMonthDay(2, 29);
+assert.sameValue(monthDay.monthCode, "M02");
+assert.sameValue(monthDay.day, 29);
+assert.sameValue(monthDay.calendarId, "iso8601");
+assert.sameValue(monthDay.toString(), "02-29");
+assert.sameValue(monthDay.with({ day: 28 }).toString(), "02-28");
+assert.sameValue(monthDay.toPlainDate({ year: 2024 }).toString(), "2024-02-29");
+assert.sameValue(Object.keys(monthDay).length, 0);
+assert.sameValue(Object.getPrototypeOf(monthDay), Temporal.PlainMonthDay.prototype);
+
+const yearMonth = new Temporal.PlainYearMonth(2024, 2);
+assert.sameValue(yearMonth.year, 2024);
+assert.sameValue(yearMonth.month, 2);
+assert.sameValue(yearMonth.monthCode, "M02");
+assert.sameValue(yearMonth.daysInMonth, 29);
+assert.sameValue(yearMonth.inLeapYear, true);
+assert.sameValue(yearMonth.add({ months: 11 }).toString(), "2025-01");
+assert.sameValue(yearMonth.until(new Temporal.PlainYearMonth(2025, 4)).toString(), "P1Y2M");
+assert.sameValue(yearMonth.toPlainDate({ day: 29 }).toString(), "2024-02-29");
+assert.sameValue(Object.keys(yearMonth).length, 0);
+assert.sameValue(Object.getPrototypeOf(yearMonth), Temporal.PlainYearMonth.prototype);
+
+for (const value of [monthDay, yearMonth]) {
+  assert.throws(TypeError, () => monthDay.with(value));
+  assert.throws(TypeError, () => yearMonth.with(value));
+}
+"#,
+    ));
+}

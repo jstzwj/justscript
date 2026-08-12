@@ -75,6 +75,10 @@ pub struct Realm {
     /// non-reflectable `ObjectData::temporal` slot; this handle supplies the
     /// realm-local prototype identity and methods.
     pub temporal_plain_date_proto: Option<JsObject>,
+    /// `%Temporal.PlainMonthDay.prototype%`.
+    pub temporal_plain_month_day_proto: Option<JsObject>,
+    /// `%Temporal.PlainYearMonth.prototype%`.
+    pub temporal_plain_year_month_proto: Option<JsObject>,
     /// `%Temporal.PlainDateTime.prototype%`.
     pub temporal_plain_date_time_proto: Option<JsObject>,
     /// `%Temporal.PlainTime.prototype%`.
@@ -209,6 +213,8 @@ impl Realm {
             regexp_proto: None,
             date_proto: None,
             temporal_plain_date_proto: None,
+            temporal_plain_month_day_proto: None,
+            temporal_plain_year_month_proto: None,
             temporal_plain_date_time_proto: None,
             temporal_plain_time_proto: None,
             temporal_instant_proto: None,

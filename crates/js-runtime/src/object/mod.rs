@@ -560,6 +560,8 @@ pub struct FinalizationRegistryData {
 #[derive(Clone, Debug)]
 pub enum TemporalValue {
     PlainDate(temporal_rs::PlainDate),
+    PlainMonthDay(temporal_rs::PlainMonthDay),
+    PlainYearMonth(temporal_rs::PlainYearMonth),
     PlainDateTime(temporal_rs::PlainDateTime),
     PlainTime(temporal_rs::PlainTime),
     Instant(temporal_rs::Instant),

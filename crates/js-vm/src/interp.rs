@@ -1241,6 +1241,24 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    pub(crate) fn temporal_plain_month_day_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .temporal_plain_month_day_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn temporal_plain_year_month_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .temporal_plain_year_month_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
     pub(crate) fn temporal_plain_date_time_prototype(&self) -> Option<Value> {
         self.ctx
             .realm
