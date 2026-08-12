@@ -191,3 +191,102 @@ fn typed_array_constructors_inherit_identity_species_accessor() {
         "#,
     ));
 }
+
+#[test]
+fn typed_array_copy_within_preserves_bits_and_argument_order() {
+    assert!(pass(
+        r#"
+        const log = [];
+        const values = new Uint8Array([0, 1, 2, 3]);
+        const arg = name => ({ valueOf() { log.push(name); return name === "target" ? 1 : name === "start" ? 0 : 3; } });
+        assert.sameValue(values.copyWithin(arg("target"), arg("start"), arg("end")), values);
+        assert.compareArray(log, ["target", "start", "end"]);
+        assert.compareArray(Array.from(values), [0, 0, 1, 2]);
+
+        const bits = new Uint32Array([0x7fa12345, 0]);
+        const floats = new Float32Array(bits.buffer);
+        floats.copyWithin(1, 0, 1);
+        assert.sameValue(bits[1], 0x7fa12345);
+        "#,
+    ));
+}
+
+#[test]
+fn typed_array_copy_within_revalidates_after_rab_resize() {
+    assert!(pass(
+        r#"
+        const buffer = new ArrayBuffer(4, { maxByteLength: 4 });
+        const values = new Uint8Array(buffer);
+        values.set([0, 1, 2, 3]);
+        const target = { valueOf() { buffer.resize(3); return 2; } };
+        values.copyWithin(target, 0);
+        assert.compareArray(Array.from(values), [0, 1, 0]);
+
+        const fixedBuffer = new ArrayBuffer(4, { maxByteLength: 4 });
+        const fixed = new Uint8Array(fixedBuffer, 0, 4);
+        const shrink = { valueOf() { fixedBuffer.resize(2); return 0; } };
+        assert.throws(TypeError, () => fixed.copyWithin(shrink, 1));
+        "#,
+    ));
+}
+
+#[test]
+fn typed_array_reverse_preserves_bits_and_to_reversed_ignores_species() {
+    assert!(pass(
+        r#"
+        const bits = new Uint32Array([0x7fa12345, 0x7fc54321]);
+        const floats = new Float32Array(bits.buffer);
+        assert.sameValue(floats.reverse(), floats);
+        assert.sameValue(bits[0], 0x7fc54321);
+        assert.sameValue(bits[1], 0x7fa12345);
+
+        const source = new Uint16Array([1, 2, 3]);
+        source.constructor = {
+          get [Symbol.species]() { throw new Test262Error("species must not be read"); }
+        };
+        const result = source.toReversed();
+        assert.sameValue(result instanceof Uint16Array, true);
+        assert.compareArray(Array.from(result), [3, 2, 1]);
+        assert.compareArray(Array.from(source), [1, 2, 3]);
+        "#,
+    ));
+}
+
+#[test]
+fn typed_array_surface_brand_checks_and_tracks_rab_during_iteration() {
+    assert!(pass(
+        r#"
+        assert.throws(TypeError, () => Uint8Array.prototype.values.call([]));
+        const shared = Object.getPrototypeOf(Uint8Array.prototype);
+        assert.sameValue(
+          Object.getOwnPropertyDescriptor(shared, Symbol.toStringTag).get.call({}),
+          undefined
+        );
+        assert.sameValue(new Uint16Array()[Symbol.toStringTag], "Uint16Array");
+
+        const buffer = new ArrayBuffer(2, { maxByteLength: 4 });
+        const values = new Uint8Array(buffer);
+        values.set([1, 2]);
+        const iterator = values.values();
+        assert.sameValue(iterator.next().value, 1);
+        buffer.resize(4);
+        values.set([3, 4], 2);
+        assert.compareArray(
+          [iterator.next().value, iterator.next().value, iterator.next().value],
+          [2, 3, 4]
+        );
+
+        const joinBuffer = new ArrayBuffer(3, { maxByteLength: 3 });
+        const joined = new Uint8Array(joinBuffer);
+        joined.set([1, 2, 3]);
+        const separator = { toString() { joinBuffer.resize(1); return "-"; } };
+        assert.sameValue(joined.join(separator), "1--");
+        let calls = 0;
+        assert.sameValue(
+          [1, 2].join({ toString() { ++calls; return "/"; } }),
+          "1/2"
+        );
+        assert.sameValue(calls, 1);
+        "#,
+    ));
+}

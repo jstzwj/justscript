@@ -490,7 +490,15 @@ pub mod id {
     pub const ARR_UNSHIFT: u16 = 372;
     pub const TYPED_ARRAY_PROTO_MAP: u16 = 373;
     pub const TYPED_ARRAY_PROTO_FILTER: u16 = 374;
-    pub const COUNT: u16 = 375;
+    pub const TYPED_ARRAY_PROTO_COPY_WITHIN: u16 = 375;
+    pub const TYPED_ARRAY_PROTO_REVERSE: u16 = 376;
+    pub const TYPED_ARRAY_PROTO_TO_REVERSED: u16 = 377;
+    pub const TYPED_ARRAY_PROTO_VALUES: u16 = 378;
+    pub const TYPED_ARRAY_PROTO_KEYS: u16 = 379;
+    pub const TYPED_ARRAY_PROTO_ENTRIES: u16 = 380;
+    pub const TYPED_ARRAY_PROTO_JOIN: u16 = 381;
+    pub const TYPED_ARRAY_PROTO_TO_STRING_TAG: u16 = 382;
+    pub const COUNT: u16 = 383;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -722,7 +730,7 @@ impl Builtin {
             ARR_POP => arr_pop(&this),
             ARR_SHIFT => arr_shift(&this),
             ARR_UNSHIFT => return arr_unshift(&this, args),
-            ARR_JOIN => arr_join(&this, args),
+            ARR_JOIN => return arr_join(interp, module, &this, &args),
             ARR_SLICE => return array_proto_slice(interp, module, &this, &args),
             ARR_CONCAT => return array_proto_concat(interp, module, &this, args),
             ARR_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, false),
@@ -1743,6 +1751,22 @@ impl Builtin {
             TYPED_ARRAY_PROTO_FILL => return typed_array_fill(interp, module, &this, &args),
             TYPED_ARRAY_PROTO_MAP => return typed_array_map(interp, module, &this, &args),
             TYPED_ARRAY_PROTO_FILTER => return typed_array_filter(interp, module, &this, &args),
+            TYPED_ARRAY_PROTO_COPY_WITHIN => {
+                return typed_array_copy_within(interp, module, &this, &args)
+            }
+            TYPED_ARRAY_PROTO_REVERSE => return typed_array_reverse(&this),
+            TYPED_ARRAY_PROTO_TO_REVERSED => return typed_array_to_reversed(interp, module, &this),
+            TYPED_ARRAY_PROTO_VALUES => {
+                return typed_array_iterator(interp, &this, CollectionIteratorKind::Value)
+            }
+            TYPED_ARRAY_PROTO_KEYS => {
+                return typed_array_iterator(interp, &this, CollectionIteratorKind::Key)
+            }
+            TYPED_ARRAY_PROTO_ENTRIES => {
+                return typed_array_iterator(interp, &this, CollectionIteratorKind::KeyValue)
+            }
+            TYPED_ARRAY_PROTO_JOIN => return typed_array_join(interp, module, &this, &args),
+            TYPED_ARRAY_PROTO_TO_STRING_TAG => return typed_array_to_string_tag(&this),
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
@@ -4578,6 +4602,176 @@ fn typed_array_filter(
         store_typed_array_element(interp, module, &target_view, index, value)?;
     }
     Ok(NativeResult::Value(target))
+}
+
+fn typed_array_copy_within(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot modify a TypedArray backed by an immutable ArrayBuffer",
+        )));
+    }
+    let target = relative_index(
+        to_integer_or_infinity(
+            interp,
+            module,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?,
+        length,
+    );
+    let start = relative_index(
+        to_integer_or_infinity(
+            interp,
+            module,
+            args.get(1).cloned().unwrap_or_else(Value::undefined),
+        )?,
+        length,
+    );
+    let end = match args.get(2) {
+        Some(value) if !value.is_undefined() => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            length,
+        ),
+        _ => length,
+    };
+    let mut count = end.saturating_sub(start).min(length.saturating_sub(target));
+    if count == 0 {
+        return Ok(NativeResult::Value(this.clone()));
+    }
+
+    let current_length = view.current_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value(
+            "TypedArray became detached or out of bounds during argument conversion",
+        ))
+    })?;
+    count = count
+        .min(current_length.saturating_sub(start))
+        .min(current_length.saturating_sub(target));
+    if count == 0 {
+        return Ok(NativeResult::Value(this.clone()));
+    }
+
+    let element_size = view.kind.bytes_per_element();
+    let source = view
+        .byte_offset
+        .checked_add(start.checked_mul(element_size).ok_or_else(|| {
+            InterpError::Internal("TypedArray copyWithin source offset overflowed".into())
+        })?)
+        .ok_or_else(|| {
+            InterpError::Internal("TypedArray copyWithin source offset overflowed".into())
+        })?;
+    let target = view
+        .byte_offset
+        .checked_add(target.checked_mul(element_size).ok_or_else(|| {
+            InterpError::Internal("TypedArray copyWithin target offset overflowed".into())
+        })?)
+        .ok_or_else(|| {
+            InterpError::Internal("TypedArray copyWithin target offset overflowed".into())
+        })?;
+    let byte_count = count.checked_mul(element_size).ok_or_else(|| {
+        InterpError::Internal("TypedArray copyWithin byte count overflowed".into())
+    })?;
+    let source_end = source.checked_add(byte_count).ok_or_else(|| {
+        InterpError::Internal("TypedArray copyWithin source range overflowed".into())
+    })?;
+    view.storage
+        .borrow_mut()
+        .bytes
+        .copy_within(source..source_end, target);
+    Ok(NativeResult::Value(this.clone()))
+}
+
+fn typed_array_reverse(this: &Value) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot reverse a TypedArray backed by an immutable ArrayBuffer",
+        )));
+    }
+    let element_size = view.kind.bytes_per_element();
+    let mut storage = view.storage.borrow_mut();
+    for lower in 0..length / 2 {
+        let upper = length - lower - 1;
+        let lower = view.byte_offset + lower * element_size;
+        let upper = view.byte_offset + upper * element_size;
+        for offset in 0..element_size {
+            storage.bytes.swap(lower + offset, upper + offset);
+        }
+    }
+    Ok(NativeResult::Value(this.clone()))
+}
+
+fn typed_array_to_reversed(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    let target = typed_array_from_values(interp, module, view.kind, length, Vec::new())?;
+    let (_, target_view) = validate_typed_array_create(target.clone(), length)?;
+    for index in 0..length {
+        let value = view
+            .get(length - index - 1)
+            .unwrap_or_else(Value::undefined);
+        store_typed_array_element(interp, module, &target_view, index, value)?;
+    }
+    Ok(NativeResult::Value(target))
+}
+
+fn typed_array_iterator(
+    interp: &Interpreter,
+    this: &Value,
+    kind: CollectionIteratorKind,
+) -> Result<NativeResult, InterpError> {
+    validate_typed_array(this)?;
+    Ok(NativeResult::Value(make_collection_iterator(
+        IteratorSource::Indexed(this.clone()),
+        kind,
+        interp.array_iterator_prototype(),
+        "Array Iterator",
+    )))
+}
+
+fn typed_array_join(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    let separator = match args.first() {
+        None => ",".to_owned(),
+        Some(value) if value.is_undefined() => ",".to_owned(),
+        Some(value) => crate::interp::to_string_of_primitive(&interp.to_primitive(
+            module,
+            value.clone(),
+            crate::interp::ToPrimitiveHint::String,
+        )?)?,
+    };
+    let mut parts = Vec::with_capacity(length);
+    for index in 0..length {
+        let value = view.get(index).unwrap_or_else(Value::undefined);
+        parts.push(if value.is_nullish() {
+            String::new()
+        } else {
+            crate::interp::to_string_of_primitive(&value)?
+        });
+    }
+    Ok(NativeResult::Value(Value::string(parts.join(&separator))))
+}
+
+fn typed_array_to_string_tag(this: &Value) -> Result<NativeResult, InterpError> {
+    let Some(view) =
+        crate::interp::obj_as_object(this).and_then(|object| object.borrow().typed_array.clone())
+    else {
+        return Ok(NativeResult::Value(Value::undefined()));
+    };
+    Ok(NativeResult::Value(Value::string(view.kind.class_name())))
 }
 
 fn typed_array_subarray(
@@ -8595,11 +8789,20 @@ fn arr_unshift(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpErr
     Ok(NativeResult::Value(Value::number(len as f64)))
 }
 
-fn arr_join(this: &Value, args: Vec<Value>) -> Value {
+fn arr_join(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
     let sep = if args.is_empty() || args[0].is_undefined() {
         ",".to_string()
     } else {
-        to_string(&args[0])
+        crate::interp::to_string_of_primitive(&interp.to_primitive(
+            module,
+            args[0].clone(),
+            crate::interp::ToPrimitiveHint::String,
+        )?)?
     };
     let len = array_len(this);
     let parts: Vec<String> = (0..len)
@@ -8612,7 +8815,7 @@ fn arr_join(this: &Value, args: Vec<Value>) -> Value {
             }
         })
         .collect();
-    Value::string(parts.join(&sep))
+    Ok(NativeResult::Value(Value::string(parts.join(&sep))))
 }
 
 fn is_concat_spreadable(
@@ -15910,17 +16113,17 @@ pub fn install_iterator_builtins(
 
     let typed_array_proto = js_runtime::object::ObjectData::new_handle();
     typed_array_proto.borrow_mut().proto = realm.object_proto.clone().map(Value::object);
-    let typed_values = make_method("values", id::ARRAY_PROTO_ITERATOR, 0);
+    let typed_values = make_method("values", id::TYPED_ARRAY_PROTO_VALUES, 0);
     install_method(&typed_array_proto, "values", typed_values.clone());
     install_method(
         &typed_array_proto,
         "keys",
-        make_method("keys", id::ARRAY_PROTO_KEYS, 0),
+        make_method("keys", id::TYPED_ARRAY_PROTO_KEYS, 0),
     );
     install_method(
         &typed_array_proto,
         "entries",
-        make_method("entries", id::ARRAY_PROTO_ENTRIES, 0),
+        make_method("entries", id::TYPED_ARRAY_PROTO_ENTRIES, 0),
     );
     install_method(
         &typed_array_proto,
@@ -15940,7 +16143,7 @@ pub fn install_iterator_builtins(
     install_method(
         &typed_array_proto,
         "join",
-        make_method("join", id::ARR_JOIN, 1),
+        make_method("join", id::TYPED_ARRAY_PROTO_JOIN, 1),
     );
     for (name, native, length) in [
         ("at", id::TYPED_ARRAY_PROTO_AT, 1),
@@ -15959,6 +16162,9 @@ pub fn install_iterator_builtins(
         ("fill", id::TYPED_ARRAY_PROTO_FILL, 1),
         ("map", id::TYPED_ARRAY_PROTO_MAP, 1),
         ("filter", id::TYPED_ARRAY_PROTO_FILTER, 1),
+        ("copyWithin", id::TYPED_ARRAY_PROTO_COPY_WITHIN, 2),
+        ("reverse", id::TYPED_ARRAY_PROTO_REVERSE, 0),
+        ("toReversed", id::TYPED_ARRAY_PROTO_TO_REVERSED, 0),
     ] {
         install_method(&typed_array_proto, name, make_method(name, native, length));
     }
@@ -15967,6 +16173,22 @@ pub fn install_iterator_builtins(
         PropertyDescriptor::Data {
             value: typed_values,
             attr: method_attr,
+        },
+    );
+    typed_array_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::to_string_tag().id,
+        PropertyDescriptor::Accessor {
+            get: Some(make_method(
+                "get [Symbol.toStringTag]",
+                id::TYPED_ARRAY_PROTO_TO_STRING_TAG,
+                0,
+            )),
+            set: None,
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
         },
     );
     for (name, native) in [
