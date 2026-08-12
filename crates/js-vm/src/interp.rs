@@ -849,8 +849,8 @@ impl Interpreter {
                 })?;
             self.ctx = context;
             self.realm_id = id;
+            crate::builtins::activate_error_prototypes(&self.ctx.realm);
         }
-        crate::builtins::activate_error_prototypes(&self.ctx.realm);
         Ok(())
     }
 
