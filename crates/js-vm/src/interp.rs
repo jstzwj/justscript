@@ -3047,6 +3047,39 @@ impl Interpreter {
                 };
                 self.top().stack.push(v);
             }
+            Opcode::GetGlobalObject => {
+                let name = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => s.as_str(),
+                    _ => "",
+                };
+                let global_handle = self.ctx.realm.borrow().global_object.clone();
+                let own_data = {
+                    let global = global_handle.borrow();
+                    match global.properties.get(name) {
+                        Some(PropertyDescriptor::Data { value, .. }) => Some(value.clone()),
+                        _ => None,
+                    }
+                };
+                let value = if let Some(value) = own_data {
+                    value
+                } else {
+                    // A deletable eval binding may have disappeared, or user
+                    // code may have replaced the descriptor with an accessor.
+                    // Preserve the full observable [[Get]] behavior in either
+                    // case; only the stable own-data case is specialized.
+                    let global = Value::object(global_handle);
+                    let key = Value::string(name);
+                    if !self.has_property_observable(modules, &global, &key)? {
+                        return Err(InterpError::Throw(crate::builtins::error_ctor(
+                            &Value::undefined(),
+                            &[Value::string(format!("{name} is not defined"))],
+                            "ReferenceError",
+                        )));
+                    }
+                    self.get_property_value(modules, &global, &key, &global)?
+                };
+                self.top().stack.push(value);
+            }
             Opcode::TypeofGlobal => {
                 let name = match module.constants.get(ins.operand).data() {
                     ValueData::String(s) => s.as_str(),
@@ -3140,6 +3173,46 @@ impl Interpreter {
                     if !wrote && strict {
                         let message = format!("Cannot assign to read only property '{name}'");
                         return Err(InterpError::Throw(type_error(&message)));
+                    }
+                }
+            }
+            Opcode::SetGlobalObject => {
+                let value = self.top().stack.pop();
+                let name = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => s.as_str(),
+                    _ => "",
+                };
+                let global_handle = self.ctx.realm.borrow().global_object.clone();
+                let directly_written = {
+                    let mut global = global_handle.borrow_mut();
+                    match global.properties.get_mut(name) {
+                        Some(PropertyDescriptor::Data { value: slot, attr }) if attr.writable => {
+                            *slot = value.clone();
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !directly_written {
+                    // Accessors, non-writable descriptors and a deleted eval
+                    // binding retain ordinary [[Set]] semantics. A Script var
+                    // cannot be deleted, so its steady state stays above.
+                    let global = Value::object(global_handle);
+                    let strict = {
+                        let frame = self.top();
+                        func_ref(module, frame.func_index).is_strict
+                    } || module.is_module;
+                    let written = self.set_property_value(
+                        modules,
+                        &global,
+                        &Value::string(name),
+                        value,
+                        &global,
+                    )?;
+                    if !written && strict {
+                        return Err(InterpError::Throw(type_error(&format!(
+                            "Cannot assign to read only property '{name}'"
+                        ))));
                     }
                 }
             }

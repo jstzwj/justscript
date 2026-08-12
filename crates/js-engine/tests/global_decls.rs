@@ -155,6 +155,38 @@ fn strict_assignment_to_declared_global_var_writes() {
     assert_eq!(run(src), "2");
 }
 
+#[test]
+fn declared_global_object_fast_path_preserves_descriptor_semantics() {
+    assert_eq!(
+        run_two(
+            r#"
+            var gets = 0;
+            var sets = 0;
+            Object.defineProperty(globalThis, "value", {
+                get: function() { gets++; return 10; },
+                set: function(v) { sets += v; },
+                configurable: true
+            });
+            "#,
+            r#"
+            var value = 1;
+            var read = value;
+            value = 7;
+            [read, gets, sets, globalThis.gets, globalThis.sets].join(",")
+            "#,
+        ),
+        "10,1,8,1,8"
+    );
+}
+
+#[test]
+fn declared_global_object_fast_path_preserves_global_identity() {
+    assert_eq!(
+        run("var counter = 1; counter++; globalThis.counter += 3; String(counter)"),
+        "5"
+    );
+}
+
 /// Run TWO Scripts on the same engine — the second Script cannot see the
 /// first's compile-time bindings, so a top-level `let`/`const`/`class` from the
 /// first Script resolves to `Global` in the second and must be found at runtime

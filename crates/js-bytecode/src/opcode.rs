@@ -380,11 +380,20 @@ pub enum Opcode {
     NewRegex,
     /// Push the named global `operand` (constant index).
     GetGlobal,
+    /// Load a name which this bytecode's GlobalDeclarationInstantiation
+    /// created in the global Object Record. The VM may take the stable own-data
+    /// property fast path, but must fall back to ordinary [[Get]] if user code
+    /// changes the descriptor.
+    GetGlobalObject,
     /// Apply `typeof` to a named global reference. Unlike `GetGlobal`, an
     /// unresolvable reference produces the string `"undefined"`.
     TypeofGlobal,
     /// Set the named global `operand`.
     SetGlobal,
+    /// Store a name known to belong to this bytecode's global Object Record.
+    /// Existing own writable data properties use the direct slot path;
+    /// accessors and other mutations fall back to ordinary [[Set]].
+    SetGlobalObject,
     /// Push a top-level lexical (`let`/`const`/`class`) binding named by the
     /// string constant `operand` from the GlobalEnvironmentRecord's Declarative
     /// sub-record (`realm.global_lexical`). Unlike `GetGlobal`, this NEVER
@@ -498,8 +507,10 @@ impl Opcode {
             | Opcode::SetFunctionName
             | Opcode::NewRegex
             | Opcode::GetGlobal
+            | Opcode::GetGlobalObject
             | Opcode::TypeofGlobal
             | Opcode::SetGlobal
+            | Opcode::SetGlobalObject
             | Opcode::GetGlobalLexical
             | Opcode::SetGlobalLexical
             | Opcode::InitGlobalLexical

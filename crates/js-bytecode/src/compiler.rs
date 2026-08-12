@@ -5572,7 +5572,12 @@ fn load_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
         }
         VarRef::Global => {
             let idx = ctx.constants.intern_str(name);
-            func.emit(Instruction::new(Opcode::GetGlobal, idx));
+            let opcode = if ctx.is_declared_global_object_binding(name) {
+                Opcode::GetGlobalObject
+            } else {
+                Opcode::GetGlobal
+            };
+            func.emit(Instruction::new(opcode, idx));
         }
     }
 }
@@ -5864,7 +5869,9 @@ fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
             // is always strict). Route through `SetName`, whose handler
             // (`set_static_name`) enforces the strict check. Sloppy mode keeps
             // `SetGlobal` to preserve legacy global-property creation.
-            if ctx.current_strict() {
+            if ctx.is_declared_global_object_binding(name) {
+                func.emit(Instruction::new(Opcode::SetGlobalObject, idx));
+            } else if ctx.current_strict() {
                 func.emit(Instruction::new(Opcode::SetNameStrict, idx));
             } else {
                 func.emit(Instruction::new(Opcode::SetGlobal, idx));
@@ -6388,6 +6395,20 @@ impl CompilerCtx {
                 .scopes
                 .get(self.current_function_scope_idx())
                 .is_some_and(|scope| scope.is_main)
+    }
+
+    /// A name whose binding is guaranteed to be created in the global Object
+    /// Record by this bytecode's GDI. This is deliberately narrower than a
+    /// generic `Global` reference: intrinsics, undeclared names and cross-
+    /// Script lexicals must retain full runtime environment resolution.
+    fn is_declared_global_object_binding(&self, name: &str) -> bool {
+        self.var_target_is_script_global()
+            && (self.global_declarations.var_names.iter().any(|n| n == name)
+                || self
+                    .global_declarations
+                    .functions
+                    .iter()
+                    .any(|(n, _)| n == name))
     }
 
     /// Register a function-scoped binding (`var`, hoisted function, parameter)
@@ -6987,5 +7008,63 @@ mod tests {
         let module = compile_program(&prog).expect("empty program compiles");
         assert!(module.functions.is_empty());
         assert!(!module.main.code.is_empty());
+    }
+
+    #[test]
+    fn declared_script_globals_use_object_record_opcodes_only() {
+        let program = js_parser::parse_script(
+            "var declared = 1; declared = declared + Math.PI; missing = 2; missing;",
+        )
+        .expect("parse script");
+        let module = compile_program(&program).expect("compile script");
+        let names_for = |opcode| {
+            module
+                .main
+                .code
+                .iter()
+                .filter(|instruction| instruction.op == opcode)
+                .filter_map(
+                    |instruction| match module.constants.get(instruction.operand).data() {
+                        js_runtime::value::ValueData::String(name) => {
+                            Some(name.as_str().to_string())
+                        }
+                        _ => None,
+                    },
+                )
+                .collect::<Vec<_>>()
+        };
+
+        let object_loads = names_for(Opcode::GetGlobalObject);
+        let object_stores = names_for(Opcode::SetGlobalObject);
+        assert!(!object_loads.is_empty());
+        assert!(!object_stores.is_empty());
+        assert!(object_loads.iter().all(|name| name == "declared"));
+        assert!(object_stores.iter().all(|name| name == "declared"));
+        assert!(names_for(Opcode::GetGlobal).contains(&"Math".to_string()));
+        assert!(names_for(Opcode::GetGlobal).contains(&"missing".to_string()));
+    }
+
+    #[test]
+    fn nested_function_same_name_never_uses_script_object_record_fast_path() {
+        let program = js_parser::parse_script(
+            "var x = 'outer'; (function(_ = eval('var x = 1')) { return () => x; })();",
+        )
+        .expect("parse script");
+        let module = compile_program(&program).expect("compile script");
+        for function in &module.functions {
+            for instruction in &function.code {
+                if matches!(
+                    instruction.op,
+                    Opcode::GetGlobalObject | Opcode::SetGlobalObject
+                ) {
+                    let js_runtime::value::ValueData::String(name) =
+                        module.constants.get(instruction.operand).data()
+                    else {
+                        continue;
+                    };
+                    assert_ne!(name.as_str(), "x");
+                }
+            }
+        }
     }
 }
