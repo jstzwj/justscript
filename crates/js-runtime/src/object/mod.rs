@@ -569,6 +569,15 @@ pub enum TemporalValue {
     ZonedDateTime(temporal_rs::ZonedDateTime),
 }
 
+/// Non-reflectable RegExp matcher state. The public `source`, `flags`, and
+/// boolean flag properties are prototype accessors in ECMAScript; keeping the
+/// matcher input here prevents them from appearing as instance own properties.
+#[derive(Clone, Debug)]
+pub struct RegExpData {
+    pub pattern: crate::value::JsString,
+    pub flags: String,
+}
+
 /// The concrete object payload.
 #[derive(Debug, Default)]
 pub struct ObjectData {
@@ -643,6 +652,8 @@ pub struct ObjectData {
     /// `Some(NaN)` is the valid-but-invalid-time state carried by
     /// `new Date(NaN)`. `%DatePrototype%` intentionally has no such slot.
     pub date_value: Option<f64>,
+    /// `[[OriginalSource]]` and `[[OriginalFlags]]` for RegExp instances.
+    pub regexp: Option<RegExpData>,
     /// Temporal's specification values are backed by the maintained
     /// `temporal_rs` algorithms, never by ordinary JS properties. Brand checks
     /// inspect this slot so reflection cannot forge or observe Temporal state.

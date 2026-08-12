@@ -623,3 +623,20 @@ assert.sameValue(typeof Temporal.Now.timeZoneId(), "string");
 "#,
     ));
 }
+
+#[test]
+fn plain_date_conversion_reads_zoned_internal_slots_without_getters() {
+    assert!(pass(
+        r#"
+const zoned = new Temporal.ZonedDateTime(0n, "UTC");
+for (const property of ["year", "month", "monthCode", "day", "calendar"]) {
+  Object.defineProperty(Temporal.ZonedDateTime.prototype, property, {
+    get() { throw new Test262Error(`must not read ${property}`); },
+    configurable: true,
+  });
+}
+assert.sameValue(Temporal.PlainDate.from(zoned).toString(), "1970-01-01");
+assert.sameValue(Temporal.PlainDate.compare(zoned, new Temporal.PlainDate(1970, 1, 1)), 0);
+"#,
+    ));
+}

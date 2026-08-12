@@ -726,7 +726,16 @@ pub mod id {
     pub const TEMPORAL_NOW_PLAIN_DATE_ISO: u16 = 608;
     pub const TEMPORAL_NOW_PLAIN_TIME_ISO: u16 = 609;
     pub const TEMPORAL_NOW_TIME_ZONE_ID: u16 = 610;
-    pub const COUNT: u16 = 611;
+    pub const TEMPORAL_PLAIN_DATE_WITH: u16 = 611;
+    pub const TEMPORAL_PLAIN_DATE_WITH_CALENDAR: u16 = 612;
+    pub const TEMPORAL_PLAIN_DATE_UNTIL: u16 = 613;
+    pub const TEMPORAL_PLAIN_DATE_SINCE: u16 = 614;
+    pub const TEMPORAL_PLAIN_DATE_TO_PLAIN_DATE_TIME: u16 = 615;
+    pub const TEMPORAL_PLAIN_DATE_TO_PLAIN_MONTH_DAY: u16 = 616;
+    pub const TEMPORAL_PLAIN_DATE_TO_PLAIN_YEAR_MONTH: u16 = 617;
+    pub const TEMPORAL_PLAIN_DATE_TO_LOCALE_STRING: u16 = 618;
+    pub const OBJECT_GET_OWN_DESCS: u16 = 619;
+    pub const COUNT: u16 = 620;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -748,6 +757,29 @@ fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
 }
 
 pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
+    if let ValueData::Object(object) = obj.data() {
+        let object = object.borrow();
+        if !object.properties.contains_key(name) {
+            if let Some(regexp) = &object.regexp {
+                return Some(match name {
+                    "source" => Value::string(if regexp.pattern.is_empty() {
+                        JsString::from("(?:)")
+                    } else {
+                        regexp.pattern.clone()
+                    }),
+                    "flags" => Value::string(regexp.flags.clone()),
+                    "global" => Value::boolean(regexp.flags.contains('g')),
+                    "hasIndices" => Value::boolean(regexp.flags.contains('d')),
+                    "ignoreCase" => Value::boolean(regexp.flags.contains('i')),
+                    "multiline" => Value::boolean(regexp.flags.contains('m')),
+                    "dotAll" => Value::boolean(regexp.flags.contains('s')),
+                    "sticky" => Value::boolean(regexp.flags.contains('y')),
+                    "unicode" => Value::boolean(regexp.flags.contains('u')),
+                    _ => return None,
+                });
+            }
+        }
+    }
     let function = obj.as_function()?;
     if let Some(kind) = function.native.and_then(typed_array_kind_from_native) {
         if name == "BYTES_PER_ELEMENT" {
@@ -1468,6 +1500,9 @@ impl Builtin {
                 interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
                 return object_get_own_descriptor(&args);
             }
+            OBJECT_GET_OWN_DESCS => {
+                return object_get_own_descriptors(interp, module, &args);
+            }
             OBJECT_DEFINE_PROP => {
                 let args = to_property_key_arg(interp, module, args, 1)?;
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -2096,7 +2131,16 @@ impl Builtin {
                 .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_plain_date_object(interp, result).map(NativeResult::Value);
             }
-            TEMPORAL_PLAIN_DATE_TO_STRING | TEMPORAL_PLAIN_DATE_TO_JSON => {
+            TEMPORAL_PLAIN_DATE_TO_STRING => {
+                let date = temporal_plain_date_value(&this)?;
+                let display = temporal_display_calendar_option(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                Value::string(date.to_ixdtf_string(display))
+            }
+            TEMPORAL_PLAIN_DATE_TO_JSON => {
                 let date = temporal_plain_date_value(&this)?;
                 Value::string(date.to_ixdtf_string(temporal_rs::options::DisplayCalendar::Auto))
             }
@@ -2144,6 +2188,102 @@ impl Builtin {
                     )
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_zoned_date_time_object(interp, zoned).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_WITH => {
+                let date = temporal_plain_date_value(&this)?;
+                let fields = args.first().cloned().unwrap_or_else(Value::undefined);
+                temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
+                let day = temporal_positive_u8_field(
+                    temporal_integer_field(interp, module, &fields, "day")?,
+                    "day",
+                )?;
+                let month = temporal_positive_u8_field(
+                    temporal_integer_field(interp, module, &fields, "month")?,
+                    "month",
+                )?;
+                let month_code = temporal_month_code_field(interp, module, &fields)?;
+                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let overflow = temporal_overflow_option(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let fields = temporal_rs::fields::CalendarFields::new()
+                    .with_optional_year(year)
+                    .with_optional_month(month)
+                    .with_optional_month_code(month_code)
+                    .with_optional_day(day);
+                let result = date
+                    .with(fields, Some(overflow))
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_date_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_WITH_CALENDAR => {
+                let date = temporal_plain_date_value(&this)?;
+                let calendar = to_temporal_calendar_identifier(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                return temporal_plain_date_object(interp, date.with_calendar(calendar))
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_UNTIL | TEMPORAL_PLAIN_DATE_SINCE => {
+                let date = temporal_plain_date_value(&this)?;
+                let other = to_temporal_plain_date(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                let settings = temporal_difference_settings(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_PLAIN_DATE_UNTIL {
+                    date.until(&other, settings)
+                } else {
+                    date.since(&other, settings)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_duration_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TO_PLAIN_DATE_TIME => {
+                let date = temporal_plain_date_value(&this)?;
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let time = if value.is_undefined() {
+                    None
+                } else {
+                    Some(to_temporal_plain_time(
+                        interp,
+                        module,
+                        value,
+                        Value::undefined(),
+                    )?)
+                };
+                let result = date
+                    .to_plain_date_time(time)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TO_PLAIN_MONTH_DAY => {
+                let date = temporal_plain_date_value(&this)?;
+                let result = date
+                    .to_plain_month_day()
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_month_day_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TO_PLAIN_YEAR_MONTH => {
+                let date = temporal_plain_date_value(&this)?;
+                let result = date
+                    .to_plain_year_month()
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_year_month_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TO_LOCALE_STRING => {
+                let date = temporal_plain_date_value(&this)?;
+                Value::string(date.to_ixdtf_string(temporal_rs::options::DisplayCalendar::Auto))
             }
             TEMPORAL_PLAIN_MONTH_DAY_CTOR => {
                 return Err(InterpError::Throw(type_error_value(
@@ -4085,11 +4225,23 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
         for (name, native, length) in [
             ("equals", TEMPORAL_PLAIN_DATE_EQUALS, 1),
+            ("with", TEMPORAL_PLAIN_DATE_WITH, 1),
+            ("withCalendar", TEMPORAL_PLAIN_DATE_WITH_CALENDAR, 1),
+            ("until", TEMPORAL_PLAIN_DATE_UNTIL, 1),
+            ("since", TEMPORAL_PLAIN_DATE_SINCE, 1),
             ("add", TEMPORAL_PLAIN_DATE_ADD, 1),
             ("subtract", TEMPORAL_PLAIN_DATE_SUBTRACT, 1),
+            ("toPlainDateTime", TEMPORAL_PLAIN_DATE_TO_PLAIN_DATE_TIME, 0),
+            ("toPlainMonthDay", TEMPORAL_PLAIN_DATE_TO_PLAIN_MONTH_DAY, 0),
+            (
+                "toPlainYearMonth",
+                TEMPORAL_PLAIN_DATE_TO_PLAIN_YEAR_MONTH,
+                0,
+            ),
             ("toZonedDateTime", TEMPORAL_PLAIN_DATE_TO_ZONED_DATE_TIME, 1),
             ("toString", TEMPORAL_PLAIN_DATE_TO_STRING, 0),
             ("toJSON", TEMPORAL_PLAIN_DATE_TO_JSON, 0),
+            ("toLocaleString", TEMPORAL_PLAIN_DATE_TO_LOCALE_STRING, 0),
             ("valueOf", TEMPORAL_PLAIN_DATE_VALUE_OF, 0),
         ] {
             let method = native_fn_with_length(name, native, length);
@@ -4736,6 +4888,7 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
             ),
             ("timeZoneId", TEMPORAL_ZONED_DATE_TIME_TIME_ZONE_ID),
             ("calendarId", TEMPORAL_ZONED_DATE_TIME_CALENDAR_ID),
+            ("calendar", TEMPORAL_ZONED_DATE_TIME_CALENDAR_ID),
             ("year", TEMPORAL_ZONED_DATE_TIME_YEAR),
             ("month", TEMPORAL_ZONED_DATE_TIME_MONTH),
             ("monthCode", TEMPORAL_ZONED_DATE_TIME_MONTH_CODE),
@@ -8286,21 +8439,7 @@ fn to_temporal_plain_date(
         return Ok(zoned.to_plain_date());
     }
     if value.is_object() {
-        let calendar_value =
-            interp.get_property_value(module, &value, &Value::string("calendar"), &value)?;
-        let calendar = if calendar_value.is_undefined() {
-            temporal_rs::Calendar::ISO
-        } else {
-            let primitive = interp.to_primitive(
-                module,
-                calendar_value,
-                crate::interp::ToPrimitiveHint::String,
-            )?;
-            let identifier = crate::interp::to_string_of_primitive(&primitive)?;
-            identifier
-                .parse::<temporal_rs::Calendar>()
-                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?
-        };
+        let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
         let day = temporal_integer_field(interp, module, &value, "day")?;
         let month = temporal_integer_field(interp, module, &value, "month")?;
         let month_code_value =
@@ -13152,6 +13291,33 @@ fn object_get_own_descriptor(args: &[Value]) -> Result<NativeResult, InterpError
     ))
 }
 
+fn object_get_own_descriptors(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let target = interp.to_object(args.first().unwrap_or(&Value::undefined()))?;
+    let keys = interp.own_property_keys(module, &target)?;
+
+    let result = js_runtime::object::ObjectData::new_handle();
+    result.borrow_mut().proto = interp.object_prototype();
+    let result = Value::object(result);
+    for key in keys {
+        let key_value = match &key {
+            PropertyKey::String(name) => Value::string(name.clone()),
+            PropertyKey::Symbol(symbol) => Value::symbol(symbol.clone()),
+        };
+        if let Some(descriptor) = interp.get_own_property(module, &target, &key)? {
+            let descriptor = descriptor_value(descriptor);
+            if let Some(object) = crate::interp::obj_as_object(&descriptor) {
+                object.borrow_mut().proto = interp.object_prototype();
+            }
+            crate::interp::set_property(&result, &key_value, descriptor);
+        }
+    }
+    Ok(NativeResult::Value(result))
+}
+
 /// Read a field of a property-descriptor object (`value`, `writable`,
 /// `enumerable`, `configurable`, `get`, `set`) as a `Value`, returning `None`
 /// when the field is absent. Supports both data-property and accessor-property
@@ -14852,6 +15018,20 @@ fn str_replace_all(
 
 /// Read a boolean flag property off a RegExp object.
 fn regex_flag(obj: &Value, name: &str) -> bool {
+    if let ValueData::Object(object) = obj.data() {
+        if let Some(regexp) = &object.borrow().regexp {
+            return match name {
+                "global" => regexp.flags.contains('g'),
+                "hasIndices" => regexp.flags.contains('d'),
+                "ignoreCase" => regexp.flags.contains('i'),
+                "multiline" => regexp.flags.contains('m'),
+                "dotAll" => regexp.flags.contains('s'),
+                "sticky" => regexp.flags.contains('y'),
+                "unicode" => regexp.flags.contains('u') || regexp.flags.contains('v'),
+                _ => false,
+            };
+        }
+    }
     let v = crate::interp::get_property(obj, &Value::string(name));
     matches!(v.data(), ValueData::Boolean(true))
 }
@@ -15672,6 +15852,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             (
                 "getOwnPropertyDescriptor",
                 native_fn("getOwnPropertyDescriptor", OBJECT_GET_OWN_DESC),
+            ),
+            (
+                "getOwnPropertyDescriptors",
+                native_fn_with_length("getOwnPropertyDescriptors", OBJECT_GET_OWN_DESCS, 1),
             ),
             (
                 "defineProperty",
@@ -18228,37 +18412,7 @@ pub(crate) fn regexp_object(
         let mut data = object.borrow_mut();
         data.class = "RegExp";
         data.proto = prototype;
-        let readonly = Attribute {
-            writable: false,
-            enumerable: false,
-            configurable: true,
-        };
-        for (name, value) in [
-            (
-                "source",
-                Value::string(if pattern.is_empty() {
-                    js_runtime::value::JsString::from("(?:)")
-                } else {
-                    pattern.clone()
-                }),
-            ),
-            ("flags", Value::string(flags.clone())),
-            ("global", Value::boolean(flags.contains('g'))),
-            ("hasIndices", Value::boolean(flags.contains('d'))),
-            ("ignoreCase", Value::boolean(flags.contains('i'))),
-            ("multiline", Value::boolean(flags.contains('m'))),
-            ("dotAll", Value::boolean(flags.contains('s'))),
-            ("sticky", Value::boolean(flags.contains('y'))),
-            ("unicode", Value::boolean(flags.contains('u'))),
-        ] {
-            data.insert_string_property(
-                name.into(),
-                PropertyDescriptor::Data {
-                    value,
-                    attr: readonly,
-                },
-            );
-        }
+        data.regexp = Some(js_runtime::object::RegExpData { pattern, flags });
         data.insert_string_property(
             "lastIndex".into(),
             PropertyDescriptor::Data {
@@ -18276,6 +18430,11 @@ pub(crate) fn regexp_object(
 
 /// Extract source+flags from a RegExp object and compile.
 fn compile_regex_obj(obj: &Value) -> Option<crate::regex::RegexProgram> {
+    if let ValueData::Object(object) = obj.data() {
+        if let Some(regexp) = &object.borrow().regexp {
+            return crate::regex::compile(regexp.pattern.as_str(), &regexp.flags).ok();
+        }
+    }
     let src = match crate::interp::get_property(obj, &Value::string("source"))
         .data()
         .clone()
@@ -18657,14 +18816,27 @@ pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Valu
             // properties, mirroring a string exotic object. We materialize them
             // up front so `[[OwnPropertyKeys]]` / `CopyDataProperties` work
             // without a boxing-aware special case in every reader.
-            let mut indexed: Vec<(String, Value)> = Vec::with_capacity(s.len() + 1);
+            let mut indexed: Vec<(String, PropertyDescriptor)> = Vec::with_capacity(s.len() + 1);
             for (index, code_unit) in s.code_units().iter().enumerate() {
                 indexed.push((
                     index.to_string(),
-                    Value::string(JsString::from_code_units(vec![*code_unit])),
+                    PropertyDescriptor::Data {
+                        value: Value::string(JsString::from_code_units(vec![*code_unit])),
+                        attr: Attribute {
+                            writable: false,
+                            enumerable: true,
+                            configurable: false,
+                        },
+                    },
                 ));
             }
-            indexed.push(("length".to_string(), Value::integer(s.len() as i32)));
+            indexed.push((
+                "length".to_string(),
+                PropertyDescriptor::Data {
+                    value: Value::integer(s.len() as i32),
+                    attr: Attribute::read_only(),
+                },
+            ));
             Ok(box_primitive(
                 "String",
                 Value::string(s.clone()),
@@ -18685,7 +18857,7 @@ pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Valu
 fn box_primitive(
     class: &'static str,
     primitive: Value,
-    indexed: Vec<(String, Value)>,
+    indexed: Vec<(String, PropertyDescriptor)>,
     proto: Option<Value>,
 ) -> Value {
     let handle = js_runtime::object::ObjectData::new_handle();
@@ -18698,8 +18870,8 @@ fn box_primitive(
             brand: brand_for_class(class).expect("box_primitive: known family"),
             value: primitive,
         });
-        for (name, value) in indexed {
-            b.properties.insert(name, PropertyDescriptor::data(value));
+        for (name, descriptor) in indexed {
+            b.insert_string_property(name, descriptor);
         }
     }
     Value::object(handle)

@@ -47,3 +47,59 @@ fn for_in_skips_array_length_and_non_enumerable_prototype_methods() {
          assert.compareArray(keys, ['0', '1', '2']);"
     ));
 }
+
+#[test]
+fn get_own_property_descriptors_preserves_accessors_symbols_and_key_order() {
+    assert!(sync_pass(
+        "var calls = 0;
+         var symbol = Symbol('key');
+         var getter = function () { calls++; return 1; };
+         var object = { 2: 'two', get value() { calls++; return 2; }, 1: 'one' };
+         Object.defineProperty(object, 'hidden', {
+           get: getter, enumerable: false, configurable: true
+         });
+         object[symbol] = 3;
+         var descriptors = Object.getOwnPropertyDescriptors(object);
+         assert.sameValue(calls, 0);
+         assert.sameValue(descriptors.value.get.call(object), 2);
+         assert.sameValue(calls, 1);
+         assert.sameValue(descriptors.hidden.get, getter);
+         assert.sameValue(descriptors.hidden.enumerable, false);
+         assert.sameValue(descriptors[symbol].value, 3);
+         assert.compareArray(Object.getOwnPropertyNames(descriptors), ['1', '2', 'value', 'hidden']);
+         assert.compareArray(Object.getOwnPropertySymbols(descriptors), [symbol]);"
+    ));
+}
+
+#[test]
+fn get_own_property_descriptors_uses_exotic_internal_methods() {
+    assert!(sync_pass(
+        "var stringDescriptors = Object.getOwnPropertyDescriptors('ab');
+         assert.sameValue(stringDescriptors[0].value, 'a');
+         assert.sameValue(stringDescriptors[0].writable, false);
+         assert.sameValue(stringDescriptors[0].enumerable, true);
+         assert.sameValue(stringDescriptors[0].configurable, false);
+         assert.sameValue(stringDescriptors.length.value, 2);
+         assert.sameValue(stringDescriptors.length.enumerable, false);
+
+         var target = { 0: 1, value: 2 };
+         var symbol = Symbol('proxy');
+         target[symbol] = 3;
+         var observed = [];
+         var proxy = new Proxy(target, {
+           getOwnPropertyDescriptor: function (_, key) {
+             observed.push(key);
+             return Object.getOwnPropertyDescriptor(target, key);
+           }
+         });
+         Object.getOwnPropertyDescriptors(proxy);
+         assert.compareArray(observed, ['0', 'value', symbol]);
+
+         var regexp = /x/g;
+         regexp.extra = true;
+         assert.compareArray(
+           Reflect.ownKeys(Object.getOwnPropertyDescriptors(regexp)),
+           ['lastIndex', 'extra']
+         );"
+    ));
+}
