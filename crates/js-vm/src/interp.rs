@@ -3000,22 +3000,22 @@ impl Interpreter {
             // ---- globals ----
             Opcode::GetGlobal => {
                 let name = match module.constants.get(ins.operand).data() {
-                    ValueData::String(s) => s.as_str().to_string(),
-                    _ => String::new(),
+                    ValueData::String(s) => s.as_str(),
+                    _ => "",
                 };
                 // GlobalEnvironmentRecord.HasBinding: the Declarative sub-record
                 // (`global_lexical`, top-level let/const/class) shadows the
                 // Object sub-record (global object properties) and the intrinsics
                 // cache. A TDZ cell here surfaces ReferenceError via `Cell::get`.
-                if let Some(cell) = self.dynamic_binding_cell(&name) {
+                if let Some(cell) = self.dynamic_binding_cell(name) {
                     let value = cell.get().map_err(binding_error_value)?;
                     self.top().stack.push(value);
                     return Ok(Step::More);
                 }
                 let (lexical_cell, binding, global_object) = {
                     let realm = self.ctx.realm.borrow();
-                    let lexical_cell = realm.global_lexical.borrow().get(&name).cloned();
-                    let binding = realm.globals.get(&name).cloned();
+                    let lexical_cell = realm.global_lexical.borrow().get(name).cloned();
+                    let binding = realm.globals.get(name).cloned();
                     let global_object = realm.global_object.clone();
                     (lexical_cell, binding, global_object)
                 };
@@ -3030,8 +3030,10 @@ impl Interpreter {
                     // global object FIRST, falling back to intrinsics only when
                     // no own/inherited property exists.
                     let global = Value::object(global_object);
-                    if has_property(&global, &Value::string(name.as_str())) {
-                        get_property(&global, &Value::string(name.as_str()))
+                    if let Some(value) =
+                        get_property_string_checked(&global, name).map_err(binding_error_value)?
+                    {
+                        value
                     } else {
                         binding.ok_or_else(|| {
                             InterpError::Throw(crate::builtins::error_ctor(
@@ -3088,8 +3090,8 @@ impl Interpreter {
             Opcode::SetGlobal => {
                 let v = self.top().stack.pop();
                 let name = match module.constants.get(ins.operand).data() {
-                    ValueData::String(s) => s.as_str().to_string(),
-                    _ => String::new(),
+                    ValueData::String(s) => s.as_str(),
+                    _ => "",
                 };
                 let strict = {
                     let frame = self.top();
@@ -3103,7 +3105,7 @@ impl Interpreter {
                 // to a Script-top-level `let`/`const`. Only when the name is NOT
                 // a global lexical does the assignment target the global object
                 // property (a `var`, or a sloppy implicit global).
-                if let Some(cell) = self.dynamic_binding_cell(&name) {
+                if let Some(cell) = self.dynamic_binding_cell(name) {
                     cell.set_mutable_with_strict(v, strict)
                         .map_err(binding_error_value)?;
                     return Ok(Step::More);
@@ -3114,7 +3116,7 @@ impl Interpreter {
                     .borrow()
                     .global_lexical
                     .borrow()
-                    .get(&name)
+                    .get(name)
                     .cloned();
                 if let Some(cell) = lexical_cell {
                     cell.set_mutable_with_strict(v, strict)
@@ -3133,7 +3135,7 @@ impl Interpreter {
                     // global — that is the separate identifier-Reference timing
                     // fix (step 2), not the restricted-global descriptor.
                     let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-                    let wrote = set_property_checked(&global, &Value::string(name.as_str()), v);
+                    let wrote = set_property_string_checked(&global, name, v);
                     if !wrote && strict {
                         let message = format!("Cannot assign to read only property '{name}'");
                         return Err(InterpError::Throw(type_error(&message)));
@@ -3142,8 +3144,8 @@ impl Interpreter {
             }
             Opcode::GetGlobalLexical => {
                 let name = match module.constants.get(ins.operand).data() {
-                    ValueData::String(s) => s.as_str().to_string(),
-                    _ => String::new(),
+                    ValueData::String(s) => s.as_str(),
+                    _ => "",
                 };
                 let cell = self
                     .ctx
@@ -3151,7 +3153,7 @@ impl Interpreter {
                     .borrow()
                     .global_lexical
                     .borrow()
-                    .get(&name)
+                    .get(name)
                     .cloned();
                 let cell = cell.ok_or_else(|| {
                     InterpError::Throw(crate::builtins::error_ctor(
@@ -3166,8 +3168,8 @@ impl Interpreter {
             Opcode::SetGlobalLexical => {
                 let value = self.top().stack.pop();
                 let name = match module.constants.get(ins.operand).data() {
-                    ValueData::String(s) => s.as_str().to_string(),
-                    _ => String::new(),
+                    ValueData::String(s) => s.as_str(),
+                    _ => "",
                 };
                 let cell = self
                     .ctx
@@ -3175,7 +3177,7 @@ impl Interpreter {
                     .borrow()
                     .global_lexical
                     .borrow()
-                    .get(&name)
+                    .get(name)
                     .cloned();
                 let cell = cell.ok_or_else(|| {
                     InterpError::Throw(crate::builtins::error_ctor(
@@ -3196,8 +3198,8 @@ impl Interpreter {
             Opcode::InitGlobalLexical => {
                 let value = self.top().stack.pop();
                 let name = match module.constants.get(ins.operand).data() {
-                    ValueData::String(s) => s.as_str().to_string(),
-                    _ => String::new(),
+                    ValueData::String(s) => s.as_str(),
+                    _ => "",
                 };
                 let cell = self
                     .ctx
@@ -3205,7 +3207,7 @@ impl Interpreter {
                     .borrow()
                     .global_lexical
                     .borrow()
-                    .get(&name)
+                    .get(name)
                     .cloned();
                 let cell = cell.ok_or_else(|| {
                     InterpError::Throw(crate::builtins::error_ctor(
@@ -12728,43 +12730,57 @@ fn get_property_checked(
         return Ok(Value::undefined());
     }
     let name = prop_name(key);
-    if let Some(value) = crate::builtins::native_static_value(obj, &name) {
-        return Ok(value);
+    Ok(get_property_string_checked(obj, &name)?.unwrap_or_else(Value::undefined))
+}
+
+/// String-keyed [[Get]] without allocating a temporary UTF-16 `Value` or an
+/// owned property name. Bytecode name operands already live in the constant
+/// pool, so global lookup can borrow their `&str` for the entire operation.
+/// `None` distinguishes a missing property from a present property whose value
+/// is `undefined`.
+fn get_property_string_checked(
+    obj: &Value,
+    name: &str,
+) -> Result<Option<Value>, js_runtime::value::BindingError> {
+    if let Some(value) = crate::builtins::native_static_value(obj, name) {
+        return Ok(Some(value));
     }
     // Static methods on global constructor functions (Number.isInteger etc.).
-    if let Some(nid) = crate::builtins::native_static_id(obj, &name) {
-        let mut f = JsFunction::new(name.clone(), 0, 1);
+    if let Some(nid) = crate::builtins::native_static_id(obj, name) {
+        let mut f = JsFunction::new(name.to_owned(), 0, 1);
         f.native = Some(nid);
-        return Ok(Value::function(f));
+        return Ok(Some(Value::function(f)));
     }
     // Known builtin instance methods on arrays/strings resolve to native fns.
-    if let Some(bid) = crate::builtins::builtin_method_id(obj, &name) {
-        let mut f = JsFunction::new(name.clone(), 0, 1);
+    if let Some(bid) = crate::builtins::builtin_method_id(obj, name) {
+        let mut f = JsFunction::new(name.to_owned(), 0, 1);
         f.native = Some(bid);
-        return Ok(Value::function(f));
+        return Ok(Some(Value::function(f)));
     }
     // Primitive string: `.length` and index access.
     if let ValueData::String(s) = obj.data() {
         if name == "length" {
-            return Ok(Value::integer(s.len() as i32));
+            return Ok(Some(Value::integer(s.len() as i32)));
         }
         if let Ok(i) = name.parse::<usize>() {
             if let Some(code_unit) = s.code_units().get(i) {
-                return Ok(Value::string(JsString::from_code_units(vec![*code_unit])));
+                return Ok(Some(Value::string(JsString::from_code_units(vec![
+                    *code_unit,
+                ]))));
             }
         }
-        return Ok(Value::undefined());
+        return Ok(None);
     }
     // Objects (incl. arrays): dictionary lookup + proto chain.
     let Some(handle) = obj_as_object(obj) else {
-        return Ok(Value::undefined());
+        return Ok(None);
     };
     if let Some(view) = handle.borrow().typed_array.clone() {
         match typed_array_index(&view, &name) {
             TypedArrayIndex::Valid(index) => {
-                return Ok(view.get(index).unwrap_or_else(Value::undefined));
+                return Ok(Some(view.get(index).unwrap_or_else(Value::undefined)));
             }
-            TypedArrayIndex::Invalid => return Ok(Value::undefined()),
+            TypedArrayIndex::Invalid => return Ok(None),
             TypedArrayIndex::Ordinary => {}
         }
     }
@@ -12780,7 +12796,7 @@ fn get_property_checked(
                 && !args.deleted.get(index).copied().unwrap_or(true)
             {
                 if let Some(cell) = &args.parameter_cells[index] {
-                    return Ok(cell.get().unwrap_or_else(|_| Value::undefined()));
+                    return Ok(Some(cell.get().unwrap_or_else(|_| Value::undefined())));
                 }
             }
         }
@@ -12789,23 +12805,23 @@ fn get_property_checked(
     while let Some(h) = cur {
         let b = h.borrow();
         if let Some(namespace) = &b.module_namespace {
-            return match namespace.get(&name) {
-                Some(cell) => cell.get(),
-                None => Ok(Value::undefined()),
+            return match namespace.get(name) {
+                Some(cell) => cell.get().map(Some),
+                None => Ok(None),
             };
         }
-        if let Some(desc) = b.properties.get(&name) {
-            return Ok(match desc {
+        if let Some(desc) = b.properties.get(name) {
+            return Ok(Some(match desc {
                 js_runtime::object::PropertyDescriptor::Data { value, .. } => value.clone(),
                 js_runtime::object::PropertyDescriptor::Accessor { get, .. } => {
                     // Accessors aren't invoked in the milestone subset.
                     get.clone().unwrap_or_else(Value::undefined)
                 }
-            });
+            }));
         }
         cur = b.proto.as_ref().and_then(|v| obj_as_object(v)).cloned();
     }
-    Ok(Value::undefined())
+    Ok(None)
 }
 
 fn is_object_value(value: &Value) -> bool {
@@ -13386,7 +13402,6 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
     let Some(handle) = obj_as_object(obj) else {
         return true; // silently ignore writes to primitives.
     };
-    let name = prop_name(key);
     if handle.borrow().module_namespace.is_some() {
         return false;
     }
@@ -13412,6 +13427,20 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
         );
         return true;
     }
+    let name = prop_name(key);
+    set_property_string_checked(obj, &name, value)
+}
+
+/// String-keyed [[Set]] counterpart to `get_property_string_checked`. Existing
+/// properties are updated through a borrowed name; allocation occurs only when
+/// a genuinely new property is created.
+fn set_property_string_checked(obj: &Value, name: &str, value: Value) -> bool {
+    let Some(handle) = obj_as_object(obj) else {
+        return true;
+    };
+    if handle.borrow().module_namespace.is_some() {
+        return false;
+    }
     // Arguments Exotic Object: writing a mapped numeric index forwards to
     // the shared parameter cell (two-way binding with the formal parameter)
     // — but only while the mapping is live (not deleted). A `None` cell means
@@ -13420,7 +13449,7 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
     // assignment. Once deleted, the write is an ordinary own-property
     // assignment too.
     if let Some(args) = handle.borrow().arguments.clone() {
-        if let Some(index) = crate::interp::array_index(&name) {
+        if let Some(index) = crate::interp::array_index(name) {
             if args.mapped
                 && index < args.parameter_cells.len()
                 && !args.deleted.get(index).copied().unwrap_or(true)
@@ -13448,19 +13477,19 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
         };
         return length.is_some_and(|length| set_array_length(obj, length));
     }
-    let new_len = if is_array { array_index(&name) } else { None };
+    let new_len = if is_array { array_index(name) } else { None };
     let mut b = handle.borrow_mut();
-    if b.non_extensible && !b.properties.contains_key(&name) {
+    if b.non_extensible && !b.properties.contains_key(name) {
         return false;
     }
-    if let Some(descriptor) = b.properties.get_mut(&name) {
+    if let Some(descriptor) = b.properties.get_mut(name) {
         match descriptor {
             PropertyDescriptor::Data { value: slot, attr } if attr.writable => *slot = value,
             PropertyDescriptor::Data { .. } | PropertyDescriptor::Accessor { .. } => return false,
         }
     } else {
         b.insert_string_property(
-            name.clone(),
+            name.to_owned(),
             js_runtime::object::PropertyDescriptor::data(value),
         );
     }
