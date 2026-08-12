@@ -562,6 +562,7 @@ pub enum TemporalValue {
     PlainDate(temporal_rs::PlainDate),
     PlainDateTime(temporal_rs::PlainDateTime),
     PlainTime(temporal_rs::PlainTime),
+    Instant(temporal_rs::Instant),
     Duration(temporal_rs::Duration),
     ZonedDateTime(temporal_rs::ZonedDateTime),
 }

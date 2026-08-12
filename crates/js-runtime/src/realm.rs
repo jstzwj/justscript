@@ -79,6 +79,8 @@ pub struct Realm {
     pub temporal_plain_date_time_proto: Option<JsObject>,
     /// `%Temporal.PlainTime.prototype%`.
     pub temporal_plain_time_proto: Option<JsObject>,
+    /// `%Temporal.Instant.prototype%`.
+    pub temporal_instant_proto: Option<JsObject>,
     /// `%Temporal.Duration.prototype%`.
     pub temporal_duration_proto: Option<JsObject>,
     /// `%Temporal.ZonedDateTime.prototype%`.
@@ -209,6 +211,7 @@ impl Realm {
             temporal_plain_date_proto: None,
             temporal_plain_date_time_proto: None,
             temporal_plain_time_proto: None,
+            temporal_instant_proto: None,
             temporal_duration_proto: None,
             temporal_zoned_date_time_proto: None,
             weak_ref_proto: None,

@@ -646,7 +646,23 @@ pub mod id {
     pub const TEMPORAL_PLAIN_DATE_TIME_WITH_PLAIN_TIME: u16 = 528;
     pub const TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_TIME: u16 = 529;
     pub const TEMPORAL_ZONED_DATE_TIME_WITH_PLAIN_TIME: u16 = 530;
-    pub const COUNT: u16 = 531;
+    pub const TEMPORAL_INSTANT_CTOR: u16 = 531;
+    pub const TEMPORAL_INSTANT_FROM: u16 = 532;
+    pub const TEMPORAL_INSTANT_FROM_EPOCH_MILLISECONDS: u16 = 533;
+    pub const TEMPORAL_INSTANT_FROM_EPOCH_NANOSECONDS: u16 = 534;
+    pub const TEMPORAL_INSTANT_COMPARE: u16 = 535;
+    pub const TEMPORAL_INSTANT_EPOCH_MILLISECONDS: u16 = 536;
+    pub const TEMPORAL_INSTANT_EPOCH_NANOSECONDS: u16 = 537;
+    pub const TEMPORAL_INSTANT_EQUALS: u16 = 538;
+    pub const TEMPORAL_INSTANT_ADD: u16 = 539;
+    pub const TEMPORAL_INSTANT_SUBTRACT: u16 = 540;
+    pub const TEMPORAL_INSTANT_TO_ZONED_DATE_TIME_ISO: u16 = 541;
+    pub const TEMPORAL_INSTANT_TO_STRING: u16 = 542;
+    pub const TEMPORAL_INSTANT_TO_JSON: u16 = 543;
+    pub const TEMPORAL_INSTANT_TO_LOCALE_STRING: u16 = 544;
+    pub const TEMPORAL_INSTANT_VALUE_OF: u16 = 545;
+    pub const TEMPORAL_ZONED_DATE_TIME_TO_INSTANT: u16 = 546;
+    pub const COUNT: u16 = 547;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -2496,6 +2512,122 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
             }
+            TEMPORAL_INSTANT_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.Instant constructor requires new",
+                )))
+            }
+            TEMPORAL_INSTANT_FROM => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let instant = to_temporal_instant(interp, module, value)?;
+                return temporal_instant_object(interp, instant).map(NativeResult::Value);
+            }
+            TEMPORAL_INSTANT_FROM_EPOCH_MILLISECONDS => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let primitive =
+                    interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+                let number = crate::interp::to_number_of_primitive(&primitive)?;
+                let milliseconds = match number.data() {
+                    ValueData::Integer(value) => i64::from(*value),
+                    ValueData::Number(value)
+                        if value.is_finite()
+                            && value.fract() == 0.0
+                            && *value >= i64::MIN as f64
+                            && *value <= i64::MAX as f64 =>
+                    {
+                        *value as i64
+                    }
+                    _ => {
+                        return Err(InterpError::Throw(range_error_value(
+                            "Temporal epochMilliseconds must be an integral Number",
+                        )))
+                    }
+                };
+                let instant = temporal_rs::Instant::from_epoch_milliseconds(milliseconds)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_instant_object(interp, instant).map(NativeResult::Value);
+            }
+            TEMPORAL_INSTANT_FROM_EPOCH_NANOSECONDS => {
+                let nanoseconds = temporal_to_bigint_i128(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let instant = temporal_rs::Instant::try_new(nanoseconds)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_instant_object(interp, instant).map(NativeResult::Value);
+            }
+            TEMPORAL_INSTANT_COMPARE => {
+                let one_value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let two_value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let one = to_temporal_instant(interp, module, one_value)?;
+                let two = to_temporal_instant(interp, module, two_value)?;
+                Value::integer(match one.epoch_nanoseconds().cmp(two.epoch_nanoseconds()) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            TEMPORAL_INSTANT_EPOCH_MILLISECONDS | TEMPORAL_INSTANT_EPOCH_NANOSECONDS => {
+                return temporal_instant_getter(&this, self.id).map(NativeResult::Value)
+            }
+            TEMPORAL_INSTANT_EQUALS => {
+                let instant = temporal_instant_value(&this)?;
+                let other_value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let other = to_temporal_instant(interp, module, other_value)?;
+                Value::boolean(instant == other)
+            }
+            TEMPORAL_INSTANT_ADD | TEMPORAL_INSTANT_SUBTRACT => {
+                let instant = temporal_instant_value(&this)?;
+                let duration = to_temporal_duration(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_INSTANT_ADD {
+                    instant.add(&duration)
+                } else {
+                    instant.subtract(&duration)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_instant_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_INSTANT_TO_ZONED_DATE_TIME_ISO => {
+                let instant = temporal_instant_value(&this)?;
+                let time_zone_value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let time_zone = temporal_time_zone_from_value(&time_zone_value)?;
+                let zoned = instant
+                    .to_zoned_date_time_iso_with_provider(
+                        time_zone,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, zoned).map(NativeResult::Value);
+            }
+            TEMPORAL_INSTANT_TO_STRING
+            | TEMPORAL_INSTANT_TO_JSON
+            | TEMPORAL_INSTANT_TO_LOCALE_STRING => {
+                let instant = temporal_instant_value(&this)?;
+                let string = instant
+                    .to_ixdtf_string_with_provider(
+                        None,
+                        temporal_rs::options::ToStringRoundingOptions::default(),
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(string)
+            }
+            TEMPORAL_INSTANT_VALUE_OF => {
+                temporal_instant_value(&this)?;
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.Instant cannot be converted to a primitive value",
+                )));
+            }
+            TEMPORAL_ZONED_DATE_TIME_TO_INSTANT => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                return temporal_instant_object(interp, zoned.to_instant())
+                    .map(NativeResult::Value);
+            }
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
@@ -3476,6 +3608,120 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
     }
     realm.temporal_plain_time_proto = Some(plain_time_prototype);
 
+    let instant_prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = instant_prototype.borrow_mut();
+        data.class = "Temporal.Instant";
+        data.proto = realm.object_proto.clone().map(Value::object);
+    }
+    let instant_constructor = native_fn_with_length("Instant", TEMPORAL_INSTANT_CTOR, 1);
+    if let Some(function) = instant_constructor.as_function() {
+        let mut object = function.object.borrow_mut();
+        object.proto = function_proto.clone();
+        object.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(instant_prototype.clone()),
+                attr: Attribute::read_only(),
+            },
+        );
+        for (name, native, length) in [
+            ("from", TEMPORAL_INSTANT_FROM, 1),
+            (
+                "fromEpochMilliseconds",
+                TEMPORAL_INSTANT_FROM_EPOCH_MILLISECONDS,
+                1,
+            ),
+            (
+                "fromEpochNanoseconds",
+                TEMPORAL_INSTANT_FROM_EPOCH_NANOSECONDS,
+                1,
+            ),
+            ("compare", TEMPORAL_INSTANT_COMPARE, 2),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            object.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+    }
+    {
+        let mut data = instant_prototype.borrow_mut();
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: instant_constructor.clone(),
+                attr: method_attr,
+            },
+        );
+        for (name, native, length) in [
+            ("equals", TEMPORAL_INSTANT_EQUALS, 1),
+            ("add", TEMPORAL_INSTANT_ADD, 1),
+            ("subtract", TEMPORAL_INSTANT_SUBTRACT, 1),
+            (
+                "toZonedDateTimeISO",
+                TEMPORAL_INSTANT_TO_ZONED_DATE_TIME_ISO,
+                1,
+            ),
+            ("toString", TEMPORAL_INSTANT_TO_STRING, 0),
+            ("toJSON", TEMPORAL_INSTANT_TO_JSON, 0),
+            ("toLocaleString", TEMPORAL_INSTANT_TO_LOCALE_STRING, 0),
+            ("valueOf", TEMPORAL_INSTANT_VALUE_OF, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        for (name, native) in [
+            ("epochMilliseconds", TEMPORAL_INSTANT_EPOCH_MILLISECONDS),
+            ("epochNanoseconds", TEMPORAL_INSTANT_EPOCH_NANOSECONDS),
+        ] {
+            let getter = native_fn_with_length(&format!("get {name}"), native, 0);
+            if let Some(function) = getter.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(getter),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Temporal.Instant"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    realm.temporal_instant_proto = Some(instant_prototype);
+
     let zoned_prototype = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = zoned_prototype.borrow_mut();
@@ -3525,6 +3771,7 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
             ("add", TEMPORAL_ZONED_DATE_TIME_ADD, 1),
             ("subtract", TEMPORAL_ZONED_DATE_TIME_SUBTRACT, 1),
             ("withTimeZone", TEMPORAL_ZONED_DATE_TIME_WITH_TIME_ZONE, 1),
+            ("toInstant", TEMPORAL_ZONED_DATE_TIME_TO_INSTANT, 0),
             ("toPlainDate", TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_DATE, 0),
             ("toPlainTime", TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_TIME, 0),
             (
@@ -3633,6 +3880,7 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
             ("PlainDate", constructor),
             ("PlainDateTime", plain_date_time_constructor),
             ("PlainTime", plain_time_constructor),
+            ("Instant", instant_constructor),
             ("Duration", duration_constructor),
             ("ZonedDateTime", zoned_constructor),
         ] {
@@ -6448,6 +6696,71 @@ fn temporal_plain_time_object(
         data.temporal = Some(js_runtime::object::TemporalValue::PlainTime(time));
     }
     Ok(Value::object(object))
+}
+
+fn temporal_instant_value(this: &Value) -> Result<temporal_rs::Instant, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| match &object.borrow().temporal {
+            Some(js_runtime::object::TemporalValue::Instant(instant)) => Some(*instant),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Temporal.Instant method called on incompatible receiver",
+            ))
+        })
+}
+
+fn to_temporal_instant(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<temporal_rs::Instant, InterpError> {
+    if let Ok(instant) = temporal_instant_value(&value) {
+        return Ok(instant);
+    }
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    let ValueData::String(source) = primitive.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.Instant input must be a string or Instant",
+        )));
+    };
+    temporal_rs::Instant::from_utf8(source.as_bytes())
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn temporal_instant_object(
+    interp: &Interpreter,
+    instant: temporal_rs::Instant,
+) -> Result<Value, InterpError> {
+    let prototype = interp
+        .temporal_instant_prototype()
+        .ok_or_else(|| InterpError::Internal("Temporal.Instant prototype is missing".into()))?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Temporal.Instant";
+        data.proto = Some(prototype);
+        data.temporal = Some(js_runtime::object::TemporalValue::Instant(instant));
+    }
+    Ok(Value::object(object))
+}
+
+fn temporal_instant_getter(this: &Value, native: u16) -> Result<Value, InterpError> {
+    use id::*;
+    let instant = temporal_instant_value(this)?;
+    Ok(match native {
+        TEMPORAL_INSTANT_EPOCH_MILLISECONDS => {
+            let milliseconds = instant.epoch_milliseconds();
+            i32::try_from(milliseconds)
+                .map(Value::integer)
+                .unwrap_or_else(|_| Value::number(milliseconds as f64))
+        }
+        TEMPORAL_INSTANT_EPOCH_NANOSECONDS => {
+            Value::bigint(js_runtime::value::JsBigInt(instant.as_i128().to_string()))
+        }
+        _ => unreachable!("unknown Temporal.Instant getter"),
+    })
 }
 
 fn temporal_integer_field(
@@ -10427,6 +10740,16 @@ pub(crate) fn construct_builtin(
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
         return temporal_plain_time_object(interp, time).map(Some);
     }
+    if native == TEMPORAL_INSTANT_CTOR {
+        let nanoseconds = temporal_to_bigint_i128(
+            interp,
+            modules,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?;
+        let instant = temporal_rs::Instant::try_new(nanoseconds)
+            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        return temporal_instant_object(interp, instant).map(Some);
+    }
     if native == TEMPORAL_ZONED_DATE_TIME_CTOR {
         let nanoseconds = temporal_to_bigint_i128(
             interp,
@@ -13091,6 +13414,7 @@ fn native_has_construct(id: u16) -> bool {
             | TEMPORAL_DURATION_CTOR
             | TEMPORAL_PLAIN_DATE_TIME_CTOR
             | TEMPORAL_PLAIN_TIME_CTOR
+            | TEMPORAL_INSTANT_CTOR
             | TEMPORAL_ZONED_DATE_TIME_CTOR
     )
 }

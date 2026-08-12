@@ -1259,6 +1259,15 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    pub(crate) fn temporal_instant_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .temporal_instant_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
     pub(crate) fn temporal_duration_prototype(&self) -> Option<Value> {
         self.ctx
             .realm

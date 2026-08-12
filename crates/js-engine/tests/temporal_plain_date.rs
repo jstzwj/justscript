@@ -38,7 +38,7 @@ fn temporal_intrinsic_descriptors_are_not_ordinary_assignments() {
 assert.sameValue(Object.prototype.toString.call(Temporal), "[object Temporal]");
 assert.sameValue(Object.keys(Temporal).length, 0);
 
-for (const name of ["PlainDate", "PlainDateTime", "PlainTime", "Duration", "ZonedDateTime"]) {
+for (const name of ["PlainDate", "PlainDateTime", "PlainTime", "Instant", "Duration", "ZonedDateTime"]) {
   const desc = Object.getOwnPropertyDescriptor(Temporal, name);
   assert.sameValue(desc.writable, true);
   assert.sameValue(desc.enumerable, false);
@@ -59,6 +59,9 @@ assert.sameValue(Temporal.PlainDateTime.compare.length, 2);
 assert.sameValue(Temporal.PlainTime.name, "PlainTime");
 assert.sameValue(Temporal.PlainTime.length, 0);
 assert.sameValue(Temporal.PlainTime.compare.length, 2);
+assert.sameValue(Temporal.Instant.name, "Instant");
+assert.sameValue(Temporal.Instant.length, 1);
+assert.sameValue(Temporal.Instant.compare.length, 2);
 assert.sameValue(Temporal.ZonedDateTime.name, "ZonedDateTime");
 assert.sameValue(Temporal.ZonedDateTime.length, 2);
 assert.sameValue(Temporal.ZonedDateTime.compare.length, 2);
@@ -155,6 +158,50 @@ assert.throws(TypeError, () => Temporal.PlainTime());
 assert.throws(TypeError, () => Temporal.PlainTime.prototype.hour);
 assert.throws(TypeError, () => Temporal.PlainTime.prototype.valueOf.call(time));
 assert.throws(RangeError, () => new Temporal.PlainTime(24));
+"#,
+    ));
+}
+
+#[test]
+fn instant_core_preserves_exact_time_across_zones() {
+    assert!(pass(
+        r#"
+const epoch = 1710055800123456789n;
+const instant = new Temporal.Instant(epoch);
+assert.sameValue(instant.epochNanoseconds, epoch);
+assert.sameValue(instant.epochMilliseconds, 1710055800123);
+assert.sameValue(instant.toString(), "2024-03-10T07:30:00.123456789Z");
+assert.sameValue(instant.toJSON(), instant.toString());
+assert.sameValue(Object.getPrototypeOf(instant), Temporal.Instant.prototype);
+assert.sameValue(Object.prototype.toString.call(instant), "[object Temporal.Instant]");
+
+const clone = Temporal.Instant.from(instant);
+assert.notSameValue(clone, instant);
+assert.sameValue(clone.equals(instant), true);
+assert.sameValue(Temporal.Instant.compare(instant, clone), 0);
+assert.sameValue(Temporal.Instant.fromEpochNanoseconds(epoch).equals(instant), true);
+let calls = 0;
+const fromObject = Temporal.Instant.from({
+  toString() { calls++; return "2024-03-10T07:30:00.123456789Z"; }
+});
+assert.sameValue(fromObject.equals(instant), true);
+assert.sameValue(calls, 1);
+assert.sameValue(Temporal.Instant.fromEpochMilliseconds(-1).epochNanoseconds, -1000000n);
+assert.sameValue(new Temporal.Instant(-1n).epochMilliseconds, -1);
+assert.sameValue(instant.add({ nanoseconds: 11 }).epochNanoseconds, epoch + 11n);
+assert.sameValue(instant.subtract({ milliseconds: 1 }).epochNanoseconds,
+                 epoch - 1000000n);
+
+const ny = instant.toZonedDateTimeISO("America/New_York");
+const utc = instant.toZonedDateTimeISO("UTC");
+assert.sameValue(ny.hour, 3);
+assert.sameValue(utc.hour, 7);
+assert.sameValue(ny.toInstant().equals(instant), true);
+assert.sameValue(utc.toInstant().equals(instant), true);
+assert.throws(TypeError, () => Temporal.Instant(epoch));
+assert.throws(TypeError, () => new Temporal.Instant(1));
+assert.throws(TypeError, () => Temporal.Instant.prototype.epochNanoseconds);
+assert.throws(TypeError, () => Temporal.Instant.prototype.valueOf.call(instant));
 "#,
     ));
 }
