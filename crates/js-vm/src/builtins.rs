@@ -663,7 +663,19 @@ pub mod id {
     pub const TEMPORAL_INSTANT_VALUE_OF: u16 = 545;
     pub const TEMPORAL_ZONED_DATE_TIME_TO_INSTANT: u16 = 546;
     pub const MATH_TRUNC: u16 = 547;
-    pub const COUNT: u16 = 548;
+    pub const TEMPORAL_PLAIN_TIME_ROUND: u16 = 548;
+    pub const TEMPORAL_PLAIN_DATE_TIME_ROUND: u16 = 549;
+    pub const TEMPORAL_INSTANT_ROUND: u16 = 550;
+    pub const TEMPORAL_ZONED_DATE_TIME_ROUND: u16 = 551;
+    pub const TEMPORAL_PLAIN_TIME_UNTIL: u16 = 552;
+    pub const TEMPORAL_PLAIN_TIME_SINCE: u16 = 553;
+    pub const TEMPORAL_PLAIN_DATE_TIME_UNTIL: u16 = 554;
+    pub const TEMPORAL_PLAIN_DATE_TIME_SINCE: u16 = 555;
+    pub const TEMPORAL_INSTANT_UNTIL: u16 = 556;
+    pub const TEMPORAL_INSTANT_SINCE: u16 = 557;
+    pub const TEMPORAL_ZONED_DATE_TIME_UNTIL: u16 = 558;
+    pub const TEMPORAL_ZONED_DATE_TIME_SINCE: u16 = 559;
+    pub const COUNT: u16 = 560;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -2272,9 +2284,56 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
             }
-            TEMPORAL_ZONED_DATE_TIME_TO_STRING
-            | TEMPORAL_ZONED_DATE_TIME_TO_JSON
-            | TEMPORAL_ZONED_DATE_TIME_TO_LOCALE_STRING => {
+            TEMPORAL_ZONED_DATE_TIME_TO_STRING => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let options = temporal_options_object(
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    "toString",
+                )?;
+                let calendar = temporal_option_string(interp, module, &options, "calendarName")?
+                    .map(|value| value.parse())
+                    .transpose()
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?
+                    .unwrap_or_default();
+                let precision = temporal_fractional_second_digits(interp, module, &options)?;
+                let offset = temporal_option_string(interp, module, &options, "offset")?
+                    .map(|value| value.parse())
+                    .transpose()
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?
+                    .unwrap_or_default();
+                let rounding_mode =
+                    temporal_option_string(interp, module, &options, "roundingMode")?
+                        .map(|value| value.parse())
+                        .transpose()
+                        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                let smallest_unit =
+                    temporal_option_string(interp, module, &options, "smallestUnit")?
+                        .map(|value| value.parse())
+                        .transpose()
+                        .map_err(|_| {
+                            InterpError::Throw(range_error_value("invalid Temporal smallestUnit"))
+                        })?;
+                let time_zone = temporal_option_string(interp, module, &options, "timeZoneName")?
+                    .map(|value| value.parse())
+                    .transpose()
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?
+                    .unwrap_or_default();
+                let string = zoned
+                    .to_ixdtf_string_with_provider(
+                        offset,
+                        time_zone,
+                        calendar,
+                        temporal_rs::options::ToStringRoundingOptions {
+                            precision,
+                            smallest_unit,
+                            rounding_mode,
+                        },
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(string)
+            }
+            TEMPORAL_ZONED_DATE_TIME_TO_JSON | TEMPORAL_ZONED_DATE_TIME_TO_LOCALE_STRING => {
                 let zoned = temporal_zoned_date_time_value(&this)?;
                 let string = zoned
                     .to_string_with_provider(&*temporal_rs::provider::COMPILED_TZ_PROVIDER)
@@ -2376,9 +2435,24 @@ impl Builtin {
                 return temporal_plain_date_object(interp, date_time.to_plain_date())
                     .map(NativeResult::Value);
             }
-            TEMPORAL_PLAIN_DATE_TIME_TO_STRING
-            | TEMPORAL_PLAIN_DATE_TIME_TO_JSON
-            | TEMPORAL_PLAIN_DATE_TIME_TO_LOCALE_STRING => {
+            TEMPORAL_PLAIN_DATE_TIME_TO_STRING => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let options = temporal_options_object(
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    "toString",
+                )?;
+                let calendar = temporal_option_string(interp, module, &options, "calendarName")?
+                    .map(|value| value.parse())
+                    .transpose()
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?
+                    .unwrap_or_default();
+                let rounding = temporal_to_string_rounding_options(interp, module, &options)?;
+                let string = date_time
+                    .to_ixdtf_string(rounding, calendar)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(string)
+            }
+            TEMPORAL_PLAIN_DATE_TIME_TO_JSON | TEMPORAL_PLAIN_DATE_TIME_TO_LOCALE_STRING => {
                 let date_time = temporal_plain_date_time_value(&this)?;
                 let string = date_time
                     .to_ixdtf_string(
@@ -2462,9 +2536,19 @@ impl Builtin {
                 .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_plain_time_object(interp, result).map(NativeResult::Value);
             }
-            TEMPORAL_PLAIN_TIME_TO_STRING
-            | TEMPORAL_PLAIN_TIME_TO_JSON
-            | TEMPORAL_PLAIN_TIME_TO_LOCALE_STRING => {
+            TEMPORAL_PLAIN_TIME_TO_STRING => {
+                let time = temporal_plain_time_value(&this)?;
+                let options = temporal_options_object(
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    "toString",
+                )?;
+                let rounding = temporal_to_string_rounding_options(interp, module, &options)?;
+                let string = time
+                    .to_ixdtf_string(rounding)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(string)
+            }
+            TEMPORAL_PLAIN_TIME_TO_JSON | TEMPORAL_PLAIN_TIME_TO_LOCALE_STRING => {
                 let time = temporal_plain_time_value(&this)?;
                 let string = time
                     .to_ixdtf_string(temporal_rs::options::ToStringRoundingOptions::default())
@@ -2616,9 +2700,34 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_zoned_date_time_object(interp, zoned).map(NativeResult::Value);
             }
-            TEMPORAL_INSTANT_TO_STRING
-            | TEMPORAL_INSTANT_TO_JSON
-            | TEMPORAL_INSTANT_TO_LOCALE_STRING => {
+            TEMPORAL_INSTANT_TO_STRING => {
+                let instant = temporal_instant_value(&this)?;
+                let options = temporal_options_object(
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    "toString",
+                )?;
+                let rounding = temporal_to_string_rounding_options(interp, module, &options)?;
+                let time_zone_value = interp.get_property_value(
+                    module,
+                    &options,
+                    &Value::string("timeZone"),
+                    &options,
+                )?;
+                let time_zone = if time_zone_value.is_undefined() {
+                    None
+                } else {
+                    Some(temporal_time_zone_from_value(&time_zone_value)?)
+                };
+                let string = instant
+                    .to_ixdtf_string_with_provider(
+                        time_zone,
+                        rounding,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(string)
+            }
+            TEMPORAL_INSTANT_TO_JSON | TEMPORAL_INSTANT_TO_LOCALE_STRING => {
                 let instant = temporal_instant_value(&this)?;
                 let string = instant
                     .to_ixdtf_string_with_provider(
@@ -2639,6 +2748,137 @@ impl Builtin {
                 let zoned = temporal_zoned_date_time_value(&this)?;
                 return temporal_instant_object(interp, zoned.to_instant())
                     .map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_TIME_ROUND => {
+                let time = temporal_plain_time_value(&this)?;
+                let options = temporal_rounding_options(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = time
+                    .round(options)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TIME_ROUND => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let options = temporal_rounding_options(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = date_time
+                    .round(options)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_INSTANT_ROUND => {
+                let instant = temporal_instant_value(&this)?;
+                let options = temporal_rounding_options(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = instant
+                    .round(options)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_instant_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_ROUND => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let options = temporal_rounding_options(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = zoned
+                    .round_with_provider(options, &*temporal_rs::provider::COMPILED_TZ_PROVIDER)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_TIME_UNTIL | TEMPORAL_PLAIN_TIME_SINCE => {
+                let time = temporal_plain_time_value(&this)?;
+                let other = to_temporal_plain_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                let settings = temporal_difference_settings(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_PLAIN_TIME_UNTIL {
+                    time.until(&other, settings)
+                } else {
+                    time.since(&other, settings)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_duration_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TIME_UNTIL | TEMPORAL_PLAIN_DATE_TIME_SINCE => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let other = to_temporal_plain_date_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                let settings = temporal_difference_settings(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_PLAIN_DATE_TIME_UNTIL {
+                    date_time.until(&other, settings)
+                } else {
+                    date_time.since(&other, settings)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_duration_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_INSTANT_UNTIL | TEMPORAL_INSTANT_SINCE => {
+                let instant = temporal_instant_value(&this)?;
+                let other = to_temporal_instant(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let settings = temporal_difference_settings(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_INSTANT_UNTIL {
+                    instant.until(&other, settings)
+                } else {
+                    instant.since(&other, settings)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_duration_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_UNTIL | TEMPORAL_ZONED_DATE_TIME_SINCE => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let other = to_temporal_zoned_date_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let settings = temporal_difference_settings(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let provider = &*temporal_rs::provider::COMPILED_TZ_PROVIDER;
+                let result = if self.id == TEMPORAL_ZONED_DATE_TIME_UNTIL {
+                    zoned.until_with_provider(&other, settings, provider)
+                } else {
+                    zoned.since_with_provider(&other, settings, provider)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_duration_object(interp, result).map(NativeResult::Value);
             }
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
@@ -3436,6 +3676,9 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
         for (name, native, length) in [
             ("equals", TEMPORAL_PLAIN_DATE_TIME_EQUALS, 1),
+            ("round", TEMPORAL_PLAIN_DATE_TIME_ROUND, 1),
+            ("until", TEMPORAL_PLAIN_DATE_TIME_UNTIL, 1),
+            ("since", TEMPORAL_PLAIN_DATE_TIME_SINCE, 1),
             ("add", TEMPORAL_PLAIN_DATE_TIME_ADD, 1),
             ("subtract", TEMPORAL_PLAIN_DATE_TIME_SUBTRACT, 1),
             ("toPlainDate", TEMPORAL_PLAIN_DATE_TIME_TO_PLAIN_DATE, 0),
@@ -3562,6 +3805,9 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
         for (name, native, length) in [
             ("equals", TEMPORAL_PLAIN_TIME_EQUALS, 1),
+            ("round", TEMPORAL_PLAIN_TIME_ROUND, 1),
+            ("until", TEMPORAL_PLAIN_TIME_UNTIL, 1),
+            ("since", TEMPORAL_PLAIN_TIME_SINCE, 1),
             ("add", TEMPORAL_PLAIN_TIME_ADD, 1),
             ("subtract", TEMPORAL_PLAIN_TIME_SUBTRACT, 1),
             ("toString", TEMPORAL_PLAIN_TIME_TO_STRING, 0),
@@ -3675,6 +3921,9 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
         for (name, native, length) in [
             ("equals", TEMPORAL_INSTANT_EQUALS, 1),
+            ("round", TEMPORAL_INSTANT_ROUND, 1),
+            ("until", TEMPORAL_INSTANT_UNTIL, 1),
+            ("since", TEMPORAL_INSTANT_SINCE, 1),
             ("add", TEMPORAL_INSTANT_ADD, 1),
             ("subtract", TEMPORAL_INSTANT_SUBTRACT, 1),
             (
@@ -3780,6 +4029,9 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
         for (name, native, length) in [
             ("equals", TEMPORAL_ZONED_DATE_TIME_EQUALS, 1),
+            ("round", TEMPORAL_ZONED_DATE_TIME_ROUND, 1),
+            ("until", TEMPORAL_ZONED_DATE_TIME_UNTIL, 1),
+            ("since", TEMPORAL_ZONED_DATE_TIME_SINCE, 1),
             ("add", TEMPORAL_ZONED_DATE_TIME_ADD, 1),
             ("subtract", TEMPORAL_ZONED_DATE_TIME_SUBTRACT, 1),
             ("withTimeZone", TEMPORAL_ZONED_DATE_TIME_WITH_TIME_ZONE, 1),
@@ -7292,6 +7544,197 @@ fn temporal_string_option<T: std::str::FromStr>(
             "invalid Temporal {name} option"
         )))
     })
+}
+
+fn temporal_option_string(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    options: &Value,
+    name: &str,
+) -> Result<Option<String>, InterpError> {
+    let value = interp.get_property_value(module, options, &Value::string(name), options)?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    Ok(Some(crate::interp::to_string_of_primitive(&primitive)?))
+}
+
+fn temporal_options_object(value: Value, operation: &str) -> Result<Value, InterpError> {
+    if value.is_undefined() {
+        return Ok(Value::object(js_runtime::object::ObjectData::new_handle()));
+    }
+    if value.is_object() {
+        return Ok(value);
+    }
+    Err(InterpError::Throw(type_error_value(&format!(
+        "Temporal {operation} options must be an object"
+    ))))
+}
+
+fn temporal_fractional_second_digits(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    options: &Value,
+) -> Result<temporal_rs::parsers::Precision, InterpError> {
+    let value = interp.get_property_value(
+        module,
+        options,
+        &Value::string("fractionalSecondDigits"),
+        options,
+    )?;
+    if value.is_undefined() {
+        return Ok(temporal_rs::parsers::Precision::Auto);
+    }
+    let primitive = match value.data() {
+        ValueData::Integer(_) | ValueData::Number(_) => value,
+        _ => interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?,
+    };
+    match primitive.data() {
+        ValueData::Integer(value) if (0..=9).contains(value) => {
+            Ok(temporal_rs::parsers::Precision::Digit(*value as u8))
+        }
+        ValueData::Number(value) if value.is_finite() && (0.0..10.0).contains(&value.floor()) => {
+            Ok(temporal_rs::parsers::Precision::Digit(value.floor() as u8))
+        }
+        ValueData::String(value) if value.as_str() == "auto" => {
+            Ok(temporal_rs::parsers::Precision::Auto)
+        }
+        ValueData::Symbol(_) => Err(InterpError::Throw(type_error_value(
+            "fractionalSecondDigits cannot be a Symbol",
+        ))),
+        _ => Err(InterpError::Throw(range_error_value(
+            "fractionalSecondDigits must be 'auto' or an integer from 0 through 9",
+        ))),
+    }
+}
+
+fn temporal_to_string_rounding_options(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    options: &Value,
+) -> Result<temporal_rs::options::ToStringRoundingOptions, InterpError> {
+    let precision = temporal_fractional_second_digits(interp, module, options)?;
+    let rounding_mode = temporal_option_string(interp, module, options, "roundingMode")?
+        .map(|value| value.parse())
+        .transpose()
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+    let smallest_unit = temporal_option_string(interp, module, options, "smallestUnit")?
+        .map(|value| value.parse())
+        .transpose()
+        .map_err(|_| InterpError::Throw(range_error_value("invalid Temporal smallestUnit")))?;
+    Ok(temporal_rs::options::ToStringRoundingOptions {
+        precision,
+        smallest_unit,
+        rounding_mode,
+    })
+}
+
+fn temporal_rounding_options(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<temporal_rs::options::RoundingOptions, InterpError> {
+    let mut options = temporal_rs::options::RoundingOptions::default();
+    if let ValueData::String(unit) = value.data() {
+        options.smallest_unit =
+            Some(unit.parse().map_err(|_| {
+                InterpError::Throw(range_error_value("invalid Temporal smallestUnit"))
+            })?);
+        return Ok(options);
+    }
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal round options must be a string or object",
+        )));
+    }
+
+    let increment_value =
+        interp.get_property_value(module, &value, &Value::string("roundingIncrement"), &value)?;
+    if !increment_value.is_undefined() {
+        let primitive = interp.to_primitive(
+            module,
+            increment_value,
+            crate::interp::ToPrimitiveHint::Number,
+        )?;
+        let number = crate::interp::to_number_of_primitive(&primitive)?;
+        let number = match number.data() {
+            ValueData::Integer(value) => f64::from(*value),
+            ValueData::Number(value) => *value,
+            _ => unreachable!("ToNumber returned a non-number"),
+        };
+        options.increment = Some(
+            temporal_rs::options::RoundingIncrement::try_from(number)
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        );
+    }
+    if let Some(mode) = temporal_option_string(interp, module, &value, "roundingMode")? {
+        options.rounding_mode = Some(
+            mode.parse()
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        );
+    }
+    if let Some(unit) = temporal_option_string(interp, module, &value, "smallestUnit")? {
+        options.smallest_unit =
+            Some(unit.parse().map_err(|_| {
+                InterpError::Throw(range_error_value("invalid Temporal smallestUnit"))
+            })?);
+    }
+    Ok(options)
+}
+
+fn temporal_difference_settings(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<temporal_rs::options::DifferenceSettings, InterpError> {
+    let options = temporal_options_object(value, "difference")?;
+    let largest_unit = temporal_option_string(interp, module, &options, "largestUnit")?
+        .map(|value| value.parse())
+        .transpose()
+        .map_err(|_| InterpError::Throw(range_error_value("invalid Temporal largestUnit")))?;
+
+    let increment_value = interp.get_property_value(
+        module,
+        &options,
+        &Value::string("roundingIncrement"),
+        &options,
+    )?;
+    let increment = if increment_value.is_undefined() {
+        None
+    } else {
+        let primitive = interp.to_primitive(
+            module,
+            increment_value,
+            crate::interp::ToPrimitiveHint::Number,
+        )?;
+        let number = crate::interp::to_number_of_primitive(&primitive)?;
+        let number = match number.data() {
+            ValueData::Integer(value) => f64::from(*value),
+            ValueData::Number(value) => *value,
+            _ => unreachable!("ToNumber returned a non-number"),
+        };
+        Some(
+            temporal_rs::options::RoundingIncrement::try_from(number)
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        )
+    };
+
+    let rounding_mode = temporal_option_string(interp, module, &options, "roundingMode")?
+        .map(|value| value.parse())
+        .transpose()
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+    let smallest_unit = temporal_option_string(interp, module, &options, "smallestUnit")?
+        .map(|value| value.parse())
+        .transpose()
+        .map_err(|_| InterpError::Throw(range_error_value("invalid Temporal smallestUnit")))?;
+
+    let mut settings = temporal_rs::options::DifferenceSettings::default();
+    settings.largest_unit = largest_unit;
+    settings.smallest_unit = smallest_unit;
+    settings.rounding_mode = rounding_mode;
+    settings.increment = increment;
+    Ok(settings)
 }
 
 fn temporal_zoned_options(

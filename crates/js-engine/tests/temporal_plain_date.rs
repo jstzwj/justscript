@@ -383,3 +383,85 @@ assert.throws(RangeError, () => jan31.add({ months: 1 }, { overflow: "reject" })
 "#,
     ));
 }
+
+#[test]
+fn temporal_round_and_to_string_options_share_observable_coercion() {
+    assert!(pass(
+        r#"
+const time = new Temporal.PlainTime(10, 15, 30, 500);
+assert.sameValue(time.round({ smallestUnit: "minute", roundingMode: "halfExpand" }).toString(),
+                 "10:16:00");
+assert.sameValue(time.toString({ fractionalSecondDigits: 2 }), "10:15:30.50");
+
+const dateTime = new Temporal.PlainDateTime(2024, 2, 29, 23, 59, 31);
+assert.sameValue(dateTime.round("minute").toString(), "2024-03-01T00:00:00");
+assert.sameValue(dateTime.toString({ smallestUnit: "minute" }), "2024-02-29T23:59");
+
+const instant = Temporal.Instant.from("1970-01-01T00:00:30.500Z");
+assert.sameValue(instant.round({ smallestUnit: "minute", roundingMode: "halfExpand" })
+                        .epochNanoseconds, 60000000000n);
+assert.sameValue(instant.toString({ fractionalSecondDigits: 3 }),
+                 "1970-01-01T00:00:30.500Z");
+
+const zoned = new Temporal.ZonedDateTime(30500500000n, "UTC");
+assert.sameValue(zoned.round({ smallestUnit: "minute", roundingMode: "halfExpand" })
+                       .epochNanoseconds, 60000000000n);
+assert.sameValue(zoned.toString({
+  fractionalSecondDigits: 2, offset: "never", timeZoneName: "never"
+}), "1970-01-01T00:00:30.50");
+
+const log = [];
+const options = {};
+for (const [name, value] of [
+  ["roundingIncrement", 1], ["roundingMode", "halfExpand"], ["smallestUnit", "second"]
+]) {
+  Object.defineProperty(options, name, { get() { log.push(name); return value; } });
+}
+time.round(options);
+assert.compareArray(log, ["roundingIncrement", "roundingMode", "smallestUnit"]);
+"#,
+    ));
+}
+
+#[test]
+fn temporal_difference_methods_share_settings_and_observable_order() {
+    assert!(pass(
+        r#"
+const time = new Temporal.PlainTime(10);
+assert.sameValue(time.until(new Temporal.PlainTime(11, 30)).toString(), "PT1H30M");
+assert.sameValue(time.since(new Temporal.PlainTime(9, 30)).toString(), "PT30M");
+
+const dateTime = new Temporal.PlainDateTime(2024, 2, 28, 12);
+const laterDateTime = new Temporal.PlainDateTime(2024, 3, 1, 13, 30);
+assert.sameValue(dateTime.until(laterDateTime, { largestUnit: "days" }).toString(),
+                 "P2DT1H30M");
+assert.sameValue(laterDateTime.since(dateTime, { largestUnit: "days" }).toString(),
+                 "P2DT1H30M");
+
+const epoch = new Temporal.Instant(0n);
+const later = new Temporal.Instant(3661500000000n);
+assert.sameValue(epoch.until(later, { largestUnit: "hours" }).toString(), "PT1H1M1.5S");
+assert.sameValue(later.since(epoch, { smallestUnit: "minute", roundingMode: "halfExpand" })
+                            .toString(), "PT61M");
+
+const beforeDst = Temporal.ZonedDateTime.from("2024-03-10T00:00-05:00[America/New_York]");
+const afterDst = Temporal.ZonedDateTime.from("2024-03-11T00:00-04:00[America/New_York]");
+assert.sameValue(beforeDst.until(afterDst, { largestUnit: "hours" }).toString(), "PT23H");
+assert.sameValue(beforeDst.until(afterDst, { largestUnit: "days" }).toString(), "P1D");
+
+const log = [];
+const other = { toString() { log.push("other"); return "1970-01-01T01:00Z"; } };
+const options = {};
+for (const [name, value] of [
+  ["largestUnit", "hours"], ["roundingIncrement", 1],
+  ["roundingMode", "trunc"], ["smallestUnit", "minutes"]
+]) {
+  Object.defineProperty(options, name, { get() { log.push(name); return value; } });
+}
+epoch.until(other, options);
+assert.compareArray(log, [
+  "other", "largestUnit", "roundingIncrement", "roundingMode", "smallestUnit"
+]);
+"#,
+    ));
+}
