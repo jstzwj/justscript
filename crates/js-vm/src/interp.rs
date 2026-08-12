@@ -6961,7 +6961,6 @@ impl Interpreter {
                         .as_ref()
                         .is_some_and(|namespace| namespace.contains_key(&name))
                         || data.properties.contains_key(&name)
-                        || crate::builtins::native_static_id(object, &name).is_some()
                         || crate::builtins::builtin_method_id(object, &name).is_some()
                 }
             };
@@ -12745,12 +12744,6 @@ fn get_property_string_checked(
     if let Some(value) = crate::builtins::native_static_value(obj, name) {
         return Ok(Some(value));
     }
-    // Static methods on global constructor functions (Number.isInteger etc.).
-    if let Some(nid) = crate::builtins::native_static_id(obj, name) {
-        let mut f = JsFunction::new(name.to_owned(), 0, 1);
-        f.native = Some(nid);
-        return Ok(Some(Value::function(f)));
-    }
     // Known builtin instance methods on arrays/strings resolve to native fns.
     if let Some(bid) = crate::builtins::builtin_method_id(obj, name) {
         let mut f = JsFunction::new(name.to_owned(), 0, 1);
@@ -12848,9 +12841,7 @@ pub(crate) fn has_property(obj: &Value, key: &Value) -> bool {
         return false;
     }
     let name = prop_name(key);
-    if crate::builtins::native_static_id(obj, &name).is_some()
-        || crate::builtins::builtin_method_id(obj, &name).is_some()
-    {
+    if crate::builtins::builtin_method_id(obj, &name).is_some() {
         return true;
     }
     let Some(handle) = obj_as_object(obj) else {

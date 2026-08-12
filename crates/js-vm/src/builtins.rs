@@ -466,43 +466,6 @@ fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
     })
 }
 
-/// Resolve a static method on a global constructor function (Number/String).
-pub fn native_static_id(obj: &Value, name: &str) -> Option<u16> {
-    use id::*;
-    let f = obj.as_function()?;
-    match f.native? {
-        NUMBER_FN => Some(match name {
-            "isInteger" => NUM_IS_INTEGER,
-            "isFinite" => NUM_IS_FINITE,
-            "isNaN" => NUM_IS_NAN,
-            "parseInt" => NUM_PARSE_INT,
-            "parseFloat" => NUM_PARSE_FLOAT,
-            _ => return None,
-        }),
-        STRING_FN => Some(match name {
-            "fromCharCode" => STR_FROM_CHAR_CODE,
-            _ => return None,
-        }),
-        SYMBOL_FN => Some(match name {
-            "for" => SYMBOL_FOR,
-            "keyFor" => SYMBOL_KEY_FOR,
-            _ => return None,
-        }),
-        PROMISE_CTOR => Some(match name {
-            "resolve" => PROMISE_RESOLVE,
-            "reject" => PROMISE_REJECT,
-            "all" => PROMISE_ALL,
-            _ => return None,
-        }),
-        ARRAY_CTOR => Some(match name {
-            "isArray" => ARRAY_IS_ARRAY,
-            "from" => ARRAY_FROM,
-            _ => return None,
-        }),
-        _ => None,
-    }
-}
-
 pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
     let function = obj.as_function()?;
     if let Some(kind) = function.native.and_then(typed_array_kind_from_native) {
@@ -9084,6 +9047,26 @@ fn native_function_namespace(name: &str, native: u16, props: Vec<(&str, Value)>)
     value
 }
 
+fn install_native_static_methods(constructor: &Value, methods: &[(&str, u16, u16)]) {
+    let function = constructor
+        .as_function()
+        .expect("native static methods require a function constructor");
+    let mut object = function.object.borrow_mut();
+    for &(name, native, length) in methods {
+        object.insert_string_property(
+            name.to_owned(),
+            PropertyDescriptor::Data {
+                value: native_fn_with_length(name, native, length),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+}
+
 /// Install the global builtins (`console`, `Math`, `Object`, `JSON`, `Array`,
 /// `parseInt`, `Number`, …) into the realm's global map.
 pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
@@ -9374,7 +9357,12 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         ),
     );
 
-    globals.insert("Array".to_string(), native_fn("Array", ARRAY_CTOR));
+    let array_ctor = native_fn("Array", ARRAY_CTOR);
+    install_native_static_methods(
+        &array_ctor,
+        &[("isArray", ARRAY_IS_ARRAY, 1), ("from", ARRAY_FROM, 1)],
+    );
+    globals.insert("Array".to_string(), array_ctor);
     globals.insert("Map".to_string(), native_fn("Map", MAP_CTOR));
     globals.insert("Set".to_string(), native_fn("Set", SET_CTOR));
     globals.insert("WeakMap".to_string(), native_fn("WeakMap", WEAK_MAP_CTOR));
@@ -9410,7 +9398,12 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         "BigInt".to_string(),
         native_fn_with_length("BigInt", BIGINT_FN, 1),
     );
-    globals.insert("Symbol".to_string(), native_fn("Symbol", SYMBOL_FN));
+    let symbol_ctor = native_fn("Symbol", SYMBOL_FN);
+    install_native_static_methods(
+        &symbol_ctor,
+        &[("for", SYMBOL_FOR, 1), ("keyFor", SYMBOL_KEY_FOR, 1)],
+    );
+    globals.insert("Symbol".to_string(), symbol_ctor);
 
     globals.insert("parseInt".to_string(), native_fn("parseInt", PARSE_INT));
     globals.insert(
@@ -9427,10 +9420,32 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     ] {
         globals.insert(name.to_string(), native_fn_with_length(name, native, 1));
     }
-    globals.insert("Number".to_string(), native_fn("Number", NUMBER_FN));
-    globals.insert("String".to_string(), native_fn("String", STRING_FN));
+    let number_ctor = native_fn("Number", NUMBER_FN);
+    install_native_static_methods(
+        &number_ctor,
+        &[
+            ("isInteger", NUM_IS_INTEGER, 1),
+            ("isFinite", NUM_IS_FINITE, 1),
+            ("isNaN", NUM_IS_NAN, 1),
+            ("parseInt", NUM_PARSE_INT, 2),
+            ("parseFloat", NUM_PARSE_FLOAT, 1),
+        ],
+    );
+    globals.insert("Number".to_string(), number_ctor);
+    let string_ctor = native_fn("String", STRING_FN);
+    install_native_static_methods(&string_ctor, &[("fromCharCode", STR_FROM_CHAR_CODE, 1)]);
+    globals.insert("String".to_string(), string_ctor);
     globals.insert("Boolean".to_string(), native_fn("Boolean", BOOLEAN_FN));
-    globals.insert("Promise".to_string(), native_fn("Promise", PROMISE_CTOR));
+    let promise_ctor = native_fn("Promise", PROMISE_CTOR);
+    install_native_static_methods(
+        &promise_ctor,
+        &[
+            ("resolve", PROMISE_RESOLVE, 1),
+            ("reject", PROMISE_REJECT, 1),
+            ("all", PROMISE_ALL, 1),
+        ],
+    );
+    globals.insert("Promise".to_string(), promise_ctor);
     let proxy_ctor = native_fn("Proxy", PROXY_CTOR);
     if let Some(function) = proxy_ctor.as_function() {
         function.object.borrow_mut().insert_string_property(
