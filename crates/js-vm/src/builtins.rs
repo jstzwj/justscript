@@ -446,7 +446,8 @@ pub mod id {
     pub const DECODE_URI_COMPONENT: u16 = 329;
     pub const ENCODE_URI: u16 = 330;
     pub const ENCODE_URI_COMPONENT: u16 = 331;
-    pub const COUNT: u16 = 332;
+    pub const STR_REPLACE_ALL: u16 = 332;
+    pub const COUNT: u16 = 333;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -587,6 +588,7 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
             "startsWith" => STR_STARTS_WITH,
             "endsWith" => STR_ENDS_WITH,
             "replace" => STR_REPLACE,
+            "replaceAll" => STR_REPLACE_ALL,
             "match" => STR_MATCH,
             "search" => STR_SEARCH,
             "at" => STR_AT,
@@ -731,13 +733,17 @@ impl Builtin {
                 return str_map_wrapper(&this, |s| s.trim().to_string()).map(NativeResult::Value);
             }
             STR_REPEAT => str_repeat(&this, args),
-            STR_SPLIT => str_split(&this, args, interp.array_prototype()),
+            STR_SPLIT => {
+                return str_split(interp, module, &this, args, interp.array_prototype())
+                    .map(NativeResult::Value);
+            }
             STR_CONCAT => str_concat(&this, args),
             STR_PAD_START => str_pad(&this, args, true),
             STR_PAD_END => str_pad(&this, args, false),
             STR_STARTS_WITH => return str_starts_ends(interp, module, &this, args, true),
             STR_ENDS_WITH => return str_starts_ends(interp, module, &this, args, false),
             STR_REPLACE => return str_replace(interp, module, &this, args),
+            STR_REPLACE_ALL => return str_replace_all(interp, module, &this, args),
             STR_AT => str_at(&this, args),
             // ---- globals ----
             CONSOLE_LOG | CONSOLE_ERROR | CONSOLE_WARN => {
@@ -7834,10 +7840,6 @@ fn reflect_require_object(target: &Value) -> Result<(), InterpError> {
 
 // ---- helpers --------------------------------------------------------------
 
-fn arg_str(args: &[Value], i: usize) -> String {
-    args.get(i).map(to_string).unwrap_or_default()
-}
-
 fn arg_int(args: &[Value], i: usize) -> Option<i32> {
     args.get(i).and_then(|v| match v.data() {
         ValueData::Integer(n) => Some(*n),
@@ -8291,23 +8293,87 @@ fn str_repeat(this: &Value, args: Vec<Value>) -> Value {
     Value::undefined()
 }
 
-fn str_split(this: &Value, args: Vec<Value>, array_proto: Option<Value>) -> Value {
-    let sep = arg_str(&args, 0);
-    if let ValueData::String(s) = this.data() {
-        if sep.is_empty() {
-            // Split into characters.
-            return make_array(
-                s.as_str()
-                    .chars()
-                    .map(|c| Value::string(c.to_string()))
-                    .collect(),
-                array_proto,
-            );
+fn str_split(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    array_proto: Option<Value>,
+) -> Result<Value, InterpError> {
+    let input = to_string(&string_coerce(interp, module, this.clone())?);
+    let separator = args.first().cloned().unwrap_or_else(Value::undefined);
+    let limit = match args.get(1) {
+        Some(value) if !value.is_undefined() => {
+            let numeric = interp.to_numeric(module, value.clone())?;
+            match numeric.data() {
+                ValueData::BigInt(_) => {
+                    return Err(InterpError::Throw(type_error_value(
+                        "cannot convert BigInt to a number",
+                    )))
+                }
+                ValueData::Integer(value) => {
+                    (*value as f64).trunc().rem_euclid(4_294_967_296.0) as usize
+                }
+                ValueData::Number(value) if !value.is_finite() || *value == 0.0 => 0,
+                ValueData::Number(value) => value.trunc().rem_euclid(4_294_967_296.0) as usize,
+                _ => unreachable!("ToNumeric returned a non-numeric value"),
+            }
         }
-        let parts: Vec<Value> = s.as_str().split(&sep).map(Value::string).collect();
-        return make_array(parts, array_proto);
+        _ => u32::MAX as usize,
+    };
+    if limit == 0 {
+        return Ok(make_array(Vec::new(), array_proto));
     }
-    make_array(vec![this.clone()], array_proto)
+    if is_regexp_object(&separator) {
+        let Some(program) = compile_regex_obj(&separator) else {
+            return Ok(make_array(vec![Value::string(input)], array_proto));
+        };
+        let matches = program.find_all(&input, 0);
+        let mut values = Vec::new();
+        let mut end = 0usize;
+        for matched in matches {
+            let Some((start, next)) = matched.full_match() else {
+                continue;
+            };
+            if start == next && start == end {
+                continue;
+            }
+            values.push(Value::string(input[end..start].to_string()));
+            if values.len() >= limit {
+                values.truncate(limit);
+                return Ok(make_array(values, array_proto));
+            }
+            for capture in matched.captures.iter().skip(1) {
+                values.push(capture.map_or_else(Value::undefined, |(from, to)| {
+                    Value::string(input[from..to].to_string())
+                }));
+                if values.len() >= limit {
+                    values.truncate(limit);
+                    return Ok(make_array(values, array_proto));
+                }
+            }
+            end = next;
+        }
+        values.push(Value::string(input[end..].to_string()));
+        values.truncate(limit);
+        return Ok(make_array(values, array_proto));
+    }
+    if separator.is_undefined() {
+        return Ok(make_array(vec![Value::string(input)], array_proto));
+    }
+    let sep = to_string(&string_coerce(interp, module, separator)?);
+    if sep.is_empty() {
+        // Split into characters.
+        let mut parts: Vec<_> = input
+            .encode_utf16()
+            .map(|unit| Value::string(JsString::from_code_units(vec![unit])))
+            .collect();
+        parts.truncate(limit);
+        return Ok(make_array(parts, array_proto));
+    }
+    let mut parts: Vec<Value> = input.split(&sep).map(Value::string).collect();
+    parts.truncate(limit);
+    Ok(make_array(parts, array_proto))
 }
 
 fn str_concat(this: &Value, args: Vec<Value>) -> Value {
@@ -8522,21 +8588,45 @@ fn str_replace(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let s = match this.data() {
-        ValueData::String(s) => s.as_str().to_string(),
-        _ => return Ok(NativeResult::Value(Value::undefined())),
-    };
+    if this.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "String.prototype.replace called on null or undefined",
+        )));
+    }
+    let this_primitive =
+        interp.to_primitive(module, this.clone(), crate::interp::ToPrimitiveHint::String)?;
+    let s = crate::interp::to_string_of_primitive(&this_primitive)?;
     let search = args.get(0).cloned().unwrap_or_else(Value::undefined);
     let repl = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let is_fn = matches!(repl.data(), ValueData::Function(_));
+    let replacement_text = if is_fn {
+        None
+    } else {
+        Some(to_string(&string_coerce(interp, module, repl.clone())?))
+    };
 
     let is_regex = matches!(search.data(), ValueData::Object(o) if o.borrow().class == "RegExp");
     if is_regex {
+        let exec = interp.get_property_value(module, &search, &Value::string("exec"), &search)?;
+        let uses_builtin_exec = exec
+            .as_function()
+            .is_some_and(|function| function.native == Some(id::REGEX_EXEC));
+        if !uses_builtin_exec {
+            let replacement = replacement_text.as_ref().map(Value::string).unwrap_or(repl);
+            return str_replace_via_regexp_exec(
+                interp,
+                module,
+                &s,
+                search,
+                exec,
+                replacement,
+                is_fn,
+            );
+        }
         let prog = match compile_regex_obj(&search) {
             Some(p) => p,
             None => return Ok(NativeResult::Value(Value::string(s))),
         };
-        let names = prog.names.clone();
         let global = regex_flag(&search, "global");
         let matches = if global {
             prog.find_all(&s, 0)
@@ -8557,12 +8647,20 @@ fn str_replace(
                         None => call_args.push(Value::undefined()),
                     }
                 }
-                call_args.push(Value::integer(ms as i32));
+                call_args.push(Value::integer(byte_index_to_utf16(&s, ms) as i32));
                 call_args.push(Value::string(s.clone()));
+                if !prog.names.is_empty() {
+                    call_args.push(regexp_groups(&prog, m, &s));
+                }
                 let r = interp.call_value(module, repl.clone(), call_args, Value::undefined())?;
                 to_string(&r)
             } else {
-                substitute_replacement(&to_string(&repl), &s, m, &names)
+                substitute_replacement(
+                    replacement_text.as_deref().unwrap(),
+                    &s,
+                    m,
+                    (!prog.names.is_empty()).then_some(&prog),
+                )
             };
             out.push_str(&replacement);
             last = me;
@@ -8572,7 +8670,9 @@ fn str_replace(
     }
 
     // ---- String pattern: replace the first occurrence. ----
-    let needle = to_string(&search);
+    let search_primitive =
+        interp.to_primitive(module, search, crate::interp::ToPrimitiveHint::String)?;
+    let needle = crate::interp::to_string_of_primitive(&search_primitive)?;
     if let Some(idx) = s.find(&needle) {
         let end = idx + needle.len();
         let replacement = if is_fn {
@@ -8591,7 +8691,7 @@ fn str_replace(
             let m = crate::regex::RegexMatch {
                 captures: vec![Some((idx, end))],
             };
-            substitute_replacement(&to_string(&repl), &s, &m, &[])
+            substitute_replacement(replacement_text.as_deref().unwrap(), &s, &m, None)
         };
         let mut out = String::with_capacity(s.len() + replacement.len());
         out.push_str(&s[..idx]);
@@ -8601,6 +8701,267 @@ fn str_replace(
     } else {
         Ok(NativeResult::Value(Value::string(s)))
     }
+}
+
+fn str_replace_via_regexp_exec(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    input: &str,
+    regexp: Value,
+    exec: Value,
+    replacement: Value,
+    replacement_is_function: bool,
+) -> Result<NativeResult, InterpError> {
+    if !interp.is_callable_value(&exec)? {
+        return Err(InterpError::Throw(type_error_value(
+            "RegExp exec property is not callable",
+        )));
+    }
+    let global = regex_flag(&regexp, "global");
+    if global {
+        set_regexp_last_index(&regexp, 0)?;
+    }
+    let mut output = String::new();
+    let mut next_source_position = 0usize;
+    loop {
+        let result = interp.call_value(
+            module,
+            exec.clone(),
+            vec![Value::string(input.to_string())],
+            regexp.clone(),
+        )?;
+        if result.is_null() {
+            break;
+        }
+        if !result.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "RegExp exec must return an object or null",
+            )));
+        }
+        let matched = interp.get_property_value(module, &result, &Value::string("0"), &result)?;
+        let matched = string_coerce(interp, module, matched)?;
+        let matched_text = to_string(&matched);
+        let index = interp.get_property_value(module, &result, &Value::string("index"), &result)?;
+        let position_utf16 = interp.to_length_value(module, index)?;
+        let position = utf16_index_to_byte(input, position_utf16).unwrap_or(input.len());
+        let length =
+            interp.get_property_value(module, &result, &Value::string("length"), &result)?;
+        let capture_count = interp.to_length_value(module, length)?.saturating_sub(1);
+        let mut captures = Vec::with_capacity(capture_count);
+        for index in 1..=capture_count {
+            let capture = interp.get_property_value(
+                module,
+                &result,
+                &Value::string(index.to_string()),
+                &result,
+            )?;
+            captures.push(if capture.is_undefined() {
+                None
+            } else {
+                Some(to_string(&string_coerce(interp, module, capture)?))
+            });
+        }
+        let groups =
+            interp.get_property_value(module, &result, &Value::string("groups"), &result)?;
+        output.push_str(&input[next_source_position..position.min(input.len())]);
+        if replacement_is_function {
+            let mut args = vec![matched.clone()];
+            args.extend(captures.iter().map(|capture| {
+                capture
+                    .as_ref()
+                    .map(Value::string)
+                    .unwrap_or_else(Value::undefined)
+            }));
+            args.push(Value::integer(position_utf16.min(i32::MAX as usize) as i32));
+            args.push(Value::string(input.to_string()));
+            if !groups.is_undefined() {
+                args.push(groups.clone());
+            }
+            let value = interp.call_value(module, replacement.clone(), args, Value::undefined())?;
+            output.push_str(&to_string(&value));
+        } else {
+            output.push_str(&substitute_replacement_values(
+                interp,
+                module,
+                &to_string(&replacement),
+                input,
+                position,
+                &matched_text,
+                &captures,
+                &groups,
+            )?);
+        }
+        next_source_position = position.saturating_add(matched_text.len()).min(input.len());
+        if !global {
+            break;
+        }
+        if matched_text.is_empty() {
+            let last = crate::interp::get_property(&regexp, &Value::string("lastIndex"));
+            let next = interp.to_length_value(module, last)?.saturating_add(1);
+            set_regexp_last_index(&regexp, next)?;
+        }
+    }
+    output.push_str(&input[next_source_position..]);
+    Ok(NativeResult::Value(Value::string(output)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn substitute_replacement_values(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    replacement: &str,
+    input: &str,
+    position: usize,
+    matched: &str,
+    captures: &[Option<String>],
+    groups: &Value,
+) -> Result<String, InterpError> {
+    let chars: Vec<char> = replacement.chars().collect();
+    let mut output = String::new();
+    let mut cursor = 0usize;
+    while cursor < chars.len() {
+        if chars[cursor] != '$' || cursor + 1 == chars.len() {
+            output.push(chars[cursor]);
+            cursor += 1;
+            continue;
+        }
+        match chars[cursor + 1] {
+            '$' => {
+                output.push('$');
+                cursor += 2;
+            }
+            '&' => {
+                output.push_str(matched);
+                cursor += 2;
+            }
+            '`' => {
+                output.push_str(&input[..position]);
+                cursor += 2;
+            }
+            '\'' => {
+                output.push_str(&input[position.saturating_add(matched.len()).min(input.len())..]);
+                cursor += 2;
+            }
+            '<' if !groups.is_undefined() => {
+                let mut end = cursor + 2;
+                while end < chars.len() && chars[end] != '>' {
+                    end += 1;
+                }
+                if end == chars.len() {
+                    output.push('$');
+                    cursor += 1;
+                    continue;
+                }
+                let name: String = chars[cursor + 2..end].iter().collect();
+                let value =
+                    interp.get_property_value(module, groups, &Value::string(name), groups)?;
+                if !value.is_undefined() {
+                    output.push_str(&to_string(&string_coerce(interp, module, value)?));
+                }
+                cursor = end + 1;
+            }
+            digit if digit.is_ascii_digit() && digit != '0' => {
+                let one = digit.to_digit(10).unwrap() as usize;
+                let mut consumed = 2;
+                let mut group = one;
+                if let Some(next) = chars.get(cursor + 2).and_then(|next| next.to_digit(10)) {
+                    let candidate = one * 10 + next as usize;
+                    if candidate <= captures.len() {
+                        group = candidate;
+                        consumed = 3;
+                    }
+                }
+                if group <= captures.len() {
+                    if let Some(value) = &captures[group - 1] {
+                        output.push_str(value);
+                    }
+                    cursor += consumed;
+                } else {
+                    output.push('$');
+                    cursor += 1;
+                }
+            }
+            _ => {
+                output.push('$');
+                cursor += 1;
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn str_replace_all(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let search = args.first().cloned().unwrap_or_else(Value::undefined);
+    if is_regexp_object(&search) && !regex_flag(&search, "global") {
+        return Err(InterpError::Throw(type_error_value(
+            "String.prototype.replaceAll requires a global RegExp",
+        )));
+    }
+    if is_regexp_object(&search) {
+        return str_replace(interp, module, this, args);
+    }
+
+    let input = to_string(&string_coerce(interp, module, this.clone())?);
+    let needle = to_string(&string_coerce(interp, module, search)?);
+    let replacement = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let is_fn = matches!(replacement.data(), ValueData::Function(_));
+    let mut output = String::new();
+    let mut cursor = 0usize;
+    loop {
+        let found = if needle.is_empty() {
+            Some(cursor)
+        } else {
+            input[cursor..].find(&needle).map(|offset| cursor + offset)
+        };
+        let Some(start) = found else {
+            break;
+        };
+        let end = start + needle.len();
+        output.push_str(&input[cursor..start]);
+        if is_fn {
+            let value = interp.call_value(
+                module,
+                replacement.clone(),
+                vec![
+                    Value::string(needle.clone()),
+                    Value::integer(byte_index_to_utf16(&input, start) as i32),
+                    Value::string(input.clone()),
+                ],
+                Value::undefined(),
+            )?;
+            output.push_str(&to_string(&value));
+        } else {
+            let matched = crate::regex::RegexMatch {
+                captures: vec![Some((start, end))],
+            };
+            output.push_str(&substitute_replacement(
+                &to_string(&replacement),
+                &input,
+                &matched,
+                None,
+            ));
+        }
+        cursor = end;
+        if needle.is_empty() {
+            if cursor == input.len() {
+                output.push_str(&to_string(&replacement));
+                break;
+            }
+            let next = input[cursor..]
+                .char_indices()
+                .nth(1)
+                .map_or(input.len(), |(offset, _)| cursor + offset);
+            output.push_str(&input[cursor..next]);
+            cursor = next;
+        }
+    }
+    output.push_str(&input[cursor..]);
+    Ok(NativeResult::Value(Value::string(output)))
 }
 
 /// Read a boolean flag property off a RegExp object.
@@ -8616,7 +8977,7 @@ fn substitute_replacement(
     repl: &str,
     input: &str,
     m: &crate::regex::RegexMatch,
-    names: &[(String, usize)],
+    program: Option<&crate::regex::RegexProgram>,
 ) -> String {
     let chars: Vec<char> = repl.chars().collect();
     let mut out = String::new();
@@ -8657,6 +9018,12 @@ fn substitute_replacement(
                 i += 2;
             }
             '<' => {
+                if program.is_none() {
+                    out.push('$');
+                    out.push('<');
+                    i += 2;
+                    continue;
+                }
                 // named group $<name>
                 let mut j = i + 2;
                 let mut name = String::new();
@@ -8665,8 +9032,10 @@ fn substitute_replacement(
                     j += 1;
                 }
                 if j < chars.len() {
-                    if let Some((_, g)) = names.iter().find(|(nm, _)| nm == &name) {
-                        if let Some((s, e)) = m.captures.get(*g).copied().flatten() {
+                    if let Some(g) =
+                        program.and_then(|program| program.matched_named_group(m, &name))
+                    {
+                        if let Some((s, e)) = m.captures.get(g).copied().flatten() {
                             out.push_str(&input[s..e]);
                         }
                     }
@@ -11979,6 +12348,7 @@ pub(crate) fn regexp_object(
             ),
             ("flags", Value::string(flags.clone())),
             ("global", Value::boolean(flags.contains('g'))),
+            ("hasIndices", Value::boolean(flags.contains('d'))),
             ("ignoreCase", Value::boolean(flags.contains('i'))),
             ("multiline", Value::boolean(flags.contains('m'))),
             ("dotAll", Value::boolean(flags.contains('s'))),
@@ -12076,7 +12446,7 @@ fn regexp_builtin_exec(
     module: &BytecodeGraph<'_>,
     this: &Value,
     input: String,
-) -> Result<Option<(String, crate::regex::RegexMatch)>, InterpError> {
+) -> Result<Option<(String, crate::regex::RegexProgram, crate::regex::RegexMatch)>, InterpError> {
     let prog = match compile_regex_obj(this) {
         Some(p) => p,
         None => return Ok(None),
@@ -12114,7 +12484,74 @@ fn regexp_builtin_exec(
         let end = result.full_match().map_or(start_byte, |(_, end)| end);
         set_regexp_last_index(this, byte_index_to_utf16(&input, end))?;
     }
-    Ok(Some((input, result)))
+    Ok(Some((input, prog, result)))
+}
+
+fn regexp_groups(
+    program: &crate::regex::RegexProgram,
+    matched: &crate::regex::RegexMatch,
+    input: &str,
+) -> Value {
+    if program.names.is_empty() {
+        return Value::undefined();
+    }
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.explicit_null_prototype = true;
+        for name in program.capture_names() {
+            let value = program
+                .matched_named_group(matched, name)
+                .and_then(|group| matched.group(input, group))
+                .map(Value::string)
+                .unwrap_or_else(Value::undefined);
+            data.insert_string_property(name.into(), PropertyDescriptor::data(value));
+        }
+    }
+    Value::object(object)
+}
+
+fn regexp_indices(
+    program: &crate::regex::RegexProgram,
+    matched: &crate::regex::RegexMatch,
+    input: &str,
+    array_proto: Option<Value>,
+) -> Value {
+    let values: Vec<Value> = matched
+        .captures
+        .iter()
+        .map(|capture| {
+            capture.map_or_else(Value::undefined, |(start, end)| {
+                make_array(
+                    vec![
+                        Value::integer(byte_index_to_utf16(input, start) as i32),
+                        Value::integer(byte_index_to_utf16(input, end) as i32),
+                    ],
+                    array_proto.clone(),
+                )
+            })
+        })
+        .collect();
+    let indices = make_array(values.clone(), array_proto);
+    let groups = if program.names.is_empty() {
+        Value::undefined()
+    } else {
+        let object = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut data = object.borrow_mut();
+            data.explicit_null_prototype = true;
+            for name in program.capture_names() {
+                let value = program
+                    .matched_named_group(matched, name)
+                    .and_then(|group| values.get(group).cloned())
+                    .unwrap_or_else(Value::undefined);
+                data.insert_string_property(name.into(), PropertyDescriptor::data(value));
+            }
+        }
+        Value::object(object)
+    };
+    crate::interp::set_property(&indices, &Value::string("groups"), groups);
+    indices
 }
 
 fn regexp_to_string(
@@ -12149,7 +12586,7 @@ fn regex_exec(
 ) -> Result<NativeResult, InterpError> {
     let input = args.get(0).map(to_string).unwrap_or_default();
     match regexp_builtin_exec(interp, module, this, input)? {
-        Some((input, m)) => {
+        Some((input, program, m)) => {
             // Build result array: [fullMatch, group1, group2, ...]
             let mut items = Vec::new();
             for cap in &m.captures {
@@ -12160,7 +12597,7 @@ fn regex_exec(
                 }
             }
             // Set .index and .input on the result array.
-            let arr = make_array(items, array_proto);
+            let arr = make_array(items, array_proto.clone());
             if let Some((start, _)) = m.full_match() {
                 crate::interp::set_property(
                     &arr,
@@ -12168,7 +12605,23 @@ fn regex_exec(
                     Value::integer(byte_index_to_utf16(&input, start) as i32),
                 );
             }
-            crate::interp::set_property(&arr, &Value::string("input"), Value::string(input));
+            crate::interp::set_property(
+                &arr,
+                &Value::string("input"),
+                Value::string(input.clone()),
+            );
+            crate::interp::set_property(
+                &arr,
+                &Value::string("groups"),
+                regexp_groups(&program, &m, &input),
+            );
+            if regex_flag(this, "hasIndices") {
+                crate::interp::set_property(
+                    &arr,
+                    &Value::string("indices"),
+                    regexp_indices(&program, &m, &input, array_proto),
+                );
+            }
             Ok(NativeResult::Value(arr))
         }
         None => Ok(NativeResult::Value(Value::null())),
@@ -13544,6 +13997,8 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                         ("indexOf", STR_INDEX_OF, 1),
                         ("lastIndexOf", STR_LAST_INDEX_OF, 1),
                         ("split", STR_SPLIT, 2),
+                        ("replace", STR_REPLACE, 2),
+                        ("replaceAll", STR_REPLACE_ALL, 2),
                         ("substring", STR_SUBSTRING, 2),
                         ("toLowerCase", STR_LOWER, 0),
                         ("toUpperCase", STR_UPPER, 0),

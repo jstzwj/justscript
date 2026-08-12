@@ -20,13 +20,14 @@
 #[derive(Debug, Clone)]
 enum Ast {
     Empty,
-    Char(char),
-    Dot,
-    Class(Vec<(char, char)>, bool), // ranges, negated
-    Start,                          // ^
-    End,                            // $
-    WordBoundary,                   // \b
-    NotWordBoundary,                // \B
+    Char(char, bool),
+    Dot(bool),
+    Class(Vec<(char, char)>, bool, bool), // ranges, negated, ignore-case
+    Start(bool),                          // ^, multiline
+    End(bool),                            // $, multiline
+    WordBoundary(bool),                   // \b, ignore-case
+    NotWordBoundary(bool),                // \B, ignore-case
+    UnicodeProperty(String, bool, bool),  // property, negated, ignore-case
     Concat(Vec<Ast>),
     Alt(Vec<Ast>),
     Star(Box<Ast>, bool), // greedy?
@@ -35,29 +36,59 @@ enum Ast {
     /// A bounded repetition kept compact when eagerly expanding it would
     /// create an unreasonably large AST/instruction stream.
     Repeat(Box<Ast>, usize, Option<usize>, bool),
+    /// Clear every capture nested in a quantified atom before one iteration.
+    ResetCaptures(Box<Ast>, Vec<usize>),
     Group(Box<Ast>, usize), // (capturing group number; 0 = non-capturing)
     /// `(?=)`/`(?!)`/`(?<=)`/`(?<!)`: `(ahead, positive)`.
     Look(Box<Ast>, bool, bool),
     /// `\1` / `\k<name>`: backreference to a numbered capture group.
-    Backref(usize),
+    Backref(Vec<usize>, bool),
     /// Temporary parse node resolved after all named captures are known.
-    NamedBackref(String),
+    NamedBackref(String, bool),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Modifiers {
+    ignore_case: bool,
+    multiline: bool,
+    dotall: bool,
+}
+
+fn modifier_bit(flag: char) -> Option<u8> {
+    match flag {
+        'i' => Some(1),
+        'm' => Some(2),
+        's' => Some(4),
+        _ => None,
+    }
+}
+
+fn update_modifier(value: bool, add: u8, remove: u8, bit: u8) -> bool {
+    if remove & bit != 0 {
+        false
+    } else if add & bit != 0 {
+        true
+    } else {
+        value
+    }
 }
 
 // ---- NFA instructions (Pike VM only) --------------------------------------
 
 #[derive(Debug, Clone)]
 pub enum Insn {
-    Char(char),
-    Class(Vec<(char, char)>, bool),
-    Dot,
-    Start,    // ^ (checks position)
-    End,      // $ (checks position)
-    WordB,    // \b
-    NotWordB, // \B
+    Char(char, bool),
+    Class(Vec<(char, char)>, bool, bool),
+    Dot(bool),
+    Start(bool),    // ^ (checks position)
+    End(bool),      // $ (checks position)
+    WordB(bool),    // \b, ignore-case
+    NotWordB(bool), // \B, ignore-case
+    UnicodeProperty(String, bool, bool),
     Jmp(usize),
     Split(usize, usize),
     Save(usize),
+    ClearCaptures(Vec<usize>),
     Match,
 }
 
@@ -100,6 +131,36 @@ impl RegexMatch {
     }
 }
 
+impl RegexProgram {
+    /// Resolve a named capture to the group that participated in this match.
+    /// Duplicate names are permitted across disjoint alternatives, so a name
+    /// can map to more than one numbered capture while at most one is active.
+    pub fn matched_named_group(&self, matched: &RegexMatch, name: &str) -> Option<usize> {
+        self.names
+            .iter()
+            .filter(|(candidate, _)| candidate == name)
+            .find_map(|(_, group)| {
+                matched
+                    .captures
+                    .get(*group)
+                    .copied()
+                    .flatten()
+                    .map(|_| *group)
+            })
+    }
+
+    /// Unique capture names in source declaration order.
+    pub fn capture_names(&self) -> Vec<&str> {
+        let mut result = Vec::new();
+        for (name, _) in &self.names {
+            if !result.contains(&name.as_str()) {
+                result.push(name.as_str());
+            }
+        }
+        result
+    }
+}
+
 // ---- Parser (pattern string → AST) ----------------------------------------
 
 struct Parser<'a> {
@@ -108,25 +169,29 @@ struct Parser<'a> {
     group_count: usize,
     names: Vec<(String, usize)>,
     unicode: bool,
+    modifiers: Modifiers,
 }
 
 impl<'a> Parser<'a> {
     fn parse(
         pattern: &'a str,
         unicode: bool,
+        modifiers: Modifiers,
     ) -> Result<(Ast, usize, Vec<(String, usize)>), String> {
-        let chars: Vec<char> = pattern.chars().collect();
+        let chars = regex_tape(pattern, unicode).0;
         let mut p = Parser {
             chars: &chars,
             pos: 0,
             group_count: 0,
             names: Vec::new(),
             unicode,
+            modifiers,
         };
         let mut ast = p.parse_alt()?;
         if p.pos < p.chars.len() {
             return Err(format!("unexpected '{}' at {}", p.chars[p.pos], p.pos));
         }
+        validate_duplicate_named_groups(&ast, &p.names)?;
         resolve_named_backrefs(&mut ast, &p.names)?;
         Ok((ast, p.group_count, p.names))
     }
@@ -185,7 +250,7 @@ impl<'a> Parser<'a> {
                 if lazy {
                     self.bump();
                 }
-                Ok(Ast::Star(Box::new(atom), !lazy))
+                Ok(Ast::Star(Box::new(reset_quantified_captures(atom)), !lazy))
             }
             Some('+') => {
                 self.bump();
@@ -193,7 +258,7 @@ impl<'a> Parser<'a> {
                 if lazy {
                     self.bump();
                 }
-                Ok(Ast::Plus(Box::new(atom), !lazy))
+                Ok(Ast::Plus(Box::new(reset_quantified_captures(atom)), !lazy))
             }
             Some('?') => {
                 self.bump();
@@ -201,7 +266,7 @@ impl<'a> Parser<'a> {
                 if lazy {
                     self.bump();
                 }
-                Ok(Ast::Quest(Box::new(atom), !lazy))
+                Ok(Ast::Quest(Box::new(reset_quantified_captures(atom)), !lazy))
             }
             Some('{') => {
                 let save = self.pos;
@@ -211,7 +276,12 @@ impl<'a> Parser<'a> {
                     if !greedy {
                         self.bump();
                     }
-                    Ok(make_repeat(atom, min, max, greedy))
+                    Ok(make_repeat(
+                        reset_quantified_captures(atom),
+                        min,
+                        max,
+                        greedy,
+                    ))
                 } else {
                     // Not a valid `{n,m}` — treat '{' as a literal.
                     self.pos = save;
@@ -266,13 +336,13 @@ impl<'a> Parser<'a> {
     /// atom: literal | '.' | '[' ... ']' | '(' ... ')' | '\' escape | '^' | '$'
     fn parse_atom(&mut self) -> Result<Ast, String> {
         match self.bump() {
-            Some('.') => Ok(Ast::Dot),
-            Some('^') => Ok(Ast::Start),
-            Some('$') => Ok(Ast::End),
+            Some('.') => Ok(Ast::Dot(self.modifiers.dotall)),
+            Some('^') => Ok(Ast::Start(self.modifiers.multiline)),
+            Some('$') => Ok(Ast::End(self.modifiers.multiline)),
             Some('(') => self.parse_group(),
             Some('[') => self.parse_class(),
             Some('\\') => self.parse_escape(),
-            Some(c) => Ok(Ast::Char(c)),
+            Some(c) => Ok(Ast::Char(c, self.modifiers.ignore_case)),
             None => Err("unexpected end".into()),
         }
     }
@@ -338,6 +408,7 @@ impl<'a> Parser<'a> {
                     self.expect_close()?;
                     Ok(Ast::Group(Box::new(inner), num))
                 }
+                Some('i' | 'm' | 's' | '-') => self.parse_modifier_group(),
                 _ => Err("bad group prefix".into()),
             }
         } else {
@@ -347,6 +418,43 @@ impl<'a> Parser<'a> {
             self.expect_close()?;
             Ok(Ast::Group(Box::new(inner), num))
         }
+    }
+
+    fn parse_modifier_group(&mut self) -> Result<Ast, String> {
+        let outer = self.modifiers;
+        let mut add = 0u8;
+        while let Some(bit) = self.peek().and_then(modifier_bit) {
+            if add & bit != 0 {
+                return Err("duplicate regular expression modifier".into());
+            }
+            add |= bit;
+            self.bump();
+        }
+        let mut remove = 0u8;
+        if self.peek() == Some('-') {
+            self.bump();
+            while let Some(bit) = self.peek().and_then(modifier_bit) {
+                if remove & bit != 0 {
+                    return Err("duplicate regular expression modifier".into());
+                }
+                remove |= bit;
+                self.bump();
+            }
+        }
+        if add == 0 && remove == 0 || add & remove != 0 || self.bump() != Some(':') {
+            return Err("invalid regular expression modifier group".into());
+        }
+        self.modifiers = Modifiers {
+            ignore_case: update_modifier(outer.ignore_case, add, remove, 1),
+            multiline: update_modifier(outer.multiline, add, remove, 2),
+            dotall: update_modifier(outer.dotall, add, remove, 4),
+        };
+        let result = self.parse_alt().and_then(|inner| {
+            self.expect_close()?;
+            Ok(inner)
+        });
+        self.modifiers = outer;
+        result
     }
 
     fn expect_close(&mut self) -> Result<(), String> {
@@ -360,25 +468,91 @@ impl<'a> Parser<'a> {
 
     /// Read a group name terminated by '>' (after `(?<` / `\k<`).
     fn read_group_name(&mut self) -> Result<String, String> {
-        let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c == '>' {
-                break;
+        let mut name = String::new();
+        while self.peek().is_some_and(|c| c != '>') {
+            let character = if self.peek() == Some('\\') {
+                self.bump();
+                if self.bump() != Some('u') {
+                    return Err("group name escape must be a Unicode escape".into());
+                }
+                self.read_group_name_unicode_escape()?
+            } else {
+                self.read_group_name_literal()?
+            };
+            let valid = if name.is_empty() {
+                character == '$' || character == '_' || js_lexer::is_id_start(character)
+            } else {
+                character == '$'
+                    || character == '_'
+                    || character == '\u{200c}'
+                    || character == '\u{200d}'
+                    || js_lexer::is_id_continue(character)
+            };
+            if !valid {
+                return Err("invalid capture group name".into());
             }
-            if c == ')' || c == '(' {
-                return Err("bad group name".into());
-            }
-            self.bump();
+            name.push(character);
         }
-        if self.peek() != Some('>') {
-            return Err("unterminated group name".into());
-        }
-        let name: String = self.chars[start..self.pos].iter().collect();
         if name.is_empty() {
             return Err("empty group name".into());
         }
-        self.bump(); // '>'
+        if self.bump() != Some('>') {
+            return Err("unterminated group name".into());
+        }
         Ok(name)
+    }
+
+    fn read_group_name_literal(&mut self) -> Result<char, String> {
+        let first = self.bump().ok_or("unterminated group name")?;
+        let Some(high) = tape_surrogate_unit(first).filter(|unit| (0xD800..=0xDBFF).contains(unit))
+        else {
+            return Ok(first);
+        };
+        let Some(low) = self
+            .peek()
+            .and_then(tape_surrogate_unit)
+            .filter(|unit| (0xDC00..=0xDFFF).contains(unit))
+        else {
+            return Err("invalid capture group name".into());
+        };
+        self.bump();
+        let scalar = 0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+        char::from_u32(scalar).ok_or_else(|| "invalid capture group name".into())
+    }
+
+    fn read_group_name_unicode_escape(&mut self) -> Result<char, String> {
+        if self.peek() == Some('{') {
+            return self.read_unicode_escape();
+        }
+        let high = self.read_fixed_hex_value(4)?;
+        if (0xD800..=0xDBFF).contains(&high)
+            && self.chars.get(self.pos) == Some(&'\\')
+            && self.chars.get(self.pos + 1) == Some(&'u')
+        {
+            let saved = self.pos;
+            self.pos += 2;
+            if let Ok(low) = self.read_fixed_hex_value(4) {
+                if (0xDC00..=0xDFFF).contains(&low) {
+                    let scalar = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+                    return char::from_u32(scalar)
+                        .ok_or_else(|| "invalid capture group name".into());
+                }
+            }
+            self.pos = saved;
+        }
+        char::from_u32(high).ok_or_else(|| "invalid capture group name".into())
+    }
+
+    fn read_fixed_hex_value(&mut self, digits: usize) -> Result<u32, String> {
+        let start = self.pos;
+        let end = start + digits;
+        if end > self.chars.len() || !self.chars[start..end].iter().all(char::is_ascii_hexdigit) {
+            return Err("invalid hexadecimal escape".into());
+        }
+        let value = u32::from_str_radix(&self.chars[start..end].iter().collect::<String>(), 16)
+            .map_err(|_| "invalid hexadecimal escape")?;
+        self.pos = end;
+        Ok(value)
     }
 
     fn parse_class(&mut self) -> Result<Ast, String> {
@@ -427,7 +601,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Ast::Class(ranges, negated))
+        Ok(Ast::Class(ranges, negated, self.modifiers.ignore_case))
     }
 
     fn class_escape_char(&mut self) -> Result<char, String> {
@@ -448,15 +622,25 @@ impl<'a> Parser<'a> {
     fn parse_escape(&mut self) -> Result<Ast, String> {
         let c = self.bump().ok_or("trailing backslash")?;
         match c {
-            'd' => Ok(Ast::Class(vec![('0', '9')], false)),
-            'D' => Ok(Ast::Class(vec![('0', '9')], true)),
+            'd' => Ok(Ast::Class(
+                vec![('0', '9')],
+                false,
+                self.modifiers.ignore_case,
+            )),
+            'D' => Ok(Ast::Class(
+                vec![('0', '9')],
+                true,
+                self.modifiers.ignore_case,
+            )),
             'w' => Ok(Ast::Class(
                 vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
                 false,
+                self.modifiers.ignore_case,
             )),
             'W' => Ok(Ast::Class(
                 vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
                 true,
+                self.modifiers.ignore_case,
             )),
             's' => Ok(Ast::Class(
                 vec![
@@ -468,25 +652,52 @@ impl<'a> Parser<'a> {
                     ('\u{000C}', '\u{000C}'),
                 ],
                 false,
+                self.modifiers.ignore_case,
             )),
             'S' => Ok(Ast::Class(
                 vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
                 true,
+                self.modifiers.ignore_case,
             )),
-            'b' => Ok(Ast::WordBoundary),
-            'B' => Ok(Ast::NotWordBoundary),
-            '0' => Ok(Ast::Char('\0')),
-            'f' => Ok(Ast::Char('\u{000C}')),
-            'n' => Ok(Ast::Char('\n')),
-            't' => Ok(Ast::Char('\t')),
-            'r' => Ok(Ast::Char('\r')),
-            'v' => Ok(Ast::Char('\u{000B}')),
-            'x' => Ok(Ast::Char(self.read_fixed_hex_escape(2)?)),
-            'u' => Ok(Ast::Char(self.read_unicode_escape()?)),
+            'b' => Ok(Ast::WordBoundary(self.modifiers.ignore_case)),
+            'B' => Ok(Ast::NotWordBoundary(self.modifiers.ignore_case)),
+            'p' | 'P' if self.unicode => {
+                let negated = c == 'P';
+                if self.bump() != Some('{') {
+                    return Err("invalid Unicode property escape".into());
+                }
+                let start = self.pos;
+                while self.peek().is_some_and(|ch| ch != '}') {
+                    self.bump();
+                }
+                if start == self.pos || self.bump() != Some('}') {
+                    return Err("invalid Unicode property escape".into());
+                }
+                let property = self.chars[start..self.pos - 1].iter().collect();
+                Ok(Ast::UnicodeProperty(
+                    property,
+                    negated,
+                    self.modifiers.ignore_case,
+                ))
+            }
+            '0' => Ok(Ast::Char('\0', self.modifiers.ignore_case)),
+            'f' => Ok(Ast::Char('\u{000C}', self.modifiers.ignore_case)),
+            'n' => Ok(Ast::Char('\n', self.modifiers.ignore_case)),
+            't' => Ok(Ast::Char('\t', self.modifiers.ignore_case)),
+            'r' => Ok(Ast::Char('\r', self.modifiers.ignore_case)),
+            'v' => Ok(Ast::Char('\u{000B}', self.modifiers.ignore_case)),
+            'x' => Ok(Ast::Char(
+                self.read_fixed_hex_escape(2)?,
+                self.modifiers.ignore_case,
+            )),
+            'u' => Ok(Ast::Char(
+                self.read_unicode_escape()?,
+                self.modifiers.ignore_case,
+            )),
             'k' => {
                 // named backreference: \k<name> or \k'name'
                 let name = self.read_backref_name()?;
-                Ok(Ast::NamedBackref(name))
+                Ok(Ast::NamedBackref(name, self.modifiers.ignore_case))
             }
             ch if ch.is_ascii_digit() && ch != '0' => {
                 // numeric backreference \1..\9 (possibly multi-digit, take greedy)
@@ -500,9 +711,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let num: usize = digits.parse().unwrap();
-                Ok(Ast::Backref(num))
+                Ok(Ast::Backref(vec![num], self.modifiers.ignore_case))
             }
-            _ => Ok(Ast::Char(c)), // identity escape
+            _ => Ok(Ast::Char(c, self.modifiers.ignore_case)), // identity escape
         }
     }
 
@@ -591,12 +802,15 @@ impl<'a> Parser<'a> {
 
 fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<(), String> {
     match ast {
-        Ast::NamedBackref(name) => {
-            let number = names
+        Ast::NamedBackref(name, ignore_case) => {
+            let numbers: Vec<_> = names
                 .iter()
-                .find_map(|(candidate, number)| (candidate == name).then_some(*number))
-                .ok_or_else(|| format!("unknown group name '{name}'"))?;
-            *ast = Ast::Backref(number);
+                .filter_map(|(candidate, number)| (candidate == name).then_some(*number))
+                .collect();
+            if numbers.is_empty() {
+                return Err(format!("unknown group name '{name}'"));
+            }
+            *ast = Ast::Backref(numbers, *ignore_case);
         }
         Ast::Concat(nodes) | Ast::Alt(nodes) => {
             for node in nodes {
@@ -607,11 +821,105 @@ fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<()
         | Ast::Plus(node, _)
         | Ast::Quest(node, _)
         | Ast::Repeat(node, ..)
+        | Ast::ResetCaptures(node, _)
         | Ast::Group(node, _)
         | Ast::Look(node, _, _) => resolve_named_backrefs(node, names)?,
         _ => {}
     }
     Ok(())
+}
+
+fn validate_duplicate_named_groups(ast: &Ast, names: &[(String, usize)]) -> Result<(), String> {
+    let mut locations = std::collections::HashMap::<usize, Vec<(usize, usize)>>::new();
+    let mut next_alt = 0usize;
+    collect_group_locations(ast, &mut Vec::new(), &mut next_alt, &mut locations);
+    for (index, (name, number)) in names.iter().enumerate() {
+        for (other_name, other_number) in &names[..index] {
+            if name != other_name {
+                continue;
+            }
+            let left = locations.get(number).map(Vec::as_slice).unwrap_or(&[]);
+            let right = locations
+                .get(other_number)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mutually_exclusive = left.iter().any(|(alt, branch)| {
+                right
+                    .iter()
+                    .any(|(other_alt, other_branch)| alt == other_alt && branch != other_branch)
+            });
+            if !mutually_exclusive {
+                return Err(format!("duplicate capture group name '{name}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_group_locations(
+    ast: &Ast,
+    path: &mut Vec<(usize, usize)>,
+    next_alt: &mut usize,
+    locations: &mut std::collections::HashMap<usize, Vec<(usize, usize)>>,
+) {
+    match ast {
+        Ast::Alt(branches) => {
+            let alt = *next_alt;
+            *next_alt += 1;
+            for (branch, node) in branches.iter().enumerate() {
+                path.push((alt, branch));
+                collect_group_locations(node, path, next_alt, locations);
+                path.pop();
+            }
+        }
+        Ast::Concat(nodes) => {
+            for node in nodes {
+                collect_group_locations(node, path, next_alt, locations);
+            }
+        }
+        Ast::Star(node, _)
+        | Ast::Plus(node, _)
+        | Ast::Quest(node, _)
+        | Ast::Repeat(node, ..)
+        | Ast::ResetCaptures(node, _)
+        | Ast::Look(node, ..) => collect_group_locations(node, path, next_alt, locations),
+        Ast::Group(node, number) => {
+            locations.insert(*number, path.clone());
+            collect_group_locations(node, path, next_alt, locations);
+        }
+        _ => {}
+    }
+}
+
+fn reset_quantified_captures(atom: Ast) -> Ast {
+    let mut groups = Vec::new();
+    collect_group_numbers(&atom, &mut groups);
+    if groups.is_empty() {
+        atom
+    } else {
+        Ast::ResetCaptures(Box::new(atom), groups)
+    }
+}
+
+fn collect_group_numbers(ast: &Ast, groups: &mut Vec<usize>) {
+    match ast {
+        Ast::Group(node, number) => {
+            groups.push(*number);
+            collect_group_numbers(node, groups);
+        }
+        Ast::Concat(nodes) | Ast::Alt(nodes) => {
+            for node in nodes {
+                collect_group_numbers(node, groups);
+            }
+        }
+        Ast::Star(node, _)
+        | Ast::Plus(node, _)
+        | Ast::Quest(node, _)
+        | Ast::Repeat(node, ..)
+        | Ast::ResetCaptures(node, _)
+        | Ast::Look(node, ..) => collect_group_numbers(node, groups),
+        _ => {}
+    }
 }
 
 /// Expand a bounded repetition `{min, max}` into the existing AST primitives so
@@ -652,17 +960,20 @@ fn make_repeat(atom: Ast, min: usize, max: Option<usize>, greedy: bool) -> Ast {
 /// backtracking path).
 fn needs_backtrack(ast: &Ast) -> bool {
     match ast {
-        Ast::Look(..) | Ast::Backref(_) | Ast::NamedBackref(_) => true,
+        Ast::Look(..) | Ast::Backref(..) | Ast::NamedBackref(..) => true,
         Ast::Empty
-        | Ast::Char(_)
-        | Ast::Dot
-        | Ast::Class(_, _)
-        | Ast::Start
-        | Ast::End
-        | Ast::WordBoundary
-        | Ast::NotWordBoundary => false,
+        | Ast::Char(..)
+        | Ast::Dot(_)
+        | Ast::Class(..)
+        | Ast::Start(_)
+        | Ast::End(_)
+        | Ast::WordBoundary(_)
+        | Ast::NotWordBoundary(_)
+        | Ast::UnicodeProperty(..) => false,
         Ast::Concat(xs) | Ast::Alt(xs) => xs.iter().any(needs_backtrack),
-        Ast::Star(x, _) | Ast::Plus(x, _) | Ast::Quest(x, _) => needs_backtrack(x),
+        Ast::Star(x, _) | Ast::Plus(x, _) | Ast::Quest(x, _) | Ast::ResetCaptures(x, _) => {
+            needs_backtrack(x)
+        }
         // Large bounded repetitions use the compact continuation matcher. The
         // common small form is expanded above and remains on the Pike path.
         Ast::Repeat(..) => true,
@@ -675,21 +986,24 @@ fn needs_backtrack(ast: &Ast) -> bool {
 /// underestimating is safe, while all arithmetic saturates for hostile input.
 fn min_match_width(ast: &Ast) -> usize {
     match ast {
-        Ast::Char(_) | Ast::Dot | Ast::Class(..) => 1,
+        Ast::Char(..) | Ast::Dot(_) | Ast::Class(..) => 1,
         Ast::Empty
-        | Ast::Start
-        | Ast::End
-        | Ast::WordBoundary
-        | Ast::NotWordBoundary
+        | Ast::Start(_)
+        | Ast::End(_)
+        | Ast::WordBoundary(_)
+        | Ast::NotWordBoundary(_)
         | Ast::Look(..)
-        | Ast::Backref(_)
-        | Ast::NamedBackref(_) => 0,
+        | Ast::Backref(..)
+        | Ast::NamedBackref(..) => 0,
+        Ast::UnicodeProperty(..) => 1,
         Ast::Concat(parts) => parts.iter().fold(0usize, |width, part| {
             width.saturating_add(min_match_width(part))
         }),
         Ast::Alt(parts) => parts.iter().map(min_match_width).min().unwrap_or(0),
         Ast::Star(..) | Ast::Quest(..) => 0,
-        Ast::Plus(body, _) | Ast::Group(body, _) => min_match_width(body),
+        Ast::Plus(body, _) | Ast::Group(body, _) | Ast::ResetCaptures(body, _) => {
+            min_match_width(body)
+        }
         Ast::Repeat(body, min, ..) => min_match_width(body).saturating_mul(*min),
     }
 }
@@ -697,18 +1011,24 @@ fn min_match_width(ast: &Ast) -> usize {
 fn is_always_zero_width(ast: &Ast) -> bool {
     match ast {
         Ast::Empty
-        | Ast::Start
-        | Ast::End
-        | Ast::WordBoundary
-        | Ast::NotWordBoundary
+        | Ast::Start(_)
+        | Ast::End(_)
+        | Ast::WordBoundary(_)
+        | Ast::NotWordBoundary(_)
         | Ast::Look(..) => true,
         Ast::Concat(parts) | Ast::Alt(parts) => parts.iter().all(is_always_zero_width),
         Ast::Star(body, _)
         | Ast::Plus(body, _)
         | Ast::Quest(body, _)
         | Ast::Group(body, _)
+        | Ast::ResetCaptures(body, _)
         | Ast::Repeat(body, ..) => is_always_zero_width(body),
-        Ast::Char(_) | Ast::Dot | Ast::Class(..) | Ast::Backref(_) | Ast::NamedBackref(_) => false,
+        Ast::Char(..)
+        | Ast::Dot(_)
+        | Ast::Class(..)
+        | Ast::UnicodeProperty(..)
+        | Ast::Backref(..)
+        | Ast::NamedBackref(..) => false,
     }
 }
 
@@ -735,26 +1055,33 @@ impl Compiler {
     fn compile(&mut self, ast: &Ast) {
         match ast {
             Ast::Empty => {}
-            Ast::Char(c) => {
-                self.emit(Insn::Char(*c));
+            Ast::Char(c, ignore_case) => {
+                self.emit(Insn::Char(*c, *ignore_case));
             }
-            Ast::Dot => {
-                self.emit(Insn::Dot);
+            Ast::Dot(dotall) => {
+                self.emit(Insn::Dot(*dotall));
             }
-            Ast::Class(r, n) => {
-                self.emit(Insn::Class(r.clone(), *n));
+            Ast::Class(r, n, ignore_case) => {
+                self.emit(Insn::Class(r.clone(), *n, *ignore_case));
             }
-            Ast::Start => {
-                self.emit(Insn::Start);
+            Ast::Start(multiline) => {
+                self.emit(Insn::Start(*multiline));
             }
-            Ast::End => {
-                self.emit(Insn::End);
+            Ast::End(multiline) => {
+                self.emit(Insn::End(*multiline));
             }
-            Ast::WordBoundary => {
-                self.emit(Insn::WordB);
+            Ast::WordBoundary(ignore_case) => {
+                self.emit(Insn::WordB(*ignore_case));
             }
-            Ast::NotWordBoundary => {
-                self.emit(Insn::NotWordB);
+            Ast::NotWordBoundary(ignore_case) => {
+                self.emit(Insn::NotWordB(*ignore_case));
+            }
+            Ast::UnicodeProperty(property, negated, ignore_case) => {
+                self.emit(Insn::UnicodeProperty(
+                    property.clone(),
+                    *negated,
+                    *ignore_case,
+                ));
             }
             Ast::Concat(parts) => {
                 for p in parts {
@@ -820,9 +1147,13 @@ impl Compiler {
                 self.compile(body);
                 self.emit(Insn::Save(2 * n + 1));
             }
+            Ast::ResetCaptures(body, groups) => {
+                self.emit(Insn::ClearCaptures(groups.clone()));
+                self.compile(body);
+            }
             // Lookaround / backreferences are unreachable on the Pike VM path
             // (needs_backtrack ⇒ backtracking simulator is used instead).
-            Ast::Repeat(..) | Ast::Look(..) | Ast::Backref(_) | Ast::NamedBackref(_) => {}
+            Ast::Repeat(..) | Ast::Look(..) | Ast::Backref(..) | Ast::NamedBackref(..) => {}
         }
     }
 }
@@ -830,7 +1161,12 @@ impl Compiler {
 /// Compile a pattern + flags into a [`RegexProgram`].
 pub fn compile(pattern: &str, flags: &str) -> Result<RegexProgram, String> {
     let unicode = flags.contains('u') || flags.contains('v');
-    let (ast, num_groups, names) = Parser::parse(pattern, unicode)?;
+    let modifiers = Modifiers {
+        ignore_case: flags.contains('i'),
+        multiline: flags.contains('m'),
+        dotall: flags.contains('s'),
+    };
+    let (ast, num_groups, names) = Parser::parse(pattern, unicode, modifiers)?;
     let nb = needs_backtrack(&ast);
     let insns = if nb {
         Vec::new()
@@ -897,42 +1233,33 @@ impl RegexProgram {
         out
     }
 
-    fn start_char_index(input: &str, start: usize) -> usize {
-        let mut byte = 0;
-        for (i, c) in input.chars().enumerate() {
-            if byte >= start {
-                return i;
-            }
-            byte += c.len_utf8();
-        }
-        if byte >= start {
-            input.chars().count()
-        } else {
-            0
-        }
-    }
-
     // ---- Pike VM (linear path) ---------------------------------------------
 
     fn run_pike(&self, input: &str, start: usize) -> Option<RegexMatch> {
-        let chars: Vec<char> = input.chars().collect();
-        let start_idx = Self::start_char_index(input, start);
+        let (chars, byte_of) = regex_tape(input, self.unicode);
+        let start_idx = tape_index_for_byte(&byte_of, start);
         for s in start_idx..=chars.len() {
-            if let Some(m) = self.pike_chars(&chars, s, input) {
+            if let Some(m) = self.pike_chars(&chars, &byte_of, s, input) {
                 return Some(m);
             }
         }
         None
     }
 
-    fn pike_chars(&self, chars: &[char], start: usize, input: &str) -> Option<RegexMatch> {
+    fn pike_chars(
+        &self,
+        chars: &[char],
+        byte_of: &[usize],
+        start: usize,
+        input: &str,
+    ) -> Option<RegexMatch> {
         let n = chars.len();
         let num_slots = (self.num_groups + 1) * 2;
         let vm = VmCtx {
             insns: &self.insns,
             chars,
             n,
-            multiline: self.multiline,
+            unicode: self.unicode,
         };
 
         let mut clist: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
@@ -954,8 +1281,8 @@ impl RegexProgram {
             let c = chars[pos];
             for &(pc, ref caps) in &clist {
                 match &self.insns[pc] {
-                    Insn::Char(ch) => {
-                        if char_eq(c, *ch, self.ignore_case, self.unicode) {
+                    Insn::Char(ch, ignore_case) => {
+                        if char_eq(c, *ch, *ignore_case, self.unicode) {
                             vm.add(
                                 pc + 1,
                                 caps.clone(),
@@ -966,8 +1293,8 @@ impl RegexProgram {
                             );
                         }
                     }
-                    Insn::Class(ranges, neg) => {
-                        if class_matches(c, ranges, *neg, self.ignore_case, self.unicode) {
+                    Insn::Class(ranges, neg, ignore_case) => {
+                        if class_matches(c, ranges, *neg, *ignore_case, self.unicode) {
                             vm.add(
                                 pc + 1,
                                 caps.clone(),
@@ -978,8 +1305,20 @@ impl RegexProgram {
                             );
                         }
                     }
-                    Insn::Dot => {
-                        if self.dotall || c != '\n' {
+                    Insn::Dot(dotall) => {
+                        if *dotall || !is_regex_line_terminator(c) {
+                            vm.add(
+                                pc + 1,
+                                caps.clone(),
+                                &mut nlist,
+                                &mut nvisited,
+                                pos + 1,
+                                &mut matched,
+                            );
+                        }
+                    }
+                    Insn::UnicodeProperty(property, negated, ignore_case) => {
+                        if unicode_property_matches(c, property, *negated, *ignore_case) {
                             vm.add(
                                 pc + 1,
                                 caps.clone(),
@@ -1009,14 +1348,14 @@ impl RegexProgram {
             }
         }
 
-        matched.map(|caps| build_match(input, chars, &caps))
+        matched.map(|caps| build_match(input, byte_of, &caps))
     }
 
     // ---- Backtracking simulator (lookaround + backrefs) --------------------
 
     fn run_backtrack(&self, input: &str, start: usize) -> Option<RegexMatch> {
-        let chars: Vec<char> = input.chars().collect();
-        let start_idx = Self::start_char_index(input, start);
+        let (chars, byte_of) = regex_tape(input, self.unicode);
+        let start_idx = tape_index_for_byte(&byte_of, start);
         let num_slots = (self.num_groups + 1) * 2;
         for s in start_idx..=chars.len() {
             let mut caps: Vec<Option<usize>> = vec![None; num_slots];
@@ -1028,7 +1367,7 @@ impl RegexProgram {
                 Some(p)
             };
             if let Some(_) = self.match_at(&self.ast, &chars, s, &mut caps, &done) {
-                return Some(build_match(input, &chars, &caps));
+                return Some(build_match(input, &byte_of, &caps));
             }
         }
         None
@@ -1051,54 +1390,62 @@ impl RegexProgram {
     ) -> Option<usize> {
         match node {
             Ast::Empty => cont(pos, caps),
-            Ast::Char(c) => {
-                if pos < chars.len() && char_eq(chars[pos], *c, self.ignore_case, self.unicode) {
+            Ast::Char(c, ignore_case) => {
+                if pos < chars.len() && char_eq(chars[pos], *c, *ignore_case, self.unicode) {
                     cont(pos + 1, caps)
                 } else {
                     None
                 }
             }
-            Ast::Dot => {
-                if pos < chars.len() && (self.dotall || chars[pos] != '\n') {
+            Ast::Dot(dotall) => {
+                if pos < chars.len() && (*dotall || !is_regex_line_terminator(chars[pos])) {
                     cont(pos + 1, caps)
                 } else {
                     None
                 }
             }
-            Ast::Class(r, neg) => {
+            Ast::Class(r, neg, ignore_case) => {
                 if pos < chars.len()
-                    && class_matches(chars[pos], r, *neg, self.ignore_case, self.unicode)
+                    && class_matches(chars[pos], r, *neg, *ignore_case, self.unicode)
                 {
                     cont(pos + 1, caps)
                 } else {
                     None
                 }
             }
-            Ast::Start => {
-                if pos == 0 || (self.multiline && pos > 0 && chars[pos - 1] == '\n') {
+            Ast::Start(multiline) => {
+                if pos == 0 || (*multiline && pos > 0 && chars[pos - 1] == '\n') {
                     cont(pos, caps)
                 } else {
                     None
                 }
             }
-            Ast::End => {
-                if pos == chars.len() || (self.multiline && pos < chars.len() && chars[pos] == '\n')
+            Ast::End(multiline) => {
+                if pos == chars.len() || (*multiline && pos < chars.len() && chars[pos] == '\n') {
+                    cont(pos, caps)
+                } else {
+                    None
+                }
+            }
+            Ast::WordBoundary(ignore_case) => {
+                if is_boundary(chars, pos, *ignore_case, self.unicode) {
+                    cont(pos, caps)
+                } else {
+                    None
+                }
+            }
+            Ast::NotWordBoundary(ignore_case) => {
+                if !is_boundary(chars, pos, *ignore_case, self.unicode) {
+                    cont(pos, caps)
+                } else {
+                    None
+                }
+            }
+            Ast::UnicodeProperty(property, negated, ignore_case) => {
+                if pos < chars.len()
+                    && unicode_property_matches(chars[pos], property, *negated, *ignore_case)
                 {
-                    cont(pos, caps)
-                } else {
-                    None
-                }
-            }
-            Ast::WordBoundary => {
-                if is_boundary(chars, pos) {
-                    cont(pos, caps)
-                } else {
-                    None
-                }
-            }
-            Ast::NotWordBoundary => {
-                if !is_boundary(chars, pos) {
-                    cont(pos, caps)
+                    cont(pos + 1, caps)
                 } else {
                     None
                 }
@@ -1174,33 +1521,69 @@ impl RegexProgram {
                 }
                 result
             }
+            Ast::ResetCaptures(inner, groups) => {
+                let saved: Vec<_> = groups
+                    .iter()
+                    .map(|group| {
+                        let slot = 2 * group;
+                        (
+                            slot,
+                            caps.get(slot).copied().flatten(),
+                            caps.get(slot + 1).copied().flatten(),
+                        )
+                    })
+                    .collect();
+                for (slot, _, _) in &saved {
+                    if *slot + 1 < caps.len() {
+                        caps[*slot] = None;
+                        caps[*slot + 1] = None;
+                    }
+                }
+                let result = self.match_at(inner, chars, pos, caps, cont);
+                if result.is_none() {
+                    for (slot, start, end) in saved {
+                        if slot + 1 < caps.len() {
+                            caps[slot] = start;
+                            caps[slot + 1] = end;
+                        }
+                    }
+                }
+                result
+            }
             Ast::Look(inner, ahead, positive) => {
                 self.m_look(inner, *ahead, *positive, chars, pos, caps, cont)
             }
-            Ast::Backref(n) => {
-                let slot = 2 * n;
-                if slot + 1 >= caps.len() {
-                    return None;
-                }
-                match (
-                    caps.get(slot).copied().flatten(),
-                    caps.get(slot + 1).copied().flatten(),
-                ) {
-                    (Some(s), Some(e)) => {
+            Ast::Backref(numbers, ignore_case) => {
+                let capture = numbers.iter().find_map(|number| {
+                    let slot = 2 * number;
+                    Some((
+                        caps.get(slot).copied().flatten()?,
+                        caps.get(slot + 1).copied().flatten()?,
+                    ))
+                });
+                match capture {
+                    Some((s, e)) => {
                         let glen = e - s;
-                        if pos + glen <= chars.len() && chars[pos..pos + glen] == chars[s..e] {
+                        if pos + glen <= chars.len()
+                            && chars[pos..pos + glen]
+                                .iter()
+                                .zip(&chars[s..e])
+                                .all(|(a, b)| char_eq(*a, *b, *ignore_case, self.unicode))
+                        {
                             cont(pos + glen, caps)
                         } else {
                             None
                         }
                     }
-                    _ => {
+                    None => {
                         // Unmatched group: a backreference matches the empty string.
                         cont(pos, caps)
                     }
                 }
             }
-            Ast::NamedBackref(_) => unreachable!("named backreferences are resolved after parsing"),
+            Ast::NamedBackref(..) => {
+                unreachable!("named backreferences are resolved after parsing")
+            }
         }
     }
 
@@ -1400,34 +1783,49 @@ impl RegexProgram {
                 }
             }
         } else {
-            // lookbehind: find a start `sp` such that inner matches ending
-            // exactly at `pos` (i.e. inner's end position == pos).
+            // Lookbehind evaluates its Pattern in reverse matching direction.
+            // Run a structurally reversed AST over the complete reversed input,
+            // then translate captures back to forward input coordinates.
+            let reversed_chars: Vec<char> = chars.iter().rev().copied().collect();
+            let reversed_pos = chars.len() - pos;
+            let reversed_inner = reverse_for_lookbehind(inner);
+            let mut lookbehind_groups = Vec::new();
+            collect_group_numbers(inner, &mut lookbehind_groups);
+            let mut trial = caps.clone();
+            for pair in trial.chunks_mut(2) {
+                let start = pair[0];
+                let end = pair.get(1).copied().flatten();
+                pair[0] = end
+                    .filter(|end| *end <= chars.len())
+                    .map(|end| chars.len() - end);
+                if pair.len() > 1 {
+                    pair[1] = start
+                        .filter(|start| *start <= chars.len())
+                        .map(|start| chars.len() - start);
+                }
+            }
+            let matched = self.match_at(
+                &reversed_inner,
+                &reversed_chars,
+                reversed_pos,
+                &mut trial,
+                &accept,
+            );
             if positive {
-                for sp in (0..=pos).rev() {
-                    let saved = caps.clone();
-                    if let Some(ep) = self.match_at(inner, chars, sp, caps, &accept) {
-                        if ep == pos {
-                            // captures from this trial are kept (JS semantics).
-                            return cont(pos, caps);
+                if matched.is_some() {
+                    for group in lookbehind_groups {
+                        let slot = 2 * group;
+                        if slot + 1 < caps.len() && slot + 1 < trial.len() {
+                            caps[slot] = trial[slot + 1].map(|end| chars.len() - end);
+                            caps[slot + 1] = trial[slot].map(|start| chars.len() - start);
                         }
                     }
-                    *caps = saved;
+                    cont(pos, caps)
+                } else {
+                    None
                 }
-                None
             } else {
-                // Negative lookbehind: succeed iff no start matches ending at pos.
-                let mut any = false;
-                for sp in 0..=pos {
-                    let saved = caps.clone();
-                    if let Some(ep) = self.match_at(inner, chars, sp, caps, &accept) {
-                        if ep == pos {
-                            any = true;
-                            break;
-                        }
-                    }
-                    *caps = saved;
-                }
-                if !any {
+                if matched.is_none() {
                     cont(pos, caps)
                 } else {
                     None
@@ -1437,16 +1835,31 @@ impl RegexProgram {
     }
 }
 
-/// Convert a char-offset capture vector into a byte-offset `RegexMatch`.
-fn build_match(input: &str, chars: &[char], caps: &[Option<usize>]) -> RegexMatch {
-    // Precompute the byte offset of each character boundary (char index → bytes).
-    let mut byte_of = Vec::with_capacity(chars.len() + 1);
-    byte_of.push(0);
-    let mut b = 0;
-    for c in chars {
-        b += c.len_utf8();
-        byte_of.push(b);
+fn reverse_for_lookbehind(ast: &Ast) -> Ast {
+    match ast {
+        Ast::Concat(nodes) => Ast::Concat(nodes.iter().rev().map(reverse_for_lookbehind).collect()),
+        Ast::Alt(nodes) => Ast::Alt(nodes.iter().map(reverse_for_lookbehind).collect()),
+        Ast::Star(node, greedy) => Ast::Star(Box::new(reverse_for_lookbehind(node)), *greedy),
+        Ast::Plus(node, greedy) => Ast::Plus(Box::new(reverse_for_lookbehind(node)), *greedy),
+        Ast::Quest(node, greedy) => Ast::Quest(Box::new(reverse_for_lookbehind(node)), *greedy),
+        Ast::Repeat(node, min, max, greedy) => {
+            Ast::Repeat(Box::new(reverse_for_lookbehind(node)), *min, *max, *greedy)
+        }
+        Ast::ResetCaptures(node, groups) => {
+            Ast::ResetCaptures(Box::new(reverse_for_lookbehind(node)), groups.clone())
+        }
+        Ast::Group(node, group) => Ast::Group(Box::new(reverse_for_lookbehind(node)), *group),
+        Ast::Start(multiline) => Ast::End(*multiline),
+        Ast::End(multiline) => Ast::Start(*multiline),
+        Ast::Look(node, ahead, positive) => {
+            Ast::Look(Box::new(reverse_for_lookbehind(node)), !*ahead, *positive)
+        }
+        other => other.clone(),
     }
+}
+
+/// Convert a char-offset capture vector into a byte-offset `RegexMatch`.
+fn build_match(input: &str, byte_of: &[usize], caps: &[Option<usize>]) -> RegexMatch {
     let to_byte = |ci: usize| {
         if ci < byte_of.len() {
             byte_of[ci]
@@ -1471,7 +1884,7 @@ struct VmCtx<'a> {
     insns: &'a [Insn],
     chars: &'a [char],
     n: usize,
-    multiline: bool,
+    unicode: bool,
 }
 
 impl<'a> VmCtx<'a> {
@@ -1505,34 +1918,43 @@ impl<'a> VmCtx<'a> {
                     }
                     pc += 1;
                 }
+                Insn::ClearCaptures(groups) => {
+                    for group in groups {
+                        let slot = 2 * group;
+                        if slot + 1 < caps.len() {
+                            caps[slot] = None;
+                            caps[slot + 1] = None;
+                        }
+                    }
+                    pc += 1;
+                }
                 Insn::Match => {
                     *matched = Some(caps.clone());
                     return;
                 }
-                Insn::Start => {
-                    if pos == 0 || (self.multiline && pos > 0 && self.chars[pos - 1] == '\n') {
+                Insn::Start(multiline) => {
+                    if pos == 0 || (*multiline && pos > 0 && self.chars[pos - 1] == '\n') {
                         pc += 1;
                     } else {
                         return;
                     }
                 }
-                Insn::End => {
-                    if pos == self.n || (self.multiline && pos < self.n && self.chars[pos] == '\n')
-                    {
+                Insn::End(multiline) => {
+                    if pos == self.n || (*multiline && pos < self.n && self.chars[pos] == '\n') {
                         pc += 1;
                     } else {
                         return;
                     }
                 }
-                Insn::WordB => {
-                    if is_boundary(self.chars, pos) {
+                Insn::WordB(ignore_case) => {
+                    if is_boundary(self.chars, pos, *ignore_case, self.unicode) {
                         pc += 1;
                     } else {
                         return;
                     }
                 }
-                Insn::NotWordB => {
-                    if !is_boundary(self.chars, pos) {
+                Insn::NotWordB(ignore_case) => {
+                    if !is_boundary(self.chars, pos, *ignore_case, self.unicode) {
                         pc += 1;
                     } else {
                         return;
@@ -1549,14 +1971,90 @@ impl<'a> VmCtx<'a> {
 
 // ---- Shared helpers -------------------------------------------------------
 
-fn is_boundary(chars: &[char], pos: usize) -> bool {
-    let prev = pos > 0 && is_word_char(chars[pos - 1]);
-    let curr = pos < chars.len() && is_word_char(chars[pos]);
+fn is_boundary(chars: &[char], pos: usize, ignore_case: bool, unicode: bool) -> bool {
+    let prev = pos > 0 && is_word_char(chars[pos - 1], ignore_case, unicode);
+    let curr = pos < chars.len() && is_word_char(chars[pos], ignore_case, unicode);
     prev != curr
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+const SURROGATE_TAPE_BASE: u32 = 0xF0000;
+
+fn regex_tape(input: &str, unicode: bool) -> (Vec<char>, Vec<usize>) {
+    if unicode {
+        let mut chars = Vec::new();
+        let mut byte_of = Vec::new();
+        for (byte, character) in input.char_indices() {
+            byte_of.push(byte);
+            chars.push(character);
+        }
+        byte_of.push(input.len());
+        return (chars, byte_of);
+    }
+
+    let mut chars = Vec::new();
+    let mut byte_of = Vec::new();
+    for (byte, character) in input.char_indices() {
+        let mut units = [0u16; 2];
+        let encoded = character.encode_utf16(&mut units);
+        for (index, unit) in encoded.iter().enumerate() {
+            byte_of.push(if index == 0 { byte } else { byte });
+            chars.push(code_unit_tape_char(*unit));
+        }
+    }
+    byte_of.push(input.len());
+    (chars, byte_of)
+}
+
+fn code_unit_tape_char(unit: u16) -> char {
+    if (0xD800..=0xDFFF).contains(&unit) {
+        char::from_u32(SURROGATE_TAPE_BASE + u32::from(unit)).unwrap()
+    } else {
+        char::from_u32(u32::from(unit)).unwrap()
+    }
+}
+
+fn tape_surrogate_unit(character: char) -> Option<u16> {
+    let value = character as u32;
+    (SURROGATE_TAPE_BASE + 0xD800..=SURROGATE_TAPE_BASE + 0xDFFF)
+        .contains(&value)
+        .then(|| (value - SURROGATE_TAPE_BASE) as u16)
+}
+
+fn tape_index_for_byte(byte_of: &[usize], byte: usize) -> usize {
+    byte_of
+        .iter()
+        .position(|candidate| *candidate >= byte)
+        .unwrap_or_else(|| byte_of.len().saturating_sub(1))
+}
+
+fn is_regex_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_word_char(c: char, ignore_case: bool, unicode: bool) -> bool {
+    c.is_ascii_alphanumeric()
+        || c == '_'
+        || (ignore_case && unicode && matches!(c, '\u{017f}' | '\u{212a}'))
+}
+
+fn unicode_property_matches(c: char, property: &str, negated: bool, ignore_case: bool) -> bool {
+    let base_matches = |candidate: char| match property {
+        "Lu" | "Uppercase_Letter" | "General_Category=Uppercase_Letter" => candidate.is_uppercase(),
+        "Ll" | "Lowercase_Letter" | "General_Category=Lowercase_Letter" => candidate.is_lowercase(),
+        _ => false,
+    };
+    let mut candidates = vec![c];
+    if ignore_case {
+        candidates.extend(c.to_lowercase());
+        candidates.extend(c.to_uppercase());
+    }
+    if negated {
+        candidates
+            .into_iter()
+            .any(|candidate| !base_matches(candidate))
+    } else {
+        candidates.into_iter().any(base_matches)
+    }
 }
 
 fn char_eq(a: char, b: char, ignore_case: bool, unicode: bool) -> bool {
@@ -1674,6 +2172,54 @@ mod tests {
         assert!(!m("^abc", "xabc"));
         assert!(m("abc$", "xabc"));
         assert!(!m("abc$", "abcx"));
+    }
+
+    #[test]
+    fn inline_modifiers_are_lexically_scoped() {
+        let add_i = compile("a(?i:b)c", "").unwrap();
+        assert!(add_i.run("aBc", 0).is_some());
+        assert!(add_i.run("ABC", 0).is_none());
+
+        let remove_i = compile("(?-i:a)b", "i").unwrap();
+        assert!(remove_i.run("aB", 0).is_some());
+        assert!(remove_i.run("AB", 0).is_none());
+
+        let nested = compile("(?i:a(?-i:b)c)d", "").unwrap();
+        assert!(nested.run("AbCd", 0).is_some());
+        assert!(nested.run("ABCd", 0).is_none());
+    }
+
+    #[test]
+    fn inline_modifiers_cover_dot_anchors_classes_and_backrefs() {
+        assert!(compile("(?s:.)", "").unwrap().run("\n", 0).is_some());
+        assert!(compile("(?m:^a$)", "").unwrap().run("x\na\ny", 0).is_some());
+        assert!(compile("(?i:[a-z])", "").unwrap().run("A", 0).is_some());
+        assert!(compile("(?i:(a)\\1)", "").unwrap().run("aA", 0).is_some());
+    }
+
+    #[test]
+    fn duplicate_named_groups_require_disjoint_alternatives() {
+        assert!(compile("(?<x>a)|(?<x>b)", "").is_ok());
+        assert!(compile("(?:(?<x>a)|(?<x>b))\\k<x>", "").is_ok());
+        assert!(compile("(?<x>a)(?<x>b)", "").is_err());
+        assert!(compile("(?<x>a|(?<x>b))", "").is_err());
+    }
+
+    #[test]
+    fn capture_group_names_decode_unicode_escapes() {
+        let program = compile("(?<\\u{03c0}>a)\\k<π>", "u").unwrap();
+        assert_eq!(program.names, vec![("π".to_string(), 1)]);
+        assert!(program.run("aa", 0).is_some());
+        assert!(compile("(?<\\u{1f98a}>a)", "u").is_err());
+    }
+
+    #[test]
+    fn non_unicode_matching_advances_by_utf16_code_unit() {
+        let supplementary = "\u{10300}";
+        assert!(compile(".", "").unwrap().run(supplementary, 0).is_some());
+        assert!(compile("^..$", "").unwrap().run(supplementary, 0).is_some());
+        assert!(compile("^.$", "").unwrap().run(supplementary, 0).is_none());
+        assert!(compile("^.$", "u").unwrap().run(supplementary, 0).is_some());
     }
 
     #[test]

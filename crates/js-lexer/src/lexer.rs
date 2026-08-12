@@ -321,22 +321,16 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// A regex literal `/pattern/flags`. Validates the RegularExpressionLiteral
-    /// grammar: the first body char may not be `*`; a `\` must be followed by a
-    /// non-line-terminator; the body may not contain a line terminator or be
-    /// left unterminated; flags must be a subset of `gimsuvd` with no
-    /// duplicates. On any violation, returns `Unknown('/')` so the parser
-    /// surfaces a SyntaxError (the whole token's span covers the offense).
+    /// A regex literal `/pattern/flags`. This scans only the lexical boundary:
+    /// escapes, character classes, line terminators, and flags. RegExp pattern
+    /// grammar belongs to the parser because it depends on the complete pattern
+    /// and flags (including Unicode mode and alternative-sensitive named groups).
     fn eat_regex(&mut self) -> TokenKind {
         self.cursor.bump(); // opening '/'
         let mut pattern = Vec::new();
         let mut in_class = false;
         let mut first_body = true;
         let mut invalid = false;
-        let mut paren_depth: i32 = 0;
-        let mut defined_names: Vec<String> = Vec::new();
-        let mut backrefs: Vec<String> = Vec::new();
-        let mut saw_bare_k = false;
         loop {
             let c = self.cursor.first();
             if self.cursor.is_eof() {
@@ -353,32 +347,6 @@ impl<'a> Lexer<'a> {
                 if self.cursor.is_eof() || is_line_terminator(e) {
                     invalid = true; // incomplete backslash sequence
                     break;
-                }
-                if e == 'k' {
-                    // Possible named backreference `\k<name>`.
-                    self.cursor.bump(); // consume 'k'
-                    if self.cursor.first() == '<' {
-                        self.cursor.bump(); // consume '<'
-                        match self.read_regex_name() {
-                            Some(n) => {
-                                backrefs.push(n.clone());
-                                pattern.extend(format!("\\k<{}>", n).encode_utf16());
-                            }
-                            None => {
-                                invalid = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        // Bare `\k` (not `\k<`): a literal only if the pattern
-                        // has no named groups; once named groups are in play it
-                        // is a SyntaxError.
-                        saw_bare_k = true;
-                        pattern.push('\\' as u16);
-                        pattern.push('k' as u16);
-                    }
-                    first_body = false;
-                    continue;
                 }
                 pattern.push('\\' as u16);
                 pattern.extend(self.current_utf16());
@@ -407,68 +375,9 @@ impl<'a> Lexer<'a> {
                 invalid = true; // `*` may not be the first body character
                 break;
             }
-            if c == '(' && !in_class {
-                let ahead = self.cursor.peek_ahead4();
-                if ahead[1] == '?' {
-                    // `(?` must be followed by `:=!<` (rejects pattern-modifier
-                    // proposal `(?i:…)`).
-                    if !matches!(ahead[2], ':' | '=' | '!' | '<') {
-                        invalid = true;
-                        break;
-                    }
-                    if ahead[2] == '<' && !matches!(ahead[3], '=' | '!') {
-                        // Named group `(?<name>`: consume `(?<`, read the name.
-                        self.cursor.bump(); // (
-                        self.cursor.bump(); // ?
-                        self.cursor.bump(); // <
-                        match self.read_regex_name() {
-                            Some(n) => {
-                                if defined_names.contains(&n) {
-                                    invalid = true; // duplicate group name
-                                    break;
-                                }
-                                defined_names.push(n.clone());
-                                pattern.extend(format!("(?<{}>", n).encode_utf16());
-                            }
-                            None => {
-                                invalid = true; // empty / incomplete / invalid name
-                                break;
-                            }
-                        }
-                        paren_depth += 1;
-                        first_body = false;
-                        continue;
-                    }
-                }
-                paren_depth += 1;
-            }
-            if c == ')' && !in_class {
-                if paren_depth == 0 {
-                    invalid = true; // unbalanced `)`
-                    break;
-                }
-                paren_depth -= 1;
-            }
             pattern.extend(self.current_utf16());
             self.cursor.bump();
             first_body = false;
-        }
-        // Unbalanced `(` (group never closed) is a SyntaxError.
-        if paren_depth != 0 {
-            invalid = true;
-        }
-        // Named-group backreferences must resolve to a defined group.
-        let has_named = !defined_names.is_empty() || !backrefs.is_empty();
-        if has_named && saw_bare_k {
-            invalid = true; // `\k` literal illegal once named groups are in play
-        }
-        if !invalid {
-            for r in &backrefs {
-                if !defined_names.contains(r) {
-                    invalid = true; // dangling backreference
-                    break;
-                }
-            }
         }
         // Flags: a run of identifier-continue chars. Validate the allowed set
         // and reject duplicates. Consume the full run either way so the trailing
@@ -503,31 +412,6 @@ impl<'a> Lexer<'a> {
                 flags,
             }
         }
-    }
-
-    /// Read a `RegExpIdentifierName` (used in `(?<name>` and `\k<name>`) starting
-    /// at the current cursor, then consume the closing `>`. Returns `None` for
-    /// an empty name, an invalid name char, or a missing `>`.
-    fn read_regex_name(&mut self) -> Option<String> {
-        let first = self.cursor.first();
-        if self.cursor.is_eof() || !is_id_start(first) || is_line_terminator(first) {
-            return None; // empty name (`>`) or invalid start
-        }
-        let mut name = String::new();
-        name.push(first);
-        self.cursor.bump();
-        while is_id_continue(self.cursor.first())
-            && !self.cursor.is_eof()
-            && !is_line_terminator(self.cursor.first())
-        {
-            name.push(self.cursor.first());
-            self.cursor.bump();
-        }
-        if self.cursor.first() != '>' {
-            return None; // name never terminated
-        }
-        self.cursor.bump(); // consume '>'
-        Some(name)
     }
 
     /// Scan one template chunk starting at the current cursor position (just
@@ -1192,16 +1076,16 @@ mod regex_tests {
 
     #[test]
     fn invalid_regex_rejected() {
-        // Pattern-modifier proposal `(?i:…)` — invalid in base ES.
-        assert!(is_unknown_slash("/(?i:a)/"));
+        assert!(is_regex("/(?i:a)/"));
+        assert!(is_regex("/(?im-s:a)/"));
         // Incomplete backslash sequence.
         assert!(is_unknown_slash("var x = /a\\/"));
         // Bad / duplicate flags.
         assert!(is_unknown_slash("var x = /a/q"));
         assert!(is_unknown_slash("var x = /a/gg"));
-        // Unbalanced parens.
-        assert!(is_unknown_slash("var x = /(a/"));
-        assert!(is_unknown_slash("var x = /a)/"));
+        // Pattern grammar is parser-owned; the lexer preserves its boundary.
+        assert!(is_regex("var x = /(a/"));
+        assert!(is_regex("var x = /a)/"));
     }
 
     #[test]
@@ -1211,22 +1095,14 @@ mod regex_tests {
     }
 
     #[test]
-    fn empty_group_name_rejected() {
-        assert!(is_unknown_slash("var x = /(?<>a)/"));
+    fn semantic_group_errors_remain_whole_regex_tokens() {
+        assert!(is_regex("var x = /(?<>a)/"));
+        assert!(is_regex("var x = /(?<abc/"));
+        assert!(is_regex("var x = /(?<a>.)\\k<b>/"));
     }
 
     #[test]
-    fn duplicate_group_name_rejected() {
-        assert!(is_unknown_slash("var x = /(?<a>a)(?<a>a)/"));
-    }
-
-    #[test]
-    fn dangling_backref_rejected() {
-        assert!(is_unknown_slash("var x = /(?<a>.)\\k<b>/"));
-    }
-
-    #[test]
-    fn incomplete_group_name_rejected() {
-        assert!(is_unknown_slash("var x = /(?<abc/"));
+    fn duplicate_group_name_is_parser_owned() {
+        assert!(is_regex("var x = /(?<a>a)(?<a>a)/"));
     }
 }

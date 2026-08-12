@@ -146,7 +146,43 @@ fn group_prefix(chars: &[char], pos: usize) -> Result<(GroupKind, usize), &'stat
                 Ok((GroupKind::Atom, end - pos + 1))
             }
         }
-        _ => Err("invalid regular expression group prefix"),
+        _ => modifier_group_prefix(chars, pos)
+            .map(|length| (GroupKind::Atom, length))
+            .ok_or("invalid regular expression group prefix"),
+    }
+}
+
+fn modifier_group_prefix(chars: &[char], pos: usize) -> Option<usize> {
+    let mut cursor = pos + 2;
+    let mut add = 0u8;
+    while let Some(flag) = chars.get(cursor).and_then(|flag| modifier_bit(*flag)) {
+        if add & flag != 0 {
+            return None;
+        }
+        add |= flag;
+        cursor += 1;
+    }
+    let mut remove = 0u8;
+    if chars.get(cursor) == Some(&'-') {
+        cursor += 1;
+        while let Some(flag) = chars.get(cursor).and_then(|flag| modifier_bit(*flag)) {
+            if remove & flag != 0 {
+                return None;
+            }
+            remove |= flag;
+            cursor += 1;
+        }
+    }
+    ((add != 0 || remove != 0) && add & remove == 0 && chars.get(cursor) == Some(&':'))
+        .then_some(cursor - pos + 1)
+}
+
+fn modifier_bit(flag: char) -> Option<u8> {
+    match flag {
+        'i' => Some(1),
+        'm' => Some(2),
+        's' => Some(4),
+        _ => None,
     }
 }
 
@@ -265,7 +301,8 @@ fn parse_escape_kind(
         'd' | 'D' | 's' | 'S' | 'w' | 'W' => ClassAtom::Set,
         'b' if !in_class => ClassAtom::Set,
         'B' if !in_class => ClassAtom::Set,
-        'b' | 'f' | 'n' | 'r' | 't' | 'v' => ClassAtom::Singleton(escaped),
+        'b' if in_class => ClassAtom::Singleton('\u{0008}'),
+        'f' | 'n' | 'r' | 't' | 'v' => ClassAtom::Singleton(escaped),
         'c' => {
             let Some(&control) = chars.get(end) else {
                 return Err("incomplete regular expression control escape");
@@ -439,6 +476,16 @@ mod tests {
         }
         for pattern in ["\\cA", "\\u{10ffff}", "[a-z]", "(?<a>a)\\1"] {
             assert!(validate_pattern(pattern, "u").is_ok(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn validates_inline_modifier_groups() {
+        for pattern in ["(?i:a)", "(?-m:^a$)", "(?s-:.)"] {
+            assert!(validate_pattern(pattern, "").is_ok(), "{pattern}");
+        }
+        for pattern in ["(?-:a)", "(?ii:a)", "(?i-ii:a)", "(?i-i:a)", "(?g:a)"] {
+            assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
         }
     }
 }

@@ -852,6 +852,15 @@ fn parse_new_expr(tokens: &mut ParserTokenStream) -> Result<Expr, Vec<Diagnostic
     }
     // Callee: either another `new` (right-assoc) or a primary followed by a
     // member-only chain (no calls — the first `(...)` belongs to `new`).
+    if matches!(
+        tokens.peek_kind(),
+        TokenKind::Punctuator(Punctuator::Div) | TokenKind::Punctuator(Punctuator::DivAssign)
+    ) {
+        // The callee begins at an operand boundary just like `parse_lhs`.
+        // `new /re/()` is a construct call whose callee is a RegExp literal;
+        // the lexer cannot infer this goal from the preceding `new` token.
+        tokens.reslash_regex();
+    }
     let mut callee = if matches!(tokens.peek_kind(), TokenKind::Keyword(Keyword::New)) {
         parse_new_expr(tokens)?
     } else {

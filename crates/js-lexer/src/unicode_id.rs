@@ -2,11 +2,11 @@
 
 include!("unicode_id_tables.rs");
 
-pub(crate) fn is_id_start(ch: char) -> bool {
+pub fn is_id_start(ch: char) -> bool {
     in_ranges(ID_START_RANGES, ch as u32)
 }
 
-pub(crate) fn is_id_continue(ch: char) -> bool {
+pub fn is_id_continue(ch: char) -> bool {
     in_ranges(ID_CONTINUE_RANGES, ch as u32)
 }
 

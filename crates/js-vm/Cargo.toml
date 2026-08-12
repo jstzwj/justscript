@@ -13,3 +13,4 @@ js-runtime.workspace = true
 js-bytecode.workspace = true
 js-diagnostics.workspace = true
 js-parser.workspace = true
+js-lexer.workspace = true

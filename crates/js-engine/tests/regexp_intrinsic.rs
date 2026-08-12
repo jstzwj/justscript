@@ -129,3 +129,48 @@ fn regexp_to_string_is_installed_and_observes_get_order() {
          });"
     ));
 }
+
+#[test]
+fn named_capture_results_share_one_participating_group_model() {
+    assert!(pass(
+        r#"var first = /(?<x>a)|(?<x>b)/d.exec('b');
+           assert.sameValue(Object.getPrototypeOf(first.groups), null);
+           assert.sameValue(first.groups.x, 'b');
+           assert.sameValue(first.indices.groups.x, first.indices[2]);
+           assert.compareArray(first.indices[0], [0, 1]);
+           var repeated = /(?:(?:(?<x>a)|(?<x>b))\k<x>){2}/.exec('aabb');
+           assert.sameValue(repeated[1], undefined);
+           assert.sameValue(repeated[2], 'b');
+           assert.sameValue(repeated.groups.x, 'b');
+           assert.sameValue('abxab'.replaceAll(/(?<x>a)|(?<x>b)/g, '[$<x>]'), '[a][b]x[a][b]');
+           assert.compareArray('xab'.split(/(?<x>a)|(?<x>b)/), ['x', 'a', undefined, '', undefined, 'b', '']);"#,
+    ));
+}
+
+#[test]
+fn replacement_without_named_captures_preserves_dollar_angle_text() {
+    assert!(pass(
+        r#"var re = /(.)(.)|(x)/;
+           assert.sameValue('abcd'.replace(re, '$<name>'), '$<name>cd');
+           assert.sameValue('abcd'.replace(re, '$<42$1>'), '$<42a>cd');"#,
+    ));
+}
+
+#[test]
+fn new_expression_accepts_regexp_literal_as_callee_then_throws_at_runtime() {
+    assert!(pass(
+        "var threw = false;
+         try { new /z/(); } catch (error) { threw = error instanceof TypeError; }
+         assert.sameValue(threw, true);"
+    ));
+}
+
+#[test]
+fn lookbehind_matches_in_reverse_direction_and_preserves_capture_coordinates() {
+    assert!(pass(
+        "var fixed = 'abcdef'.match(/(?<=(?<a>\\w){3})f/u);
+         assert.sameValue(fixed.groups.a, 'c');
+         var greedy = 'abcdef'.match(/(?<=(?<a>\\w)+)f/u);
+         assert.sameValue(greedy.groups.a, 'a');"
+    ));
+}
