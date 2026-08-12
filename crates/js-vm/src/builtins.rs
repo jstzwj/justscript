@@ -683,7 +683,8 @@ pub mod id {
     pub const TEMPORAL_PLAIN_TIME_WITH: u16 = 565;
     pub const TEMPORAL_PLAIN_DATE_TIME_WITH: u16 = 566;
     pub const TEMPORAL_ZONED_DATE_TIME_WITH: u16 = 567;
-    pub const COUNT: u16 = 568;
+    pub const TEMPORAL_PLAIN_DATE_TO_ZONED_DATE_TIME: u16 = 568;
+    pub const COUNT: u16 = 569;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -2061,6 +2062,46 @@ impl Builtin {
                 return Err(InterpError::Throw(type_error_value(
                     "Temporal.PlainDate cannot be converted to a primitive value",
                 )))
+            }
+            TEMPORAL_PLAIN_DATE_TO_ZONED_DATE_TIME => {
+                let date = temporal_plain_date_value(&this)?;
+                let item = args.first().cloned().unwrap_or_else(Value::undefined);
+                let (time_zone_like, plain_time_like) = if item.is_object() {
+                    let time_zone = interp.get_property_value(
+                        module,
+                        &item,
+                        &Value::string("timeZone"),
+                        &item,
+                    )?;
+                    let plain_time = interp.get_property_value(
+                        module,
+                        &item,
+                        &Value::string("plainTime"),
+                        &item,
+                    )?;
+                    (time_zone, plain_time)
+                } else {
+                    (item, Value::undefined())
+                };
+                let time_zone = to_temporal_time_zone_identifier(interp, module, time_zone_like)?;
+                let plain_time = if plain_time_like.is_undefined() {
+                    None
+                } else {
+                    Some(to_temporal_plain_time(
+                        interp,
+                        module,
+                        plain_time_like,
+                        Value::undefined(),
+                    )?)
+                };
+                let zoned = date
+                    .to_zoned_date_time_with_provider(
+                        time_zone,
+                        plain_time,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, zoned).map(NativeResult::Value);
             }
             TEMPORAL_DURATION_CTOR => {
                 return Err(InterpError::Throw(type_error_value(
@@ -3703,6 +3744,7 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
             ("equals", TEMPORAL_PLAIN_DATE_EQUALS, 1),
             ("add", TEMPORAL_PLAIN_DATE_ADD, 1),
             ("subtract", TEMPORAL_PLAIN_DATE_SUBTRACT, 1),
+            ("toZonedDateTime", TEMPORAL_PLAIN_DATE_TO_ZONED_DATE_TIME, 1),
             ("toString", TEMPORAL_PLAIN_DATE_TO_STRING, 0),
             ("toJSON", TEMPORAL_PLAIN_DATE_TO_JSON, 0),
             ("valueOf", TEMPORAL_PLAIN_DATE_VALUE_OF, 0),
@@ -7780,6 +7822,24 @@ fn temporal_time_zone_from_value(value: &Value) -> Result<temporal_rs::TimeZone,
     .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
 
+fn temporal_time_zone_identifier_from_value(
+    value: &Value,
+) -> Result<temporal_rs::TimeZone, InterpError> {
+    if let Ok(zoned) = temporal_zoned_date_time_value(value) {
+        return Ok(*zoned.time_zone());
+    }
+    let ValueData::String(identifier) = value.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal timeZone must be a string",
+        )));
+    };
+    temporal_rs::TimeZone::try_from_identifier_str_with_provider(
+        identifier,
+        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+    )
+    .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
 fn to_temporal_time_zone_identifier(
     _interp: &mut Interpreter,
     _module: &BytecodeGraph<'_>,
@@ -11605,7 +11665,7 @@ pub(crate) fn construct_builtin(
             args.first().cloned().unwrap_or_else(Value::undefined),
         )?;
         let time_zone_value = args.get(1).cloned().unwrap_or_else(Value::undefined);
-        let time_zone = temporal_time_zone_from_value(&time_zone_value)?;
+        let time_zone = temporal_time_zone_identifier_from_value(&time_zone_value)?;
         let calendar = temporal_calendar_identifier_from_value(args.get(2))?;
         let zoned = temporal_rs::ZonedDateTime::try_new_with_provider(
             nanoseconds,

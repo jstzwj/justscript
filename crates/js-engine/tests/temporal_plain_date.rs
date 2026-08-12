@@ -520,3 +520,50 @@ assert.compareArray(log, [
 "#,
     ));
 }
+
+#[test]
+fn plain_date_to_zoned_date_time_reads_bag_before_converting_time() {
+    assert!(pass(
+        r#"
+const log = [];
+const plainTime = {};
+for (const [name, value] of [
+  ["hour", 2], ["microsecond", 3], ["millisecond", 4], ["minute", 30],
+  ["nanosecond", 5], ["second", 6]
+]) {
+  Object.defineProperty(plainTime, name, {
+    get() { log.push(`time.${name}`); return value; }
+  });
+}
+const item = {};
+Object.defineProperty(item, "timeZone", {
+  get() { log.push("item.timeZone"); return "UTC"; }
+});
+Object.defineProperty(item, "plainTime", {
+  get() { log.push("item.plainTime"); return plainTime; }
+});
+const result = new Temporal.PlainDate(2024, 2, 29).toZonedDateTime(item);
+assert.sameValue(result.toString(), "2024-02-29T02:30:06.004003005+00:00[UTC]");
+assert.compareArray(log, [
+  "item.timeZone", "item.plainTime", "time.hour", "time.microsecond",
+  "time.millisecond", "time.minute", "time.nanosecond", "time.second"
+]);
+"#,
+    ));
+}
+
+#[test]
+fn zoned_constructor_and_property_bag_use_distinct_time_zone_parsers() {
+    assert!(pass(
+        r#"
+assert.throws(RangeError,
+  () => new Temporal.ZonedDateTime(0n, "1997-12-04T12:34[+01:00]"));
+
+const bag = {
+  year: 1970, month: 1, day: 1,
+  timeZone: "1997-12-04T12:34[+01:00]"
+};
+assert.sameValue(Temporal.ZonedDateTime.from(bag).timeZoneId, "+01:00");
+"#,
+    ));
+}
