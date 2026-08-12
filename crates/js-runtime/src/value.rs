@@ -763,6 +763,8 @@ pub struct JsFunction {
     /// Host/native functions may retain one object as internal bound state
     /// (currently Promise resolving functions).
     pub bound_object: Option<JsObject>,
+    /// Internal closure state for a Promise.all resolve-element function.
+    pub promise_all_resolve: Option<crate::object::PromiseAllResolveElement>,
     /// Bound-function internal slots.
     pub bound_target: Option<Box<Value>>,
     pub bound_this: Option<Box<Value>>,
@@ -861,6 +863,7 @@ impl JsFunction {
             native: None,
             bound_generator: None,
             bound_object: None,
+            promise_all_resolve: None,
             bound_target: None,
             bound_this: None,
             bound_args: Vec::new(),

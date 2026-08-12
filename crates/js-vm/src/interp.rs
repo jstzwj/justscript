@@ -5538,38 +5538,62 @@ impl Interpreter {
     pub(crate) fn perform_promise_all(
         &mut self,
         modules: &BytecodeGraph<'_>,
+        constructor: Value,
         iterable: Value,
     ) -> Result<Value, InterpError> {
-        use js_runtime::object::{
-            PromiseAllElement, PromiseAllState, PromiseReaction, PromiseState,
-        };
+        use js_runtime::object::{PromiseAllResolveElement, PromiseAllResolveState};
 
-        let result = crate::builtins::promise_pending(self);
-        let result_value = Value::object(result.clone());
-        let iterator = match self.get_iterator_record(modules, iterable, false) {
-            Ok(iterator) => iterator_record_value(iterator),
+        let (result, capability_resolve, capability_reject) =
+            crate::builtins::new_promise_capability(self, modules, &constructor)?;
+        let promise_resolve = match self.get_property_value(
+            modules,
+            &constructor,
+            &Value::string("resolve"),
+            &constructor,
+        ) {
+            Ok(resolve) if self.is_callable_value(&resolve)? => resolve,
+            Ok(_) => {
+                let reason = type_error("Promise constructor resolve is not callable");
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
             Err(InterpError::Throw(reason)) => {
-                crate::builtins::reject_promise(self, result, reason);
-                return Ok(result_value);
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
             }
             Err(error) => return Err(error),
         };
-        // The initial sentinel prevents an already-fulfilled input from
-        // completing the result before iteration itself reaches done.
-        let aggregate = Rc::new(RefCell::new(PromiseAllState {
+        let iterator = match self.get_iterator_record(modules, iterable, false) {
+            Ok(iterator) => iterator_record_value(iterator),
+            Err(InterpError::Throw(reason)) => {
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
+        let aggregate = Rc::new(RefCell::new(PromiseAllResolveState {
             values: Vec::new(),
             already_called: Vec::new(),
             remaining: 1,
-            result: result.clone(),
+            resolve: capability_resolve,
         }));
+
+        let reject_abrupt = |this: &mut Self, reason: Value| -> Result<Value, InterpError> {
+            this.iterator_close_on_abrupt(modules, &iterator);
+            this.call_value(
+                modules,
+                capability_reject.clone(),
+                vec![reason],
+                Value::undefined(),
+            )?;
+            Ok(result.clone())
+        };
 
         loop {
             let next = match self.iterator_step(modules, &iterator) {
                 Ok(next) => next,
                 Err(InterpError::Throw(reason)) => {
-                    self.iterator_close_on_abrupt(modules, &iterator);
-                    crate::builtins::reject_promise(self, result, reason);
-                    return Ok(result_value);
+                    return reject_abrupt(self, reason);
                 }
                 Err(error) => return Err(error),
             };
@@ -5583,25 +5607,43 @@ impl Interpreter {
                 };
                 if let Some(values) = completed {
                     let array = make_array(values, self.array_prototype());
-                    crate::builtins::fulfill_promise(self, result, array);
+                    if let Err(error) = self.call_value(
+                        modules,
+                        aggregate.borrow().resolve.clone(),
+                        vec![array],
+                        Value::undefined(),
+                    ) {
+                        match error {
+                            InterpError::Throw(reason) => {
+                                self.call_value(
+                                    modules,
+                                    capability_reject.clone(),
+                                    vec![reason],
+                                    Value::undefined(),
+                                )?;
+                            }
+                            error => return Err(error),
+                        }
+                    }
                 }
-                return Ok(result_value);
+                return Ok(result);
             };
             let value = match self.iterator_value(modules, &next) {
                 Ok(value) => value,
                 Err(InterpError::Throw(reason)) => {
-                    self.iterator_close_on_abrupt(modules, &iterator);
-                    crate::builtins::reject_promise(self, result, reason);
-                    return Ok(result_value);
+                    return reject_abrupt(self, reason);
                 }
                 Err(error) => return Err(error),
             };
-            let next_promise = match crate::builtins::promise_resolved(self, modules, value) {
+            let next_promise = match self.call_value(
+                modules,
+                promise_resolve.clone(),
+                vec![value],
+                constructor.clone(),
+            ) {
                 Ok(promise) => promise,
                 Err(InterpError::Throw(reason)) => {
-                    self.iterator_close_on_abrupt(modules, &iterator);
-                    crate::builtins::reject_promise(self, result, reason);
-                    return Ok(result_value);
+                    return reject_abrupt(self, reason);
                 }
                 Err(error) => return Err(error),
             };
@@ -5615,43 +5657,37 @@ impl Interpreter {
                 })?;
                 index
             };
-            let promise = crate::builtins::promise_object(&next_promise).ok_or_else(|| {
-                InterpError::Internal("PromiseResolve returned a non-Promise".into())
-            })?;
-            let reaction = PromiseReaction {
-                on_fulfilled: None,
-                on_rejected: None,
-                result: crate::builtins::promise_pending(self),
-                await_id: None,
-                promise_all: Some(PromiseAllElement {
-                    state: aggregate.clone(),
-                    index,
-                }),
+            let mut resolve_element = JsFunction::new("", 0, 1);
+            resolve_element.native = Some(crate::builtins::id::PROMISE_ALL_RESOLVE_ELEMENT);
+            resolve_element
+                .object
+                .borrow_mut()
+                .remove_string_property("prototype");
+            resolve_element.promise_all_resolve = Some(PromiseAllResolveElement {
+                state: aggregate.clone(),
+                index,
+            });
+            let then = match self.get_property_value(
+                modules,
+                &next_promise,
+                &Value::string("then"),
+                &next_promise,
+            ) {
+                Ok(then) if self.is_callable_value(&then)? => then,
+                Ok(_) => return reject_abrupt(self, type_error("Promise then is not callable")),
+                Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+                Err(error) => return Err(error),
             };
-            let settled = {
-                let mut object = promise.borrow_mut();
-                let data = object.promise.as_mut().ok_or_else(|| {
-                    InterpError::Internal("PromiseResolve result has no Promise data".into())
-                })?;
-                match &data.state {
-                    PromiseState::Pending => {
-                        data.reactions.push(reaction.clone());
-                        None
-                    }
-                    state => Some(state.clone()),
+            if let Err(error) = self.call_value(
+                modules,
+                then,
+                vec![Value::function(resolve_element), capability_reject.clone()],
+                next_promise,
+            ) {
+                match error {
+                    InterpError::Throw(reason) => return reject_abrupt(self, reason),
+                    error => return Err(error),
                 }
-            };
-            if let Some(settled) = settled {
-                let (argument, rejected) = match settled {
-                    PromiseState::Fulfilled(value) => (value, false),
-                    PromiseState::Rejected(reason) => (reason, true),
-                    PromiseState::Pending => unreachable!(),
-                };
-                self.enqueue_promise_job(PromiseJob::Reaction {
-                    reaction,
-                    argument,
-                    rejected,
-                });
             }
         }
     }

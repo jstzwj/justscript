@@ -83,6 +83,20 @@ pub struct PromiseAllState {
 }
 
 #[derive(Clone, Debug)]
+pub struct PromiseAllResolveElement {
+    pub state: Rc<RefCell<PromiseAllResolveState>>,
+    pub index: usize,
+}
+
+#[derive(Debug)]
+pub struct PromiseAllResolveState {
+    pub values: Vec<Value>,
+    pub already_called: Vec<bool>,
+    pub remaining: usize,
+    pub resolve: Value,
+}
+
+#[derive(Clone, Debug)]
 pub struct PromiseData {
     pub state: PromiseState,
     pub reactions: Vec<PromiseReaction>,

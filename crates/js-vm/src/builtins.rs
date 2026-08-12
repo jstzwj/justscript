@@ -436,16 +436,17 @@ pub mod id {
     pub const ASYNC_GENERATOR_FUNCTION_CTOR: u16 = 319;
     pub const PROMISE_WITH_RESOLVERS: u16 = 320;
     pub const PROMISE_CAPABILITY_EXECUTOR: u16 = 321;
-    pub const PROMISE_FINALLY: u16 = 322;
-    pub const PROMISE_FINALLY_HANDLER: u16 = 323;
-    pub const PROMISE_FINALLY_VALUE: u16 = 324;
-    pub const ARR_REDUCE_RIGHT: u16 = 325;
-    pub const ARR_LAST_INDEX_OF: u16 = 326;
-    pub const DECODE_URI: u16 = 327;
-    pub const DECODE_URI_COMPONENT: u16 = 328;
-    pub const ENCODE_URI: u16 = 329;
-    pub const ENCODE_URI_COMPONENT: u16 = 330;
-    pub const COUNT: u16 = 331;
+    pub const PROMISE_ALL_RESOLVE_ELEMENT: u16 = 322;
+    pub const PROMISE_FINALLY: u16 = 323;
+    pub const PROMISE_FINALLY_HANDLER: u16 = 324;
+    pub const PROMISE_FINALLY_VALUE: u16 = 325;
+    pub const ARR_REDUCE_RIGHT: u16 = 326;
+    pub const ARR_LAST_INDEX_OF: u16 = 327;
+    pub const DECODE_URI: u16 = 328;
+    pub const DECODE_URI_COMPONENT: u16 = 329;
+    pub const ENCODE_URI: u16 = 330;
+    pub const ENCODE_URI_COMPONENT: u16 = 331;
+    pub const COUNT: u16 = 332;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1418,7 +1419,7 @@ impl Builtin {
             PROMISE_ALL => {
                 let iterable = args.into_iter().next().unwrap_or_else(Value::undefined);
                 return Ok(NativeResult::Value(
-                    interp.perform_promise_all(module, iterable)?,
+                    interp.perform_promise_all(module, this, iterable)?,
                 ));
             }
             PROXY_CTOR => return proxy_constructor(&args, is_construct),
@@ -1444,6 +1445,9 @@ impl Builtin {
                 return promise_with_resolvers(interp, module, &this).map(NativeResult::Value)
             }
             PROMISE_CAPABILITY_EXECUTOR => return promise_capability_executor(_f, args),
+            PROMISE_ALL_RESOLVE_ELEMENT => {
+                return promise_all_resolve_element(interp, module, _f, args)
+            }
             PROMISE_FINALLY => return promise_finally(interp, module, &this, args),
             PROMISE_FINALLY_HANDLER => return promise_finally_handler(interp, module, _f, args),
             PROMISE_FINALLY_VALUE => return promise_finally_value(_f),
@@ -3103,11 +3107,11 @@ fn promise_then(
 /// writes its two arguments into an otherwise ordinary result object, while
 /// `Construct(C, « executor »)` supplies the actual promise (including for a
 /// Promise subclass).
-fn promise_with_resolvers(
+pub(crate) fn new_promise_capability(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,
     constructor: &Value,
-) -> Result<Value, InterpError> {
+) -> Result<(Value, Value, Value), InterpError> {
     let capability = js_runtime::object::ObjectData::new_handle();
     capability.borrow_mut().proto = interp.object_prototype();
 
@@ -3122,17 +3126,74 @@ fn promise_with_resolvers(
         constructor.clone(),
     )?;
 
-    let has_resolve = capability.borrow().properties.contains_key("resolve");
-    let has_reject = capability.borrow().properties.contains_key("reject");
-    if !has_resolve || !has_reject {
+    let (resolve, reject) = {
+        let capability = capability.borrow();
+        let read = |name: &str| match capability.properties.get(name) {
+            Some(PropertyDescriptor::Data { value, .. }) => Some(value.clone()),
+            _ => None,
+        };
+        (read("resolve"), read("reject"))
+    };
+    let (Some(resolve), Some(reject)) = (resolve, reject) else {
         return Err(InterpError::Throw(type_error_value(
             "Promise capability executor was not called",
         )));
+    };
+    if !interp.is_callable_value(&resolve)? || !interp.is_callable_value(&reject)? {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise capability resolve and reject must be callable",
+        )));
     }
+    Ok((promise, resolve, reject))
+}
+
+fn promise_with_resolvers(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    constructor: &Value,
+) -> Result<Value, InterpError> {
+    let (promise, resolve, reject) = new_promise_capability(interp, modules, constructor)?;
+    let capability = js_runtime::object::ObjectData::new_handle();
+    capability.borrow_mut().proto = interp.object_prototype();
+    capability
+        .borrow_mut()
+        .insert_string_property("resolve".into(), PropertyDescriptor::data(resolve));
+    capability
+        .borrow_mut()
+        .insert_string_property("reject".into(), PropertyDescriptor::data(reject));
     capability
         .borrow_mut()
         .insert_string_property("promise".into(), PropertyDescriptor::data(promise));
     Ok(Value::object(capability))
+}
+
+fn promise_all_resolve_element(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let element = function.promise_all_resolve.clone().ok_or_else(|| {
+        InterpError::Internal("Promise.all resolve element lost its state".into())
+    })?;
+    let completed = {
+        let mut state = element.state.borrow_mut();
+        if state.already_called[element.index] {
+            None
+        } else {
+            state.already_called[element.index] = true;
+            state.values[element.index] = args.into_iter().next().unwrap_or_else(Value::undefined);
+            state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                InterpError::Internal("Promise.all remaining count underflowed".into())
+            })?;
+            (state.remaining == 0).then(|| (state.resolve.clone(), state.values.clone()))
+        }
+    };
+    if let Some((resolve, values)) = completed {
+        let array = make_array(values, interp.array_prototype());
+        interp.call_value(modules, resolve, vec![array], Value::undefined())?;
+    }
+    Ok(NativeResult::Value(Value::undefined()))
 }
 
 fn promise_capability_executor(

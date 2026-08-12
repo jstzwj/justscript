@@ -114,3 +114,68 @@ Promise.all(iterable).then(
 "#,
     ));
 }
+
+#[test]
+fn custom_constructor_protocol_closes_on_resolve_and_then_abrupts() {
+    assert!(async_pass(
+        r#"
+let closed = 0;
+const iterable = {
+  [Symbol.iterator]() {
+    return {
+      next() { return { value: 1, done: false }; },
+      return() { closed++; return {}; }
+    };
+  }
+};
+function Custom(executor) { executor(() => {}, () => {}); }
+Custom.resolve = () => { throw {}; };
+Promise.all.call(Custom, iterable);
+assert.sameValue(closed, 1);
+
+closed = 0;
+Custom.resolve = () => ({ get then() { throw {}; } });
+Promise.all.call(Custom, iterable);
+assert.sameValue(closed, 1);
+"#,
+    ));
+}
+
+#[test]
+fn completed_iterator_is_not_closed_when_capability_resolve_throws() {
+    assert!(async_pass(
+        r#"
+let closed = 0;
+const iterable = {
+  [Symbol.iterator]() {
+    return {
+      next() { return { done: true }; },
+      return() { closed++; return {}; }
+    };
+  }
+};
+function Custom(executor) {
+  executor(() => { throw {}; }, () => {});
+  return Promise.resolve();
+}
+Custom.resolve = Promise.resolve;
+Promise.all.call(Custom, iterable);
+assert.sameValue(closed, 0);
+"#,
+    ));
+}
+
+#[test]
+fn resolve_element_is_callable_but_not_constructable() {
+    assert!(async_pass(
+        r#"
+let captured;
+const thenable = { then(resolve) { captured = resolve; } };
+function Custom(executor) { executor(() => {}, () => {}); }
+Custom.resolve = value => value;
+Promise.all.call(Custom, [thenable]);
+assert.sameValue(Object.prototype.hasOwnProperty.call(captured, 'prototype'), false);
+assert.throws(TypeError, () => new captured());
+"#,
+    ));
+}
