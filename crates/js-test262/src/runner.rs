@@ -308,6 +308,17 @@ pub enum RuntimeOutcome {
     Skip(String),
 }
 
+fn test262_engine() -> js_engine::Engine {
+    js_engine::Engine::new(js_engine::EngineConfig {
+        // Legacy URI/Unicode conformance tests deliberately enumerate more
+        // than one million scalar values. Keep the VM's deterministic budget,
+        // but give the isolated Test262 worker enough room; the parent still
+        // enforces a 60-second wall-clock timeout per test.
+        max_steps: 250_000_000,
+        ..js_engine::EngineConfig::default()
+    })
+}
+
 /// The harness helper files whose API we provide natively (`assert.js`,
 /// `sta.js`, `compareArray.js`) or execute as an independent Script
 /// (`asyncHelpers.js`, `testTypedArray.js`).
@@ -324,6 +335,7 @@ const SUPPORTED_INCLUDES: &[&str] = &[
     "asyncHelpers.js",
     "testTypedArray.js",
     "resizableArrayBufferUtils.js",
+    "decimalToHexString.js",
 ];
 
 /// Harness files that must be evaluated as independent Scripts before the test
@@ -332,6 +344,7 @@ const PREAMBLE_INCLUDES: &[&str] = &[
     "asyncHelpers.js",
     "testTypedArray.js",
     "resizableArrayBufferUtils.js",
+    "decimalToHexString.js",
 ];
 
 /// Features backed by proposals this engine has not implemented. Tests
@@ -718,7 +731,7 @@ pub fn execute_test_source(
 ) -> RuntimeOutcome {
     let source = variant.source(src);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut engine = js_engine::Engine::default_interpreter();
+        let mut engine = test262_engine();
         if variant != Variant::Raw {
             engine.install_test262_harness();
         }
@@ -753,7 +766,7 @@ pub fn execute_test_file(
     async_test: bool,
 ) -> RuntimeOutcome {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut engine = js_engine::Engine::default_interpreter();
+        let mut engine = test262_engine();
         if variant != Variant::Raw {
             engine.install_test262_harness();
         }

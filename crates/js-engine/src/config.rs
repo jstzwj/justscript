@@ -22,6 +22,10 @@ pub struct EngineConfig {
     pub target_triple: Option<String>,
     /// Whether to print diagnostics to stderr as they're produced.
     pub emit_diagnostics: bool,
+    /// Maximum bytecode instructions executed by one interpreter run. The
+    /// default bounds accidental infinite loops; conformance/stress hosts may
+    /// raise it while retaining their own wall-clock timeout.
+    pub max_steps: u64,
 }
 
 impl Default for EngineConfig {
@@ -30,6 +34,7 @@ impl Default for EngineConfig {
             mode: ExecutionMode::Interpret,
             target_triple: None,
             emit_diagnostics: true,
+            max_steps: 10_000_000,
         }
     }
 }

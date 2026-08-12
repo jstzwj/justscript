@@ -30,3 +30,28 @@ fn bytecode_and_vm_link() {
         .expect("run");
     assert!(v.is_undefined());
 }
+
+#[test]
+fn host_can_raise_the_instruction_budget_without_disabling_it() {
+    let source = "var n = 0; for (var i = 0; i < 100; i++) n++; n";
+    let mut constrained = Engine::new(EngineConfig {
+        max_steps: 50,
+        ..EngineConfig::default()
+    });
+    let error = constrained
+        .run(source)
+        .expect_err("small budget must stop the loop");
+    assert!(error.to_string().contains("step budget exceeded"));
+
+    let mut allowed = Engine::new(EngineConfig {
+        max_steps: 10_000,
+        ..EngineConfig::default()
+    });
+    let result = allowed
+        .run(source)
+        .expect("raised budget must permit the loop");
+    assert!(matches!(
+        result.value.data(),
+        js_runtime::value::ValueData::Integer(100)
+    ));
+}

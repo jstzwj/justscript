@@ -187,6 +187,51 @@ fn declared_global_object_fast_path_preserves_global_identity() {
     );
 }
 
+#[test]
+fn declared_global_update_recreates_property_deleted_during_coercion() {
+    assert_eq!(
+        run_two(
+            r#"
+            globalThis.value = { valueOf: function() {
+                delete globalThis.value;
+                return 4;
+            } };
+            "#,
+            r#"
+            var value;
+            var old = value++;
+            [old, value, globalThis.value,
+             Object.prototype.hasOwnProperty.call(globalThis, "value")].join(",")
+            "#,
+        ),
+        "4,5,5,true"
+    );
+}
+
+#[test]
+fn declared_global_update_preserves_accessor_get_and_set() {
+    assert_eq!(
+        run_two(
+            r#"
+            var storage = 10;
+            var gets = 0;
+            var sets = 0;
+            Object.defineProperty(globalThis, "value", {
+                get: function() { gets++; return storage; },
+                set: function(next) { sets++; storage = next; },
+                configurable: true
+            });
+            "#,
+            r#"
+            var value;
+            var old = value++;
+            [old, storage, gets, sets].join(",")
+            "#,
+        ),
+        "10,11,1,1"
+    );
+}
+
 /// Run TWO Scripts on the same engine — the second Script cannot see the
 /// first's compile-time bindings, so a top-level `let`/`const`/`class` from the
 /// first Script resolves to `Global` in the second and must be found at runtime

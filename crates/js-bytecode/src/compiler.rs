@@ -4565,7 +4565,9 @@ fn prepare_identifier_target(
     // needed when an object/dynamic Environment Record participates, or for a
     // Global Object Record whose property can disappear between GetValue and
     // PutValue.
-    if !ctx.uses_dynamic_name(&resolved) && !matches!(resolved, VarRef::Global) {
+    if !ctx.uses_dynamic_name(&resolved)
+        && (!matches!(resolved, VarRef::Global) || ctx.is_declared_global_object_binding(name))
+    {
         return PreparedAssignmentTarget::Ident(name.to_string());
     }
     let reference = fresh_temp(func, "name-ref");
@@ -7066,5 +7068,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn declared_global_update_avoids_dynamic_reference_table() {
+        let program =
+            js_parser::parse_script("var i = 0; i++; ++i; missing++;").expect("parse script");
+        let module = compile_program(&program).expect("compile script");
+        let opcodes = module
+            .main
+            .code
+            .iter()
+            .map(|instruction| instruction.op)
+            .collect::<Vec<_>>();
+        assert!(opcodes.contains(&Opcode::GetGlobalObject));
+        assert!(opcodes.contains(&Opcode::SetGlobalObject));
+        assert!(opcodes.contains(&Opcode::PrepareNameRef));
+        let prepared = module
+            .main
+            .code
+            .iter()
+            .filter(|instruction| instruction.op == Opcode::PrepareNameRef)
+            .count();
+        assert_eq!(
+            prepared, 1,
+            "only the unresolved name needs a retained reference"
+        );
     }
 }

@@ -493,10 +493,11 @@ pub struct Interpreter {
     frames: Vec<CallFrame>,
     /// Registered native (Rust) builtins, indexed by `JsFunction.native`.
     natives: Vec<Box<dyn NativeFn>>,
-    /// Instructions executed so far. Bounded by [`MAX_STEPS`] so a runaway loop
+    /// Instructions executed so far. Bounded by `max_steps` so a runaway loop
     /// (a VM bug or an infinite-loop test) terminates as `Internal` instead of
     /// hanging the conformance runner.
     steps: u64,
+    max_steps: u64,
     /// Frames already crossed by the currently propagating error. This is
     /// needed for native callbacks, whose bytecode frames unwind before the
     /// error returns to the outer dispatch loop.
@@ -533,10 +534,7 @@ pub struct Interpreter {
     evaluation_status: Option<Rc<RefCell<Vec<crate::ModuleEvaluationState>>>>,
 }
 
-/// Hard cap on instructions per program. This covers conformance stress tests
-/// that deliberately perform tens of thousands of evals while still bounding
-/// runaway programs before the host's process timeout.
-const MAX_STEPS: u64 = 10_000_000;
+const DEFAULT_MAX_STEPS: u64 = 10_000_000;
 /// Maximum nested call depth. JS recursion drives Rust recursion through
 /// `step → invoke → call_value → step`, so this bounds the native stack and
 /// prevents a stack-overflow abort on deep (or runaway) recursion.
@@ -558,6 +556,7 @@ impl Interpreter {
             frames: Vec::new(),
             natives: default_natives(),
             steps: 0,
+            max_steps: DEFAULT_MAX_STEPS,
             error_trace: Vec::new(),
             jobs: VecDeque::new(),
             suspended_modules: HashMap::new(),
@@ -834,6 +833,10 @@ impl Interpreter {
         }
         crate::builtins::activate_error_prototypes(&interp.ctx.realm);
         interp
+    }
+
+    pub fn set_max_steps(&mut self, max_steps: u64) {
+        self.max_steps = max_steps;
     }
 
     /// Make `id` the active Realm Record for operations performed outside the
@@ -2295,7 +2298,7 @@ impl Interpreter {
         // Step budget: bound runaway loops so a stuck program surfaces as an
         // `Internal` error instead of hanging the runner.
         self.steps = self.steps.saturating_add(1);
-        if self.steps > MAX_STEPS {
+        if self.steps > self.max_steps {
             return Err(InterpError::Internal(
                 "step budget exceeded (possible infinite loop)".into(),
             ));

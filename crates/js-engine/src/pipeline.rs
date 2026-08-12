@@ -126,6 +126,13 @@ impl Engine {
         &self.config
     }
 
+    fn new_interpreter(&self) -> js_vm::Interpreter {
+        let mut interpreter =
+            js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
+        interpreter.set_max_steps(self.config.max_steps);
+        interpreter
+    }
+
     /// Parse + compile a classic script from an in-memory source.
     pub fn compile(&self, src: &str) -> Result<CompiledModule, DiagnosticReport> {
         self.compile_named("<eval>", src, ProgramKind::Script)
@@ -164,8 +171,7 @@ impl Engine {
             .map_err(EngineError::Compile)?;
         let value = match self.config.mode {
             ExecutionMode::Interpret | ExecutionMode::AstWalk => {
-                let mut interp =
-                    js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
+                let mut interp = self.new_interpreter();
                 interp
                     .run_module_report(compiled.bytecode.clone())
                     .map_err(EngineError::from)?
@@ -205,8 +211,7 @@ impl Engine {
         let compiled = self
             .compile_named(name.clone(), src, ProgramKind::Script)
             .map_err(EngineError::Compile)?;
-        let mut interpreter =
-            js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
+        let mut interpreter = self.new_interpreter();
         let mut graph = ModuleGraph::default();
         let mut script_resolutions =
             Vec::with_capacity(compiled.bytecode.dynamic_import_requests.len());
@@ -349,8 +354,7 @@ impl Engine {
         // modules parsed at load time (JSON) can link their values to the
         // realm's own Array/Object prototypes. The interpreter is configured and
         // driven later, once the graph is linked.
-        let mut interpreter =
-            js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
+        let mut interpreter = self.new_interpreter();
         let mut graph = ModuleGraph::default();
         let entry_index = self.load_module_graph(loader, &entry_identity, &mut graph)?;
         let (mut owners, mut code_ids, mut module_instance_ids) =
