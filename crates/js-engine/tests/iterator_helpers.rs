@@ -145,3 +145,77 @@ fn concat_opens_iterables_only_as_needed() {
         "#,
     ));
 }
+
+#[test]
+fn zip_modes_share_iteration_and_close_semantics() {
+    assert!(pass(
+        r#"
+        const shortest = Iterator.zip([[1, 2], [3, 4]]).toArray();
+        assert.sameValue(shortest.length, 2);
+        assert.compareArray(shortest[0], [1, 3]);
+        assert.compareArray(shortest[1], [2, 4]);
+        const longest = Iterator.zip(
+          [[1], [2, 3]], { mode: 'longest', padding: ['x', 'y'] }
+        ).toArray();
+        assert.sameValue(longest.length, 2);
+        assert.compareArray(longest[0], [1, 2]);
+        assert.compareArray(longest[1], ['x', 3]);
+        assert.throws(TypeError, () =>
+          Iterator.zip([[1], [2, 3]], { mode: 'strict' }).toArray());
+
+        const log = [];
+        const make = name => ({
+          next() { return { value: name, done: false }; },
+          return() { log.push(name); return {}; }
+        });
+        const helper = Iterator.zip([make('a'), make('b'), make('c')]);
+        helper.return();
+        assert.compareArray(log, ['c', 'b', 'a']);
+        "#,
+    ));
+}
+
+#[test]
+fn zip_keyed_observes_live_descriptors_and_preserves_symbols() {
+    assert!(pass(
+        r#"
+        const symbol = Symbol('s');
+        const inputs = Object.create(null, {
+          a: { enumerable: true, get() {
+            Object.defineProperty(inputs, 'b', { enumerable: true });
+            return [1];
+          }},
+          b: { enumerable: false, configurable: true, value: [2] },
+          [symbol]: { enumerable: true, value: [3] }
+        });
+        const value = Iterator.zipKeyed(inputs).next().value;
+        assert.sameValue(Object.getPrototypeOf(value), null);
+        assert.compareArray(Reflect.ownKeys(value), ['a', 'b', symbol]);
+        assert.sameValue(value.a, 1);
+        assert.sameValue(value.b, 2);
+        assert.sameValue(value[symbol], 3);
+        "#,
+    ));
+}
+
+#[test]
+fn zip_abrupt_completion_closes_only_open_peers() {
+    assert!(pass(
+        r#"
+        const original = {};
+        const log = [];
+        const failing = {
+          next() { throw original; },
+          return() { log.push('failing'); return {}; }
+        };
+        const peer = {
+          next() { return { value: 1, done: false }; },
+          return() { log.push('peer'); throw new Error('ignored'); }
+        };
+        let caught;
+        try { Iterator.zip([failing, peer]).next(); } catch (error) { caught = error; }
+        assert.sameValue(caught, original);
+        assert.compareArray(log, ['peer']);
+        "#,
+    ));
+}

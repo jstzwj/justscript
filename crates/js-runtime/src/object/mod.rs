@@ -192,6 +192,13 @@ pub enum IteratorHelperState {
     Completed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IteratorZipMode {
+    Shortest,
+    Longest,
+    Strict,
+}
+
 #[derive(Clone, Debug)]
 pub enum IteratorHelperKind {
     Map {
@@ -217,6 +224,14 @@ pub enum IteratorHelperKind {
         iterables: Vec<(Value, Value)>,
         index: usize,
         inner: Option<crate::value::IteratorRecord>,
+    },
+    Zip {
+        records: Vec<crate::value::IteratorRecord>,
+        mode: IteratorZipMode,
+        padding: Vec<Value>,
+        /// `None` produces an Array; `Some(keys)` produces the
+        /// null-prototype record required by `Iterator.zipKeyed`.
+        keys: Option<Vec<PropertyKey>>,
     },
 }
 

@@ -6546,7 +6546,7 @@ impl Interpreter {
     /// Ordinary objects return canonical property order. A Proxy must preserve
     /// its trap result order exactly; invalid or duplicate entries are abrupt
     /// completions, not values to normalise or discard.
-    fn own_property_keys(
+    pub(crate) fn own_property_keys(
         &mut self,
         modules: &BytecodeGraph<'_>,
         source: &Value,
@@ -6691,7 +6691,7 @@ impl Interpreter {
     /// ordinary lookup is used on the source's own property storage (string +
     /// symbol maps). Returns a cloned descriptor or `None` when the key is
     /// absent.
-    fn get_own_property(
+    pub(crate) fn get_own_property(
         &mut self,
         modules: &BytecodeGraph<'_>,
         source: &Value,

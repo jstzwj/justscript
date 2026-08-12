@@ -11,9 +11,9 @@ use crate::interp::{
 };
 use js_runtime::object::{
     ArrayBufferData, Attribute, CollectionData, CollectionIteratorKind, IteratorData,
-    IteratorHelperData, IteratorHelperKind, IteratorHelperState, IteratorSource, JsObject,
-    PromiseData, PromiseReaction, PromiseState, PropertyDescriptor, PropertyKey, TypedArrayData,
-    TypedArrayKind, WrappedIteratorData,
+    IteratorHelperData, IteratorHelperKind, IteratorHelperState, IteratorSource, IteratorZipMode,
+    JsObject, PromiseData, PromiseReaction, PromiseState, PropertyDescriptor, PropertyKey,
+    TypedArrayData, TypedArrayKind, WrappedIteratorData,
 };
 use js_runtime::value::{JsFunction, JsString, Value, ValueData};
 use std::cell::RefCell;
@@ -471,7 +471,9 @@ pub mod id {
     pub const ITERATOR_WRAPPER_NEXT: u16 = 353;
     pub const ITERATOR_WRAPPER_RETURN: u16 = 354;
     pub const ITERATOR_CONCAT: u16 = 355;
-    pub const COUNT: u16 = 356;
+    pub const ITERATOR_ZIP: u16 = 356;
+    pub const ITERATOR_ZIP_KEYED: u16 = 357;
+    pub const COUNT: u16 = 358;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1594,6 +1596,8 @@ impl Builtin {
             ITERATOR_WRAPPER_NEXT => return iterator_wrapper_next(interp, module, &this),
             ITERATOR_WRAPPER_RETURN => return iterator_wrapper_return(interp, module, &this),
             ITERATOR_CONCAT => return iterator_concat(interp, module, &args),
+            ITERATOR_ZIP => return iterator_zip(interp, module, &args, false),
+            ITERATOR_ZIP_KEYED => return iterator_zip(interp, module, &args, true),
             ITERATOR_HELPER_NEXT => return iterator_helper_next(interp, module, &this),
             ITERATOR_HELPER_RETURN => return iterator_helper_return(interp, module, &this),
             MAP_PROTO_SET => return map_set(&this, args),
@@ -13672,6 +13676,341 @@ fn iterator_concat(
     Ok(NativeResult::Value(Value::object(object)))
 }
 
+fn iterator_zip_options(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    options: Value,
+) -> Result<(IteratorZipMode, Option<Value>), InterpError> {
+    if !options.is_undefined() && !options.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator.zip options must be an object",
+        )));
+    }
+    if options.is_undefined() {
+        return Ok((IteratorZipMode::Shortest, None));
+    }
+    let mode = interp.get_property_value(modules, &options, &Value::string("mode"), &options)?;
+    let mode = match mode.data() {
+        ValueData::Undefined => IteratorZipMode::Shortest,
+        ValueData::String(value) if value.as_str() == "shortest" => IteratorZipMode::Shortest,
+        ValueData::String(value) if value.as_str() == "longest" => IteratorZipMode::Longest,
+        ValueData::String(value) if value.as_str() == "strict" => IteratorZipMode::Strict,
+        _ => {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator.zip mode is invalid",
+            )))
+        }
+    };
+    let padding = if mode == IteratorZipMode::Longest {
+        let value =
+            interp.get_property_value(modules, &options, &Value::string("padding"), &options)?;
+        if !value.is_undefined() && !value.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator.zip padding must be an object",
+            )));
+        }
+        (!value.is_undefined()).then_some(value)
+    } else {
+        None
+    };
+    Ok((mode, padding))
+}
+
+fn get_iterator_from_method(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    value: Value,
+    method: Value,
+) -> Result<js_runtime::value::IteratorRecord, InterpError> {
+    if !interp.is_callable_value(&method)? {
+        return Err(InterpError::Throw(type_error_value(
+            "iterator method is not callable",
+        )));
+    }
+    let iterator = interp.call_value(modules, method, Vec::new(), value)?;
+    if !iterator.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "iterator method returned a non-object",
+        )));
+    }
+    let next_method =
+        interp.get_property_value(modules, &iterator, &Value::string("next"), &iterator)?;
+    Ok(js_runtime::value::IteratorRecord {
+        iterator,
+        next_method,
+        done: false,
+        async_from_sync: false,
+    })
+}
+
+fn get_sync_iterator(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<js_runtime::value::IteratorRecord, InterpError> {
+    let method = interp.get_property_value(
+        modules,
+        &value,
+        &Value::symbol(js_runtime::value::JsSymbol::iterator()),
+        &value,
+    )?;
+    if matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+        return Err(InterpError::Throw(type_error_value(
+            "value is not iterable",
+        )));
+    }
+    get_iterator_from_method(interp, modules, value, method)
+}
+
+fn get_iterator_flattenable(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<js_runtime::value::IteratorRecord, InterpError> {
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "joint iteration input must be an object",
+        )));
+    }
+    let method = interp.get_property_value(
+        modules,
+        &value,
+        &Value::symbol(js_runtime::value::JsSymbol::iterator()),
+        &value,
+    )?;
+    if matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+        let next_method =
+            interp.get_property_value(modules, &value, &Value::string("next"), &value)?;
+        return Ok(js_runtime::value::IteratorRecord {
+            iterator: value,
+            next_method,
+            done: false,
+            async_from_sync: false,
+        });
+    }
+    get_iterator_from_method(interp, modules, value, method)
+}
+
+fn close_iterator_records_preserving_throw(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    records: &mut [js_runtime::value::IteratorRecord],
+) {
+    for record in records.iter_mut().rev() {
+        if !record.done {
+            record.done = true;
+            close_iterator_preserving_throw(interp, modules, record.iterator.clone());
+        }
+    }
+}
+
+fn close_iterator_records_normal(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    records: &mut [js_runtime::value::IteratorRecord],
+) -> Result<(), InterpError> {
+    let mut first_error = None;
+    for record in records.iter_mut().rev() {
+        if record.done {
+            continue;
+        }
+        record.done = true;
+        if first_error.is_some() {
+            close_iterator_preserving_throw(interp, modules, record.iterator.clone());
+            continue;
+        }
+        let mut direct = DirectIterator {
+            iterator: record.iterator.clone(),
+            next_method: record.next_method.clone(),
+            done: false,
+        };
+        if let Err(error) = close_direct_iterator_normal(interp, modules, &mut direct) {
+            first_error = Some(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn collect_zip_records(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    iterables: Value,
+) -> Result<Vec<js_runtime::value::IteratorRecord>, InterpError> {
+    let mut input = get_sync_iterator(interp, modules, iterables)?;
+    let mut records = Vec::new();
+    loop {
+        let value = match iterator_record_step_value(interp, modules, &mut input) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(records),
+            Err(error) => {
+                close_iterator_records_preserving_throw(interp, modules, &mut records);
+                return Err(error);
+            }
+        };
+        match get_iterator_flattenable(interp, modules, value) {
+            Ok(record) => records.push(record),
+            Err(error) => {
+                close_iterator_records_preserving_throw(interp, modules, &mut records);
+                close_iterator_preserving_throw(interp, modules, input.iterator);
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn collect_zip_keyed_records(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    iterables: Value,
+) -> Result<(Vec<js_runtime::value::IteratorRecord>, Vec<PropertyKey>), InterpError> {
+    let mut records = Vec::new();
+    let mut keys = Vec::new();
+    let all_keys = interp.own_property_keys(modules, &iterables)?;
+    for key in all_keys {
+        let descriptor = match interp.get_own_property(modules, &iterables, &key) {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                close_iterator_records_preserving_throw(interp, modules, &mut records);
+                return Err(error);
+            }
+        };
+        if !descriptor.is_some_and(|descriptor| descriptor.enumerable()) {
+            continue;
+        }
+        let value =
+            match interp.get_property_value(modules, &iterables, &key.to_value(), &iterables) {
+                Ok(value) => value,
+                Err(error) => {
+                    close_iterator_records_preserving_throw(interp, modules, &mut records);
+                    return Err(error);
+                }
+            };
+        if value.is_undefined() {
+            continue;
+        }
+        match get_iterator_flattenable(interp, modules, value) {
+            Ok(record) => {
+                keys.push(key);
+                records.push(record);
+            }
+            Err(error) => {
+                close_iterator_records_preserving_throw(interp, modules, &mut records);
+                return Err(error);
+            }
+        }
+    }
+    Ok((records, keys))
+}
+
+fn zip_padding_from_iterator(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    padding: Value,
+    count: usize,
+    records: &mut [js_runtime::value::IteratorRecord],
+) -> Result<Vec<Value>, InterpError> {
+    let mut padding_iter = match get_sync_iterator(interp, modules, padding) {
+        Ok(record) => record,
+        Err(error) => {
+            close_iterator_records_preserving_throw(interp, modules, records);
+            return Err(error);
+        }
+    };
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        if padding_iter.done {
+            values.push(Value::undefined());
+            continue;
+        }
+        match iterator_record_step_value(interp, modules, &mut padding_iter) {
+            Ok(Some(value)) => values.push(value),
+            Ok(None) => values.push(Value::undefined()),
+            Err(error) => {
+                close_iterator_records_preserving_throw(interp, modules, records);
+                return Err(error);
+            }
+        }
+    }
+    if !padding_iter.done {
+        let mut direct = DirectIterator {
+            iterator: padding_iter.iterator,
+            next_method: padding_iter.next_method,
+            done: false,
+        };
+        if let Err(error) = close_direct_iterator_normal(interp, modules, &mut direct) {
+            close_iterator_records_preserving_throw(interp, modules, records);
+            return Err(error);
+        }
+    }
+    Ok(values)
+}
+
+fn iterator_zip(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    args: &[Value],
+    keyed: bool,
+) -> Result<NativeResult, InterpError> {
+    let iterables = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !iterables.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator.zip input must be an object",
+        )));
+    }
+    let options = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let (mode, padding_option) = iterator_zip_options(interp, modules, options)?;
+    let (mut records, keys) = if keyed {
+        let (records, keys) = collect_zip_keyed_records(interp, modules, iterables)?;
+        (records, Some(keys))
+    } else {
+        (collect_zip_records(interp, modules, iterables)?, None)
+    };
+    let padding = if mode != IteratorZipMode::Longest {
+        Vec::new()
+    } else if let Some(option) = padding_option {
+        if let Some(keys) = &keys {
+            let mut values = Vec::with_capacity(keys.len());
+            for key in keys {
+                match interp.get_property_value(modules, &option, &key.to_value(), &option) {
+                    Ok(value) => values.push(value),
+                    Err(error) => {
+                        close_iterator_records_preserving_throw(interp, modules, &mut records);
+                        return Err(error);
+                    }
+                }
+            }
+            values
+        } else {
+            zip_padding_from_iterator(interp, modules, option, records.len(), &mut records)?
+        }
+    } else {
+        vec![Value::undefined(); records.len()]
+    };
+    let proto = interp.iterator_helper_prototype().ok_or_else(|| {
+        InterpError::Internal("Iterator helper prototype is not initialized".into())
+    })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Iterator Helper";
+        data.proto = Some(proto);
+        data.iterator_helper = Some(IteratorHelperData {
+            iterated: None,
+            state: IteratorHelperState::SuspendedStart,
+            kind: IteratorHelperKind::Zip {
+                records,
+                mode,
+                padding,
+                keys,
+            },
+        });
+    }
+    Ok(NativeResult::Value(Value::object(object)))
+}
+
 fn wrapped_iterator(this: &Value) -> Result<WrappedIteratorData, InterpError> {
     obj_as_object(this)
         .and_then(|object| object.borrow().wrapped_iterator.clone())
@@ -14033,6 +14372,149 @@ fn iterator_concat_next(
     }
 }
 
+fn zip_result(
+    values: Vec<Value>,
+    keys: Option<&[PropertyKey]>,
+    array_proto: Option<Value>,
+) -> Value {
+    let Some(keys) = keys else {
+        return make_array(values, array_proto);
+    };
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.explicit_null_prototype = true;
+        for (key, value) in keys.iter().zip(values) {
+            match key {
+                PropertyKey::String(key) => {
+                    data.insert_string_property(key.clone(), PropertyDescriptor::data(value));
+                }
+                PropertyKey::Symbol(key) => {
+                    data.insert_symbol_property(key.id, PropertyDescriptor::data(value));
+                }
+            }
+        }
+    }
+    Value::object(object)
+}
+
+fn iterator_zip_next(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    object: &JsObject,
+) -> Result<NativeResult, InterpError> {
+    let (mut records, mode, padding, keys) = {
+        let data = object.borrow();
+        let IteratorHelperKind::Zip {
+            records,
+            mode,
+            padding,
+            keys,
+        } = &data.iterator_helper.as_ref().unwrap().kind
+        else {
+            unreachable!()
+        };
+        (records.clone(), *mode, padding.clone(), keys.clone())
+    };
+    if records.is_empty() {
+        finish_iterator_helper(object);
+        return Ok(NativeResult::Value(crate::interp::iter_result(
+            Value::undefined(),
+            true,
+        )));
+    }
+
+    let mut values = Vec::with_capacity(records.len());
+    for index in 0..records.len() {
+        if records[index].done {
+            debug_assert_eq!(mode, IteratorZipMode::Longest);
+            values.push(padding[index].clone());
+            continue;
+        }
+        let step = iterator_record_step_value(interp, modules, &mut records[index]);
+        let value = match step {
+            Ok(value) => value,
+            Err(error) => {
+                records[index].done = true;
+                close_iterator_records_preserving_throw(interp, modules, &mut records);
+                finish_iterator_helper(object);
+                return Err(error);
+            }
+        };
+        if let Some(value) = value {
+            values.push(value);
+            continue;
+        }
+
+        match mode {
+            IteratorZipMode::Shortest => {
+                let close = close_iterator_records_normal(interp, modules, &mut records);
+                finish_iterator_helper(object);
+                close?;
+                return Ok(NativeResult::Value(crate::interp::iter_result(
+                    Value::undefined(),
+                    true,
+                )));
+            }
+            IteratorZipMode::Longest => values.push(padding[index].clone()),
+            IteratorZipMode::Strict if index != 0 => {
+                let error = type_error_value("Iterator.zip inputs have different lengths");
+                close_iterator_records_preserving_throw(interp, modules, &mut records);
+                finish_iterator_helper(object);
+                return Err(InterpError::Throw(error));
+            }
+            IteratorZipMode::Strict => {
+                for remaining in records.iter_mut().skip(1) {
+                    match iterator_record_step_value(interp, modules, remaining) {
+                        Ok(None) => {}
+                        Ok(Some(_)) => {
+                            let error =
+                                type_error_value("Iterator.zip inputs have different lengths");
+                            close_iterator_records_preserving_throw(interp, modules, &mut records);
+                            finish_iterator_helper(object);
+                            return Err(InterpError::Throw(error));
+                        }
+                        Err(error) => {
+                            remaining.done = true;
+                            close_iterator_records_preserving_throw(interp, modules, &mut records);
+                            finish_iterator_helper(object);
+                            return Err(error);
+                        }
+                    }
+                }
+                finish_iterator_helper(object);
+                return Ok(NativeResult::Value(crate::interp::iter_result(
+                    Value::undefined(),
+                    true,
+                )));
+            }
+        }
+    }
+
+    if mode == IteratorZipMode::Longest && records.iter().all(|record| record.done) {
+        finish_iterator_helper(object);
+        return Ok(NativeResult::Value(crate::interp::iter_result(
+            Value::undefined(),
+            true,
+        )));
+    }
+    let value = zip_result(values, keys.as_deref(), interp.array_prototype());
+    {
+        let mut data = object.borrow_mut();
+        let helper = data.iterator_helper.as_mut().unwrap();
+        if let IteratorHelperKind::Zip {
+            records: stored, ..
+        } = &mut helper.kind
+        {
+            *stored = records;
+        }
+        helper.state = IteratorHelperState::SuspendedYield;
+    }
+    Ok(NativeResult::Value(crate::interp::iter_result(
+        value, false,
+    )))
+}
+
 fn helper_inner_record(
     helper: &mut IteratorHelperData,
 ) -> Option<js_runtime::value::IteratorRecord> {
@@ -14082,6 +14564,10 @@ fn iterator_helper_next(
                 finish_iterator_helper(&object);
             }
             return outcome;
+        }
+        if matches!(helper.kind, IteratorHelperKind::Zip { .. }) {
+            drop(data);
+            return iterator_zip_next(interp, modules, &object);
         }
         let iterated = helper.iterated.as_ref().ok_or_else(|| {
             InterpError::Internal("Iterator helper kind has no outer iterator".into())
@@ -14289,6 +14775,9 @@ fn iterator_helper_next(
                 IteratorHelperKind::Concat { .. } => {
                     unreachable!("concat helpers use the multi-source driver")
                 }
+                IteratorHelperKind::Zip { .. } => {
+                    unreachable!("zip helpers use the multi-source driver")
+                }
             }
         }
     })();
@@ -14306,6 +14795,45 @@ fn iterator_helper_return(
     this: &Value,
 ) -> Result<NativeResult, InterpError> {
     let object = iterator_helper_handle(this)?;
+    let zip_records = {
+        let mut data = object.borrow_mut();
+        let helper = data.iterator_helper.as_mut().unwrap();
+        match helper.state {
+            IteratorHelperState::Executing => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Iterator Helper is already executing",
+                )))
+            }
+            IteratorHelperState::Completed => {
+                return Ok(NativeResult::Value(crate::interp::iter_result(
+                    Value::undefined(),
+                    true,
+                )))
+            }
+            IteratorHelperState::SuspendedStart | IteratorHelperState::SuspendedYield => {}
+        }
+        let was_start = helper.state == IteratorHelperState::SuspendedStart;
+        if let IteratorHelperKind::Zip { records, .. } = &mut helper.kind {
+            let records = std::mem::take(records);
+            helper.state = if was_start {
+                IteratorHelperState::Completed
+            } else {
+                IteratorHelperState::Executing
+            };
+            Some(records)
+        } else {
+            None
+        }
+    };
+    if let Some(mut records) = zip_records {
+        let close = close_iterator_records_normal(interp, modules, &mut records);
+        finish_iterator_helper(&object);
+        close?;
+        return Ok(NativeResult::Value(crate::interp::iter_result(
+            Value::undefined(),
+            true,
+        )));
+    }
     let (iterator, inner) = {
         let mut data = object.borrow_mut();
         let helper = data.iterator_helper.as_mut().unwrap();
@@ -14544,6 +15072,20 @@ pub fn install_iterator_builtins(
             "concat".into(),
             PropertyDescriptor::Data {
                 value: make_method("concat", id::ITERATOR_CONCAT, 0),
+                attr: method_attr,
+            },
+        );
+        function.object.borrow_mut().insert_string_property(
+            "zip".into(),
+            PropertyDescriptor::Data {
+                value: make_method("zip", id::ITERATOR_ZIP, 1),
+                attr: method_attr,
+            },
+        );
+        function.object.borrow_mut().insert_string_property(
+            "zipKeyed".into(),
+            PropertyDescriptor::Data {
+                value: make_method("zipKeyed", id::ITERATOR_ZIP_KEYED, 1),
                 attr: method_attr,
             },
         );
@@ -15965,6 +16507,7 @@ fn merge_descriptors(
         },
     };
     let desc_is_accessor = presence.get || presence.set;
+    let desc_is_data = presence.value || presence.writable;
     if desc_is_accessor {
         let (new_get, new_set) = match descriptor {
             PropertyDescriptor::Accessor { get, set, .. } => (get, set),
@@ -15979,7 +16522,7 @@ fn merge_descriptors(
             set: if presence.set { new_set } else { cur_set },
             attr,
         }
-    } else {
+    } else if desc_is_data {
         let new_value = match &descriptor {
             PropertyDescriptor::Data { value, .. } => value.clone(),
             _ => Value::undefined(),
@@ -15993,6 +16536,16 @@ fn merge_descriptors(
             }
         };
         PropertyDescriptor::Data { value, attr }
+    } else {
+        // A descriptor containing only [[Enumerable]] / [[Configurable]] is
+        // generic. It updates attributes without changing the current
+        // property's data/accessor category or its value/get/set fields.
+        match current {
+            PropertyDescriptor::Data { value, .. } => PropertyDescriptor::Data { value, attr },
+            PropertyDescriptor::Accessor { get, set, .. } => {
+                PropertyDescriptor::Accessor { get, set, attr }
+            }
+        }
     }
 }
 
@@ -16294,6 +16847,47 @@ mod define_property_tests {
         match res {
             NativeResult::Value(v) => assert!(matches!(v.data(), ValueData::Boolean(true))),
             _ => panic!("expected a value"),
+        }
+    }
+
+    #[test]
+    fn generic_descriptor_preserves_accessor_category() {
+        let target = js_runtime::object::ObjectData::new_handle();
+        let getter = native_fn("get x", id::OBJECT_PROTO_VALUE_OF);
+        target.borrow_mut().insert_string_property(
+            "x".into(),
+            PropertyDescriptor::Accessor {
+                get: Some(getter.clone()),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        let requested = Value::object(js_runtime::object::ObjectData::new_handle());
+        obj_as_object(&requested)
+            .unwrap()
+            .borrow_mut()
+            .insert_string_property(
+                "enumerable".into(),
+                PropertyDescriptor::data(Value::boolean(true)),
+            );
+        validate_and_apply_property_descriptor_requested(
+            &target,
+            PropertyKey::String("x".into()),
+            &requested,
+            true,
+        )
+        .unwrap();
+        let descriptor = target.borrow().properties.get("x").cloned().unwrap();
+        assert!(descriptor.enumerable());
+        match descriptor {
+            PropertyDescriptor::Accessor { get: Some(get), .. } => {
+                assert!(same_value(&get, &getter));
+            }
+            _ => panic!("generic descriptor changed accessor into data property"),
         }
     }
 }
