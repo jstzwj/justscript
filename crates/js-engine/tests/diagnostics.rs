@@ -1,5 +1,5 @@
 use js_diagnostics::DiagnosticPhase;
-use js_engine::{Engine, EngineError, ExecutionOutcome};
+use js_engine::{Engine, EngineConfig, EngineError, ExecutionMode, ExecutionOutcome};
 use js_syntax::ProgramKind;
 
 #[test]
@@ -106,8 +106,11 @@ fn run_and_execute_share_the_same_failure_taxonomy() {
 
 #[test]
 fn engine_fault_retains_the_current_instruction_location() {
-    let mut engine = Engine::default_interpreter();
-    let outcome = engine.execute_named("fault.js", "JSON.parse('{');", ProgramKind::Script);
+    let mut engine = Engine::new(EngineConfig {
+        mode: ExecutionMode::Jit,
+        ..EngineConfig::default()
+    });
+    let outcome = engine.execute_named("fault.js", "1 + 2;", ProgramKind::Script);
     let ExecutionOutcome::Failed(EngineError::Fault(error)) = outcome else {
         panic!("expected a structured engine fault");
     };
@@ -118,7 +121,7 @@ fn engine_fault_retains_the_current_instruction_location() {
         .span()
         .snippet(&error.source.as_ref().unwrap().src)
         .unwrap();
-    assert!(site.starts_with("JSON.parse"));
+    assert!(site.starts_with("1 + 2"));
     assert!(error.to_string().contains("fault.js:1:1"));
 }
 

@@ -1350,9 +1350,7 @@ impl Builtin {
             DATE_PROTO_METHOD => {
                 return date_prototype_method(interp, module, &this, &args, &_f.name)
             }
-            JSON_PARSE => {
-                return json_parse(&args, interp.array_prototype(), interp.object_prototype())
-            }
+            JSON_PARSE => return json_parse(interp, module, &args),
             NUM_TO_FIXED => return num_to_fixed(&this, &args),
             NUMBER_PROTO_TO_EXPONENTIAL => return num_to_exponential(&this, &args),
             NUM_TO_STRING => {
@@ -11007,14 +11005,22 @@ pub fn instanceof_check(a: &Value, b: &Value) -> bool {
 // ---- JSON.parse ----
 
 fn json_parse(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
     args: &[Value],
-    array_proto: Option<Value>,
-    object_proto: Option<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let source = args.get(0).map(to_string).unwrap_or_default();
-    parse_json_intrinsic(&source, array_proto, object_proto)
+    let input = args.first().cloned().unwrap_or_else(Value::undefined);
+    let primitive = interp.to_primitive(module, input, crate::interp::ToPrimitiveHint::String)?;
+    let source = crate::interp::to_string_of_primitive(&primitive)?;
+    parse_json_intrinsic(&source, interp.array_prototype(), interp.object_prototype())
         .map(NativeResult::Value)
-        .map_err(|error| InterpError::Internal(format!("JSON.parse: {error}")))
+        .map_err(|error| {
+            InterpError::Throw(error_ctor(
+                &Value::undefined(),
+                &[Value::string(error)],
+                "SyntaxError",
+            ))
+        })
 }
 
 /// Parse a JSON text into a [`Value`] using the engine's intrinsic JSON parser
