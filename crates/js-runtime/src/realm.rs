@@ -71,6 +71,12 @@ pub struct Realm {
     /// `%DatePrototype%`, used by GetPrototypeFromConstructor when a Date
     /// construction supplies a non-object `newTarget.prototype`.
     pub date_proto: Option<JsObject>,
+    /// `%Temporal.PlainDate.prototype%`. Temporal values carry their data in a
+    /// non-reflectable `ObjectData::temporal` slot; this handle supplies the
+    /// realm-local prototype identity and methods.
+    pub temporal_plain_date_proto: Option<JsObject>,
+    /// `%Temporal.Duration.prototype%`.
+    pub temporal_duration_proto: Option<JsObject>,
     /// `%WeakRefPrototype%`, used by GetPrototypeFromConstructor for WeakRef
     /// allocations whose `newTarget.prototype` is not an object.
     pub weak_ref_proto: Option<JsObject>,
@@ -194,6 +200,8 @@ impl Realm {
             array_proto: None,
             regexp_proto: None,
             date_proto: None,
+            temporal_plain_date_proto: None,
+            temporal_duration_proto: None,
             weak_ref_proto: None,
             finalization_registry_proto: None,
             iterator_proto: None,

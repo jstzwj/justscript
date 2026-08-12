@@ -554,6 +554,15 @@ pub struct FinalizationRegistryData {
     pub registrations: Vec<FinalizationRegistration>,
 }
 
+/// Non-reflectable Temporal internal slots. Each variant corresponds to one
+/// Temporal intrinsic family; the enum grows as families are wired into the
+/// VM while preserving a single, type-safe object slot.
+#[derive(Clone, Debug)]
+pub enum TemporalValue {
+    PlainDate(temporal_rs::PlainDate),
+    Duration(temporal_rs::Duration),
+}
+
 /// The concrete object payload.
 #[derive(Debug, Default)]
 pub struct ObjectData {
@@ -628,6 +637,10 @@ pub struct ObjectData {
     /// `Some(NaN)` is the valid-but-invalid-time state carried by
     /// `new Date(NaN)`. `%DatePrototype%` intentionally has no such slot.
     pub date_value: Option<f64>,
+    /// Temporal's specification values are backed by the maintained
+    /// `temporal_rs` algorithms, never by ordinary JS properties. Brand checks
+    /// inspect this slot so reflection cannot forge or observe Temporal state.
+    pub temporal: Option<TemporalValue>,
     /// `[[WeakRefTarget]]`. `None` means the receiver is not a WeakRef object;
     /// a constructed WeakRef stores its target here. The current runtime has no
     /// tracing garbage collector, so the target remains strongly reachable for

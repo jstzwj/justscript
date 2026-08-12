@@ -133,6 +133,10 @@ pub enum Opcode {
     // `Dec` are then a pure ±1/±1n delta (BigInt unit is 1n, §13.4.3/§13.4.4):
     // they must NOT re-run ToNumeric, which would call valueOf a second time.
     ToNumeric,
+    /// ECMAScript ToString: object operands use ToPrimitive with the String
+    /// hint before primitive conversion. Template substitutions use this
+    /// instead of `Add`, whose Default hint has different observable order.
+    ToString,
     Inc,
     Dec,
     // comparison

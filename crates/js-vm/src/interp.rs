@@ -760,6 +760,7 @@ impl Interpreter {
                 // exist and after install_globals has registered the
                 // Number/Boolean/Symbol constructors.
                 crate::builtins::install_wrapper_prototype_methods(&mut realm);
+                crate::builtins::install_temporal_intrinsics(&mut realm);
                 // `%AbstractModuleSourcePrototype%`: a real prototype for every
                 // host-created ModuleSource object, so
                 // `moduleSource instanceof $262.AbstractModuleSource` resolves
@@ -1227,6 +1228,24 @@ impl Interpreter {
             .realm
             .borrow()
             .data_view_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn temporal_plain_date_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .temporal_plain_date_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn temporal_duration_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .temporal_duration_proto
             .as_ref()
             .map(|handle| Value::object(handle.clone()))
     }
@@ -2972,6 +2991,7 @@ impl Interpreter {
             Opcode::Add => self.op_add(modules)?,
             Opcode::Sub => self.op_numeric_binary(modules, NumericBinOp::Sub)?,
             Opcode::ToNumeric => self.op_to_numeric(modules)?,
+            Opcode::ToString => self.op_to_string(modules)?,
             Opcode::Inc => self.op_update(modules, true)?,
             Opcode::Dec => self.op_update(modules, false)?,
             Opcode::Mul => self.op_numeric_binary(modules, NumericBinOp::Mul)?,
@@ -10279,6 +10299,15 @@ impl Interpreter {
         let a = self.top().stack.pop();
         let n = self.to_numeric(modules, a)?;
         self.top().stack.push(n);
+        Ok(())
+    }
+
+    fn op_to_string(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
+        let value = self.top().stack.pop();
+        let primitive = self.to_primitive(modules, value, ToPrimitiveHint::String)?;
+        self.top()
+            .stack
+            .push(Value::string(to_string_of_primitive(&primitive)?));
         Ok(())
     }
 

@@ -2295,6 +2295,7 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                 first = false;
                 if let Some(e) = exprs.next() {
                     compile_expr(e, func, ctx);
+                    func.emit_bare(Opcode::ToString);
                     func.emit_bare(Opcode::Add);
                 }
             }

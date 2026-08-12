@@ -191,9 +191,14 @@ fn string_concat_precedence() {
 }
 
 #[test]
-fn template_literal_routes_through_plus() {
+fn template_literal_uses_string_hint_once() {
     assert!(sync_pass(
-        "assert.sameValue(`${{toString: function(){return 'X';}}}`, 'X');"
+        "var valueOfCalls = 0; var toStringCalls = 0;\n\
+         var value = { valueOf: function(){ valueOfCalls++; return 1; },\n\
+                       toString: function(){ toStringCalls++; return 'X'; } };\n\
+         assert.sameValue(`${value}`, 'X');\n\
+         assert.sameValue(valueOfCalls, 0);\n\
+         assert.sameValue(toStringCalls, 1);"
     ));
 }
 
