@@ -8258,27 +8258,7 @@ fn arr_sort(
     let mut vals: Vec<Value> = (0..len).map(|i| array_get(this, i)).collect();
     if let Some(cmp) = cmp {
         if has_cmp {
-            // Selection sort calling the JS comparator (stable, simple).
-            for i in 0..vals.len() {
-                let mut best = i;
-                for j in (i + 1)..vals.len() {
-                    let r = interp.call_value(
-                        module,
-                        cmp.clone(),
-                        vec![vals[j].clone(), vals[best].clone()],
-                        Value::undefined(),
-                    )?;
-                    let neg = match r.data() {
-                        ValueData::Integer(n) => *n < 0,
-                        ValueData::Number(n) => *n < 0.0,
-                        _ => false,
-                    };
-                    if neg {
-                        best = j;
-                    }
-                }
-                vals.swap(i, best);
-            }
+            vals = stable_sort_with_compare(interp, module, vals, &cmp)?;
         }
     } else {
         // Default: lexicographic by string coercion.
@@ -8295,6 +8275,48 @@ fn arr_sort(
         }
     }
     Ok(NativeResult::Value(this.clone()))
+}
+
+fn stable_sort_with_compare(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    values: Vec<Value>,
+    compare: &Value,
+) -> Result<Vec<Value>, InterpError> {
+    if values.len() < 2 {
+        return Ok(values);
+    }
+    let middle = values.len() / 2;
+    let left = stable_sort_with_compare(interp, module, values[..middle].to_vec(), compare)?;
+    let right = stable_sort_with_compare(interp, module, values[middle..].to_vec(), compare)?;
+    let mut merged = Vec::with_capacity(values.len());
+    let (mut left_index, mut right_index) = (0, 0);
+    while left_index < left.len() && right_index < right.len() {
+        let result = interp.call_value(
+            module,
+            compare.clone(),
+            vec![right[right_index].clone(), left[left_index].clone()],
+            Value::undefined(),
+        )?;
+        let primitive =
+            interp.to_primitive(module, result, crate::interp::ToPrimitiveHint::Number)?;
+        let number = crate::interp::to_number_of_primitive(&primitive)?;
+        let right_precedes = match number.data() {
+            ValueData::Integer(value) => *value < 0,
+            ValueData::Number(value) => *value < 0.0,
+            _ => unreachable!("ToNumber returned a non-number"),
+        };
+        if right_precedes {
+            merged.push(right[right_index].clone());
+            right_index += 1;
+        } else {
+            merged.push(left[left_index].clone());
+            left_index += 1;
+        }
+    }
+    merged.extend_from_slice(&left[left_index..]);
+    merged.extend_from_slice(&right[right_index..]);
+    Ok(merged)
 }
 
 fn arr_flat(this: &Value, args: Vec<Value>, array_proto: Option<Value>) -> Value {
