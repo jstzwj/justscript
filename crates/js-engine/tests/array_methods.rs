@@ -121,3 +121,85 @@ assert.sameValue(json[0], 2);
 "#,
     ));
 }
+
+#[test]
+fn concat_observes_spreadability_length_holes_and_inherited_elements() {
+    assert!(pass(
+        r#"
+const log = [];
+const source = Object.create({ 1: 'inherited' });
+Object.defineProperty(source, Symbol.isConcatSpreadable, {
+  get() { log.push('spreadable'); return true; }
+});
+Object.defineProperty(source, 'length', {
+  get() { log.push('length'); return 3; }
+});
+source[2] = 'own';
+const result = [].concat(source);
+assert.compareArray(log, ['spreadable', 'length']);
+assert.sameValue(0 in result, false);
+assert.sameValue(result[1], 'inherited');
+assert.sameValue(result[2], 'own');
+assert.sameValue(result.length, 3);
+"#,
+    ));
+}
+
+#[test]
+fn concat_species_proxy_observes_define_property() {
+    assert!(pass(
+        r#"
+const keys = [];
+const target = {};
+const proxy = new Proxy(target, {
+  defineProperty(t, key, descriptor) {
+    keys.push(key);
+    return Reflect.defineProperty(t, key, descriptor);
+  }
+});
+function Species() { return proxy; }
+const array = [1, 2];
+array.constructor = { [Symbol.species]: Species };
+const result = array.concat(3);
+assert.sameValue(result, proxy);
+assert.compareArray(keys, ['0', '1', '2', 'length']);
+assert.sameValue(result.length, 3);
+"#,
+    ));
+}
+
+#[test]
+fn concat_checks_species_before_spreadability() {
+    assert!(pass(
+        r#"
+const calls = [];
+const array = [];
+Object.defineProperty(array, 'constructor', {
+  get() { calls.push('constructor'); return Array; }
+});
+Object.defineProperty(array, Symbol.isConcatSpreadable, {
+  get() { calls.push('spreadable'); return false; }
+});
+array.concat();
+assert.compareArray(calls, ['constructor', 'spreadable']);
+"#,
+    ));
+}
+
+#[test]
+fn foreign_intrinsic_array_constructor_uses_current_realm_species_default() {
+    assert!(pass(
+        r#"
+const array = [];
+const foreignArray = $262.createRealm().global.Array;
+let speciesReads = 0;
+Object.defineProperty(foreignArray, Symbol.species, {
+  get() { speciesReads++; return foreignArray; }
+});
+array.constructor = foreignArray;
+const result = array.concat();
+assert.sameValue(Object.getPrototypeOf(result), Array.prototype);
+assert.sameValue(speciesReads, 0);
+"#,
+    ));
+}

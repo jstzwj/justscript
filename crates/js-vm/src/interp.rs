@@ -6659,6 +6659,42 @@ impl Interpreter {
         value: Value,
     ) -> Result<(), InterpError> {
         self.ensure_deferred_namespace_for_key(modules, target, &key.to_value())?;
+        if let Some(proxy) = self.active_proxy(target)? {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("defineProperty"),
+                &proxy.handler,
+            )?;
+            if trap.is_undefined() {
+                return self.create_data_property(modules, &proxy.target, key, value);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy defineProperty trap is not callable",
+                )));
+            }
+            let descriptor = PropertyDescriptor::Data {
+                value,
+                attr: js_runtime::object::Attribute::writable(),
+            };
+            let accepted = self.call_value(
+                modules,
+                trap,
+                vec![
+                    proxy.target,
+                    key.to_value(),
+                    property_descriptor_value(&descriptor),
+                ],
+                proxy.handler,
+            )?;
+            if !is_truthy(&accepted) {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy rejected CreateDataProperty",
+                )));
+            }
+            return Ok(());
+        }
         let handle = obj_as_object(target)
             .ok_or_else(|| {
                 InterpError::Internal("CreateDataProperty target is not an object".into())
@@ -8100,6 +8136,40 @@ impl Interpreter {
             .globals
             .get("eval")
             .is_some_and(|intrinsic| same_value_runtime(candidate, intrinsic))
+    }
+
+    /// ArraySpeciesCreate step 6.a: a foreign realm's intrinsic `%Array%`
+    /// constructor is treated as `undefined`, causing allocation in the
+    /// current realm without consulting the foreign constructor's @@species.
+    pub(crate) fn is_foreign_intrinsic_array_constructor(
+        &self,
+        candidate: &Value,
+    ) -> Result<bool, InterpError> {
+        let Some(function) = candidate.as_function() else {
+            return Ok(false);
+        };
+        let realm_id = function
+            .object
+            .borrow()
+            .function_realm
+            .unwrap_or(self.realm_id);
+        if realm_id == self.realm_id {
+            return Ok(false);
+        }
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let is_intrinsic = context
+            .realm
+            .borrow()
+            .globals
+            .get("Array")
+            .is_some_and(|intrinsic| same_value_runtime(candidate, intrinsic));
+        Ok(is_intrinsic)
     }
 
     /// GetPrototypeFromConstructor's intrinsic fallback uses the realm of the

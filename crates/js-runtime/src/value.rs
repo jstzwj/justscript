@@ -963,6 +963,13 @@ impl JsSymbol {
             description: Some("Symbol.species".into()),
         }
     }
+
+    pub fn is_concat_spreadable() -> JsSymbol {
+        JsSymbol {
+            id: 10,
+            description: Some("Symbol.isConcatSpreadable".into()),
+        }
+    }
 }
 
 /// ECMA-262 §11.2 `StrWhiteSpace` predicate (the union of `WhiteSpace`

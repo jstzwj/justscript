@@ -522,6 +522,9 @@ pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
             "asyncDispose" => Some(Value::symbol(js_runtime::value::JsSymbol::async_dispose())),
             "hasInstance" => Some(Value::symbol(js_runtime::value::JsSymbol::has_instance())),
             "species" => Some(Value::symbol(js_runtime::value::JsSymbol::species())),
+            "isConcatSpreadable" => Some(Value::symbol(
+                js_runtime::value::JsSymbol::is_concat_spreadable(),
+            )),
             _ => None,
         };
     }
@@ -706,7 +709,7 @@ impl Builtin {
             ARR_SHIFT => arr_shift(&this),
             ARR_JOIN => arr_join(&this, args),
             ARR_SLICE => return array_proto_slice(interp, module, &this, &args),
-            ARR_CONCAT => arr_concat(&this, args, interp.array_prototype()),
+            ARR_CONCAT => return array_proto_concat(interp, module, &this, args),
             ARR_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, false),
             ARR_LAST_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, true),
             ARR_INCLUDES => Value::boolean(arr_find(&this, &args).is_some()),
@@ -4701,6 +4704,9 @@ fn array_species_create(
 
     let mut constructor =
         interp.get_property_value(module, original, &Value::string("constructor"), original)?;
+    if interp.is_foreign_intrinsic_array_constructor(&constructor)? {
+        constructor = Value::undefined();
+    }
     if constructor.is_object() {
         constructor = interp.get_property_value(
             module,
@@ -7956,18 +7962,75 @@ fn arr_join(this: &Value, args: Vec<Value>) -> Value {
     Value::string(parts.join(&sep))
 }
 
-fn arr_concat(this: &Value, args: Vec<Value>, array_proto: Option<Value>) -> Value {
-    let mut out: Vec<Value> = (0..array_len(this)).map(|i| array_get(this, i)).collect();
-    for a in args {
-        if matches!(a.data(), ValueData::Object(o) if o.borrow().is_exotic_array) {
-            for i in 0..array_len(&a) {
-                out.push(array_get(&a, i));
+fn is_concat_spreadable(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: &Value,
+) -> Result<bool, InterpError> {
+    if obj_as_object(value).is_none() {
+        return Ok(false);
+    }
+    let spreadable = interp.get_property_value(
+        module,
+        value,
+        &Value::symbol(js_runtime::value::JsSymbol::is_concat_spreadable()),
+        value,
+    )?;
+    if !spreadable.is_undefined() {
+        return Ok(spreadable.to_boolean());
+    }
+    interp.is_array_value(value)
+}
+
+fn array_proto_concat(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    const MAX_SAFE_INTEGER: usize = 9_007_199_254_740_991;
+
+    let object = interp.to_object_value(this)?;
+    let result = array_species_create(interp, module, &object, 0)?;
+    let mut next_index = 0usize;
+    for item in std::iter::once(object).chain(args) {
+        if is_concat_spreadable(interp, module, &item)? {
+            let length =
+                interp.get_property_value(module, &item, &Value::string("length"), &item)?;
+            let length = interp.to_length_value(module, length)?;
+            if length > MAX_SAFE_INTEGER - next_index {
+                return Err(InterpError::Throw(type_error_value(
+                    "Array.prototype.concat result exceeds the maximum safe length",
+                )));
+            }
+            for source_index in 0..length {
+                let key = array_index_value(source_index);
+                if interp.has_property_value(module, &item, &key)? {
+                    let value = interp.get_property_value(module, &item, &key, &item)?;
+                    create_index_data_property_or_throw(
+                        interp, module, &result, next_index, value,
+                    )?;
+                }
+                next_index += 1;
             }
         } else {
-            out.push(a);
+            if next_index >= MAX_SAFE_INTEGER {
+                return Err(InterpError::Throw(type_error_value(
+                    "Array.prototype.concat result exceeds the maximum safe length",
+                )));
+            }
+            create_index_data_property_or_throw(interp, module, &result, next_index, item)?;
+            next_index += 1;
         }
     }
-    make_array(out, array_proto)
+    set_property_or_throw(
+        interp,
+        module,
+        &result,
+        &Value::string("length"),
+        array_length_value(next_index),
+    )?;
+    Ok(NativeResult::Value(result))
 }
 
 fn arr_reverse(this: &Value) -> Value {
@@ -11993,6 +12056,7 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
         ("join", id::ARR_JOIN, 1),
         ("reverse", id::ARR_REVERSE, 0),
         ("sort", id::ARR_SORT, 1),
+        ("concat", id::ARR_CONCAT, 1),
         ("indexOf", id::ARR_INDEX_OF, 1),
         ("lastIndexOf", id::ARR_LAST_INDEX_OF, 1),
         ("map", id::ARR_MAP, 1),
