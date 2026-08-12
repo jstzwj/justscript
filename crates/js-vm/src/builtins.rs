@@ -473,7 +473,22 @@ pub mod id {
     pub const ITERATOR_CONCAT: u16 = 355;
     pub const ITERATOR_ZIP: u16 = 356;
     pub const ITERATOR_ZIP_KEYED: u16 = 357;
-    pub const COUNT: u16 = 358;
+    pub const TYPED_ARRAY_PROTO_AT: u16 = 358;
+    pub const TYPED_ARRAY_PROTO_INCLUDES: u16 = 359;
+    pub const TYPED_ARRAY_PROTO_INDEX_OF: u16 = 360;
+    pub const TYPED_ARRAY_PROTO_LAST_INDEX_OF: u16 = 361;
+    pub const TYPED_ARRAY_PROTO_EVERY: u16 = 362;
+    pub const TYPED_ARRAY_PROTO_SOME: u16 = 363;
+    pub const TYPED_ARRAY_PROTO_FIND: u16 = 364;
+    pub const TYPED_ARRAY_PROTO_FIND_INDEX: u16 = 365;
+    pub const TYPED_ARRAY_PROTO_FIND_LAST: u16 = 366;
+    pub const TYPED_ARRAY_PROTO_FIND_LAST_INDEX: u16 = 367;
+    pub const TYPED_ARRAY_PROTO_FOR_EACH: u16 = 368;
+    pub const TYPED_ARRAY_PROTO_REDUCE: u16 = 369;
+    pub const TYPED_ARRAY_PROTO_REDUCE_RIGHT: u16 = 370;
+    pub const TYPED_ARRAY_PROTO_FILL: u16 = 371;
+    pub const ARR_UNSHIFT: u16 = 372;
+    pub const COUNT: u16 = 373;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -545,6 +560,7 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
             "push" => ARR_PUSH,
             "pop" => ARR_POP,
             "shift" => ARR_SHIFT,
+            "unshift" => ARR_UNSHIFT,
             "join" => ARR_JOIN,
             "slice" => ARR_SLICE,
             "concat" => ARR_CONCAT,
@@ -703,6 +719,7 @@ impl Builtin {
             ARR_PUSH => arr_push(&this, args),
             ARR_POP => arr_pop(&this),
             ARR_SHIFT => arr_shift(&this),
+            ARR_UNSHIFT => return arr_unshift(&this, args),
             ARR_JOIN => arr_join(&this, args),
             ARR_SLICE => return array_proto_slice(interp, module, &this, &args),
             ARR_CONCAT => return array_proto_concat(interp, module, &this, args),
@@ -1648,6 +1665,80 @@ impl Builtin {
             }
             TYPED_ARRAY_PROTO_SLICE => return typed_array_slice(interp, module, &this, &args),
             TYPED_ARRAY_PROTO_SET => return typed_array_set(interp, module, &this, &args),
+            TYPED_ARRAY_PROTO_AT => return typed_array_at(interp, module, &this, &args),
+            TYPED_ARRAY_PROTO_INCLUDES => {
+                return typed_array_search(interp, module, &this, &args, TypedArraySearch::Includes)
+            }
+            TYPED_ARRAY_PROTO_INDEX_OF => {
+                return typed_array_search(interp, module, &this, &args, TypedArraySearch::IndexOf)
+            }
+            TYPED_ARRAY_PROTO_LAST_INDEX_OF => {
+                return typed_array_search(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TypedArraySearch::LastIndexOf,
+                )
+            }
+            TYPED_ARRAY_PROTO_EVERY => {
+                return typed_array_callback(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TypedArrayCallback::Every,
+                )
+            }
+            TYPED_ARRAY_PROTO_SOME => {
+                return typed_array_callback(interp, module, &this, &args, TypedArrayCallback::Some)
+            }
+            TYPED_ARRAY_PROTO_FIND => {
+                return typed_array_callback(interp, module, &this, &args, TypedArrayCallback::Find)
+            }
+            TYPED_ARRAY_PROTO_FIND_INDEX => {
+                return typed_array_callback(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TypedArrayCallback::FindIndex,
+                )
+            }
+            TYPED_ARRAY_PROTO_FIND_LAST => {
+                return typed_array_callback(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TypedArrayCallback::FindLast,
+                )
+            }
+            TYPED_ARRAY_PROTO_FIND_LAST_INDEX => {
+                return typed_array_callback(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TypedArrayCallback::FindLastIndex,
+                )
+            }
+            TYPED_ARRAY_PROTO_FOR_EACH => {
+                return typed_array_callback(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TypedArrayCallback::ForEach,
+                )
+            }
+            TYPED_ARRAY_PROTO_REDUCE => {
+                return typed_array_reduce(interp, module, &this, &args, false)
+            }
+            TYPED_ARRAY_PROTO_REDUCE_RIGHT => {
+                return typed_array_reduce(interp, module, &this, &args, true)
+            }
+            TYPED_ARRAY_PROTO_FILL => return typed_array_fill(interp, module, &this, &args),
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
@@ -4135,6 +4226,290 @@ fn typed_array_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, Int
         _ => unreachable!(),
     };
     Ok(NativeResult::Value(value))
+}
+
+fn validate_typed_array(this: &Value) -> Result<(TypedArrayData, usize), InterpError> {
+    let view = crate::interp::obj_as_object(this)
+        .and_then(|object| object.borrow().typed_array.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "TypedArray method called on incompatible receiver",
+            ))
+        })?;
+    let length = view.current_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value("TypedArray is detached or out of bounds"))
+    })?;
+    Ok((view, length))
+}
+
+fn typed_array_at(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    let relative = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let index = if relative >= 0.0 {
+        relative
+    } else {
+        length as f64 + relative
+    };
+    let value = if index < 0.0 || index >= length as f64 {
+        Value::undefined()
+    } else {
+        view.get(index as usize).unwrap_or_else(Value::undefined)
+    };
+    Ok(NativeResult::Value(value))
+}
+
+#[derive(Clone, Copy)]
+enum TypedArraySearch {
+    Includes,
+    IndexOf,
+    LastIndexOf,
+}
+
+fn typed_array_search(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    kind: TypedArraySearch,
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    if length == 0 {
+        return Ok(NativeResult::Value(match kind {
+            TypedArraySearch::Includes => Value::boolean(false),
+            TypedArraySearch::IndexOf | TypedArraySearch::LastIndexOf => Value::integer(-1),
+        }));
+    }
+    let search = args.first().cloned().unwrap_or_else(Value::undefined);
+    let from = match (kind, args.get(1)) {
+        (TypedArraySearch::LastIndexOf, None) => length as f64 - 1.0,
+        (_, None) => 0.0,
+        (_, Some(value)) => to_integer_or_infinity(interp, module, value.clone())?,
+    };
+    let matches = |value: &Value| match kind {
+        TypedArraySearch::Includes => same_value_zero(value, &search),
+        TypedArraySearch::IndexOf | TypedArraySearch::LastIndexOf => {
+            value_eq_strict(value, &search)
+        }
+    };
+    let found = match kind {
+        TypedArraySearch::Includes | TypedArraySearch::IndexOf => {
+            if from == f64::INFINITY || from >= length as f64 {
+                None
+            } else {
+                let start = if from == f64::NEG_INFINITY {
+                    0
+                } else if from < 0.0 {
+                    (length as f64 + from).max(0.0) as usize
+                } else {
+                    from as usize
+                };
+                (start..length).find(|&index| {
+                    let value = view.get(index);
+                    match kind {
+                        TypedArraySearch::Includes => {
+                            matches(&value.unwrap_or_else(Value::undefined))
+                        }
+                        TypedArraySearch::IndexOf => value.is_some_and(|value| matches(&value)),
+                        TypedArraySearch::LastIndexOf => unreachable!(),
+                    }
+                })
+            }
+        }
+        TypedArraySearch::LastIndexOf => {
+            if from == f64::NEG_INFINITY {
+                None
+            } else {
+                let start = if from == f64::INFINITY {
+                    length - 1
+                } else if from >= 0.0 {
+                    (from as usize).min(length - 1)
+                } else {
+                    let index = length as f64 + from;
+                    if index < 0.0 {
+                        return Ok(NativeResult::Value(Value::integer(-1)));
+                    }
+                    index as usize
+                };
+                (0..=start)
+                    .rev()
+                    .find(|&index| view.get(index).is_some_and(|value| matches(&value)))
+            }
+        }
+    };
+    Ok(NativeResult::Value(match kind {
+        TypedArraySearch::Includes => Value::boolean(found.is_some()),
+        TypedArraySearch::IndexOf | TypedArraySearch::LastIndexOf => {
+            Value::number(found.map_or(-1.0, |index| index as f64))
+        }
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum TypedArrayCallback {
+    Every,
+    Some,
+    Find,
+    FindIndex,
+    FindLast,
+    FindLastIndex,
+    ForEach,
+}
+
+fn typed_array_callback(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    kind: TypedArrayCallback,
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    let callback = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&callback)? {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray callback is not callable",
+        )));
+    }
+    let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let reverse = matches!(
+        kind,
+        TypedArrayCallback::FindLast | TypedArrayCallback::FindLastIndex
+    );
+    for offset in 0..length {
+        let index = if reverse { length - 1 - offset } else { offset };
+        let value = view.get(index).unwrap_or_else(Value::undefined);
+        let selected = interp.call_value(
+            module,
+            callback.clone(),
+            vec![value.clone(), Value::number(index as f64), this.clone()],
+            this_arg.clone(),
+        )?;
+        let truthy = is_truthy(&selected);
+        match kind {
+            TypedArrayCallback::Every if !truthy => {
+                return Ok(NativeResult::Value(Value::boolean(false)))
+            }
+            TypedArrayCallback::Some if truthy => {
+                return Ok(NativeResult::Value(Value::boolean(true)))
+            }
+            TypedArrayCallback::Find | TypedArrayCallback::FindLast if truthy => {
+                return Ok(NativeResult::Value(value))
+            }
+            TypedArrayCallback::FindIndex | TypedArrayCallback::FindLastIndex if truthy => {
+                return Ok(NativeResult::Value(Value::number(index as f64)))
+            }
+            _ => {}
+        }
+    }
+    Ok(NativeResult::Value(match kind {
+        TypedArrayCallback::Every => Value::boolean(true),
+        TypedArrayCallback::Some => Value::boolean(false),
+        TypedArrayCallback::Find | TypedArrayCallback::FindLast | TypedArrayCallback::ForEach => {
+            Value::undefined()
+        }
+        TypedArrayCallback::FindIndex | TypedArrayCallback::FindLastIndex => Value::integer(-1),
+    }))
+}
+
+fn typed_array_reduce(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    reverse: bool,
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    let callback = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&callback)? {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray reduce callback is not callable",
+        )));
+    }
+    if length == 0 && args.len() < 2 {
+        return Err(InterpError::Throw(type_error_value(
+            "reduce of empty TypedArray with no initial value",
+        )));
+    }
+    let mut offset = 0;
+    let mut accumulator = if let Some(initial) = args.get(1) {
+        initial.clone()
+    } else {
+        offset = 1;
+        let index = if reverse { length - 1 } else { 0 };
+        view.get(index).unwrap_or_else(Value::undefined)
+    };
+    while offset < length {
+        let index = if reverse { length - 1 - offset } else { offset };
+        let value = view.get(index).unwrap_or_else(Value::undefined);
+        accumulator = interp.call_value(
+            module,
+            callback.clone(),
+            vec![
+                accumulator,
+                value,
+                Value::number(index as f64),
+                this.clone(),
+            ],
+            Value::undefined(),
+        )?;
+        offset += 1;
+    }
+    Ok(NativeResult::Value(accumulator))
+}
+
+fn typed_array_fill(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot fill a TypedArray backed by an immutable ArrayBuffer",
+        )));
+    }
+    // TypedArray fill coerces the value before start/end. The converted
+    // numeric value is reused for every element.
+    let value = coerce_typed_array_element(
+        interp,
+        module,
+        view.kind,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let start = match args.get(1) {
+        Some(value) => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            length,
+        ),
+        None => 0,
+    };
+    let end = match args.get(2) {
+        Some(value) if !value.is_undefined() => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            length,
+        ),
+        _ => length,
+    };
+    if view.current_length().is_none() {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray became detached or out of bounds",
+        )));
+    }
+    for index in start..end {
+        // Integer-indexed [[Set]] silently ignores indices that became invalid
+        // after argument coercion for a still-valid length-tracking view.
+        let _ = write_typed_array_element(&view, index, &value);
+    }
+    Ok(NativeResult::Value(this.clone()))
 }
 
 fn typed_array_subarray(
@@ -8097,6 +8472,54 @@ fn arr_shift(this: &Value) -> Value {
         );
     }
     first
+}
+
+fn arr_unshift(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
+    let len = array_len(this);
+    let count = args.len();
+    if let ValueData::Object(object) = this.data() {
+        let mut data = object.borrow_mut();
+        if data
+            .properties
+            .get("length")
+            .is_some_and(|descriptor| !descriptor.writable())
+        {
+            return Err(InterpError::Throw(type_error_value(
+                "cannot assign to read-only array length",
+            )));
+        }
+        if count != 0 {
+            for index in (0..len).rev() {
+                let source = index.to_string();
+                let target = (index + count).to_string();
+                if let Some(descriptor) = data.properties.remove(&source) {
+                    data.insert_string_property(target, descriptor);
+                } else {
+                    data.remove_string_property(&target);
+                }
+            }
+            for (index, value) in args.into_iter().enumerate() {
+                data.insert_string_property(index.to_string(), PropertyDescriptor::data(value));
+            }
+        }
+        let new_length = Value::number((len + count) as f64);
+        match data.properties.get_mut("length") {
+            Some(PropertyDescriptor::Data { value, .. }) => *value = new_length,
+            _ => data.insert_string_property(
+                "length".into(),
+                PropertyDescriptor::data_with(
+                    new_length,
+                    Attribute {
+                        writable: true,
+                        enumerable: false,
+                        configurable: false,
+                    },
+                ),
+            ),
+        }
+        return Ok(NativeResult::Value(Value::number((len + count) as f64)));
+    }
+    Ok(NativeResult::Value(Value::number(len as f64)))
 }
 
 fn arr_join(this: &Value, args: Vec<Value>) -> Value {
@@ -15446,6 +15869,24 @@ pub fn install_iterator_builtins(
         "join",
         make_method("join", id::ARR_JOIN, 1),
     );
+    for (name, native, length) in [
+        ("at", id::TYPED_ARRAY_PROTO_AT, 1),
+        ("includes", id::TYPED_ARRAY_PROTO_INCLUDES, 1),
+        ("indexOf", id::TYPED_ARRAY_PROTO_INDEX_OF, 1),
+        ("lastIndexOf", id::TYPED_ARRAY_PROTO_LAST_INDEX_OF, 1),
+        ("every", id::TYPED_ARRAY_PROTO_EVERY, 1),
+        ("some", id::TYPED_ARRAY_PROTO_SOME, 1),
+        ("find", id::TYPED_ARRAY_PROTO_FIND, 1),
+        ("findIndex", id::TYPED_ARRAY_PROTO_FIND_INDEX, 1),
+        ("findLast", id::TYPED_ARRAY_PROTO_FIND_LAST, 1),
+        ("findLastIndex", id::TYPED_ARRAY_PROTO_FIND_LAST_INDEX, 1),
+        ("forEach", id::TYPED_ARRAY_PROTO_FOR_EACH, 1),
+        ("reduce", id::TYPED_ARRAY_PROTO_REDUCE, 1),
+        ("reduceRight", id::TYPED_ARRAY_PROTO_REDUCE_RIGHT, 1),
+        ("fill", id::TYPED_ARRAY_PROTO_FILL, 1),
+    ] {
+        install_method(&typed_array_proto, name, make_method(name, native, length));
+    }
     typed_array_proto.borrow_mut().insert_symbol_property(
         js_runtime::value::JsSymbol::iterator().id,
         PropertyDescriptor::Data {
