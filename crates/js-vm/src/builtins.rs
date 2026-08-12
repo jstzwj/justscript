@@ -4400,25 +4400,38 @@ fn array_from(
             "Array.from requires an array-like or iterable value",
         )));
     }
-    let mut values = match interp.iterable_to_list_if_present(module, source.clone())? {
-        Some(values) => values,
-        None => interp.create_list_from_array_like(module, source)?,
-    };
     let map = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    if !map.is_undefined() {
-        if !map.is_function() {
+    let mapping = if map.is_undefined() {
+        None
+    } else {
+        if !interp.is_callable_value(&map)? {
             return Err(InterpError::Throw(type_error_value(
                 "Array.from map function is not callable",
             )));
         }
-        let this_arg = args.get(2).cloned().unwrap_or_else(Value::undefined);
-        for (index, value) in values.iter_mut().enumerate() {
-            *value = interp.call_value(
-                module,
-                map.clone(),
-                vec![value.clone(), Value::number(index as f64)],
-                this_arg.clone(),
-            )?;
+        Some((
+            map.clone(),
+            args.get(2).cloned().unwrap_or_else(Value::undefined),
+        ))
+    };
+    let iterable_values =
+        interp.iterable_to_mapped_list_if_present(module, source.clone(), mapping.clone())?;
+    let mapped_during_iteration = iterable_values.is_some();
+    let mut values = match iterable_values {
+        Some(values) => values,
+        None => interp.create_list_from_array_like(module, source)?,
+    };
+    if let Some((map, this_arg)) = mapping {
+        // The iterable path maps while advancing. Array-like sources map here.
+        if !mapped_during_iteration {
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = interp.call_value(
+                    module,
+                    map.clone(),
+                    vec![value.clone(), Value::number(index as f64)],
+                    this_arg.clone(),
+                )?;
+            }
         }
     }
     Ok(NativeResult::Value(make_array(

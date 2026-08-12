@@ -5431,6 +5431,18 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         iterable: Value,
     ) -> Result<Option<Vec<Value>>, InterpError> {
+        self.iterable_to_mapped_list_if_present(modules, iterable, None)
+    }
+
+    /// Array.from's iterable path. Mapping is deliberately interleaved with
+    /// IteratorStep/IteratorValue so an abrupt mapper closes even an infinite
+    /// iterator immediately; collecting first would never reach the mapper.
+    pub(crate) fn iterable_to_mapped_list_if_present(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        iterable: Value,
+        mapping: Option<(Value, Value)>,
+    ) -> Result<Option<Vec<Value>>, InterpError> {
         let Some(method) = self.get_optional_method(
             modules,
             &iterable,
@@ -5455,16 +5467,36 @@ impl Interpreter {
         });
         let mut values = Vec::new();
         loop {
-            let Some(result) = self.iterator_step(modules, &record)? else {
-                return Ok(Some(values));
-            };
-            match self.iterator_value(modules, &result) {
-                Ok(value) => values.push(value),
+            let result = match self.iterator_step(modules, &record) {
+                Ok(Some(result)) => result,
+                Ok(None) => return Ok(Some(values)),
                 Err(error) => {
-                    let _ = self.iterator_close(modules, &record, false, Value::undefined());
+                    self.iterator_close_on_abrupt(modules, &record);
                     return Err(error);
                 }
+            };
+            let mut value = match self.iterator_value(modules, &result) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.iterator_close_on_abrupt(modules, &record);
+                    return Err(error);
+                }
+            };
+            if let Some((mapper, this_arg)) = &mapping {
+                value = match self.call_value(
+                    modules,
+                    mapper.clone(),
+                    vec![value, Value::number(values.len() as f64)],
+                    this_arg.clone(),
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.iterator_close_on_abrupt(modules, &record);
+                        return Err(error);
+                    }
+                };
             }
+            values.push(value);
         }
     }
 
