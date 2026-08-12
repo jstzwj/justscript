@@ -441,7 +441,11 @@ pub mod id {
     pub const PROMISE_FINALLY_VALUE: u16 = 324;
     pub const ARR_REDUCE_RIGHT: u16 = 325;
     pub const ARR_LAST_INDEX_OF: u16 = 326;
-    pub const COUNT: u16 = 327;
+    pub const DECODE_URI: u16 = 327;
+    pub const DECODE_URI_COMPONENT: u16 = 328;
+    pub const ENCODE_URI: u16 = 329;
+    pub const ENCODE_URI_COMPONENT: u16 = 330;
+    pub const COUNT: u16 = 331;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -847,6 +851,10 @@ impl Builtin {
             }
             BOOLEAN_FN => Value::boolean(args.get(0).map(|v| is_truthy(v)).unwrap_or(false)),
             BIGINT_FN => return bigint_coerce(interp, module, args.first().cloned()),
+            DECODE_URI => return uri_decode(interp, module, &args, false),
+            DECODE_URI_COMPONENT => return uri_decode(interp, module, &args, true),
+            ENCODE_URI => return uri_encode(interp, module, &args, false),
+            ENCODE_URI_COMPONENT => return uri_encode(interp, module, &args, true),
             ARRAY_CTOR => {
                 return array_constructor(&args, interp.array_prototype()).map(NativeResult::Value);
             }
@@ -9411,6 +9419,14 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     );
     globals.insert("isNaN".to_string(), native_fn("isNaN", IS_NAN));
     globals.insert("isFinite".to_string(), native_fn("isFinite", IS_FINITE));
+    for (name, native) in [
+        ("decodeURI", DECODE_URI),
+        ("decodeURIComponent", DECODE_URI_COMPONENT),
+        ("encodeURI", ENCODE_URI),
+        ("encodeURIComponent", ENCODE_URI_COMPONENT),
+    ] {
+        globals.insert(name.to_string(), native_fn_with_length(name, native, 1));
+    }
     globals.insert("Number".to_string(), native_fn("Number", NUMBER_FN));
     globals.insert("String".to_string(), native_fn("String", STRING_FN));
     globals.insert("Boolean".to_string(), native_fn("Boolean", BOOLEAN_FN));
@@ -9486,17 +9502,26 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             } = proto_value
             {
                 if let js_runtime::value::ValueData::Object(proto_handle) = proto_obj.data() {
-                    proto_handle.borrow_mut().properties.insert(
-                        "constructor".to_string(),
-                        js_runtime::object::PropertyDescriptor::Data {
-                            value: ctor.clone(),
-                            attr: Attribute {
-                                writable: true,
-                                enumerable: false,
-                                configurable: true,
-                            },
-                        },
-                    );
+                    {
+                        let mut prototype = proto_handle.borrow_mut();
+                        for (key, value) in [
+                            ("constructor", ctor.clone()),
+                            ("name", Value::string(name)),
+                            ("message", Value::string("")),
+                        ] {
+                            prototype.properties.insert(
+                                key.to_string(),
+                                js_runtime::object::PropertyDescriptor::Data {
+                                    value,
+                                    attr: Attribute {
+                                        writable: true,
+                                        enumerable: false,
+                                        configurable: true,
+                                    },
+                                },
+                            );
+                        }
+                    }
                     if name == "Error" {
                         // `%ErrorPrototype%.toString` ("name: message") — the
                         // ONLY error toString. Subclass prototypes inherit it
@@ -9523,30 +9548,6 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                             crate::interp::get_property(error_ctor, &Value::string("prototype"));
                         if error_proto.is_object() {
                             proto_handle.borrow_mut().proto = Some(error_proto);
-                        }
-                    }
-                    // `%SuppressedError.prototype%` carries `name`
-                    // ("SuppressedError") and default `message` (""). Its
-                    // [[Prototype]] is `%Error.prototype%` (set by the else
-                    // branch above); the instance exposes `name`/`message`
-                    // through the prototype chain rather than as own properties.
-                    if matches!(name, "SuppressedError" | "AggregateError") {
-                        let mut proto_data = proto_handle.borrow_mut();
-                        for (key, value) in [
-                            ("name", Value::string(name)),
-                            ("message", Value::string("")),
-                        ] {
-                            proto_data.properties.insert(
-                                key.to_string(),
-                                js_runtime::object::PropertyDescriptor::Data {
-                                    value,
-                                    attr: Attribute {
-                                        writable: true,
-                                        enumerable: false,
-                                        configurable: true,
-                                    },
-                                },
-                            );
                         }
                     }
                     if name == "AggregateError" {
@@ -10094,7 +10095,7 @@ fn json_number(n: f64) -> String {
 
 // ---- Error constructors ---------------------------------------------------
 
-/// Create (or populate) an Error object with `name` and `message`.
+/// Create (or populate) a standard Error object.
 /// Works for both `new TypeError("m")` (this=fresh obj) and `TypeError("m")`
 /// (this=undefined → create a new object).
 pub fn error_ctor(this: &Value, args: &[Value], name: &str) -> Value {
@@ -10111,6 +10112,18 @@ pub fn error_ctor(this: &Value, args: &[Value], name: &str) -> Value {
     // instance as `this`, whose `[[Prototype]]` must stay `Subclass.prototype`.
     let is_fresh = matches!(this.data(), ValueData::Undefined)
         || !matches!(this.data(), ValueData::Object(_) | ValueData::Function(_));
+    if let Some(handle) = obj_as_object_value(&obj) {
+        handle.borrow_mut().class = match name {
+            "TypeError" => "TypeError",
+            "RangeError" => "RangeError",
+            "SyntaxError" => "SyntaxError",
+            "ReferenceError" => "ReferenceError",
+            "URIError" => "URIError",
+            "EvalError" => "EvalError",
+            "Test262Error" => "Test262Error",
+            _ => "Error",
+        };
+    }
     if is_fresh {
         ERROR_PROTOTYPES.with(|cell| {
             if let Some(proto) = cell.borrow().get(name).cloned() {
@@ -10120,13 +10133,14 @@ pub fn error_ctor(this: &Value, args: &[Value], name: &str) -> Value {
             }
         });
     }
-    crate::interp::set_property(&obj, &Value::string("name"), Value::string(name));
-    let msg = args
-        .get(0)
-        .map(to_string)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
-    crate::interp::set_property(&obj, &Value::string("message"), Value::string(msg));
+    // `name` and the default empty `message` live on the intrinsic prototype.
+    // An instance gets an own `message` only when the constructor received a
+    // non-undefined argument. Besides matching InstallErrorCause/CreateError,
+    // this keeps frequently-thrown empty errors as a prototype plus no own
+    // properties rather than allocating and hashing two redundant entries.
+    if let Some(message) = args.first().filter(|message| !message.is_undefined()) {
+        define_non_enumerable_data(&obj, "message", Value::string(to_string(message)));
+    }
     obj
 }
 
@@ -11278,6 +11292,172 @@ fn num_is_integer(args: &[Value]) -> bool {
 }
 
 // ---- String extras ----
+
+fn uri_argument_string(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<JsString, InterpError> {
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    match primitive.data() {
+        ValueData::String(string) => Ok(string.clone()),
+        _ => crate::interp::to_string_of_primitive(&primitive).map(JsString::from),
+    }
+}
+
+fn uri_error() -> InterpError {
+    InterpError::Throw(error_ctor(&Value::undefined(), &[], "URIError"))
+}
+
+fn is_uri_unescaped(code_unit: u16, component: bool) -> bool {
+    let ascii = u8::try_from(code_unit).ok();
+    ascii.is_some_and(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+            || (!component
+                && matches!(
+                    byte,
+                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+                ))
+    })
+}
+
+fn is_uri_reserved(code_unit: u16) -> bool {
+    u8::try_from(code_unit).ok().is_some_and(|byte| {
+        matches!(
+            byte,
+            b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+        )
+    })
+}
+
+fn push_percent_encoded(output: &mut Vec<u16>, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    output.push(b'%' as u16);
+    output.push(HEX[(byte >> 4) as usize] as u16);
+    output.push(HEX[(byte & 0x0f) as usize] as u16);
+}
+
+fn uri_encode(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    component: bool,
+) -> Result<NativeResult, InterpError> {
+    let input = uri_argument_string(interp, module, args)?;
+    let units = input.code_units();
+    let mut output = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        let first = units[index];
+        if is_uri_unescaped(first, component) {
+            output.push(first);
+            index += 1;
+            continue;
+        }
+
+        let scalar = if (0xd800..=0xdbff).contains(&first) {
+            let Some(&second) = units.get(index + 1) else {
+                return Err(uri_error());
+            };
+            if !(0xdc00..=0xdfff).contains(&second) {
+                return Err(uri_error());
+            }
+            index += 2;
+            0x10000 + (((first as u32 - 0xd800) << 10) | (second as u32 - 0xdc00))
+        } else if (0xdc00..=0xdfff).contains(&first) {
+            return Err(uri_error());
+        } else {
+            index += 1;
+            first as u32
+        };
+        let character = char::from_u32(scalar).ok_or_else(uri_error)?;
+        let mut bytes = [0u8; 4];
+        for byte in character.encode_utf8(&mut bytes).bytes() {
+            push_percent_encoded(&mut output, byte);
+        }
+    }
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(output),
+    )))
+}
+
+fn hex_value(code_unit: u16) -> Option<u8> {
+    match code_unit {
+        value @ 0x30..=0x39 => Some((value - 0x30) as u8),
+        value @ 0x41..=0x46 => Some((value - 0x41 + 10) as u8),
+        value @ 0x61..=0x66 => Some((value - 0x61 + 10) as u8),
+        _ => None,
+    }
+}
+
+fn decode_percent_byte(units: &[u16], index: usize) -> Option<u8> {
+    if units.get(index) != Some(&(b'%' as u16)) {
+        return None;
+    }
+    let high = hex_value(*units.get(index + 1)?)?;
+    let low = hex_value(*units.get(index + 2)?)?;
+    Some((high << 4) | low)
+}
+
+fn uri_decode(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    component: bool,
+) -> Result<NativeResult, InterpError> {
+    let input = uri_argument_string(interp, module, args)?;
+    let units = input.code_units();
+    let mut output = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        if units[index] != b'%' as u16 {
+            output.push(units[index]);
+            index += 1;
+            continue;
+        }
+
+        let start = index;
+        let first = decode_percent_byte(units, index).ok_or_else(uri_error)?;
+        index += 3;
+        if first < 0x80 {
+            let decoded = first as u16;
+            if !component && is_uri_reserved(decoded) {
+                output.extend_from_slice(&units[start..index]);
+            } else {
+                output.push(decoded);
+            }
+            continue;
+        }
+
+        let length = match first {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return Err(uri_error()),
+        };
+        let mut bytes = [0u8; 4];
+        bytes[0] = first;
+        for byte in bytes.iter_mut().take(length).skip(1) {
+            *byte = decode_percent_byte(units, index).ok_or_else(uri_error)?;
+            if !matches!(*byte, 0x80..=0xbf) {
+                return Err(uri_error());
+            }
+            index += 3;
+        }
+        let decoded = std::str::from_utf8(&bytes[..length]).map_err(|_| uri_error())?;
+        let character = decoded.chars().next().ok_or_else(uri_error)?;
+        let mut encoded = [0u16; 2];
+        output.extend_from_slice(character.encode_utf16(&mut encoded));
+    }
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(output),
+    )))
+}
 
 fn str_from_char_code(
     interp: &mut Interpreter,

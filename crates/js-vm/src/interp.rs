@@ -12538,8 +12538,28 @@ pub(crate) fn to_string(v: &Value) -> String {
                 drop(b);
                 parts.join(",")
             } else {
-                // Error-like objects: if they have `name` + `message`,
-                // display as "name: message" for readable output.
+                // Standard errors carry their type in the non-reflectable
+                // class brand; `name` and the default empty `message` live on
+                // their prototype. Only an explicit message is an own
+                // property. Legacy/user error-like objects retain the own
+                // `name` + `message` fallback below.
+                if b.class.ends_with("Error") {
+                    let name = b.class.to_string();
+                    let message =
+                        b.properties
+                            .get("message")
+                            .and_then(|descriptor| match descriptor {
+                                js_runtime::object::PropertyDescriptor::Data { value, .. } => {
+                                    Some(to_string(value))
+                                }
+                                _ => None,
+                            });
+                    drop(b);
+                    return match message {
+                        Some(message) if !message.is_empty() => format!("{name}: {message}"),
+                        _ => name,
+                    };
+                }
                 let (name_v, msg_v) = {
                     let nv = b.properties.get("name").and_then(|d| match d {
                         js_runtime::object::PropertyDescriptor::Data { value, .. } => {

@@ -355,15 +355,19 @@ impl Value {
         }
     }
 
-    /// If this is an object carrying a string `.name` property (as thrown Error
-    /// values do), return that name. Used by the runtime conformance runner to
-    /// classify `negative: { type: <Name> }` expectations.
+    /// Return the standard Error brand, or a legacy/user object's own string
+    /// `.name`. Used by the runtime conformance runner to classify
+    /// `negative: { type: <Name> }` expectations without requiring standard
+    /// errors to duplicate `%XxxErrorPrototype%.name` on every instance.
     pub fn error_name(&self) -> Option<String> {
         let obj = match &self.data {
             ValueData::Object(o) => o,
             _ => return None,
         };
         let b = obj.borrow();
+        if b.class.ends_with("Error") {
+            return Some(b.class.to_string());
+        }
         match b.properties.get("name")? {
             crate::object::PropertyDescriptor::Data { value, .. } => match &value.data {
                 ValueData::String(s) => Some(s.as_str().to_string()),
