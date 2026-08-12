@@ -498,7 +498,12 @@ pub mod id {
     pub const TYPED_ARRAY_PROTO_ENTRIES: u16 = 380;
     pub const TYPED_ARRAY_PROTO_JOIN: u16 = 381;
     pub const TYPED_ARRAY_PROTO_TO_STRING_TAG: u16 = 382;
-    pub const COUNT: u16 = 383;
+    pub const TYPED_ARRAY_PROTO_SORT: u16 = 383;
+    pub const TYPED_ARRAY_PROTO_TO_SORTED: u16 = 384;
+    pub const TYPED_ARRAY_PROTO_WITH: u16 = 385;
+    pub const TYPED_ARRAY_PROTO_TO_LOCALE_STRING: u16 = 386;
+    pub const ARR_TO_LOCALE_STRING: u16 = 387;
+    pub const COUNT: u16 = 388;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -572,6 +577,7 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
             "shift" => ARR_SHIFT,
             "unshift" => ARR_UNSHIFT,
             "join" => ARR_JOIN,
+            "toLocaleString" => ARR_TO_LOCALE_STRING,
             "slice" => ARR_SLICE,
             "concat" => ARR_CONCAT,
             "indexOf" => ARR_INDEX_OF,
@@ -747,6 +753,7 @@ impl Builtin {
             ARR_SOME => return arr_some_every(interp, module, &this, args, false),
             ARR_EVERY => return arr_some_every(interp, module, &this, args, true),
             ARR_SORT => return arr_sort(interp, module, &this, args),
+            ARR_TO_LOCALE_STRING => return array_to_locale_string(interp, module, &this),
             ARR_FLAT => arr_flat(&this, args, interp.array_prototype()),
             ARR_FILL => arr_fill(&this, args),
             ARR_AT => arr_at(&this, args),
@@ -1766,6 +1773,14 @@ impl Builtin {
                 return typed_array_iterator(interp, &this, CollectionIteratorKind::KeyValue)
             }
             TYPED_ARRAY_PROTO_JOIN => return typed_array_join(interp, module, &this, &args),
+            TYPED_ARRAY_PROTO_SORT => return typed_array_sort(interp, module, &this, &args, false),
+            TYPED_ARRAY_PROTO_TO_SORTED => {
+                return typed_array_sort(interp, module, &this, &args, true)
+            }
+            TYPED_ARRAY_PROTO_WITH => return typed_array_with(interp, module, &this, &args),
+            TYPED_ARRAY_PROTO_TO_LOCALE_STRING => {
+                return typed_array_to_locale_string(interp, module, &this)
+            }
             TYPED_ARRAY_PROTO_TO_STRING_TAG => return typed_array_to_string_tag(&this),
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
@@ -4713,7 +4728,7 @@ fn typed_array_to_reversed(
 ) -> Result<NativeResult, InterpError> {
     let (view, length) = validate_typed_array(this)?;
     let target = typed_array_from_values(interp, module, view.kind, length, Vec::new())?;
-    let (_, target_view) = validate_typed_array_create(target.clone(), length)?;
+    let (_, target_view) = validate_typed_array_create(target.clone(), length, true)?;
     for index in 0..length {
         let value = view
             .get(length - index - 1)
@@ -4721,6 +4736,185 @@ fn typed_array_to_reversed(
         store_typed_array_element(interp, module, &target_view, index, value)?;
     }
     Ok(NativeResult::Value(target))
+}
+
+fn typed_array_sort(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    copying: bool,
+) -> Result<NativeResult, InterpError> {
+    let compare = args.first().filter(|value| !value.is_undefined()).cloned();
+    if let Some(compare) = &compare {
+        if !interp.is_callable_value(compare)? {
+            return Err(InterpError::Throw(type_error_value(
+                "TypedArray sort comparator is not callable",
+            )));
+        }
+    }
+    let (view, length) = validate_typed_array(this)?;
+    if !copying && view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot sort a TypedArray backed by an immutable ArrayBuffer",
+        )));
+    }
+    let mut values = (0..length)
+        .map(|index| view.get(index).unwrap_or_else(Value::undefined))
+        .collect::<Vec<_>>();
+    values = if let Some(compare) = compare {
+        stable_sort_with_compare(interp, module, values, &compare)?
+    } else {
+        stable_sort_typed_array_default(values)
+    };
+
+    if copying {
+        let target = typed_array_from_values(interp, module, view.kind, length, Vec::new())?;
+        let (_, target_view) = validate_typed_array_create(target.clone(), length, true)?;
+        for (index, value) in values.into_iter().enumerate() {
+            store_typed_array_element(interp, module, &target_view, index, value)?;
+        }
+        return Ok(NativeResult::Value(target));
+    }
+    // SortIndexedProperties snapshots values before invoking the comparator.
+    // Writes that no longer denote a valid integer index after a resize are
+    // ignored, matching integer-indexed [[Set]] semantics.
+    for (index, value) in values.into_iter().enumerate() {
+        let _ = write_typed_array_element(&view, index, &value);
+    }
+    Ok(NativeResult::Value(this.clone()))
+}
+
+fn stable_sort_typed_array_default(mut values: Vec<Value>) -> Vec<Value> {
+    values.sort_by(typed_array_default_order);
+    values
+}
+
+fn typed_array_default_order(left: &Value, right: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left.data(), right.data()) {
+        (ValueData::BigInt(left), ValueData::BigInt(right)) => left.cmp_signed(right),
+        _ => {
+            let number = |value: &Value| match value.data() {
+                ValueData::Integer(value) => *value as f64,
+                ValueData::Number(value) => *value,
+                _ => f64::NAN,
+            };
+            let (left, right) = (number(left), number(right));
+            match (left.is_nan(), right.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) if left == 0.0 && right == 0.0 => {
+                    right.is_sign_negative().cmp(&left.is_sign_negative())
+                }
+                _ => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
+            }
+        }
+    }
+}
+
+fn typed_array_with(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    let relative = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let actual = if relative >= 0.0 {
+        relative
+    } else {
+        length as f64 + relative
+    };
+    // Value coercion precedes IsValidIntegerIndex and allocation.
+    let replacement = coerce_typed_array_element(
+        interp,
+        module,
+        view.kind,
+        args.get(1).cloned().unwrap_or_else(Value::undefined),
+    )?;
+    if actual < 0.0
+        || view
+            .current_length()
+            .is_none_or(|current| actual as usize >= current)
+    {
+        return Err(InterpError::Throw(range_error_value(
+            "TypedArray index is outside the valid range",
+        )));
+    }
+    let target = typed_array_from_values(interp, module, view.kind, length, Vec::new())?;
+    let (_, target_view) = validate_typed_array_create(target.clone(), length, true)?;
+    for index in 0..length {
+        let value = if index == actual as usize {
+            replacement.clone()
+        } else {
+            view.get(index).unwrap_or_else(Value::undefined)
+        };
+        store_typed_array_element(interp, module, &target_view, index, value)?;
+    }
+    Ok(NativeResult::Value(target))
+}
+
+fn typed_array_to_locale_string(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_typed_array(this)?;
+    locale_string_from_values(
+        interp,
+        module,
+        (0..length).map(|index| view.get(index).unwrap_or_else(Value::undefined)),
+    )
+}
+
+fn array_to_locale_string(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    if this.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "Array.prototype.toLocaleString receiver is null or undefined",
+        )));
+    }
+    let length = array_len(this);
+    locale_string_from_values(
+        interp,
+        module,
+        (0..length).map(|index| array_get(this, index)),
+    )
+}
+
+fn locale_string_from_values(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    values: impl Iterator<Item = Value>,
+) -> Result<NativeResult, InterpError> {
+    let mut parts = Vec::new();
+    for value in values {
+        if value.is_nullish() {
+            parts.push(String::new());
+            continue;
+        }
+        let method =
+            interp.get_property_value(module, &value, &Value::string("toLocaleString"), &value)?;
+        if !interp.is_callable_value(&method)? {
+            return Err(InterpError::Throw(type_error_value(
+                "element toLocaleString is not callable",
+            )));
+        }
+        let result = interp.call_value(module, method, Vec::new(), value)?;
+        let primitive =
+            interp.to_primitive(module, result, crate::interp::ToPrimitiveHint::String)?;
+        parts.push(crate::interp::to_string_of_primitive(&primitive)?);
+    }
+    Ok(NativeResult::Value(Value::string(parts.join(","))))
 }
 
 fn typed_array_iterator(
@@ -4780,53 +4974,32 @@ fn typed_array_subarray(
     this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    let object = crate::interp::obj_as_object(this).cloned().ok_or_else(|| {
-        InterpError::Throw(type_error_value(
-            "TypedArray.prototype.subarray called on non-object",
-        ))
-    })?;
-    let (view, prototype) = {
-        let data = object.borrow();
-        (data.typed_array.clone(), data.proto.clone())
-    };
-    let view = view.ok_or_else(|| {
-        InterpError::Throw(type_error_value(
-            "TypedArray.prototype.subarray called on incompatible receiver",
-        ))
-    })?;
-    let length = view
-        .current_length()
-        .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
-    let relative = |interp: &mut Interpreter, value: Value| -> Result<f64, InterpError> {
-        let primitive =
-            interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
-        let number = crate::interp::to_number_of_primitive(&primitive)?;
-        let number = match number.data() {
-            ValueData::Integer(value) => *value as f64,
-            ValueData::Number(value) => *value,
-            _ => 0.0,
-        };
-        Ok(if number.is_nan() || number == 0.0 {
-            0.0
-        } else if number.is_infinite() {
-            number
-        } else {
-            number.trunc()
-        })
-    };
-    let clamp = |relative: f64| -> usize {
-        if relative < 0.0 {
-            ((length as f64 + relative).max(0.0)) as usize
-        } else {
-            relative.min(length as f64) as usize
-        }
-    };
-    let begin = clamp(relative(
-        interp,
-        args.first().cloned().unwrap_or_else(Value::undefined),
-    )?);
+    let view = crate::interp::obj_as_object(this)
+        .and_then(|object| object.borrow().typed_array.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "TypedArray.prototype.subarray called on incompatible receiver",
+            ))
+        })?;
+    if view.storage.borrow().detached {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray buffer is detached",
+        )));
+    }
+    let length = view.current_length().unwrap_or(0);
+    let begin = relative_index(
+        to_integer_or_infinity(
+            interp,
+            module,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?,
+        length,
+    );
     let end = match args.get(1) {
-        Some(value) if !value.is_undefined() => clamp(relative(interp, value.clone())?),
+        Some(value) if !value.is_undefined() => relative_index(
+            to_integer_or_infinity(interp, module, value.clone())?,
+            length,
+        ),
         _ => length,
     };
     let new_length = end.saturating_sub(begin);
@@ -4834,20 +5007,30 @@ fn typed_array_subarray(
         .byte_offset
         .checked_add(begin.saturating_mul(view.kind.bytes_per_element()))
         .ok_or_else(|| InterpError::Throw(range_error_value("TypedArray offset overflow")))?;
-    let result = js_runtime::object::ObjectData::new_handle();
-    {
-        let mut data = result.borrow_mut();
-        data.class = view.kind.class_name();
-        data.proto = prototype;
-        data.typed_array = Some(TypedArrayData {
-            viewed_buffer: view.viewed_buffer,
-            storage: view.storage,
-            byte_offset,
-            fixed_length: Some(new_length),
-            kind: view.kind,
-        });
+    let buffer = Value::object(view.viewed_buffer.clone());
+    let mut constructor_args = vec![buffer.clone(), Value::number(byte_offset as f64)];
+    if view.fixed_length.is_some() || args.get(1).is_some_and(|value| !value.is_undefined()) {
+        constructor_args.push(array_length_value(new_length));
     }
-    Ok(NativeResult::Value(Value::object(result)))
+    let target = if let Some(constructor) = typed_array_species_constructor(interp, module, this)? {
+        interp.construct_value(module, constructor.clone(), constructor_args, constructor)?
+    } else {
+        typed_array_from_buffer(
+            interp,
+            module,
+            view.kind,
+            &constructor_args,
+            buffer,
+            view.viewed_buffer.clone(),
+        )?
+    };
+    let (target, result_view) = validate_typed_array_create(target, 0, false)?;
+    if result_view.kind.is_bigint() != view.kind.is_bigint() {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray species has a different content type",
+        )));
+    }
+    Ok(NativeResult::Value(target))
 }
 
 fn typed_array_slice(
@@ -4881,22 +5064,37 @@ fn typed_array_slice(
     };
     let count = end.saturating_sub(first);
     let (target, target_view) = typed_array_species_create(interp, module, this, view.kind, count)?;
+    if count == 0 {
+        return Ok(NativeResult::Value(target));
+    }
     let current_length = view.current_length().ok_or_else(|| {
         InterpError::Throw(type_error_value(
             "source TypedArray became detached or out of bounds",
         ))
     })?;
-    if first
-        .checked_add(count)
-        .is_none_or(|end| end > current_length)
-    {
-        return Err(InterpError::Throw(type_error_value(
-            "source TypedArray became too short during species construction",
-        )));
-    }
-    for offset in 0..count {
-        let value = view.get(first + offset).unwrap_or_else(Value::undefined);
-        store_typed_array_element(interp, module, &target_view, offset, value)?;
+    let copy_count = end.min(current_length).saturating_sub(first);
+    if view.kind == target_view.kind {
+        let element_size = view.kind.bytes_per_element();
+        let source_start = view
+            .byte_offset
+            .checked_add(first.saturating_mul(element_size))
+            .ok_or_else(|| InterpError::Internal("TypedArray slice source overflowed".into()))?;
+        let target_start = target_view.byte_offset;
+        let byte_count = copy_count.checked_mul(element_size).ok_or_else(|| {
+            InterpError::Internal("TypedArray slice byte count overflowed".into())
+        })?;
+        // Copy in ascending byte order. When species returns a view over the
+        // source buffer, each write is therefore observable by the next read,
+        // as required by the byte-copy branch of %TypedArray%.prototype.slice.
+        for offset in 0..byte_count {
+            let byte = view.storage.borrow().bytes[source_start + offset];
+            target_view.storage.borrow_mut().bytes[target_start + offset] = byte;
+        }
+    } else {
+        for offset in 0..copy_count {
+            let value = view.get(first + offset).unwrap_or_else(Value::undefined);
+            store_typed_array_element(interp, module, &target_view, offset, value)?;
+        }
     }
     Ok(NativeResult::Value(target))
 }
@@ -4910,12 +5108,35 @@ fn typed_array_species_create(
 ) -> Result<(Value, TypedArrayData), InterpError> {
     let default_create = |interp: &mut Interpreter| {
         typed_array_from_values(interp, module, default_kind, length, Vec::new())
-            .and_then(|target| validate_typed_array_create(target, length))
+            .and_then(|target| validate_typed_array_create(target, length, true))
     };
+    let Some(constructor) = typed_array_species_constructor(interp, module, source)? else {
+        return default_create(interp);
+    };
+    let target = interp.construct_value(
+        module,
+        constructor.clone(),
+        vec![array_length_value(length)],
+        constructor,
+    )?;
+    let (target, view) = validate_typed_array_create(target, length, true)?;
+    if view.kind.is_bigint() != default_kind.is_bigint() {
+        return Err(InterpError::Throw(type_error_value(
+            "TypedArray species has a different content type",
+        )));
+    }
+    Ok((target, view))
+}
+
+fn typed_array_species_constructor(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    source: &Value,
+) -> Result<Option<Value>, InterpError> {
     let mut constructor =
         interp.get_property_value(module, source, &Value::string("constructor"), source)?;
     if constructor.is_undefined() {
-        return default_create(interp);
+        return Ok(None);
     }
     if !constructor.is_object() {
         return Err(InterpError::Throw(type_error_value(
@@ -4929,7 +5150,7 @@ fn typed_array_species_create(
         &constructor,
     )?;
     if constructor.is_null() || constructor.is_undefined() {
-        return default_create(interp);
+        return Ok(None);
     }
     if !constructor
         .as_function()
@@ -4939,19 +5160,7 @@ fn typed_array_species_create(
             "TypedArray species is not a constructor",
         )));
     }
-    let target = interp.construct_value(
-        module,
-        constructor.clone(),
-        vec![array_length_value(length)],
-        constructor,
-    )?;
-    let (target, view) = validate_typed_array_create(target, length)?;
-    if view.kind.is_bigint() != default_kind.is_bigint() {
-        return Err(InterpError::Throw(type_error_value(
-            "TypedArray species has a different content type",
-        )));
-    }
-    Ok((target, view))
+    Ok(Some(constructor))
 }
 
 fn typed_array_set(
@@ -5055,6 +5264,7 @@ fn typed_array_set(
 fn validate_typed_array_create(
     target: Value,
     length: usize,
+    writable: bool,
 ) -> Result<(Value, TypedArrayData), InterpError> {
     let view = crate::interp::obj_as_object(&target)
         .and_then(|object| object.borrow().typed_array.clone())
@@ -5063,7 +5273,7 @@ fn validate_typed_array_create(
                 "TypedArray constructor did not return a TypedArray",
             ))
         })?;
-    if view.storage.borrow().immutable {
+    if writable && view.storage.borrow().immutable {
         return Err(InterpError::Throw(type_error_value(
             "TypedArray constructor returned an immutable destination",
         )));
@@ -5114,7 +5324,7 @@ fn typed_array_from(
             vec![Value::number(values.len() as f64)],
             constructor.clone(),
         )?;
-        let (target, view) = validate_typed_array_create(target, values.len())?;
+        let (target, view) = validate_typed_array_create(target, values.len(), true)?;
         for (index, value) in values.into_iter().enumerate() {
             let value = if let Some(map) = &map {
                 interp.call_value(
@@ -5126,7 +5336,7 @@ fn typed_array_from(
             } else {
                 value
             };
-            store_typed_array_element(interp, module, &view, index, value)?;
+            set_typed_array_element(interp, module, &view, index, value)?;
         }
         return Ok(NativeResult::Value(target));
     }
@@ -5140,7 +5350,7 @@ fn typed_array_from(
         vec![Value::number(length as f64)],
         constructor.clone(),
     )?;
-    let (target, view) = validate_typed_array_create(target, length)?;
+    let (target, view) = validate_typed_array_create(target, length, true)?;
     for index in 0..length {
         let value = interp.get_property_value(
             module,
@@ -5158,7 +5368,7 @@ fn typed_array_from(
         } else {
             value
         };
-        store_typed_array_element(interp, module, &view, index, value)?;
+        set_typed_array_element(interp, module, &view, index, value)?;
     }
     Ok(NativeResult::Value(target))
 }
@@ -5192,9 +5402,9 @@ fn typed_array_of_finish(
     target: Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    let (target, view) = validate_typed_array_create(target, args.len())?;
+    let (target, view) = validate_typed_array_create(target, args.len(), true)?;
     for (index, value) in args.iter().cloned().enumerate() {
-        store_typed_array_element(interp, module, &view, index, value)?;
+        set_typed_array_element(interp, module, &view, index, value)?;
     }
     Ok(NativeResult::Value(target))
 }
@@ -6458,6 +6668,26 @@ pub(crate) fn store_typed_array_element(
             "TypedArray is detached or out of bounds",
         )))
     }
+}
+
+/// Integer-indexed exotic `Set` used by `%TypedArray%.from/of`. Conversion is
+/// still observable, but an index invalidated by a resize is a successful
+/// no-op rather than an abrupt completion.
+fn set_typed_array_element(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    view: &TypedArrayData,
+    index: usize,
+    value: Value,
+) -> Result<(), InterpError> {
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot write to an immutable ArrayBuffer",
+        )));
+    }
+    let numeric = coerce_typed_array_element(interp, module, view.kind, value)?;
+    let _ = write_typed_array_element(view, index, &numeric);
+    Ok(())
 }
 
 fn typed_array_object(
@@ -15666,6 +15896,7 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
         ("join", id::ARR_JOIN, 1),
         ("reverse", id::ARR_REVERSE, 0),
         ("sort", id::ARR_SORT, 1),
+        ("toLocaleString", id::ARR_TO_LOCALE_STRING, 0),
         ("concat", id::ARR_CONCAT, 1),
         ("indexOf", id::ARR_INDEX_OF, 1),
         ("lastIndexOf", id::ARR_LAST_INDEX_OF, 1),
@@ -16165,6 +16396,10 @@ pub fn install_iterator_builtins(
         ("copyWithin", id::TYPED_ARRAY_PROTO_COPY_WITHIN, 2),
         ("reverse", id::TYPED_ARRAY_PROTO_REVERSE, 0),
         ("toReversed", id::TYPED_ARRAY_PROTO_TO_REVERSED, 0),
+        ("sort", id::TYPED_ARRAY_PROTO_SORT, 1),
+        ("toSorted", id::TYPED_ARRAY_PROTO_TO_SORTED, 1),
+        ("with", id::TYPED_ARRAY_PROTO_WITH, 2),
+        ("toLocaleString", id::TYPED_ARRAY_PROTO_TO_LOCALE_STRING, 0),
     ] {
         install_method(&typed_array_proto, name, make_method(name, native, length));
     }
@@ -16749,6 +16984,20 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                     attr: method_attr,
                 },
             );
+            if matches!(
+                brand,
+                PrimitiveBrand::Number | PrimitiveBrand::String | PrimitiveBrand::BigInt
+            ) {
+                let mut to_locale_string = JsFunction::new("toLocaleString", 0, 0);
+                to_locale_string.native = Some(to_string_id);
+                b.properties.insert(
+                    "toLocaleString".into(),
+                    PropertyDescriptor::Data {
+                        value: Value::function(to_locale_string),
+                        attr: method_attr,
+                    },
+                );
+            }
             // `@@toStringTag` — ONLY `%SymbolPrototype%` / `%BigIntPrototype%`
             // own it (§19.4.3 / §21.x), as a NON-writable, non-enumerable,
             // CONFIGURABLE data property. Number/Boolean/String.prototype do

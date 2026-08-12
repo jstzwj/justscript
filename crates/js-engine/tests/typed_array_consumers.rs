@@ -6,6 +6,16 @@ fn pass(source: &str) -> bool {
     matches!(engine.execute(source), ExecutionOutcome::Completed(_))
 }
 
+fn assert_pass(source: &str) {
+    let mut engine = Engine::default_interpreter();
+    engine.install_test262_harness();
+    let outcome = engine.execute(source);
+    assert!(
+        matches!(outcome, ExecutionOutcome::Completed(_)),
+        "unexpected execution outcome: {outcome:?}"
+    );
+}
+
 #[test]
 fn typed_array_searches_use_snapshot_length_and_live_elements() {
     assert!(pass(
@@ -289,4 +299,175 @@ fn typed_array_surface_brand_checks_and_tracks_rab_during_iteration() {
         assert.sameValue(calls, 1);
         "#,
     ));
+}
+
+#[test]
+fn typed_array_subarray_uses_buffer_view_species_arguments() {
+    assert!(pass(
+        r#"
+        const source = new Uint8Array([1, 2]);
+        const result = source.subarray(0);
+        assert.sameValue(result instanceof Uint8Array, true);
+        assert.sameValue(result.buffer, source.buffer);
+        assert.compareArray(Array.from(result), [1, 2]);
+
+        let seen;
+        source.constructor = {
+          [Symbol.species]: function(...args) {
+            seen = args;
+            return new Uint8Array(...args);
+          }
+        };
+        const selected = source.subarray(1);
+        assert.sameValue(seen.length, 3);
+        assert.sameValue(seen[0], source.buffer);
+        assert.sameValue(seen[1], 1);
+        assert.sameValue(seen[2], 1);
+        assert.compareArray(Array.from(selected), [2]);
+        "#,
+    ));
+}
+
+#[test]
+fn typed_array_slice_copies_forward_when_species_aliases_source_buffer() {
+    assert_pass(
+        r#"
+        const values = new Uint8Array([10, 20, 30, 40, 50, 60]);
+        values.constructor = {
+          [Symbol.species]: function() {
+            return new Uint8Array(values.buffer, 2);
+          }
+        };
+        const result = values.slice(1, 4);
+        assert.compareArray(result, [20, 20, 20, 60]);
+
+        const immutable = new Uint8Array([10, 20, 30, 40, 50, 60])
+          .buffer.transferToImmutable();
+        const immutableValues = new Uint8Array(immutable);
+        immutableValues.constructor = {
+          [Symbol.species]: function() {
+            return new Uint8Array(immutable, 2);
+          }
+        };
+        assert.throws(TypeError, () => immutableValues.slice(1, 4));
+        "#,
+    );
+}
+
+#[test]
+fn typed_array_sort_is_numeric_stable_and_bigint_aware() {
+    assert_pass(
+        r#"
+        const floats = new Float64Array([2, NaN, -0, 0, -Infinity, Infinity, 1]);
+        assert.sameValue(floats.sort(), floats);
+        assert.sameValue(floats[0], -Infinity);
+        assert.sameValue(Object.is(floats[1], -0), true);
+        assert.sameValue(Object.is(floats[2], 0), true);
+        assert.compareArray(Array.from(floats.slice(3, 6)), [1, 2, Infinity]);
+        assert.sameValue(Number.isNaN(floats[6]), true);
+
+        const big = new BigInt64Array([3n, -2n, 1n]);
+        assert.compareArray(Array.from(big.sort()), [-2n, 1n, 3n]);
+
+        const stable = new Uint8Array([3, 1, 2, 4]);
+        stable.sort((a, b) => (a & 1) - (b & 1));
+        assert.compareArray(Array.from(stable), [2, 4, 3, 1]);
+        "#,
+    );
+}
+
+#[test]
+fn typed_array_sort_snapshots_values_and_copying_methods_ignore_species() {
+    assert_pass(
+        r#"
+        const buffer = new ArrayBuffer(4, { maxByteLength: 4 });
+        const source = new Uint8Array(buffer);
+        source.set([4, 3, 2, 1]);
+        let calls = 0;
+        source.sort((a, b) => {
+          if (++calls === 1) buffer.resize(2);
+          return a - b;
+        });
+        assert.sameValue(source.length, 2);
+        assert.sameValue(calls > 0, true);
+
+        const immutable = new Uint8Array([3, 1, 2]);
+        immutable.constructor = { get [Symbol.species]() { throw new Error("unused"); } };
+        assert.compareArray(Array.from(immutable.toSorted()), [1, 2, 3]);
+        assert.compareArray(Array.from(immutable.toReversed()), [2, 1, 3]);
+        "#,
+    );
+}
+
+#[test]
+fn typed_array_with_coerces_in_order_and_revalidates_live_index() {
+    assert_pass(
+        r#"
+        const log = [];
+        const values = new Uint8Array([1, 2]);
+        values.constructor = { get [Symbol.species]() { throw new Error("unused"); } };
+        const result = values.with(
+          { valueOf() { log.push("index"); return 1; } },
+          { valueOf() { log.push("value"); return 9; } }
+        );
+        assert.compareArray(log, ["index", "value"]);
+        assert.compareArray(Array.from(result), [1, 9]);
+        assert.compareArray(Array.from(values), [1, 2]);
+
+        const buffer = new ArrayBuffer(2, { maxByteLength: 4 });
+        const tracking = new Uint8Array(buffer);
+        assert.throws(RangeError, () => tracking.with(-1, {
+          valueOf() { buffer.resize(0); return 7; }
+        }));
+        "#,
+    );
+}
+
+#[test]
+fn typed_array_to_locale_string_invokes_live_primitive_methods() {
+    assert_pass(
+        r#"
+        const original = Number.prototype.toLocaleString;
+        const seen = [];
+        Number.prototype.toLocaleString = function() {
+          seen.push(this.valueOf());
+          return "n" + this;
+        };
+        try {
+          assert.sameValue(new Uint8Array([1, 2]).toLocaleString(), "n1,n2");
+          assert.compareArray(seen, [1, 2]);
+          assert.sameValue(["", ""].toLocaleString(), ",");
+        } finally {
+          Number.prototype.toLocaleString = original;
+        }
+        "#,
+    );
+}
+
+#[test]
+fn typed_array_from_and_of_ignore_indices_invalidated_by_resize() {
+    assert_pass(
+        r#"
+        const fromBuffer = new ArrayBuffer(3, { maxByteLength: 5 });
+        const fromTarget = new Int8Array(fromBuffer);
+        const fromResult = Int32Array.from.call(
+          function() { return fromTarget; },
+          [0, 1, 2],
+          value => {
+            if (value === 1) fromBuffer.resize(1);
+            return value + 10;
+          }
+        );
+        assert.sameValue(fromResult, fromTarget);
+        assert.compareArray(Array.from(fromResult), [10]);
+
+        const ofBuffer = new ArrayBuffer(3, { maxByteLength: 4 });
+        const ofTarget = new Int8Array(ofBuffer);
+        const one = { valueOf() { ofBuffer.resize(0); return 1; } };
+        const two = { valueOf() { ofBuffer.resize(4); return 2; } };
+        const ofResult = Int8Array.of.call(function() { return ofTarget; }, one, two, 3);
+        assert.sameValue(ofResult, ofTarget);
+        assert.compareArray(Array.from(ofTarget), [0, 2, 3, 0]);
+        "#,
+    );
 }
