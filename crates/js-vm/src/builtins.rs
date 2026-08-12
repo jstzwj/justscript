@@ -787,7 +787,7 @@ impl Builtin {
                 }
             }
             OBJECT_CREATE => return object_create(interp, module, &args),
-            JSON_STRINGIFY => json_stringify(&args),
+            JSON_STRINGIFY => return json_stringify(interp, module, &args),
             PARSE_INT => parse_int(&args),
             PARSE_FLOAT => parse_float(&args),
             IS_NAN => Value::boolean(arg_f64(&args, 0).unwrap_or(f64::NAN).is_nan()),
@@ -9999,74 +9999,196 @@ fn parse_float(args: &[Value]) -> Value {
     }
 }
 
-fn json_stringify(args: &[Value]) -> Value {
-    let v = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    match json_str(&v) {
-        Some(s) => Value::string(s),
+fn json_stringify(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    let property_list = match args.get(1) {
+        Some(replacer) if matches!(replacer.data(), ValueData::Object(object) if object.borrow().is_exotic_array) => {
+            Some(json_replacer_property_list(interp, module, replacer)?)
+        }
+        _ => None,
+    };
+    let mut context = JsonStringifyContext {
+        interp,
+        module,
+        stack: Vec::new(),
+        property_list,
+    };
+    Ok(NativeResult::Value(match context.serialize(&value)? {
+        Some(serialized) => Value::string(serialized),
         None => Value::undefined(),
-    }
+    }))
 }
 
-fn json_str(v: &Value) -> Option<String> {
-    match v.data() {
-        ValueData::Undefined | ValueData::Function(_) | ValueData::Symbol(_) => None,
-        ValueData::Null => Some("null".to_string()),
-        ValueData::Boolean(b) => Some(b.to_string()),
-        ValueData::Integer(i) => Some(i.to_string()),
-        ValueData::Number(n) => {
-            if n.is_nan() || n.is_infinite() {
-                Some("null".to_string())
-            } else {
-                Some(json_number(*n))
+struct JsonStringifyContext<'a, 'm> {
+    interp: &'a mut Interpreter,
+    module: &'a BytecodeGraph<'m>,
+    /// Active ancestors only: repeated sibling references are not cycles.
+    stack: Vec<js_runtime::object::JsObject>,
+    /// Ordered, duplicate-free names supplied by an array replacer.
+    property_list: Option<Vec<String>>,
+}
+
+fn json_replacer_property_list(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    replacer: &Value,
+) -> Result<Vec<String>, InterpError> {
+    let length_value =
+        interp.get_property_value(module, replacer, &Value::string("length"), replacer)?;
+    let length = interp.to_length_value(module, length_value)?;
+    let mut names = Vec::new();
+    for index in 0..length {
+        let item = interp.get_property_value(
+            module,
+            replacer,
+            &Value::string(index.to_string()),
+            replacer,
+        )?;
+        let name = match item.data() {
+            ValueData::String(_) | ValueData::Integer(_) | ValueData::Number(_) => {
+                Some(crate::interp::to_string_of_primitive(&item)?)
+            }
+            ValueData::Object(object) => object
+                .borrow()
+                .primitive_slot
+                .as_ref()
+                .filter(|slot| {
+                    matches!(
+                        slot.brand,
+                        js_runtime::object::PrimitiveBrand::String
+                            | js_runtime::object::PrimitiveBrand::Number
+                    )
+                })
+                .map(|slot| crate::interp::to_string_of_primitive(&slot.value))
+                .transpose()?,
+            _ => None,
+        };
+        if let Some(name) = name {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
-        ValueData::String(s) => Some(json_quote(s.as_str())),
-        ValueData::BigInt(_) => None,
-        ValueData::Generator(_, _) => None,
-        ValueData::Object(o) => {
-            let b = o.borrow();
-            if b.is_exotic_array {
-                let len = b
+    }
+    Ok(names)
+}
+
+impl JsonStringifyContext<'_, '_> {
+    fn serialize(&mut self, value: &Value) -> Result<Option<String>, InterpError> {
+        Ok(match value.data() {
+            ValueData::Undefined | ValueData::Function(_) | ValueData::Symbol(_) => None,
+            ValueData::Null => Some("null".to_string()),
+            ValueData::Boolean(value) => Some(value.to_string()),
+            ValueData::Integer(value) => Some(value.to_string()),
+            ValueData::Number(value) => Some(if value.is_nan() || value.is_infinite() {
+                "null".to_string()
+            } else {
+                json_number(*value)
+            }),
+            ValueData::String(value) => Some(json_quote(value.as_str())),
+            ValueData::BigInt(_) | ValueData::Generator(_, _) => None,
+            ValueData::Object(object) => Some(self.serialize_object(object.clone())?),
+        })
+    }
+
+    fn serialize_object(
+        &mut self,
+        object: js_runtime::object::JsObject,
+    ) -> Result<String, InterpError> {
+        if self
+            .stack
+            .iter()
+            .any(|ancestor| std::rc::Rc::ptr_eq(ancestor, &object))
+        {
+            return Err(InterpError::Throw(error_ctor(
+                &Value::undefined(),
+                &[Value::string("Converting circular structure to JSON")],
+                "TypeError",
+            )));
+        }
+        self.stack.push(object.clone());
+        let result = if object.borrow().is_exotic_array {
+            self.serialize_array(&object)
+        } else {
+            self.serialize_ordinary_object(&object)
+        };
+        self.stack.pop();
+        result
+    }
+
+    fn serialize_array(
+        &mut self,
+        object: &js_runtime::object::JsObject,
+    ) -> Result<String, InterpError> {
+        let length = object
+            .borrow()
+            .properties
+            .get("length")
+            .and_then(|descriptor| match descriptor {
+                PropertyDescriptor::Data { value, .. } => match value.data() {
+                    ValueData::Integer(value) => Some(*value as usize),
+                    ValueData::Number(value) => Some(*value as usize),
+                    _ => None,
+                },
+                PropertyDescriptor::Accessor { .. } => None,
+            })
+            .unwrap_or(0);
+        let receiver = Value::object(object.clone());
+        let mut parts = Vec::with_capacity(length);
+        for index in 0..length {
+            let key = Value::string(index.to_string());
+            let element =
+                self.interp
+                    .get_property_value(self.module, &receiver, &key, &receiver)?;
+            parts.push(
+                self.serialize(&element)?
+                    .unwrap_or_else(|| "null".to_string()),
+            );
+        }
+        Ok(format!("[{}]", parts.join(",")))
+    }
+
+    fn serialize_ordinary_object(
+        &mut self,
+        object: &js_runtime::object::JsObject,
+    ) -> Result<String, InterpError> {
+        let uses_property_list = self.property_list.is_some();
+        let keys = match &self.property_list {
+            Some(property_list) => property_list.clone(),
+            None => object
+                .borrow_mut()
+                .own_property_keys_ordered()
+                .into_iter()
+                .filter_map(|key| match key {
+                    PropertyKey::String(name) => Some(name),
+                    PropertyKey::Symbol(_) => None,
+                })
+                .collect(),
+        };
+        let receiver = Value::object(object.clone());
+        let mut parts = Vec::new();
+        for name in keys {
+            if !uses_property_list
+                && !object
+                    .borrow()
                     .properties
-                    .get("length")
-                    .and_then(|d| match d {
-                        js_runtime::object::PropertyDescriptor::Data { value, .. } => {
-                            match value.data() {
-                                ValueData::Integer(i) => Some(*i as usize),
-                                ValueData::Number(n) => Some(*n as usize),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                let mut parts = Vec::new();
-                for i in 0..len {
-                    let elt = b
-                        .properties
-                        .get(&i.to_string())
-                        .and_then(|d| match d {
-                            js_runtime::object::PropertyDescriptor::Data { value, .. } => {
-                                Some(value.clone())
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_else(Value::undefined);
-                    parts.push(json_str(&elt).unwrap_or_else(|| "null".to_string()));
-                }
-                Some(format!("[{}]", parts.join(",")))
-            } else {
-                let mut parts = Vec::new();
-                for (k, d) in b.properties.iter() {
-                    if let js_runtime::object::PropertyDescriptor::Data { value, .. } = d {
-                        if let Some(val) = json_str(value) {
-                            parts.push(format!("{}:{}", json_quote(k), val));
-                        }
-                    }
-                }
-                Some(format!("{{{}}}", parts.join(",")))
+                    .get(&name)
+                    .is_some_and(PropertyDescriptor::enumerable)
+            {
+                continue;
+            }
+            let key = Value::string(name.as_str());
+            let property =
+                self.interp
+                    .get_property_value(self.module, &receiver, &key, &receiver)?;
+            if let Some(serialized) = self.serialize(&property)? {
+                parts.push(format!("{}:{}", json_quote(&name), serialized));
             }
         }
+        Ok(format!("{{{}}}", parts.join(",")))
     }
 }
 
