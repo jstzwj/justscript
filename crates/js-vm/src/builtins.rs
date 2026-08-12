@@ -592,7 +592,61 @@ pub mod id {
     pub const TEMPORAL_ZONED_DATE_TIME_TO_LOCALE_STRING: u16 = 474;
     pub const TEMPORAL_ZONED_DATE_TIME_VALUE_OF: u16 = 475;
     pub const TEMPORAL_ZONED_DATE_TIME_WITH_TIME_ZONE: u16 = 476;
-    pub const COUNT: u16 = 477;
+    pub const TEMPORAL_PLAIN_DATE_TIME_CTOR: u16 = 477;
+    pub const TEMPORAL_PLAIN_DATE_TIME_FROM: u16 = 478;
+    pub const TEMPORAL_PLAIN_DATE_TIME_COMPARE: u16 = 479;
+    pub const TEMPORAL_PLAIN_DATE_TIME_YEAR: u16 = 480;
+    pub const TEMPORAL_PLAIN_DATE_TIME_MONTH: u16 = 481;
+    pub const TEMPORAL_PLAIN_DATE_TIME_MONTH_CODE: u16 = 482;
+    pub const TEMPORAL_PLAIN_DATE_TIME_DAY: u16 = 483;
+    pub const TEMPORAL_PLAIN_DATE_TIME_HOUR: u16 = 484;
+    pub const TEMPORAL_PLAIN_DATE_TIME_MINUTE: u16 = 485;
+    pub const TEMPORAL_PLAIN_DATE_TIME_SECOND: u16 = 486;
+    pub const TEMPORAL_PLAIN_DATE_TIME_MILLISECOND: u16 = 487;
+    pub const TEMPORAL_PLAIN_DATE_TIME_MICROSECOND: u16 = 488;
+    pub const TEMPORAL_PLAIN_DATE_TIME_NANOSECOND: u16 = 489;
+    pub const TEMPORAL_PLAIN_DATE_TIME_CALENDAR_ID: u16 = 490;
+    pub const TEMPORAL_PLAIN_DATE_TIME_DAY_OF_WEEK: u16 = 491;
+    pub const TEMPORAL_PLAIN_DATE_TIME_DAY_OF_YEAR: u16 = 492;
+    pub const TEMPORAL_PLAIN_DATE_TIME_WEEK_OF_YEAR: u16 = 493;
+    pub const TEMPORAL_PLAIN_DATE_TIME_YEAR_OF_WEEK: u16 = 494;
+    pub const TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_WEEK: u16 = 495;
+    pub const TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_MONTH: u16 = 496;
+    pub const TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_YEAR: u16 = 497;
+    pub const TEMPORAL_PLAIN_DATE_TIME_MONTHS_IN_YEAR: u16 = 498;
+    pub const TEMPORAL_PLAIN_DATE_TIME_IN_LEAP_YEAR: u16 = 499;
+    pub const TEMPORAL_PLAIN_DATE_TIME_ERA: u16 = 500;
+    pub const TEMPORAL_PLAIN_DATE_TIME_ERA_YEAR: u16 = 501;
+    pub const TEMPORAL_PLAIN_DATE_TIME_EQUALS: u16 = 502;
+    pub const TEMPORAL_PLAIN_DATE_TIME_ADD: u16 = 503;
+    pub const TEMPORAL_PLAIN_DATE_TIME_SUBTRACT: u16 = 504;
+    pub const TEMPORAL_PLAIN_DATE_TIME_TO_PLAIN_DATE: u16 = 505;
+    pub const TEMPORAL_PLAIN_DATE_TIME_TO_STRING: u16 = 506;
+    pub const TEMPORAL_PLAIN_DATE_TIME_TO_JSON: u16 = 507;
+    pub const TEMPORAL_PLAIN_DATE_TIME_TO_LOCALE_STRING: u16 = 508;
+    pub const TEMPORAL_PLAIN_DATE_TIME_VALUE_OF: u16 = 509;
+    pub const TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_DATE_TIME: u16 = 510;
+    pub const TEMPORAL_PLAIN_TIME_CTOR: u16 = 511;
+    pub const TEMPORAL_PLAIN_TIME_FROM: u16 = 512;
+    pub const TEMPORAL_PLAIN_TIME_COMPARE: u16 = 513;
+    pub const TEMPORAL_PLAIN_TIME_HOUR: u16 = 514;
+    pub const TEMPORAL_PLAIN_TIME_MINUTE: u16 = 515;
+    pub const TEMPORAL_PLAIN_TIME_SECOND: u16 = 516;
+    pub const TEMPORAL_PLAIN_TIME_MILLISECOND: u16 = 517;
+    pub const TEMPORAL_PLAIN_TIME_MICROSECOND: u16 = 518;
+    pub const TEMPORAL_PLAIN_TIME_NANOSECOND: u16 = 519;
+    pub const TEMPORAL_PLAIN_TIME_EQUALS: u16 = 520;
+    pub const TEMPORAL_PLAIN_TIME_ADD: u16 = 521;
+    pub const TEMPORAL_PLAIN_TIME_SUBTRACT: u16 = 522;
+    pub const TEMPORAL_PLAIN_TIME_TO_STRING: u16 = 523;
+    pub const TEMPORAL_PLAIN_TIME_TO_JSON: u16 = 524;
+    pub const TEMPORAL_PLAIN_TIME_TO_LOCALE_STRING: u16 = 525;
+    pub const TEMPORAL_PLAIN_TIME_VALUE_OF: u16 = 526;
+    pub const TEMPORAL_PLAIN_DATE_TIME_TO_PLAIN_TIME: u16 = 527;
+    pub const TEMPORAL_PLAIN_DATE_TIME_WITH_PLAIN_TIME: u16 = 528;
+    pub const TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_TIME: u16 = 529;
+    pub const TEMPORAL_ZONED_DATE_TIME_WITH_PLAIN_TIME: u16 = 530;
+    pub const COUNT: u16 = 531;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -2205,6 +2259,243 @@ impl Builtin {
                     "Temporal.ZonedDateTime cannot be converted to a primitive value",
                 )));
             }
+            TEMPORAL_PLAIN_DATE_TIME_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.PlainDateTime constructor requires new",
+                )))
+            }
+            TEMPORAL_PLAIN_DATE_TIME_FROM => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let options = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let date_time = to_temporal_plain_date_time(interp, module, value, options)?;
+                return temporal_plain_date_time_object(interp, date_time).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TIME_COMPARE => {
+                let one = to_temporal_plain_date_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                let two = to_temporal_plain_date_time(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                Value::integer(match one.compare_iso(&two) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            TEMPORAL_PLAIN_DATE_TIME_YEAR
+            | TEMPORAL_PLAIN_DATE_TIME_MONTH
+            | TEMPORAL_PLAIN_DATE_TIME_MONTH_CODE
+            | TEMPORAL_PLAIN_DATE_TIME_DAY
+            | TEMPORAL_PLAIN_DATE_TIME_HOUR
+            | TEMPORAL_PLAIN_DATE_TIME_MINUTE
+            | TEMPORAL_PLAIN_DATE_TIME_SECOND
+            | TEMPORAL_PLAIN_DATE_TIME_MILLISECOND
+            | TEMPORAL_PLAIN_DATE_TIME_MICROSECOND
+            | TEMPORAL_PLAIN_DATE_TIME_NANOSECOND
+            | TEMPORAL_PLAIN_DATE_TIME_CALENDAR_ID
+            | TEMPORAL_PLAIN_DATE_TIME_DAY_OF_WEEK
+            | TEMPORAL_PLAIN_DATE_TIME_DAY_OF_YEAR
+            | TEMPORAL_PLAIN_DATE_TIME_WEEK_OF_YEAR
+            | TEMPORAL_PLAIN_DATE_TIME_YEAR_OF_WEEK
+            | TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_WEEK
+            | TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_MONTH
+            | TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_YEAR
+            | TEMPORAL_PLAIN_DATE_TIME_MONTHS_IN_YEAR
+            | TEMPORAL_PLAIN_DATE_TIME_IN_LEAP_YEAR
+            | TEMPORAL_PLAIN_DATE_TIME_ERA
+            | TEMPORAL_PLAIN_DATE_TIME_ERA_YEAR => {
+                return temporal_plain_date_time_getter(&this, self.id).map(NativeResult::Value)
+            }
+            TEMPORAL_PLAIN_DATE_TIME_EQUALS => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let other = to_temporal_plain_date_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                Value::boolean(date_time == other)
+            }
+            TEMPORAL_PLAIN_DATE_TIME_ADD | TEMPORAL_PLAIN_DATE_TIME_SUBTRACT => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let duration = to_temporal_duration(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let overflow = temporal_overflow_option(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_PLAIN_DATE_TIME_ADD {
+                    date_time.add(&duration, Some(overflow))
+                } else {
+                    date_time.subtract(&duration, Some(overflow))
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TIME_TO_PLAIN_DATE => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                return temporal_plain_date_object(interp, date_time.to_plain_date())
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TIME_TO_STRING
+            | TEMPORAL_PLAIN_DATE_TIME_TO_JSON
+            | TEMPORAL_PLAIN_DATE_TIME_TO_LOCALE_STRING => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let string = date_time
+                    .to_ixdtf_string(
+                        temporal_rs::options::ToStringRoundingOptions::default(),
+                        temporal_rs::options::DisplayCalendar::Auto,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(string)
+            }
+            TEMPORAL_PLAIN_DATE_TIME_VALUE_OF => {
+                temporal_plain_date_time_value(&this)?;
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.PlainDateTime cannot be converted to a primitive value",
+                )));
+            }
+            TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_DATE_TIME => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                return temporal_plain_date_time_object(interp, zoned.to_plain_date_time())
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_TIME_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.PlainTime constructor requires new",
+                )))
+            }
+            TEMPORAL_PLAIN_TIME_FROM => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let options = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let time = to_temporal_plain_time(interp, module, value, options)?;
+                return temporal_plain_time_object(interp, time).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_TIME_COMPARE => {
+                let one = to_temporal_plain_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                let two = to_temporal_plain_time(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                Value::integer(match one.cmp(&two) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            TEMPORAL_PLAIN_TIME_HOUR
+            | TEMPORAL_PLAIN_TIME_MINUTE
+            | TEMPORAL_PLAIN_TIME_SECOND
+            | TEMPORAL_PLAIN_TIME_MILLISECOND
+            | TEMPORAL_PLAIN_TIME_MICROSECOND
+            | TEMPORAL_PLAIN_TIME_NANOSECOND => {
+                return temporal_plain_time_getter(&this, self.id).map(NativeResult::Value)
+            }
+            TEMPORAL_PLAIN_TIME_EQUALS => {
+                let time = temporal_plain_time_value(&this)?;
+                let other = to_temporal_plain_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    Value::undefined(),
+                )?;
+                Value::boolean(time == other)
+            }
+            TEMPORAL_PLAIN_TIME_ADD | TEMPORAL_PLAIN_TIME_SUBTRACT => {
+                let time = temporal_plain_time_value(&this)?;
+                let duration = to_temporal_duration(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_PLAIN_TIME_ADD {
+                    time.add(&duration)
+                } else {
+                    time.subtract(&duration)
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_TIME_TO_STRING
+            | TEMPORAL_PLAIN_TIME_TO_JSON
+            | TEMPORAL_PLAIN_TIME_TO_LOCALE_STRING => {
+                let time = temporal_plain_time_value(&this)?;
+                let string = time
+                    .to_ixdtf_string(temporal_rs::options::ToStringRoundingOptions::default())
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(string)
+            }
+            TEMPORAL_PLAIN_TIME_VALUE_OF => {
+                temporal_plain_time_value(&this)?;
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.PlainTime cannot be converted to a primitive value",
+                )));
+            }
+            TEMPORAL_PLAIN_DATE_TIME_TO_PLAIN_TIME => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                return temporal_plain_time_object(interp, date_time.to_plain_time())
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TIME_WITH_PLAIN_TIME => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let time = match args.first() {
+                    None => None,
+                    Some(value) if value.is_undefined() => None,
+                    Some(value) => Some(to_temporal_plain_time(
+                        interp,
+                        module,
+                        value.clone(),
+                        Value::undefined(),
+                    )?),
+                };
+                let result = date_time
+                    .with_time(time)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_TIME => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                return temporal_plain_time_object(interp, zoned.to_plain_time())
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_WITH_PLAIN_TIME => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let time = match args.first() {
+                    None => None,
+                    Some(value) if value.is_undefined() => None,
+                    Some(value) => Some(to_temporal_plain_time(
+                        interp,
+                        module,
+                        value.clone(),
+                        Value::undefined(),
+                    )?),
+                };
+                let result = zoned
+                    .with_plain_time_and_provider(
+                        time,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
+            }
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
@@ -2955,6 +3246,236 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
     }
     realm.temporal_duration_proto = Some(duration_prototype);
 
+    let plain_date_time_prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = plain_date_time_prototype.borrow_mut();
+        data.class = "Temporal.PlainDateTime";
+        data.proto = realm.object_proto.clone().map(Value::object);
+    }
+    let plain_date_time_constructor =
+        native_fn_with_length("PlainDateTime", TEMPORAL_PLAIN_DATE_TIME_CTOR, 3);
+    if let Some(function) = plain_date_time_constructor.as_function() {
+        let mut object = function.object.borrow_mut();
+        object.proto = function_proto.clone();
+        object.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(plain_date_time_prototype.clone()),
+                attr: Attribute::read_only(),
+            },
+        );
+        for (name, native, length) in [
+            ("from", TEMPORAL_PLAIN_DATE_TIME_FROM, 1),
+            ("compare", TEMPORAL_PLAIN_DATE_TIME_COMPARE, 2),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            object.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+    }
+    {
+        let mut data = plain_date_time_prototype.borrow_mut();
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: plain_date_time_constructor.clone(),
+                attr: method_attr,
+            },
+        );
+        for (name, native, length) in [
+            ("equals", TEMPORAL_PLAIN_DATE_TIME_EQUALS, 1),
+            ("add", TEMPORAL_PLAIN_DATE_TIME_ADD, 1),
+            ("subtract", TEMPORAL_PLAIN_DATE_TIME_SUBTRACT, 1),
+            ("toPlainDate", TEMPORAL_PLAIN_DATE_TIME_TO_PLAIN_DATE, 0),
+            ("toPlainTime", TEMPORAL_PLAIN_DATE_TIME_TO_PLAIN_TIME, 0),
+            ("withPlainTime", TEMPORAL_PLAIN_DATE_TIME_WITH_PLAIN_TIME, 0),
+            ("toString", TEMPORAL_PLAIN_DATE_TIME_TO_STRING, 0),
+            ("toJSON", TEMPORAL_PLAIN_DATE_TIME_TO_JSON, 0),
+            (
+                "toLocaleString",
+                TEMPORAL_PLAIN_DATE_TIME_TO_LOCALE_STRING,
+                0,
+            ),
+            ("valueOf", TEMPORAL_PLAIN_DATE_TIME_VALUE_OF, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        for (name, native) in [
+            ("year", TEMPORAL_PLAIN_DATE_TIME_YEAR),
+            ("month", TEMPORAL_PLAIN_DATE_TIME_MONTH),
+            ("monthCode", TEMPORAL_PLAIN_DATE_TIME_MONTH_CODE),
+            ("day", TEMPORAL_PLAIN_DATE_TIME_DAY),
+            ("hour", TEMPORAL_PLAIN_DATE_TIME_HOUR),
+            ("minute", TEMPORAL_PLAIN_DATE_TIME_MINUTE),
+            ("second", TEMPORAL_PLAIN_DATE_TIME_SECOND),
+            ("millisecond", TEMPORAL_PLAIN_DATE_TIME_MILLISECOND),
+            ("microsecond", TEMPORAL_PLAIN_DATE_TIME_MICROSECOND),
+            ("nanosecond", TEMPORAL_PLAIN_DATE_TIME_NANOSECOND),
+            ("calendarId", TEMPORAL_PLAIN_DATE_TIME_CALENDAR_ID),
+            ("dayOfWeek", TEMPORAL_PLAIN_DATE_TIME_DAY_OF_WEEK),
+            ("dayOfYear", TEMPORAL_PLAIN_DATE_TIME_DAY_OF_YEAR),
+            ("weekOfYear", TEMPORAL_PLAIN_DATE_TIME_WEEK_OF_YEAR),
+            ("yearOfWeek", TEMPORAL_PLAIN_DATE_TIME_YEAR_OF_WEEK),
+            ("daysInWeek", TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_WEEK),
+            ("daysInMonth", TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_MONTH),
+            ("daysInYear", TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_YEAR),
+            ("monthsInYear", TEMPORAL_PLAIN_DATE_TIME_MONTHS_IN_YEAR),
+            ("inLeapYear", TEMPORAL_PLAIN_DATE_TIME_IN_LEAP_YEAR),
+            ("era", TEMPORAL_PLAIN_DATE_TIME_ERA),
+            ("eraYear", TEMPORAL_PLAIN_DATE_TIME_ERA_YEAR),
+        ] {
+            let getter = native_fn_with_length(&format!("get {name}"), native, 0);
+            if let Some(function) = getter.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(getter),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Temporal.PlainDateTime"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    realm.temporal_plain_date_time_proto = Some(plain_date_time_prototype);
+
+    let plain_time_prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = plain_time_prototype.borrow_mut();
+        data.class = "Temporal.PlainTime";
+        data.proto = realm.object_proto.clone().map(Value::object);
+    }
+    let plain_time_constructor = native_fn_with_length("PlainTime", TEMPORAL_PLAIN_TIME_CTOR, 0);
+    if let Some(function) = plain_time_constructor.as_function() {
+        let mut object = function.object.borrow_mut();
+        object.proto = function_proto.clone();
+        object.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(plain_time_prototype.clone()),
+                attr: Attribute::read_only(),
+            },
+        );
+        for (name, native, length) in [
+            ("from", TEMPORAL_PLAIN_TIME_FROM, 1),
+            ("compare", TEMPORAL_PLAIN_TIME_COMPARE, 2),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            object.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+    }
+    {
+        let mut data = plain_time_prototype.borrow_mut();
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: plain_time_constructor.clone(),
+                attr: method_attr,
+            },
+        );
+        for (name, native, length) in [
+            ("equals", TEMPORAL_PLAIN_TIME_EQUALS, 1),
+            ("add", TEMPORAL_PLAIN_TIME_ADD, 1),
+            ("subtract", TEMPORAL_PLAIN_TIME_SUBTRACT, 1),
+            ("toString", TEMPORAL_PLAIN_TIME_TO_STRING, 0),
+            ("toJSON", TEMPORAL_PLAIN_TIME_TO_JSON, 0),
+            ("toLocaleString", TEMPORAL_PLAIN_TIME_TO_LOCALE_STRING, 0),
+            ("valueOf", TEMPORAL_PLAIN_TIME_VALUE_OF, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        for (name, native) in [
+            ("hour", TEMPORAL_PLAIN_TIME_HOUR),
+            ("minute", TEMPORAL_PLAIN_TIME_MINUTE),
+            ("second", TEMPORAL_PLAIN_TIME_SECOND),
+            ("millisecond", TEMPORAL_PLAIN_TIME_MILLISECOND),
+            ("microsecond", TEMPORAL_PLAIN_TIME_MICROSECOND),
+            ("nanosecond", TEMPORAL_PLAIN_TIME_NANOSECOND),
+        ] {
+            let getter = native_fn_with_length(&format!("get {name}"), native, 0);
+            if let Some(function) = getter.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(getter),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Temporal.PlainTime"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    realm.temporal_plain_time_proto = Some(plain_time_prototype);
+
     let zoned_prototype = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = zoned_prototype.borrow_mut();
@@ -3005,6 +3526,13 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
             ("subtract", TEMPORAL_ZONED_DATE_TIME_SUBTRACT, 1),
             ("withTimeZone", TEMPORAL_ZONED_DATE_TIME_WITH_TIME_ZONE, 1),
             ("toPlainDate", TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_DATE, 0),
+            ("toPlainTime", TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_TIME, 0),
+            (
+                "toPlainDateTime",
+                TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_DATE_TIME,
+                0,
+            ),
+            ("withPlainTime", TEMPORAL_ZONED_DATE_TIME_WITH_PLAIN_TIME, 0),
             ("toString", TEMPORAL_ZONED_DATE_TIME_TO_STRING, 0),
             ("toJSON", TEMPORAL_ZONED_DATE_TIME_TO_JSON, 0),
             (
@@ -3103,6 +3631,8 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         data.proto = realm.object_proto.clone().map(Value::object);
         for (name, value) in [
             ("PlainDate", constructor),
+            ("PlainDateTime", plain_date_time_constructor),
+            ("PlainTime", plain_time_constructor),
             ("Duration", duration_constructor),
             ("ZonedDateTime", zoned_constructor),
         ] {
@@ -5858,6 +6388,68 @@ fn temporal_plain_date_object(
     Ok(Value::object(object))
 }
 
+fn temporal_plain_date_time_value(this: &Value) -> Result<temporal_rs::PlainDateTime, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| match &object.borrow().temporal {
+            Some(js_runtime::object::TemporalValue::PlainDateTime(date_time)) => {
+                Some(date_time.clone())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Temporal.PlainDateTime method called on incompatible receiver",
+            ))
+        })
+}
+
+fn temporal_plain_date_time_object(
+    interp: &Interpreter,
+    date_time: temporal_rs::PlainDateTime,
+) -> Result<Value, InterpError> {
+    let prototype = interp.temporal_plain_date_time_prototype().ok_or_else(|| {
+        InterpError::Internal("Temporal.PlainDateTime prototype is missing".into())
+    })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Temporal.PlainDateTime";
+        data.proto = Some(prototype);
+        data.temporal = Some(js_runtime::object::TemporalValue::PlainDateTime(date_time));
+    }
+    Ok(Value::object(object))
+}
+
+fn temporal_plain_time_value(this: &Value) -> Result<temporal_rs::PlainTime, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| match &object.borrow().temporal {
+            Some(js_runtime::object::TemporalValue::PlainTime(time)) => Some(*time),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Temporal.PlainTime method called on incompatible receiver",
+            ))
+        })
+}
+
+fn temporal_plain_time_object(
+    interp: &Interpreter,
+    time: temporal_rs::PlainTime,
+) -> Result<Value, InterpError> {
+    let prototype = interp
+        .temporal_plain_time_prototype()
+        .ok_or_else(|| InterpError::Internal("Temporal.PlainTime prototype is missing".into()))?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Temporal.PlainTime";
+        data.proto = Some(prototype);
+        data.temporal = Some(js_runtime::object::TemporalValue::PlainTime(time));
+    }
+    Ok(Value::object(object))
+}
+
 fn temporal_integer_field(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -6334,6 +6926,21 @@ fn temporal_calendar_from_value(
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
 
+fn temporal_calendar_identifier_from_value(
+    value: Option<&Value>,
+) -> Result<temporal_rs::Calendar, InterpError> {
+    let Some(value) = value.filter(|value| !value.is_undefined()) else {
+        return Ok(temporal_rs::Calendar::ISO);
+    };
+    let ValueData::String(identifier) = value.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal calendar must be a string",
+        )));
+    };
+    temporal_rs::Calendar::try_from_utf8(identifier.as_bytes())
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
 fn to_temporal_zoned_date_time(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -6436,6 +7043,208 @@ fn temporal_string_field(
         ))));
     };
     Ok(value.to_string())
+}
+
+fn to_temporal_plain_date_time(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+    options: Value,
+) -> Result<temporal_rs::PlainDateTime, InterpError> {
+    if let Ok(date_time) = temporal_plain_date_time_value(&value) {
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(date_time);
+    }
+    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(zoned.to_plain_date_time());
+    }
+    if let ValueData::String(source) = value.data() {
+        let date_time = temporal_rs::PlainDateTime::from_utf8(source.as_bytes())
+            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(date_time);
+    }
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.PlainDateTime input must be a string or object",
+        )));
+    }
+
+    let calendar_value =
+        interp.get_property_value(module, &value, &Value::string("calendar"), &value)?;
+    let calendar = temporal_calendar_from_value(Some(&calendar_value))?;
+    let day = temporal_small_integer_field::<u8>(interp, module, &value, "day")?;
+    let hour = temporal_small_integer_field::<u8>(interp, module, &value, "hour")?;
+    let microsecond = temporal_small_integer_field::<u16>(interp, module, &value, "microsecond")?;
+    let millisecond = temporal_small_integer_field::<u16>(interp, module, &value, "millisecond")?;
+    let minute = temporal_small_integer_field::<u8>(interp, module, &value, "minute")?;
+    let month = temporal_small_integer_field::<u8>(interp, module, &value, "month")?;
+    let month_code_value =
+        interp.get_property_value(module, &value, &Value::string("monthCode"), &value)?;
+    let month_code = if month_code_value.is_undefined() {
+        None
+    } else {
+        Some(
+            temporal_string_field(interp, module, month_code_value, "monthCode")?
+                .parse::<temporal_rs::MonthCode>()
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        )
+    };
+    let nanosecond = temporal_small_integer_field::<u16>(interp, module, &value, "nanosecond")?;
+    let second = temporal_small_integer_field::<u8>(interp, module, &value, "second")?;
+    let year = temporal_integer_field(interp, module, &value, "year")?;
+    let overflow = temporal_overflow_option(interp, module, options)?;
+
+    if year.is_none() || (month.is_none() && month_code.is_none()) || day.is_none() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.PlainDateTime property bag is missing a required field",
+        )));
+    }
+    let fields = temporal_rs::fields::DateTimeFields::new()
+        .with_partial_date(
+            temporal_rs::fields::CalendarFields::new()
+                .with_optional_year(year)
+                .with_optional_month(month)
+                .with_optional_month_code(month_code)
+                .with_optional_day(day),
+        )
+        .with_partial_time(
+            temporal_rs::partial::PartialTime::new()
+                .with_hour(hour)
+                .with_minute(minute)
+                .with_second(second)
+                .with_millisecond(millisecond)
+                .with_microsecond(microsecond)
+                .with_nanosecond(nanosecond),
+        );
+    temporal_rs::PlainDateTime::from_partial(
+        temporal_rs::partial::PartialDateTime { fields, calendar },
+        Some(overflow),
+    )
+    .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn temporal_plain_date_time_getter(this: &Value, native: u16) -> Result<Value, InterpError> {
+    use id::*;
+    let date_time = temporal_plain_date_time_value(this)?;
+    Ok(match native {
+        TEMPORAL_PLAIN_DATE_TIME_YEAR => Value::integer(date_time.year()),
+        TEMPORAL_PLAIN_DATE_TIME_MONTH => Value::integer(i32::from(date_time.month())),
+        TEMPORAL_PLAIN_DATE_TIME_MONTH_CODE => Value::string(date_time.month_code().as_str()),
+        TEMPORAL_PLAIN_DATE_TIME_DAY => Value::integer(i32::from(date_time.day())),
+        TEMPORAL_PLAIN_DATE_TIME_HOUR => Value::integer(i32::from(date_time.hour())),
+        TEMPORAL_PLAIN_DATE_TIME_MINUTE => Value::integer(i32::from(date_time.minute())),
+        TEMPORAL_PLAIN_DATE_TIME_SECOND => Value::integer(i32::from(date_time.second())),
+        TEMPORAL_PLAIN_DATE_TIME_MILLISECOND => Value::integer(i32::from(date_time.millisecond())),
+        TEMPORAL_PLAIN_DATE_TIME_MICROSECOND => Value::integer(i32::from(date_time.microsecond())),
+        TEMPORAL_PLAIN_DATE_TIME_NANOSECOND => Value::integer(i32::from(date_time.nanosecond())),
+        TEMPORAL_PLAIN_DATE_TIME_CALENDAR_ID => Value::string(date_time.calendar().identifier()),
+        TEMPORAL_PLAIN_DATE_TIME_DAY_OF_WEEK => Value::integer(i32::from(date_time.day_of_week())),
+        TEMPORAL_PLAIN_DATE_TIME_DAY_OF_YEAR => Value::integer(i32::from(date_time.day_of_year())),
+        TEMPORAL_PLAIN_DATE_TIME_WEEK_OF_YEAR => date_time
+            .week_of_year()
+            .map_or_else(Value::undefined, |value| Value::integer(i32::from(value))),
+        TEMPORAL_PLAIN_DATE_TIME_YEAR_OF_WEEK => date_time
+            .year_of_week()
+            .map_or_else(Value::undefined, Value::integer),
+        TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_WEEK => {
+            Value::integer(i32::from(date_time.days_in_week()))
+        }
+        TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_MONTH => {
+            Value::integer(i32::from(date_time.days_in_month()))
+        }
+        TEMPORAL_PLAIN_DATE_TIME_DAYS_IN_YEAR => {
+            Value::integer(i32::from(date_time.days_in_year()))
+        }
+        TEMPORAL_PLAIN_DATE_TIME_MONTHS_IN_YEAR => {
+            Value::integer(i32::from(date_time.months_in_year()))
+        }
+        TEMPORAL_PLAIN_DATE_TIME_IN_LEAP_YEAR => Value::boolean(date_time.in_leap_year()),
+        TEMPORAL_PLAIN_DATE_TIME_ERA => date_time
+            .era()
+            .map_or_else(Value::undefined, |value| Value::string(value.to_string())),
+        TEMPORAL_PLAIN_DATE_TIME_ERA_YEAR => date_time
+            .era_year()
+            .map_or_else(Value::undefined, Value::integer),
+        _ => unreachable!("unknown Temporal.PlainDateTime getter"),
+    })
+}
+
+fn to_temporal_plain_time(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+    options: Value,
+) -> Result<temporal_rs::PlainTime, InterpError> {
+    if let Ok(time) = temporal_plain_time_value(&value) {
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(time);
+    }
+    if let Ok(date_time) = temporal_plain_date_time_value(&value) {
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(date_time.to_plain_time());
+    }
+    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(zoned.to_plain_time());
+    }
+    if let ValueData::String(source) = value.data() {
+        let time = temporal_rs::PlainTime::from_utf8(source.as_bytes())
+            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(time);
+    }
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.PlainTime input must be a string or object",
+        )));
+    }
+    let partial = temporal_rs::partial::PartialTime::new()
+        .with_hour(temporal_small_integer_field::<u8>(
+            interp, module, &value, "hour",
+        )?)
+        .with_microsecond(temporal_small_integer_field::<u16>(
+            interp,
+            module,
+            &value,
+            "microsecond",
+        )?)
+        .with_millisecond(temporal_small_integer_field::<u16>(
+            interp,
+            module,
+            &value,
+            "millisecond",
+        )?)
+        .with_minute(temporal_small_integer_field::<u8>(
+            interp, module, &value, "minute",
+        )?)
+        .with_nanosecond(temporal_small_integer_field::<u16>(
+            interp,
+            module,
+            &value,
+            "nanosecond",
+        )?)
+        .with_second(temporal_small_integer_field::<u8>(
+            interp, module, &value, "second",
+        )?);
+    let overflow = temporal_overflow_option(interp, module, options)?;
+    temporal_rs::PlainTime::from_partial(partial, Some(overflow))
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn temporal_plain_time_getter(this: &Value, native: u16) -> Result<Value, InterpError> {
+    use id::*;
+    let time = temporal_plain_time_value(this)?;
+    Ok(match native {
+        TEMPORAL_PLAIN_TIME_HOUR => Value::integer(i32::from(time.hour())),
+        TEMPORAL_PLAIN_TIME_MINUTE => Value::integer(i32::from(time.minute())),
+        TEMPORAL_PLAIN_TIME_SECOND => Value::integer(i32::from(time.second())),
+        TEMPORAL_PLAIN_TIME_MILLISECOND => Value::integer(i32::from(time.millisecond())),
+        TEMPORAL_PLAIN_TIME_MICROSECOND => Value::integer(i32::from(time.microsecond())),
+        TEMPORAL_PLAIN_TIME_NANOSECOND => Value::integer(i32::from(time.nanosecond())),
+        _ => unreachable!("unknown Temporal.PlainTime getter"),
+    })
 }
 
 fn to_temporal_zoned_date_time_with_options(
@@ -9516,19 +10325,7 @@ pub(crate) fn construct_builtin(
                 "Temporal.PlainDate fields are outside the supported range",
             )));
         }
-        let calendar = if let Some(value) = args.get(3).filter(|value| !value.is_undefined()) {
-            let primitive = interp.to_primitive(
-                modules,
-                value.clone(),
-                crate::interp::ToPrimitiveHint::String,
-            )?;
-            let identifier = crate::interp::to_string_of_primitive(&primitive)?;
-            identifier
-                .parse::<temporal_rs::Calendar>()
-                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?
-        } else {
-            temporal_rs::Calendar::ISO
-        };
+        let calendar = temporal_calendar_identifier_from_value(args.get(3))?;
         let date = temporal_rs::PlainDate::try_new(year as i32, month as u8, day as u8, calendar)
             .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
         return temporal_plain_date_object(interp, date).map(Some);
@@ -9561,6 +10358,75 @@ pub(crate) fn construct_builtin(
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
         return temporal_duration_object(interp, duration).map(Some);
     }
+    if native == TEMPORAL_PLAIN_DATE_TIME_CTOR {
+        let mut fields = [0_f64; 9];
+        for (index, field) in fields.iter_mut().enumerate() {
+            let value = args.get(index).cloned().unwrap_or_else(Value::undefined);
+            if index < 3 || !value.is_undefined() {
+                *field = to_integer_or_infinity(interp, modules, value)?;
+            }
+        }
+        if fields.iter().any(|value| !value.is_finite())
+            || fields[0] < i32::MIN as f64
+            || fields[0] > i32::MAX as f64
+            || fields[1..=5]
+                .iter()
+                .any(|value| *value < 0.0 || *value > u8::MAX as f64)
+            || fields[6..]
+                .iter()
+                .any(|value| *value < 0.0 || *value > u16::MAX as f64)
+        {
+            return Err(InterpError::Throw(range_error_value(
+                "Temporal.PlainDateTime fields are outside the supported range",
+            )));
+        }
+        let calendar = temporal_calendar_identifier_from_value(args.get(9))?;
+        let date_time = temporal_rs::PlainDateTime::try_new(
+            fields[0] as i32,
+            fields[1] as u8,
+            fields[2] as u8,
+            fields[3] as u8,
+            fields[4] as u8,
+            fields[5] as u8,
+            fields[6] as u16,
+            fields[7] as u16,
+            fields[8] as u16,
+            calendar,
+        )
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        return temporal_plain_date_time_object(interp, date_time).map(Some);
+    }
+    if native == TEMPORAL_PLAIN_TIME_CTOR {
+        let mut fields = [0_f64; 6];
+        for (index, field) in fields.iter_mut().enumerate() {
+            let value = args.get(index).cloned().unwrap_or_else(Value::undefined);
+            if !value.is_undefined() {
+                *field = to_integer_or_infinity(interp, modules, value)?;
+            }
+        }
+        if fields.iter().any(|value| !value.is_finite())
+            || fields[..3]
+                .iter()
+                .any(|value| *value < 0.0 || *value > u8::MAX as f64)
+            || fields[3..]
+                .iter()
+                .any(|value| *value < 0.0 || *value > u16::MAX as f64)
+        {
+            return Err(InterpError::Throw(range_error_value(
+                "Temporal.PlainTime fields are outside the supported range",
+            )));
+        }
+        let time = temporal_rs::PlainTime::try_new(
+            fields[0] as u8,
+            fields[1] as u8,
+            fields[2] as u8,
+            fields[3] as u16,
+            fields[4] as u16,
+            fields[5] as u16,
+        )
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        return temporal_plain_time_object(interp, time).map(Some);
+    }
     if native == TEMPORAL_ZONED_DATE_TIME_CTOR {
         let nanoseconds = temporal_to_bigint_i128(
             interp,
@@ -9569,7 +10435,7 @@ pub(crate) fn construct_builtin(
         )?;
         let time_zone_value = args.get(1).cloned().unwrap_or_else(Value::undefined);
         let time_zone = temporal_time_zone_from_value(&time_zone_value)?;
-        let calendar = temporal_calendar_from_value(args.get(2))?;
+        let calendar = temporal_calendar_identifier_from_value(args.get(2))?;
         let zoned = temporal_rs::ZonedDateTime::try_new_with_provider(
             nanoseconds,
             time_zone,
@@ -12223,6 +13089,8 @@ fn native_has_construct(id: u16) -> bool {
             | ITERATOR_CTOR
             | TEMPORAL_PLAIN_DATE_CTOR
             | TEMPORAL_DURATION_CTOR
+            | TEMPORAL_PLAIN_DATE_TIME_CTOR
+            | TEMPORAL_PLAIN_TIME_CTOR
             | TEMPORAL_ZONED_DATE_TIME_CTOR
     )
 }

@@ -38,7 +38,7 @@ fn temporal_intrinsic_descriptors_are_not_ordinary_assignments() {
 assert.sameValue(Object.prototype.toString.call(Temporal), "[object Temporal]");
 assert.sameValue(Object.keys(Temporal).length, 0);
 
-for (const name of ["PlainDate", "Duration", "ZonedDateTime"]) {
+for (const name of ["PlainDate", "PlainDateTime", "PlainTime", "Duration", "ZonedDateTime"]) {
   const desc = Object.getOwnPropertyDescriptor(Temporal, name);
   assert.sameValue(desc.writable, true);
   assert.sameValue(desc.enumerable, false);
@@ -53,6 +53,12 @@ assert.sameValue(Temporal.PlainDate.compare.length, 2);
 assert.sameValue(Temporal.Duration.name, "Duration");
 assert.sameValue(Temporal.Duration.length, 0);
 assert.sameValue(Temporal.Duration.compare.length, 2);
+assert.sameValue(Temporal.PlainDateTime.name, "PlainDateTime");
+assert.sameValue(Temporal.PlainDateTime.length, 3);
+assert.sameValue(Temporal.PlainDateTime.compare.length, 2);
+assert.sameValue(Temporal.PlainTime.name, "PlainTime");
+assert.sameValue(Temporal.PlainTime.length, 0);
+assert.sameValue(Temporal.PlainTime.compare.length, 2);
 assert.sameValue(Temporal.ZonedDateTime.name, "ZonedDateTime");
 assert.sameValue(Temporal.ZonedDateTime.length, 2);
 assert.sameValue(Temporal.ZonedDateTime.compare.length, 2);
@@ -62,6 +68,93 @@ assert.sameValue(typeof year.get, "function");
 assert.sameValue(year.set, undefined);
 assert.sameValue(year.enumerable, false);
 assert.sameValue(year.configurable, true);
+"#,
+    ));
+}
+
+#[test]
+fn plain_date_time_core_and_zoned_projection_use_internal_slots() {
+    assert!(pass(
+        r#"
+const dt = new Temporal.PlainDateTime(2024, 2, 29, 23, 58, 57, 123, 456, 789);
+assert.sameValue(dt.year, 2024);
+assert.sameValue(dt.month, 2);
+assert.sameValue(dt.monthCode, "M02");
+assert.sameValue(dt.day, 29);
+assert.sameValue(dt.hour, 23);
+assert.sameValue(dt.minute, 58);
+assert.sameValue(dt.second, 57);
+assert.sameValue(dt.millisecond, 123);
+assert.sameValue(dt.microsecond, 456);
+assert.sameValue(dt.nanosecond, 789);
+assert.sameValue(dt.dayOfWeek, 4);
+assert.sameValue(dt.dayOfYear, 60);
+assert.sameValue(dt.daysInMonth, 29);
+assert.sameValue(dt.daysInYear, 366);
+assert.sameValue(dt.calendarId, "iso8601");
+assert.sameValue(dt.toString(), "2024-02-29T23:58:57.123456789");
+assert.sameValue(dt.toJSON(), dt.toString());
+assert.sameValue(dt.toPlainDate().toString(), "2024-02-29");
+assert.sameValue(Object.getPrototypeOf(dt), Temporal.PlainDateTime.prototype);
+assert.sameValue(Object.prototype.toString.call(dt), "[object Temporal.PlainDateTime]");
+
+const clone = Temporal.PlainDateTime.from(dt);
+assert.notSameValue(clone, dt);
+assert.sameValue(clone.equals(dt), true);
+assert.sameValue(Temporal.PlainDateTime.compare(dt, clone), 0);
+assert.sameValue(Temporal.PlainDateTime.compare(dt, dt.add({ nanoseconds: 1 })), -1);
+assert.sameValue(dt.add({ days: 1 }).toString(), "2024-03-01T23:58:57.123456789");
+assert.sameValue(dt.subtract({ hours: 24 }).toString(), "2024-02-28T23:58:57.123456789");
+
+const zdt = new Temporal.ZonedDateTime(1710055800123456789n, "America/New_York");
+const projected = zdt.toPlainDateTime();
+assert.sameValue(projected.toString(), "2024-03-10T03:30:00.123456789");
+assert.sameValue(Temporal.PlainDateTime.from(zdt).equals(projected), true);
+assert.throws(TypeError, () => Temporal.PlainDateTime(2024, 2, 29));
+assert.throws(TypeError, () => Temporal.PlainDateTime.prototype.year);
+assert.throws(TypeError, () => Temporal.PlainDateTime.prototype.valueOf.call(dt));
+assert.throws(RangeError, () => new Temporal.PlainDateTime(2023, 2, 29));
+"#,
+    ));
+}
+
+#[test]
+fn plain_time_core_and_temporal_projections_share_internal_slots() {
+    assert!(pass(
+        r#"
+const time = new Temporal.PlainTime(23, 58, 57, 123, 456, 789);
+assert.sameValue(time.hour, 23);
+assert.sameValue(time.minute, 58);
+assert.sameValue(time.second, 57);
+assert.sameValue(time.millisecond, 123);
+assert.sameValue(time.microsecond, 456);
+assert.sameValue(time.nanosecond, 789);
+assert.sameValue(time.toString(), "23:58:57.123456789");
+assert.sameValue(time.toJSON(), time.toString());
+assert.sameValue(Object.getPrototypeOf(time), Temporal.PlainTime.prototype);
+assert.sameValue(Object.prototype.toString.call(time), "[object Temporal.PlainTime]");
+
+const clone = Temporal.PlainTime.from(time);
+assert.notSameValue(clone, time);
+assert.sameValue(clone.equals(time), true);
+assert.sameValue(Temporal.PlainTime.compare(time, clone), 0);
+assert.sameValue(time.add({ minutes: 2 }).toString(), "00:00:57.123456789");
+assert.sameValue(time.subtract({ hours: 24 }).equals(time), true);
+
+const dt = new Temporal.PlainDateTime(2024, 2, 29, 23, 58, 57, 123, 456, 789);
+assert.sameValue(dt.toPlainTime().equals(time), true);
+assert.sameValue(dt.withPlainTime({ hour: 4, nanosecond: 9 }).toString(),
+                 "2024-02-29T04:00:00.000000009");
+assert.sameValue(dt.withPlainTime().toString(), "2024-02-29T00:00:00");
+
+const zdt = new Temporal.ZonedDateTime(1710055800123456789n, "America/New_York");
+assert.sameValue(zdt.toPlainTime().toString(), "03:30:00.123456789");
+assert.sameValue(zdt.withPlainTime({ hour: 1, minute: 30 }).hour, 1);
+assert.sameValue(zdt.withPlainTime().hour, 0);
+assert.throws(TypeError, () => Temporal.PlainTime());
+assert.throws(TypeError, () => Temporal.PlainTime.prototype.hour);
+assert.throws(TypeError, () => Temporal.PlainTime.prototype.valueOf.call(time));
+assert.throws(RangeError, () => new Temporal.PlainTime(24));
 "#,
     ));
 }
