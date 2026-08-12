@@ -78,6 +78,8 @@ pub struct Realm {
     pub finalization_registry_proto: Option<JsObject>,
     /// `%IteratorPrototype%` and concrete iterator prototypes.
     pub iterator_proto: Option<JsObject>,
+    pub iterator_helper_proto: Option<JsObject>,
+    pub iterator_wrapper_proto: Option<JsObject>,
     pub array_iterator_proto: Option<JsObject>,
     pub string_iterator_proto: Option<JsObject>,
     pub map_iterator_proto: Option<JsObject>,
@@ -195,6 +197,8 @@ impl Realm {
             weak_ref_proto: None,
             finalization_registry_proto: None,
             iterator_proto: None,
+            iterator_helper_proto: None,
+            iterator_wrapper_proto: None,
             array_iterator_proto: None,
             string_iterator_proto: None,
             map_iterator_proto: None,

@@ -1166,6 +1166,32 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    pub(crate) fn iterator_constructor(&self) -> Option<Value> {
+        self.ctx.realm.borrow().globals.get("Iterator").cloned()
+    }
+
+    pub(crate) fn iterator_prototype_handle(&self) -> Option<js_runtime::object::JsObject> {
+        self.ctx.realm.borrow().iterator_proto.clone()
+    }
+
+    pub(crate) fn iterator_helper_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .iterator_helper_proto
+            .clone()
+            .map(Value::object)
+    }
+
+    pub(crate) fn iterator_wrapper_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .iterator_wrapper_proto
+            .clone()
+            .map(Value::object)
+    }
+
     pub(crate) fn string_iterator_prototype(&self) -> Option<Value> {
         self.ctx
             .realm
@@ -8113,6 +8139,42 @@ impl Interpreter {
             return self.construct_value(modules, bound_target, combined, effective_new_target);
         }
 
+        // `%Iterator%` has deliberately unusual [[Construct]] semantics: it
+        // rejects `new Iterator()` but remains usable as a base class. The
+        // target/newTarget pair is only simultaneously available at this
+        // boundary, so enforce the active-function identity rule here rather
+        // than guessing inside the native body.
+        if matches!(
+            target_function.native,
+            Some(crate::builtins::id::ITERATOR_CTOR)
+        ) {
+            let same_target = match (obj_as_object(&target), obj_as_object(&new_target)) {
+                (Some(target), Some(new_target)) => Rc::ptr_eq(target, new_target),
+                _ => false,
+            };
+            if same_target {
+                return Err(InterpError::Throw(type_error(
+                    "Iterator cannot be constructed directly",
+                )));
+            }
+            let prototype = self.get_property_value(
+                modules,
+                &new_target,
+                &Value::string("prototype"),
+                &new_target,
+            )?;
+            let prototype = if prototype.is_object() {
+                prototype
+            } else {
+                self.function_realm_iterator_prototype(&new_target)?
+            };
+            let instance = js_runtime::object::ObjectData::new_handle();
+            instance.borrow_mut().proto = Some(prototype);
+            let value = Value::object(instance);
+            set_constructor_chain(&value, &target);
+            return Ok(value);
+        }
+
         // Wrapper/collection constructors create branded exotic values in the
         // builtin layer. Their allocation algorithms validate/coerce arguments
         // before OrdinaryCreateFromConstructor observes `newTarget.prototype`,
@@ -8362,6 +8424,28 @@ impl Interpreter {
                 InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
             })?;
         let prototype = context.realm.borrow().date_proto.clone().map(Value::object);
+        Ok(prototype)
+    }
+
+    fn function_realm_iterator_prototype(&self, constructor: &Value) -> Result<Value, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context
+            .realm
+            .borrow()
+            .iterator_proto
+            .clone()
+            .map(Value::object)
+            .ok_or_else(|| InterpError::Internal("Iterator prototype is not initialized".into()))?;
         Ok(prototype)
     }
 

@@ -11,8 +11,9 @@ use crate::interp::{
 };
 use js_runtime::object::{
     ArrayBufferData, Attribute, CollectionData, CollectionIteratorKind, IteratorData,
-    IteratorSource, JsObject, PromiseData, PromiseReaction, PromiseState, PropertyDescriptor,
-    PropertyKey, TypedArrayData, TypedArrayKind,
+    IteratorHelperData, IteratorHelperKind, IteratorHelperState, IteratorSource, JsObject,
+    PromiseData, PromiseReaction, PromiseState, PropertyDescriptor, PropertyKey, TypedArrayData,
+    TypedArrayKind, WrappedIteratorData,
 };
 use js_runtime::value::{JsFunction, JsString, Value, ValueData};
 use std::cell::RefCell;
@@ -447,7 +448,30 @@ pub mod id {
     pub const ENCODE_URI: u16 = 330;
     pub const ENCODE_URI_COMPONENT: u16 = 331;
     pub const STR_REPLACE_ALL: u16 = 332;
-    pub const COUNT: u16 = 333;
+    pub const ITERATOR_CTOR: u16 = 333;
+    pub const ITERATOR_PROTO_CONSTRUCTOR_GET: u16 = 334;
+    pub const ITERATOR_PROTO_CONSTRUCTOR_SET: u16 = 335;
+    pub const ITERATOR_PROTO_TAG_GET: u16 = 336;
+    pub const ITERATOR_PROTO_TAG_SET: u16 = 337;
+    pub const ITERATOR_PROTO_DISPOSE: u16 = 338;
+    pub const ITERATOR_PROTO_MAP: u16 = 339;
+    pub const ITERATOR_HELPER_NEXT: u16 = 340;
+    pub const ITERATOR_HELPER_RETURN: u16 = 341;
+    pub const ITERATOR_PROTO_FILTER: u16 = 342;
+    pub const ITERATOR_PROTO_TAKE: u16 = 343;
+    pub const ITERATOR_PROTO_DROP: u16 = 344;
+    pub const ITERATOR_PROTO_EVERY: u16 = 345;
+    pub const ITERATOR_PROTO_SOME: u16 = 346;
+    pub const ITERATOR_PROTO_FIND: u16 = 347;
+    pub const ITERATOR_PROTO_FOR_EACH: u16 = 348;
+    pub const ITERATOR_PROTO_TO_ARRAY: u16 = 349;
+    pub const ITERATOR_PROTO_REDUCE: u16 = 350;
+    pub const ITERATOR_PROTO_FLAT_MAP: u16 = 351;
+    pub const ITERATOR_FROM: u16 = 352;
+    pub const ITERATOR_WRAPPER_NEXT: u16 = 353;
+    pub const ITERATOR_WRAPPER_RETURN: u16 = 354;
+    pub const ITERATOR_CONCAT: u16 = 355;
+    pub const COUNT: u16 = 356;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1494,6 +1518,84 @@ impl Builtin {
             STRING_PROTO_ITERATOR => return string_proto_iterator(interp, module, &this),
             INDEX_ITERATOR_NEXT => return index_iterator_next(interp, module, &this),
             ITERATOR_IDENTITY => return Ok(NativeResult::Value(this)),
+            ITERATOR_CTOR => {
+                return Err(InterpError::Throw(type_error_value(if is_construct {
+                    "Iterator cannot be constructed directly"
+                } else {
+                    "Iterator cannot be called without a derived newTarget"
+                })))
+            }
+            ITERATOR_PROTO_CONSTRUCTOR_GET => {
+                return Ok(NativeResult::Value(
+                    interp
+                        .iterator_constructor()
+                        .unwrap_or_else(Value::undefined),
+                ))
+            }
+            ITERATOR_PROTO_TAG_GET => return Ok(NativeResult::Value(Value::string("Iterator"))),
+            ITERATOR_PROTO_CONSTRUCTOR_SET | ITERATOR_PROTO_TAG_SET => {
+                return iterator_prototype_setter(interp, &this, &args, self.id)
+            }
+            ITERATOR_PROTO_DISPOSE => return iterator_prototype_dispose(interp, module, &this),
+            ITERATOR_PROTO_MAP => return iterator_prototype_map(interp, module, &this, &args),
+            ITERATOR_PROTO_FILTER => {
+                return iterator_prototype_filter(interp, module, &this, &args)
+            }
+            ITERATOR_PROTO_TAKE => {
+                return iterator_prototype_limit(interp, module, &this, &args, true)
+            }
+            ITERATOR_PROTO_DROP => {
+                return iterator_prototype_limit(interp, module, &this, &args, false)
+            }
+            ITERATOR_PROTO_EVERY => {
+                return iterator_prototype_terminal(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TerminalKind::Every,
+                )
+            }
+            ITERATOR_PROTO_SOME => {
+                return iterator_prototype_terminal(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TerminalKind::Some,
+                )
+            }
+            ITERATOR_PROTO_FIND => {
+                return iterator_prototype_terminal(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TerminalKind::Find,
+                )
+            }
+            ITERATOR_PROTO_FOR_EACH => {
+                return iterator_prototype_terminal(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    TerminalKind::ForEach,
+                )
+            }
+            ITERATOR_PROTO_TO_ARRAY => return iterator_prototype_to_array(interp, module, &this),
+            ITERATOR_PROTO_REDUCE => {
+                return iterator_prototype_reduce(interp, module, &this, &args)
+            }
+            ITERATOR_PROTO_FLAT_MAP => {
+                return iterator_prototype_flat_map(interp, module, &this, &args)
+            }
+            ITERATOR_FROM => return iterator_from(interp, module, &args),
+            ITERATOR_WRAPPER_NEXT => return iterator_wrapper_next(interp, module, &this),
+            ITERATOR_WRAPPER_RETURN => return iterator_wrapper_return(interp, module, &this),
+            ITERATOR_CONCAT => return iterator_concat(interp, module, &args),
+            ITERATOR_HELPER_NEXT => return iterator_helper_next(interp, module, &this),
+            ITERATOR_HELPER_RETURN => return iterator_helper_return(interp, module, &this),
             MAP_PROTO_SET => return map_set(&this, args),
             MAP_PROTO_GET => return map_get(&this, args),
             MAP_PROTO_HAS => return map_has(&this, args),
@@ -9438,6 +9540,7 @@ fn native_has_construct(id: u16) -> bool {
             | AGGREGATE_ERROR_CTOR
             | WEAK_REF_CTOR
             | FINALIZATION_REGISTRY_CTOR
+            | ITERATOR_CTOR
     )
 }
 
@@ -13037,6 +13140,1254 @@ fn make_collection_iterator(
     Value::object(handle)
 }
 
+fn iterator_prototype_setter(
+    interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+    native: u16,
+) -> Result<NativeResult, InterpError> {
+    let receiver = obj_as_object(this).cloned().ok_or_else(|| {
+        InterpError::Throw(type_error_value(
+            "Iterator prototype accessor receiver is not an object",
+        ))
+    })?;
+    let home = interp
+        .iterator_prototype_handle()
+        .ok_or_else(|| InterpError::Internal("Iterator prototype is not initialized".into()))?;
+    if Rc::ptr_eq(&receiver, &home) {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator prototype intrinsic property is read-only",
+        )));
+    }
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    let mut data = receiver.borrow_mut();
+    let descriptor = PropertyDescriptor::Data {
+        value,
+        attr: Attribute {
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        },
+    };
+    if native == id::ITERATOR_PROTO_CONSTRUCTOR_SET {
+        if data.non_extensible && !data.properties.contains_key("constructor") {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator prototype accessor receiver is not extensible",
+            )));
+        }
+        data.insert_string_property("constructor".into(), descriptor);
+    } else {
+        let symbol = js_runtime::value::JsSymbol::to_string_tag().id;
+        if data.non_extensible && !data.symbol_properties.contains_key(&symbol) {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator prototype accessor receiver is not extensible",
+            )));
+        }
+        data.insert_symbol_property(symbol, descriptor);
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn iterator_prototype_dispose(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let method = interp.get_property_value(modules, this, &Value::string("return"), this)?;
+    if !matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+        if !interp.is_callable_value(&method)? {
+            return Err(InterpError::Throw(type_error_value(
+                "iterator return method is not callable",
+            )));
+        }
+        interp.call_value(modules, method, Vec::new(), this.clone())?;
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn close_iterator_preserving_throw(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    iterator: Value,
+) {
+    let Ok(method) =
+        interp.get_property_value(modules, &iterator, &Value::string("return"), &iterator)
+    else {
+        return;
+    };
+    if matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+        return;
+    }
+    if interp.is_callable_value(&method).ok() != Some(true) {
+        return;
+    }
+    let _ = interp.call_value(modules, method, Vec::new(), iterator);
+}
+
+#[derive(Clone)]
+struct DirectIterator {
+    iterator: Value,
+    next_method: Value,
+    done: bool,
+}
+
+fn direct_iterator(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    value: &Value,
+) -> Result<DirectIterator, InterpError> {
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator helper receiver is not an object",
+        )));
+    }
+    let next_method = interp.get_property_value(modules, value, &Value::string("next"), value)?;
+    Ok(DirectIterator {
+        iterator: value.clone(),
+        next_method,
+        done: false,
+    })
+}
+
+fn direct_iterator_step_value(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    record: &mut DirectIterator,
+) -> Result<Option<Value>, InterpError> {
+    if record.done {
+        return Ok(None);
+    }
+    if !interp.is_callable_value(&record.next_method)? {
+        record.done = true;
+        return Err(InterpError::Throw(type_error_value(
+            "iterator.next is not callable",
+        )));
+    }
+    let result = interp.call_value(
+        modules,
+        record.next_method.clone(),
+        Vec::new(),
+        record.iterator.clone(),
+    )?;
+    if !result.is_object() {
+        record.done = true;
+        return Err(InterpError::Throw(type_error_value(
+            "iterator result is not an object",
+        )));
+    }
+    let done = interp.get_property_value(modules, &result, &Value::string("done"), &result)?;
+    if is_truthy(&done) {
+        record.done = true;
+        return Ok(None);
+    }
+    interp
+        .get_property_value(modules, &result, &Value::string("value"), &result)
+        .map(Some)
+}
+
+fn iterator_record_step_value(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    record: &mut js_runtime::value::IteratorRecord,
+) -> Result<Option<Value>, InterpError> {
+    if record.done {
+        return Ok(None);
+    }
+    if !interp.is_callable_value(&record.next_method)? {
+        record.done = true;
+        return Err(InterpError::Throw(type_error_value(
+            "iterator.next is not callable",
+        )));
+    }
+    let result = interp.call_value(
+        modules,
+        record.next_method.clone(),
+        Vec::new(),
+        record.iterator.clone(),
+    )?;
+    if !result.is_object() {
+        record.done = true;
+        return Err(InterpError::Throw(type_error_value(
+            "iterator result is not an object",
+        )));
+    }
+    let done = interp.get_property_value(modules, &result, &Value::string("done"), &result)?;
+    if is_truthy(&done) {
+        record.done = true;
+        return Ok(None);
+    }
+    interp
+        .get_property_value(modules, &result, &Value::string("value"), &result)
+        .map(Some)
+}
+
+fn flat_map_inner_record(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    mapped: Value,
+) -> Result<js_runtime::value::IteratorRecord, InterpError> {
+    if !mapped.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator.prototype.flatMap mapper result is not an object",
+        )));
+    }
+    let method = interp.get_property_value(
+        modules,
+        &mapped,
+        &Value::symbol(js_runtime::value::JsSymbol::iterator()),
+        &mapped,
+    )?;
+    let iterator = if matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+        mapped
+    } else {
+        if !interp.is_callable_value(&method)? {
+            return Err(InterpError::Throw(type_error_value(
+                "flatMap iterator method is not callable",
+            )));
+        }
+        let iterator = interp.call_value(modules, method, Vec::new(), mapped)?;
+        if !iterator.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "flatMap iterator method returned a non-object",
+            )));
+        }
+        iterator
+    };
+    let next_method =
+        interp.get_property_value(modules, &iterator, &Value::string("next"), &iterator)?;
+    Ok(js_runtime::value::IteratorRecord {
+        iterator,
+        next_method,
+        done: false,
+        async_from_sync: false,
+    })
+}
+
+fn close_direct_iterator_normal(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    record: &mut DirectIterator,
+) -> Result<(), InterpError> {
+    if record.done {
+        return Ok(());
+    }
+    record.done = true;
+    let method = interp.get_property_value(
+        modules,
+        &record.iterator,
+        &Value::string("return"),
+        &record.iterator,
+    )?;
+    if matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+        return Ok(());
+    }
+    if !interp.is_callable_value(&method)? {
+        return Err(InterpError::Throw(type_error_value(
+            "iterator return method is not callable",
+        )));
+    }
+    let result = interp.call_value(modules, method, Vec::new(), record.iterator.clone())?;
+    if !result.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "iterator return result is not an object",
+        )));
+    }
+    Ok(())
+}
+
+fn close_direct_iterator_preserving_throw(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    record: &mut DirectIterator,
+) {
+    if record.done {
+        return;
+    }
+    record.done = true;
+    close_iterator_preserving_throw(interp, modules, record.iterator.clone());
+}
+
+fn iterator_prototype_map(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator.prototype.map receiver is not an object",
+        )));
+    }
+    let mapper = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&mapper)? {
+        let original = type_error_value("Iterator.prototype.map mapper is not callable");
+        close_iterator_preserving_throw(interp, modules, this.clone());
+        return Err(InterpError::Throw(original));
+    }
+    // GetIteratorDirect: capture `next` exactly once, without validating
+    // callability until IteratorNext is actually performed.
+    let next_method = interp.get_property_value(modules, this, &Value::string("next"), this)?;
+    let proto = interp.iterator_helper_prototype().ok_or_else(|| {
+        InterpError::Internal("Iterator helper prototype is not initialized".into())
+    })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Iterator Helper";
+        data.proto = Some(proto);
+        data.iterator_helper = Some(IteratorHelperData {
+            iterated: Some(js_runtime::value::IteratorRecord {
+                iterator: this.clone(),
+                next_method,
+                done: false,
+                async_from_sync: false,
+            }),
+            state: IteratorHelperState::SuspendedStart,
+            kind: IteratorHelperKind::Map { mapper, counter: 0 },
+        });
+    }
+    Ok(NativeResult::Value(Value::object(object)))
+}
+
+fn make_iterator_helper(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    iterator: Value,
+    kind: IteratorHelperKind,
+) -> Result<NativeResult, InterpError> {
+    let next_method =
+        interp.get_property_value(modules, &iterator, &Value::string("next"), &iterator)?;
+    let proto = interp.iterator_helper_prototype().ok_or_else(|| {
+        InterpError::Internal("Iterator helper prototype is not initialized".into())
+    })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Iterator Helper";
+        data.proto = Some(proto);
+        data.iterator_helper = Some(IteratorHelperData {
+            iterated: Some(js_runtime::value::IteratorRecord {
+                iterator,
+                next_method,
+                done: false,
+                async_from_sync: false,
+            }),
+            state: IteratorHelperState::SuspendedStart,
+            kind,
+        });
+    }
+    Ok(NativeResult::Value(Value::object(object)))
+}
+
+fn iterator_prototype_filter(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator.prototype.filter receiver is not an object",
+        )));
+    }
+    let predicate = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&predicate)? {
+        let original = type_error_value("Iterator.prototype.filter predicate is not callable");
+        close_iterator_preserving_throw(interp, modules, this.clone());
+        return Err(InterpError::Throw(original));
+    }
+    make_iterator_helper(
+        interp,
+        modules,
+        this.clone(),
+        IteratorHelperKind::Filter {
+            predicate,
+            counter: 0,
+        },
+    )
+}
+
+fn iterator_prototype_flat_map(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator.prototype.flatMap receiver is not an object",
+        )));
+    }
+    let mapper = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&mapper)? {
+        let original = type_error_value("Iterator.prototype.flatMap mapper is not callable");
+        close_iterator_preserving_throw(interp, modules, this.clone());
+        return Err(InterpError::Throw(original));
+    }
+    make_iterator_helper(
+        interp,
+        modules,
+        this.clone(),
+        IteratorHelperKind::FlatMap {
+            mapper,
+            counter: 0,
+            inner: None,
+        },
+    )
+}
+
+fn object_inherits_from(value: &Value, prototype: &JsObject) -> bool {
+    let mut current = obj_as_object(value).cloned();
+    let mut seen = HashSet::new();
+    while let Some(object) = current {
+        let identity = Rc::as_ptr(&object) as usize;
+        if !seen.insert(identity) {
+            return false;
+        }
+        if Rc::ptr_eq(&object, prototype) {
+            return true;
+        }
+        current = object
+            .borrow()
+            .proto
+            .as_ref()
+            .and_then(obj_as_object)
+            .cloned();
+    }
+    false
+}
+
+fn iterator_from(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let source = args.first().cloned().unwrap_or_else(Value::undefined);
+    let source = match source.data() {
+        // Keep the primitive receiver through observable [[Get]]/Call. The
+        // property walk boxes only for lookup, so a String.prototype accessor
+        // still receives the original primitive as `this`.
+        ValueData::String(_) => source,
+        _ if source.is_object() => source,
+        _ => {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator.from input is not an object or string",
+            )))
+        }
+    };
+    let iterator_method = interp.get_property_value(
+        modules,
+        &source,
+        &Value::symbol(js_runtime::value::JsSymbol::iterator()),
+        &source,
+    )?;
+    let iterator = if matches!(
+        iterator_method.data(),
+        ValueData::Undefined | ValueData::Null
+    ) {
+        source
+    } else {
+        if !interp.is_callable_value(&iterator_method)? {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator.from iterator method is not callable",
+            )));
+        }
+        let iterator = interp.call_value(modules, iterator_method, Vec::new(), source)?;
+        if !iterator.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator.from iterator method returned a non-object",
+            )));
+        }
+        iterator
+    };
+    let next_method =
+        interp.get_property_value(modules, &iterator, &Value::string("next"), &iterator)?;
+    let iterator_proto = interp
+        .iterator_prototype_handle()
+        .ok_or_else(|| InterpError::Internal("Iterator prototype is not initialized".into()))?;
+    if object_inherits_from(&iterator, &iterator_proto) {
+        return Ok(NativeResult::Value(iterator));
+    }
+    let proto = interp.iterator_wrapper_prototype().ok_or_else(|| {
+        InterpError::Internal("Iterator wrapper prototype is not initialized".into())
+    })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Iterator";
+        data.proto = Some(proto);
+        data.wrapped_iterator = Some(WrappedIteratorData {
+            iterator,
+            next_method,
+        });
+    }
+    Ok(NativeResult::Value(Value::object(object)))
+}
+
+fn iterator_concat(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let mut iterables = Vec::with_capacity(args.len());
+    for item in args {
+        if !item.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator.concat item is not an object",
+            )));
+        }
+        let method = interp.get_property_value(
+            modules,
+            item,
+            &Value::symbol(js_runtime::value::JsSymbol::iterator()),
+            item,
+        )?;
+        if matches!(method.data(), ValueData::Undefined | ValueData::Null)
+            || !interp.is_callable_value(&method)?
+        {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator.concat item is not iterable",
+            )));
+        }
+        iterables.push((item.clone(), method));
+    }
+    let proto = interp.iterator_helper_prototype().ok_or_else(|| {
+        InterpError::Internal("Iterator helper prototype is not initialized".into())
+    })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Iterator Helper";
+        data.proto = Some(proto);
+        data.iterator_helper = Some(IteratorHelperData {
+            iterated: None,
+            state: IteratorHelperState::SuspendedStart,
+            kind: IteratorHelperKind::Concat {
+                iterables,
+                index: 0,
+                inner: None,
+            },
+        });
+    }
+    Ok(NativeResult::Value(Value::object(object)))
+}
+
+fn wrapped_iterator(this: &Value) -> Result<WrappedIteratorData, InterpError> {
+    obj_as_object(this)
+        .and_then(|object| object.borrow().wrapped_iterator.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Iterator wrapper receiver has no [[Iterated]] slot",
+            ))
+        })
+}
+
+fn iterator_wrapper_next(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let wrapped = wrapped_iterator(this)?;
+    if !interp.is_callable_value(&wrapped.next_method)? {
+        return Err(InterpError::Throw(type_error_value(
+            "iterator.next is not callable",
+        )));
+    }
+    let result = interp.call_value(modules, wrapped.next_method, Vec::new(), wrapped.iterator)?;
+    if !result.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "iterator result is not an object",
+        )));
+    }
+    Ok(NativeResult::Value(result))
+}
+
+fn iterator_wrapper_return(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let wrapped = wrapped_iterator(this)?;
+    let method = interp.get_property_value(
+        modules,
+        &wrapped.iterator,
+        &Value::string("return"),
+        &wrapped.iterator,
+    )?;
+    if matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+        return Ok(NativeResult::Value(crate::interp::iter_result(
+            Value::undefined(),
+            true,
+        )));
+    }
+    if !interp.is_callable_value(&method)? {
+        return Err(InterpError::Throw(type_error_value(
+            "iterator return method is not callable",
+        )));
+    }
+    let result = interp.call_value(modules, method, Vec::new(), wrapped.iterator)?;
+    if !result.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "iterator return result is not an object",
+        )));
+    }
+    Ok(NativeResult::Value(result))
+}
+
+fn iterator_prototype_limit(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    take: bool,
+) -> Result<NativeResult, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator helper receiver is not an object",
+        )));
+    }
+    let raw_limit = args.first().cloned().unwrap_or_else(Value::undefined);
+    let converted = (|| -> Result<f64, InterpError> {
+        let primitive =
+            interp.to_primitive(modules, raw_limit, crate::interp::ToPrimitiveHint::Number)?;
+        let number = crate::interp::to_number_of_primitive(&primitive)?;
+        let number = match number.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            _ => unreachable!("ToNumber returned a non-number"),
+        };
+        if number.is_nan() {
+            return Err(InterpError::Throw(range_error_value(
+                "Iterator helper limit must be a non-negative number",
+            )));
+        }
+        let integer = if number == 0.0 { 0.0 } else { number.trunc() };
+        if integer < 0.0 {
+            return Err(InterpError::Throw(range_error_value(
+                "Iterator helper limit must be a non-negative number",
+            )));
+        }
+        Ok(integer)
+    })();
+    let limit = match converted {
+        Ok(limit) => limit,
+        Err(error) => {
+            close_iterator_preserving_throw(interp, modules, this.clone());
+            return Err(error);
+        }
+    };
+    make_iterator_helper(
+        interp,
+        modules,
+        this.clone(),
+        if take {
+            IteratorHelperKind::Take { remaining: limit }
+        } else {
+            IteratorHelperKind::Drop { remaining: limit }
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum TerminalKind {
+    Every,
+    Some,
+    Find,
+    ForEach,
+}
+
+fn iterator_prototype_terminal(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    kind: TerminalKind,
+) -> Result<NativeResult, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator helper receiver is not an object",
+        )));
+    }
+    let callback = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&callback)? {
+        let original = type_error_value("Iterator helper callback is not callable");
+        close_iterator_preserving_throw(interp, modules, this.clone());
+        return Err(InterpError::Throw(original));
+    }
+    let mut record = direct_iterator(interp, modules, this)?;
+    let mut counter = 0_u64;
+    loop {
+        let value = match direct_iterator_step_value(interp, modules, &mut record) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                let result = match kind {
+                    TerminalKind::Every => Value::boolean(true),
+                    TerminalKind::Some => Value::boolean(false),
+                    TerminalKind::Find | TerminalKind::ForEach => Value::undefined(),
+                };
+                return Ok(NativeResult::Value(result));
+            }
+            Err(error) => return Err(error),
+        };
+        let selected = match interp.call_value(
+            modules,
+            callback.clone(),
+            vec![value.clone(), Value::number(counter as f64)],
+            Value::undefined(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                close_direct_iterator_preserving_throw(interp, modules, &mut record);
+                return Err(error);
+            }
+        };
+        counter = counter.checked_add(1).ok_or_else(|| {
+            InterpError::Throw(range_error_value("Iterator helper counter overflowed"))
+        })?;
+        let truthy = is_truthy(&selected);
+        let early = match kind {
+            TerminalKind::Every if !truthy => Some(Value::boolean(false)),
+            TerminalKind::Some if truthy => Some(Value::boolean(true)),
+            TerminalKind::Find if truthy => Some(value),
+            TerminalKind::ForEach
+            | TerminalKind::Every
+            | TerminalKind::Some
+            | TerminalKind::Find => None,
+        };
+        if let Some(result) = early {
+            close_direct_iterator_normal(interp, modules, &mut record)?;
+            return Ok(NativeResult::Value(result));
+        }
+    }
+}
+
+fn iterator_prototype_to_array(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let mut record = direct_iterator(interp, modules, this)?;
+    let mut values = Vec::new();
+    loop {
+        match direct_iterator_step_value(interp, modules, &mut record) {
+            Ok(Some(value)) => values.push(value),
+            Ok(None) => {
+                return Ok(NativeResult::Value(make_array(
+                    values,
+                    interp.array_prototype(),
+                )))
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn iterator_prototype_reduce(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator.prototype.reduce receiver is not an object",
+        )));
+    }
+    let reducer = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&reducer)? {
+        let original = type_error_value("Iterator.prototype.reduce reducer is not callable");
+        close_iterator_preserving_throw(interp, modules, this.clone());
+        return Err(InterpError::Throw(original));
+    }
+    let mut record = direct_iterator(interp, modules, this)?;
+    let has_initial = args.len() > 1;
+    let mut accumulator = if has_initial {
+        args[1].clone()
+    } else {
+        match direct_iterator_step_value(interp, modules, &mut record)? {
+            Some(value) => value,
+            None => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Reduce of empty iterator with no initial value",
+                )))
+            }
+        }
+    };
+    let mut counter = if has_initial { 0_u64 } else { 1_u64 };
+    loop {
+        let value = match direct_iterator_step_value(interp, modules, &mut record) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(NativeResult::Value(accumulator)),
+            Err(error) => return Err(error),
+        };
+        accumulator = match interp.call_value(
+            modules,
+            reducer.clone(),
+            vec![accumulator, value, Value::number(counter as f64)],
+            Value::undefined(),
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                close_direct_iterator_preserving_throw(interp, modules, &mut record);
+                return Err(error);
+            }
+        };
+        counter = counter.checked_add(1).ok_or_else(|| {
+            InterpError::Throw(range_error_value("Iterator helper counter overflowed"))
+        })?;
+    }
+}
+
+fn iterator_helper_handle(this: &Value) -> Result<JsObject, InterpError> {
+    let object = obj_as_object(this).cloned().ok_or_else(|| {
+        InterpError::Throw(type_error_value(
+            "Iterator Helper receiver is not an object",
+        ))
+    })?;
+    if object.borrow().iterator_helper.is_none() {
+        return Err(InterpError::Throw(type_error_value(
+            "Iterator Helper receiver has no helper state",
+        )));
+    }
+    Ok(object)
+}
+
+fn finish_iterator_helper(object: &JsObject) {
+    if let Some(helper) = object.borrow_mut().iterator_helper.as_mut() {
+        helper.state = IteratorHelperState::Completed;
+        if let Some(iterated) = helper.iterated.as_mut() {
+            iterated.done = true;
+        }
+    }
+}
+
+fn iterator_concat_next(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    object: &JsObject,
+) -> Result<NativeResult, InterpError> {
+    loop {
+        let (inner, next_item) = {
+            let data = object.borrow();
+            let IteratorHelperKind::Concat {
+                iterables,
+                index,
+                inner,
+            } = &data.iterator_helper.as_ref().unwrap().kind
+            else {
+                unreachable!()
+            };
+            (inner.clone(), iterables.get(*index).cloned())
+        };
+        if let Some(mut inner) = inner {
+            match iterator_record_step_value(interp, modules, &mut inner)? {
+                Some(value) => {
+                    let mut data = object.borrow_mut();
+                    let helper = data.iterator_helper.as_mut().unwrap();
+                    if let IteratorHelperKind::Concat { inner: slot, .. } = &mut helper.kind {
+                        *slot = Some(inner);
+                    }
+                    helper.state = IteratorHelperState::SuspendedYield;
+                    return Ok(NativeResult::Value(crate::interp::iter_result(
+                        value, false,
+                    )));
+                }
+                None => {
+                    let mut data = object.borrow_mut();
+                    if let IteratorHelperKind::Concat { index, inner, .. } =
+                        &mut data.iterator_helper.as_mut().unwrap().kind
+                    {
+                        *index += 1;
+                        *inner = None;
+                    }
+                    continue;
+                }
+            }
+        }
+        let Some((iterable, method)) = next_item else {
+            finish_iterator_helper(object);
+            return Ok(NativeResult::Value(crate::interp::iter_result(
+                Value::undefined(),
+                true,
+            )));
+        };
+        let iterator = interp.call_value(modules, method, Vec::new(), iterable)?;
+        if !iterator.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "Iterator.concat iterator method returned a non-object",
+            )));
+        }
+        let next_method =
+            interp.get_property_value(modules, &iterator, &Value::string("next"), &iterator)?;
+        let mut data = object.borrow_mut();
+        if let IteratorHelperKind::Concat { inner, .. } =
+            &mut data.iterator_helper.as_mut().unwrap().kind
+        {
+            *inner = Some(js_runtime::value::IteratorRecord {
+                iterator,
+                next_method,
+                done: false,
+                async_from_sync: false,
+            });
+        }
+    }
+}
+
+fn helper_inner_record(
+    helper: &mut IteratorHelperData,
+) -> Option<js_runtime::value::IteratorRecord> {
+    match &mut helper.kind {
+        IteratorHelperKind::FlatMap { inner, .. } | IteratorHelperKind::Concat { inner, .. } => {
+            inner.take()
+        }
+        _ => None,
+    }
+}
+
+fn iterator_helper_next(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let object = iterator_helper_handle(this)?;
+    let (iterator, next_method) = {
+        let mut data = object.borrow_mut();
+        let helper = data.iterator_helper.as_mut().unwrap();
+        match helper.state {
+            IteratorHelperState::Executing => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Iterator Helper is already executing",
+                )))
+            }
+            IteratorHelperState::Completed => {
+                return Ok(NativeResult::Value(crate::interp::iter_result(
+                    Value::undefined(),
+                    true,
+                )))
+            }
+            IteratorHelperState::SuspendedStart | IteratorHelperState::SuspendedYield => {}
+        }
+        helper.state = IteratorHelperState::Executing;
+        if matches!(helper.kind, IteratorHelperKind::Concat { .. }) {
+            drop(data);
+            let outcome = iterator_concat_next(interp, modules, &object);
+            if outcome.is_err() {
+                let inner = {
+                    let mut data = object.borrow_mut();
+                    helper_inner_record(data.iterator_helper.as_mut().unwrap())
+                };
+                if let Some(inner) = inner.filter(|inner| !inner.done) {
+                    close_iterator_preserving_throw(interp, modules, inner.iterator);
+                }
+                finish_iterator_helper(&object);
+            }
+            return outcome;
+        }
+        let iterated = helper.iterated.as_ref().ok_or_else(|| {
+            InterpError::Internal("Iterator helper kind has no outer iterator".into())
+        })?;
+        (iterated.iterator.clone(), iterated.next_method.clone())
+    };
+
+    let outcome = (|| -> Result<NativeResult, InterpError> {
+        if !interp.is_callable_value(&next_method)? {
+            return Err(InterpError::Throw(type_error_value(
+                "iterator.next is not callable",
+            )));
+        }
+        loop {
+            let inner = {
+                let data = object.borrow();
+                match &data.iterator_helper.as_ref().unwrap().kind {
+                    IteratorHelperKind::FlatMap { inner, .. } => inner.clone(),
+                    _ => None,
+                }
+            };
+            if let Some(mut inner) = inner {
+                match iterator_record_step_value(interp, modules, &mut inner)? {
+                    Some(value) => {
+                        let mut data = object.borrow_mut();
+                        let helper = data.iterator_helper.as_mut().unwrap();
+                        if let IteratorHelperKind::FlatMap { inner: slot, .. } = &mut helper.kind {
+                            *slot = Some(inner);
+                        }
+                        helper.state = IteratorHelperState::SuspendedYield;
+                        return Ok(NativeResult::Value(crate::interp::iter_result(
+                            value, false,
+                        )));
+                    }
+                    None => {
+                        let mut data = object.borrow_mut();
+                        if let IteratorHelperKind::FlatMap { inner: slot, .. } =
+                            &mut data.iterator_helper.as_mut().unwrap().kind
+                        {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            let should_close_take = {
+                let data = object.borrow();
+                matches!(
+                    data.iterator_helper.as_ref().unwrap().kind,
+                    IteratorHelperKind::Take { remaining } if remaining == 0.0
+                )
+            };
+            if should_close_take {
+                let method = interp.get_property_value(
+                    modules,
+                    &iterator,
+                    &Value::string("return"),
+                    &iterator,
+                )?;
+                if !matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+                    if !interp.is_callable_value(&method)? {
+                        return Err(InterpError::Throw(type_error_value(
+                            "iterator return method is not callable",
+                        )));
+                    }
+                    let close = interp.call_value(modules, method, Vec::new(), iterator.clone())?;
+                    if !close.is_object() {
+                        return Err(InterpError::Throw(type_error_value(
+                            "iterator return result is not an object",
+                        )));
+                    }
+                }
+                finish_iterator_helper(&object);
+                return Ok(NativeResult::Value(crate::interp::iter_result(
+                    Value::undefined(),
+                    true,
+                )));
+            }
+
+            let result =
+                interp.call_value(modules, next_method.clone(), Vec::new(), iterator.clone())?;
+            if !result.is_object() {
+                return Err(InterpError::Throw(type_error_value(
+                    "iterator result is not an object",
+                )));
+            }
+            let done =
+                interp.get_property_value(modules, &result, &Value::string("done"), &result)?;
+            if is_truthy(&done) {
+                finish_iterator_helper(&object);
+                return Ok(NativeResult::Value(crate::interp::iter_result(
+                    Value::undefined(),
+                    true,
+                )));
+            }
+            let value =
+                interp.get_property_value(modules, &result, &Value::string("value"), &result)?;
+            let action = {
+                let data = object.borrow();
+                data.iterator_helper.as_ref().unwrap().kind.clone()
+            };
+            match action {
+                IteratorHelperKind::Map { mapper, counter } => {
+                    let mapped = interp.call_value(
+                        modules,
+                        mapper,
+                        vec![value, Value::number(counter as f64)],
+                        Value::undefined(),
+                    )?;
+                    let mut data = object.borrow_mut();
+                    let helper = data.iterator_helper.as_mut().unwrap();
+                    if let IteratorHelperKind::Map { counter, .. } = &mut helper.kind {
+                        *counter = counter.checked_add(1).ok_or_else(|| {
+                            InterpError::Throw(range_error_value(
+                                "Iterator helper counter overflowed",
+                            ))
+                        })?;
+                    }
+                    helper.state = IteratorHelperState::SuspendedYield;
+                    return Ok(NativeResult::Value(crate::interp::iter_result(
+                        mapped, false,
+                    )));
+                }
+                IteratorHelperKind::Filter { predicate, counter } => {
+                    let selected = interp.call_value(
+                        modules,
+                        predicate,
+                        vec![value.clone(), Value::number(counter as f64)],
+                        Value::undefined(),
+                    )?;
+                    let mut data = object.borrow_mut();
+                    let helper = data.iterator_helper.as_mut().unwrap();
+                    if let IteratorHelperKind::Filter { counter, .. } = &mut helper.kind {
+                        *counter = counter.checked_add(1).ok_or_else(|| {
+                            InterpError::Throw(range_error_value(
+                                "Iterator helper counter overflowed",
+                            ))
+                        })?;
+                    }
+                    if is_truthy(&selected) {
+                        helper.state = IteratorHelperState::SuspendedYield;
+                        return Ok(NativeResult::Value(crate::interp::iter_result(
+                            value, false,
+                        )));
+                    }
+                }
+                IteratorHelperKind::Take { remaining } => {
+                    let mut data = object.borrow_mut();
+                    let helper = data.iterator_helper.as_mut().unwrap();
+                    if let IteratorHelperKind::Take { remaining } = &mut helper.kind {
+                        if remaining.is_finite() {
+                            *remaining -= 1.0;
+                        }
+                    }
+                    debug_assert!(remaining > 0.0);
+                    helper.state = IteratorHelperState::SuspendedYield;
+                    return Ok(NativeResult::Value(crate::interp::iter_result(
+                        value, false,
+                    )));
+                }
+                IteratorHelperKind::Drop { remaining } => {
+                    let mut data = object.borrow_mut();
+                    let helper = data.iterator_helper.as_mut().unwrap();
+                    if let IteratorHelperKind::Drop { remaining } = &mut helper.kind {
+                        if *remaining > 0.0 {
+                            if remaining.is_finite() {
+                                *remaining -= 1.0;
+                            }
+                            continue;
+                        }
+                    }
+                    debug_assert!(remaining == 0.0);
+                    helper.state = IteratorHelperState::SuspendedYield;
+                    return Ok(NativeResult::Value(crate::interp::iter_result(
+                        value, false,
+                    )));
+                }
+                IteratorHelperKind::FlatMap {
+                    mapper,
+                    counter,
+                    inner: _,
+                } => {
+                    let mapped = interp.call_value(
+                        modules,
+                        mapper,
+                        vec![value, Value::number(counter as f64)],
+                        Value::undefined(),
+                    )?;
+                    let inner = flat_map_inner_record(interp, modules, mapped)?;
+                    let mut data = object.borrow_mut();
+                    let helper = data.iterator_helper.as_mut().unwrap();
+                    if let IteratorHelperKind::FlatMap {
+                        counter,
+                        inner: slot,
+                        ..
+                    } = &mut helper.kind
+                    {
+                        *counter = counter.checked_add(1).ok_or_else(|| {
+                            InterpError::Throw(range_error_value(
+                                "Iterator helper counter overflowed",
+                            ))
+                        })?;
+                        *slot = Some(inner);
+                    }
+                }
+                IteratorHelperKind::Concat { .. } => {
+                    unreachable!("concat helpers use the multi-source driver")
+                }
+            }
+        }
+    })();
+
+    if outcome.is_err() {
+        finish_iterator_helper(&object);
+        close_iterator_preserving_throw(interp, modules, iterator);
+    }
+    outcome
+}
+
+fn iterator_helper_return(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let object = iterator_helper_handle(this)?;
+    let (iterator, inner) = {
+        let mut data = object.borrow_mut();
+        let helper = data.iterator_helper.as_mut().unwrap();
+        match helper.state {
+            IteratorHelperState::Executing => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Iterator Helper is already executing",
+                )))
+            }
+            IteratorHelperState::Completed => {
+                return Ok(NativeResult::Value(crate::interp::iter_result(
+                    Value::undefined(),
+                    true,
+                )))
+            }
+            IteratorHelperState::SuspendedStart | IteratorHelperState::SuspendedYield => {}
+        }
+        helper.state = IteratorHelperState::Executing;
+        if let Some(iterated) = helper.iterated.as_mut() {
+            iterated.done = true;
+        }
+        let inner = helper_inner_record(helper);
+        let iterator = helper
+            .iterated
+            .as_ref()
+            .map(|iterated| iterated.iterator.clone())
+            .unwrap_or_else(Value::undefined);
+        (iterator, inner)
+    };
+    if let Some(inner) = inner.filter(|inner| !inner.done) {
+        let mut direct = DirectIterator {
+            iterator: inner.iterator,
+            next_method: inner.next_method,
+            done: false,
+        };
+        if let Err(error) = close_direct_iterator_normal(interp, modules, &mut direct) {
+            close_iterator_preserving_throw(interp, modules, iterator);
+            finish_iterator_helper(&object);
+            return Err(error);
+        }
+    }
+    if iterator.is_undefined() {
+        finish_iterator_helper(&object);
+        return Ok(NativeResult::Value(crate::interp::iter_result(
+            Value::undefined(),
+            true,
+        )));
+    }
+    let method =
+        match interp.get_property_value(modules, &iterator, &Value::string("return"), &iterator) {
+            Ok(method) => method,
+            Err(error) => {
+                finish_iterator_helper(&object);
+                return Err(error);
+            }
+        };
+    if !matches!(method.data(), ValueData::Undefined | ValueData::Null) {
+        if !interp.is_callable_value(&method)? {
+            return Err(InterpError::Throw(type_error_value(
+                "iterator return method is not callable",
+            )));
+        }
+        let result = match interp.call_value(modules, method, Vec::new(), iterator) {
+            Ok(result) => result,
+            Err(error) => {
+                finish_iterator_helper(&object);
+                return Err(error);
+            }
+        };
+        if !result.is_object() {
+            return Err(InterpError::Throw(type_error_value(
+                "iterator return result is not an object",
+            )));
+        }
+    }
+    finish_iterator_helper(&object);
+    Ok(NativeResult::Value(crate::interp::iter_result(
+        Value::undefined(),
+        true,
+    )))
+}
+
 /// Install iterator and collection intrinsics on the real per-realm
 /// prototypes: `%ArrayPrototype%` gets the array-dispatch iterator and
 /// `%StringPrototype%` gets the string-dispatch iterator. They must NOT live
@@ -13155,11 +14506,170 @@ pub fn install_iterator_builtins(
 
     let iterator_proto = js_runtime::object::ObjectData::new_handle();
     iterator_proto.borrow_mut().proto = realm.object_proto.clone().map(Value::object);
+    if let Some(generator_proto) = &realm.generator_proto {
+        generator_proto.borrow_mut().proto = Some(Value::object(iterator_proto.clone()));
+    }
+
+    // `%Iterator%` is subclassable but rejects both an ordinary call and a
+    // direct `new Iterator()`. `Interpreter::construct_value` handles the one
+    // permitted case (a distinct derived newTarget) before native dispatch.
+    let iterator_constructor = native_fn_with_length("Iterator", id::ITERATOR_CTOR, 0);
+    if let Some(function) = iterator_constructor.as_function() {
+        let mut object = function.object.borrow_mut();
+        object.proto = realm.function_proto.clone();
+        object.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(iterator_proto.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    realm
+        .globals
+        .insert("Iterator".into(), iterator_constructor.clone());
+    if let Some(function) = iterator_constructor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "from".into(),
+            PropertyDescriptor::Data {
+                value: make_method("from", id::ITERATOR_FROM, 1),
+                attr: method_attr,
+            },
+        );
+        function.object.borrow_mut().insert_string_property(
+            "concat".into(),
+            PropertyDescriptor::Data {
+                value: make_method("concat", id::ITERATOR_CONCAT, 0),
+                attr: method_attr,
+            },
+        );
+    }
+
+    let constructor_get = make_method("get constructor", id::ITERATOR_PROTO_CONSTRUCTOR_GET, 0);
+    let constructor_set = make_method("set constructor", id::ITERATOR_PROTO_CONSTRUCTOR_SET, 1);
+    iterator_proto.borrow_mut().insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Accessor {
+            get: Some(constructor_get),
+            set: Some(constructor_set),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    let tag_get = make_method("get [Symbol.toStringTag]", id::ITERATOR_PROTO_TAG_GET, 0);
+    let tag_set = make_method("set [Symbol.toStringTag]", id::ITERATOR_PROTO_TAG_SET, 1);
+    iterator_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::to_string_tag().id,
+        PropertyDescriptor::Accessor {
+            get: Some(tag_get),
+            set: Some(tag_set),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    install_method(
+        &iterator_proto,
+        "map",
+        make_method("map", id::ITERATOR_PROTO_MAP, 1),
+    );
+    install_method(
+        &iterator_proto,
+        "filter",
+        make_method("filter", id::ITERATOR_PROTO_FILTER, 1),
+    );
+    install_method(
+        &iterator_proto,
+        "take",
+        make_method("take", id::ITERATOR_PROTO_TAKE, 1),
+    );
+    install_method(
+        &iterator_proto,
+        "drop",
+        make_method("drop", id::ITERATOR_PROTO_DROP, 1),
+    );
+    for (name, native, length) in [
+        ("every", id::ITERATOR_PROTO_EVERY, 1),
+        ("some", id::ITERATOR_PROTO_SOME, 1),
+        ("find", id::ITERATOR_PROTO_FIND, 1),
+        ("forEach", id::ITERATOR_PROTO_FOR_EACH, 1),
+        ("toArray", id::ITERATOR_PROTO_TO_ARRAY, 0),
+        ("reduce", id::ITERATOR_PROTO_REDUCE, 1),
+        ("flatMap", id::ITERATOR_PROTO_FLAT_MAP, 1),
+    ] {
+        install_method(&iterator_proto, name, make_method(name, native, length));
+    }
+
+    let iterator_helper_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut helper = iterator_helper_proto.borrow_mut();
+        helper.proto = Some(Value::object(iterator_proto.clone()));
+        helper.insert_string_property(
+            "next".into(),
+            PropertyDescriptor::Data {
+                value: make_method("next", id::ITERATOR_HELPER_NEXT, 0),
+                attr: method_attr,
+            },
+        );
+        helper.insert_string_property(
+            "return".into(),
+            PropertyDescriptor::Data {
+                value: make_method("return", id::ITERATOR_HELPER_RETURN, 0),
+                attr: method_attr,
+            },
+        );
+        helper.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Iterator Helper"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    let iterator_wrapper_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut wrapper = iterator_wrapper_proto.borrow_mut();
+        wrapper.proto = Some(Value::object(iterator_proto.clone()));
+        wrapper.insert_string_property(
+            "next".into(),
+            PropertyDescriptor::Data {
+                value: make_method("next", id::ITERATOR_WRAPPER_NEXT, 0),
+                attr: method_attr,
+            },
+        );
+        wrapper.insert_string_property(
+            "return".into(),
+            PropertyDescriptor::Data {
+                value: make_method("return", id::ITERATOR_WRAPPER_RETURN, 0),
+                attr: method_attr,
+            },
+        );
+    }
     let iterator_identity = make_method("[Symbol.iterator]", id::ITERATOR_IDENTITY, 0);
     iterator_proto.borrow_mut().insert_symbol_property(
         js_runtime::value::JsSymbol::iterator().id,
         PropertyDescriptor::Data {
             value: iterator_identity,
+            attr: method_attr,
+        },
+    );
+    iterator_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::dispose().id,
+        PropertyDescriptor::Data {
+            value: make_method("[Symbol.dispose]", id::ITERATOR_PROTO_DISPOSE, 0),
             attr: method_attr,
         },
     );
@@ -13788,6 +15298,8 @@ pub fn install_iterator_builtins(
     }
 
     realm.iterator_proto = Some(iterator_proto);
+    realm.iterator_helper_proto = Some(iterator_helper_proto);
+    realm.iterator_wrapper_proto = Some(iterator_wrapper_proto);
     realm.array_iterator_proto = Some(array_iterator_proto);
     realm.string_iterator_proto = Some(string_iterator_proto);
     realm.map_iterator_proto = Some(map_iterator_proto);

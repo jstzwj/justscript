@@ -185,6 +185,58 @@ pub struct IteratorData {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IteratorHelperState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+#[derive(Clone, Debug)]
+pub enum IteratorHelperKind {
+    Map {
+        mapper: Value,
+        counter: u64,
+    },
+    Filter {
+        predicate: Value,
+        counter: u64,
+    },
+    Take {
+        remaining: f64,
+    },
+    Drop {
+        remaining: f64,
+    },
+    FlatMap {
+        mapper: Value,
+        counter: u64,
+        inner: Option<crate::value::IteratorRecord>,
+    },
+    Concat {
+        iterables: Vec<(Value, Value)>,
+        index: usize,
+        inner: Option<crate::value::IteratorRecord>,
+    },
+}
+
+/// Non-reflectable state for an Iterator Helper object. The source Iterator
+/// Record captures `next` exactly once at helper creation; `state` enforces the
+/// generator-style reentrancy contract shared by all lazy helper kinds.
+#[derive(Clone, Debug)]
+pub struct IteratorHelperData {
+    pub iterated: Option<crate::value::IteratorRecord>,
+    pub state: IteratorHelperState,
+    pub kind: IteratorHelperKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct WrappedIteratorData {
+    pub iterator: Value,
+    pub next_method: Value,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypedArrayKind {
     Int8,
     Uint8,
@@ -576,6 +628,12 @@ pub struct ObjectData {
     /// `__it_src`/`__it_idx` properties and is validated by the intrinsic
     /// iterator `next` method.
     pub iterator: Option<IteratorData>,
+    /// `[[UnderlyingIterators]]` plus generator-style execution state for
+    /// Iterator Helper objects (`map`, `filter`, `take`, ...).
+    pub iterator_helper: Option<IteratorHelperData>,
+    /// `[[Iterated]]` / captured `[[NextMethod]]` for objects produced by
+    /// `Iterator.from` when the source is not already an Iterator instance.
+    pub wrapped_iterator: Option<WrappedIteratorData>,
     /// ArrayBuffer backing bytes, present only on ArrayBuffer instances.
     pub array_buffer: Option<ArrayBufferStore>,
     /// Integer-indexed exotic view state, present only on TypedArray instances.
