@@ -53,12 +53,12 @@ fn number_subclass_inherits_brand_checked_formatters() {
 }
 
 #[test]
-fn string_subclass_inherits_brand_checked_trim() {
+fn string_subclass_inherits_generic_trim() {
     assert!(pass(
         "class S extends String {}\n\
          var s = new S(' test262 ');\n\
          assert.sameValue(s.trim(), 'test262');\n\
-         assert.throws(TypeError, function () { S.prototype.trim.call({}); });"
+         assert.sameValue(S.prototype.trim.call({}), '[object Object]');"
     ));
 }
 

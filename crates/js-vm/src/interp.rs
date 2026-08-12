@@ -249,6 +249,7 @@ pub trait NativeFn {
         f: &JsFunction,
         args: Vec<Value>,
         is_construct: bool,
+        new_target: Option<Value>,
     ) -> Result<NativeResult, InterpError>;
 }
 
@@ -322,6 +323,7 @@ impl NativeFn for GenThrow {
         f: &JsFunction,
         args: Vec<Value>,
         _is_construct: bool,
+        _new_target: Option<Value>,
     ) -> Result<NativeResult, InterpError> {
         let gen = generator_receiver(&this, f)?;
         let value = args.into_iter().next().unwrap_or_else(Value::undefined);
@@ -373,6 +375,7 @@ impl NativeFn for GenNext {
         f: &JsFunction,
         args: Vec<Value>,
         _is_construct: bool,
+        _new_target: Option<Value>,
     ) -> Result<NativeResult, InterpError> {
         let gen = generator_receiver(&this, f)?;
         let arg = args.into_iter().next().unwrap_or_else(Value::undefined);
@@ -419,6 +422,7 @@ impl NativeFn for GenReturn {
         f: &JsFunction,
         args: Vec<Value>,
         _is_construct: bool,
+        _new_target: Option<Value>,
     ) -> Result<NativeResult, InterpError> {
         let gen = generator_receiver(&this, f)?;
         let value = args.into_iter().next().unwrap_or_else(Value::undefined);
@@ -11234,6 +11238,7 @@ impl Interpreter {
                 args,
                 this,
                 is_construct,
+                new_target,
                 callee_realm,
             );
         }
@@ -11258,6 +11263,7 @@ impl Interpreter {
         args: Vec<Value>,
         this: Value,
         is_construct: bool,
+        new_target: Option<Value>,
         callee_realm: js_runtime::code::RealmId,
     ) -> Result<(), InterpError> {
         let caller_realm = self
@@ -11274,8 +11280,17 @@ impl Interpreter {
         // fixed after construction), so a `*const` borrow is stable for the
         // call's duration even though `self` is borrowed mutably inside it.
         let native_ptr: *const dyn NativeFn = self.natives[native_id as usize].as_ref();
-        let result =
-            unsafe { (&*native_ptr).call(self, modules, this, &function, args, is_construct) };
+        let result = unsafe {
+            (&*native_ptr).call(
+                self,
+                modules,
+                this,
+                &function,
+                args,
+                is_construct,
+                new_target,
+            )
+        };
         self.activate_realm(caller_realm)?;
         match result {
             Ok(NativeResult::Value(value)) => {
@@ -14889,6 +14904,7 @@ mod async_from_sync_native_tests {
             _f: &JsFunction,
             _args: Vec<Value>,
             _is_construct: bool,
+            _new_target: Option<Value>,
         ) -> Result<NativeResult, InterpError> {
             *self.called.borrow_mut() = true;
             Ok(NativeResult::Value(iter_result(Value::undefined(), true)))
@@ -14961,6 +14977,7 @@ mod async_from_sync_native_tests {
             _f: &JsFunction,
             _args: Vec<Value>,
             _is_construct: bool,
+            _new_target: Option<Value>,
         ) -> Result<NativeResult, InterpError> {
             Err(InterpError::Throw(self.err.clone()))
         }

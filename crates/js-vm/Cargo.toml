@@ -15,3 +15,4 @@ js-diagnostics.workspace = true
 js-parser.workspace = true
 js-lexer.workspace = true
 temporal_rs.workspace = true
+unicode-properties.workspace = true

@@ -955,6 +955,7 @@ impl NativeFn for Builtin {
         _f: &JsFunction,
         args: Vec<Value>,
         is_construct: bool,
+        new_target: Option<Value>,
     ) -> Result<NativeResult, InterpError> {
         use id::*;
         if let Some((kind, write)) = data_view_element_from_native(self.id) {
@@ -974,7 +975,7 @@ impl NativeFn for Builtin {
             ARRAY_BUFFER_PROTO_SLICE_TO_IMMUTABLE => {
                 array_buffer_slice_to_immutable(interp, module, &this, &args)
             }
-            _ => self.call_fallback(interp, module, this, _f, args, is_construct),
+            _ => self.call_fallback(interp, module, this, _f, args, is_construct, new_target),
         }
     }
 }
@@ -989,6 +990,7 @@ impl Builtin {
         _f: &JsFunction,
         args: Vec<Value>,
         is_construct: bool,
+        new_target: Option<Value>,
     ) -> Result<NativeResult, InterpError> {
         use id::*;
         let result = match self.id {
@@ -1034,10 +1036,10 @@ impl Builtin {
                     _ => false,
                 }))
             }
-            STR_CHAR_AT => return str_char_at(&this, args).map(NativeResult::Value),
-            STR_CHAR_CODE_AT => str_char_code_at(&this, args),
-            STR_SLICE => str_slice(&this, args),
-            STR_SUBSTRING => str_substring(&this, args),
+            STR_CHAR_AT => return str_char_at(interp, module, &this, &args),
+            STR_CHAR_CODE_AT => return str_char_code_at(interp, module, &this, &args),
+            STR_SLICE => return str_slice(interp, module, &this, &args),
+            STR_SUBSTRING => return str_substring(interp, module, &this, &args),
             STR_INDEX_OF => return str_index_of(interp, module, &this, args, false),
             STR_LAST_INDEX_OF => return str_index_of(interp, module, &this, args, true),
             STR_INCLUDES => {
@@ -1047,24 +1049,22 @@ impl Builtin {
                 };
                 Value::boolean(!matches!(index.data(), ValueData::Integer(-1)))
             }
-            STR_UPPER => str_map(&this, |s| s.to_uppercase()),
-            STR_LOWER => str_map(&this, |s| s.to_lowercase()),
-            STR_TRIM => {
-                return str_map_wrapper(&this, |s| s.trim().to_string()).map(NativeResult::Value);
-            }
-            STR_REPEAT => str_repeat(&this, args),
+            STR_UPPER => return str_change_case(interp, module, &this, true),
+            STR_LOWER => return str_change_case(interp, module, &this, false),
+            STR_TRIM => return str_trim(interp, module, &this, true, true),
+            STR_REPEAT => return str_repeat(interp, module, &this, &args),
             STR_SPLIT => {
                 return str_split(interp, module, &this, args, interp.array_prototype())
                     .map(NativeResult::Value);
             }
-            STR_CONCAT => str_concat(&this, args),
-            STR_PAD_START => str_pad(&this, args, true),
-            STR_PAD_END => str_pad(&this, args, false),
+            STR_CONCAT => return str_concat(interp, module, &this, &args),
+            STR_PAD_START => return str_pad(interp, module, &this, &args, true),
+            STR_PAD_END => return str_pad(interp, module, &this, &args, false),
             STR_STARTS_WITH => return str_starts_ends(interp, module, &this, args, true),
             STR_ENDS_WITH => return str_starts_ends(interp, module, &this, args, false),
             STR_REPLACE => return str_replace(interp, module, &this, args),
             STR_REPLACE_ALL => return str_replace_all(interp, module, &this, args),
-            STR_AT => str_at(&this, args),
+            STR_AT => return str_at(interp, module, &this, &args),
             // ---- globals ----
             CONSOLE_LOG | CONSOLE_ERROR | CONSOLE_WARN => {
                 let parts: Vec<String> = args.iter().map(to_string).collect();
@@ -1481,7 +1481,12 @@ impl Builtin {
                 // class's prototype when reached via `super()`). Returning a
                 // fresh object here would override that instance and break
                 // subclassing (`class C extends Object {}`).
-                if is_construct {
+                let direct_object_construction = is_construct
+                    && new_target
+                        .as_ref()
+                        .and_then(crate::interp::obj_as_object)
+                        .is_some_and(|target| std::rc::Rc::ptr_eq(target, &_f.object));
+                if is_construct && !direct_object_construction {
                     return Ok(NativeResult::Value(this));
                 }
                 // `Object(value)` per §20.1.1: ToObject for a non-nullish value
@@ -1724,15 +1729,13 @@ impl Builtin {
             NUM_PARSE_INT => parse_int(&args),
             NUM_PARSE_FLOAT => parse_float(&args),
             STR_TRIM_START => {
-                return str_map_wrapper(&this, |s| s.trim_start().to_string())
-                    .map(NativeResult::Value);
+                return str_trim(interp, module, &this, true, false);
             }
             STR_TRIM_END => {
-                return str_map_wrapper(&this, |s| s.trim_end().to_string())
-                    .map(NativeResult::Value);
+                return str_trim(interp, module, &this, false, true);
             }
             STR_FROM_CHAR_CODE => return str_from_char_code(interp, module, &args),
-            STR_CODE_POINT_AT => return str_code_point_at(&this, &args),
+            STR_CODE_POINT_AT => return str_code_point_at(interp, module, &this, &args),
             REGEX_TEST => return regex_test(interp, module, &this, &args),
             REGEX_EXEC => {
                 let array_prototype = interp.array_prototype();
@@ -14444,91 +14447,263 @@ fn arr_reverse(
     Ok(NativeResult::Value(object))
 }
 
-fn clamp_index(i: isize, len: isize) -> isize {
-    if i < 0 {
-        (len + i).max(0)
-    } else {
-        i.min(len)
-    }
-}
-
 // ---- String methods -------------------------------------------------------
 
-fn str_map(this: &Value, f: impl Fn(&str) -> String) -> Value {
-    match this.data() {
-        ValueData::String(s) => Value::string(f(s.as_str())),
-        _ => Value::undefined(),
+fn string_this_value(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    method: &str,
+) -> Result<JsString, InterpError> {
+    if this.is_nullish() {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string(format!(
+                "String.prototype.{method} called on null or undefined"
+            ))],
+            "TypeError",
+        )));
+    }
+    string_value(interp, module, this.clone())
+}
+
+fn string_value(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<JsString, InterpError> {
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    match primitive.data() {
+        ValueData::String(value) => Ok(value.clone()),
+        _ => crate::interp::to_string_of_primitive(&primitive).map(JsString::from),
     }
 }
 
-fn str_map_wrapper(this: &Value, f: impl Fn(&str) -> String) -> Result<Value, InterpError> {
-    let string = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::String)?;
-    let ValueData::String(string) = string.data() else {
-        unreachable!("ThisStringValue returned a non-string")
+fn str_change_case(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    upper: bool,
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(
+        interp,
+        module,
+        this,
+        if upper { "toUpperCase" } else { "toLowerCase" },
+    )?;
+    let characters: Vec<Result<char, u16>> =
+        std::char::decode_utf16(string.code_units().iter().copied())
+            .map(|decoded| decoded.map_err(|error| error.unpaired_surrogate()))
+            .collect();
+    let mut units = Vec::new();
+    for (index, decoded) in characters.iter().enumerate() {
+        match decoded {
+            Ok('\u{03a3}') if !upper && final_sigma_context(&characters, index) => {
+                units.push(0x03c2);
+            }
+            Ok(character) => {
+                let mapped: String = if upper {
+                    character.to_uppercase().collect()
+                } else {
+                    character.to_lowercase().collect()
+                };
+                units.extend(mapped.encode_utf16());
+            }
+            Err(surrogate) => units.push(*surrogate),
+        }
+    }
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(units),
+    )))
+}
+
+fn final_sigma_context(characters: &[Result<char, u16>], index: usize) -> bool {
+    let preceded_by_cased = characters[..index]
+        .iter()
+        .rev()
+        .filter_map(|character| character.as_ref().ok().copied())
+        .find(|character| !is_case_ignorable(*character))
+        .is_some_and(is_cased);
+    let followed_by_cased = characters[index + 1..]
+        .iter()
+        .filter_map(|character| character.as_ref().ok().copied())
+        .find(|character| !is_case_ignorable(*character))
+        .is_some_and(is_cased);
+    preceded_by_cased && !followed_by_cased
+}
+
+fn is_cased(character: char) -> bool {
+    character.is_lowercase() || character.is_uppercase()
+}
+
+fn is_case_ignorable(character: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    matches!(
+        character.general_category(),
+        GeneralCategory::NonspacingMark
+            | GeneralCategory::EnclosingMark
+            | GeneralCategory::Format
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::ModifierSymbol
+    ) || matches!(
+        character,
+        '\u{0027}'
+            | '\u{002e}'
+            | '\u{003a}'
+            | '\u{00b7}'
+            | '\u{02bc}'
+            | '\u{05f4}'
+            | '\u{2019}'
+            | '\u{2027}'
+    )
+}
+
+fn str_trim(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    trim_start: bool,
+    trim_end: bool,
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "trim")?;
+    let is_space = |unit: u16| {
+        char::from_u32(u32::from(unit)).is_some_and(js_runtime::value::is_str_white_space)
     };
-    Ok(Value::string(f(string.as_str())))
-}
-
-fn str_char_at(this: &Value, args: Vec<Value>) -> Result<Value, InterpError> {
-    let i = arg_int(&args, 0).unwrap_or(0);
-    let string = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::String)?;
-    if let ValueData::String(s) = string.data() {
-        if let Some(code_unit) = s.code_units().get(i as usize) {
-            return Ok(Value::string(JsString::from_code_units(vec![*code_unit])));
+    let mut start = 0;
+    let mut end = string.len();
+    if trim_start {
+        while start < end && is_space(string.code_units()[start]) {
+            start += 1;
         }
     }
-    Ok(Value::string(String::new()))
-}
-
-fn str_char_code_at(this: &Value, args: Vec<Value>) -> Value {
-    let i = arg_int(&args, 0).unwrap_or(0);
-    if let ValueData::String(s) = this.data() {
-        if let Some(code_unit) = s.code_units().get(i as usize) {
-            return Value::integer(*code_unit as i32);
+    if trim_end {
+        while end > start && is_space(string.code_units()[end - 1]) {
+            end -= 1;
         }
     }
-    Value::number(f64::NAN)
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(string.code_units()[start..end].to_vec()),
+    )))
 }
 
-fn str_slice(this: &Value, args: Vec<Value>) -> Value {
-    if let ValueData::String(s) = this.data() {
-        let chars: Vec<char> = s.as_str().chars().collect();
-        let len = chars.len() as isize;
-        let start = clamp_index(arg_int(&args, 0).unwrap_or(0) as isize, len) as usize;
-        let end = match arg_int(&args, 1) {
-            Some(e) => clamp_index(e as isize, len) as usize,
-            None => chars.len(),
-        };
-        return Value::string(chars[start..end].iter().collect::<String>());
-    }
-    Value::undefined()
+fn str_char_at(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "charAt")?;
+    let index = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let value = if index < 0.0 || index >= string.len() as f64 {
+        Value::string("")
+    } else {
+        Value::string(JsString::from_code_units(vec![
+            string.code_units()[index as usize],
+        ]))
+    };
+    Ok(NativeResult::Value(value))
 }
 
-fn str_substring(this: &Value, args: Vec<Value>) -> Value {
-    if let ValueData::String(s) = this.data() {
-        let chars: Vec<char> = s.as_str().chars().collect();
-        let len = chars.len() as isize;
-        let mut start = arg_int(&args, 0).unwrap_or(0).max(0) as isize;
-        let mut end = match arg_int(&args, 1) {
-            Some(e) => e.max(0) as isize,
-            None => len,
-        };
-        if start > len {
-            start = len;
-        }
-        if end > len {
-            end = len;
-        }
-        if start > end {
-            std::mem::swap(&mut start, &mut end);
-        }
-        return Value::string(
-            chars[start as usize..end as usize]
-                .iter()
-                .collect::<String>(),
-        );
+fn str_char_code_at(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "charCodeAt")?;
+    let index = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let value = if index < 0.0 || index >= string.len() as f64 {
+        Value::number(f64::NAN)
+    } else {
+        Value::integer(string.code_units()[index as usize] as i32)
+    };
+    Ok(NativeResult::Value(value))
+}
+
+fn string_slice_index(index: f64, length: usize) -> usize {
+    if index == f64::NEG_INFINITY {
+        0
+    } else if index < 0.0 {
+        (length as f64 + index).max(0.0) as usize
+    } else if index == f64::INFINITY {
+        length
+    } else {
+        index.min(length as f64) as usize
     }
-    Value::undefined()
+}
+
+fn str_slice(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "slice")?;
+    let start = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let end = match args.get(1) {
+        Some(value) if !value.is_undefined() => {
+            to_integer_or_infinity(interp, module, value.clone())?
+        }
+        _ => string.len() as f64,
+    };
+    let from = string_slice_index(start, string.len());
+    let to = string_slice_index(end, string.len());
+    let units = if from < to {
+        string.code_units()[from..to].to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(units),
+    )))
+}
+
+fn str_substring(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "substring")?;
+    let start = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let end = match args.get(1) {
+        Some(value) if !value.is_undefined() => {
+            to_integer_or_infinity(interp, module, value.clone())?
+        }
+        _ => string.len() as f64,
+    };
+    let clamp = |index: f64| {
+        if index <= 0.0 {
+            0
+        } else if index >= string.len() as f64 {
+            string.len()
+        } else {
+            index as usize
+        }
+    };
+    let (mut from, mut to) = (clamp(start), clamp(end));
+    if from > to {
+        std::mem::swap(&mut from, &mut to);
+    }
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(string.code_units()[from..to].to_vec()),
+    )))
 }
 
 fn string_search_value(
@@ -14603,12 +14778,41 @@ fn str_index_of(
     )))
 }
 
-fn str_repeat(this: &Value, args: Vec<Value>) -> Value {
-    let n = arg_int(&args, 0).unwrap_or(0).max(0) as usize;
-    if let ValueData::String(s) = this.data() {
-        return Value::string(s.as_str().repeat(n));
+const MAX_STRING_CODE_UNITS: usize = 1 << 24;
+
+fn str_repeat(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "repeat")?;
+    let count = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    if count < 0.0 || count == f64::INFINITY {
+        return Err(InterpError::Throw(range_error_value(
+            "String repeat count must be finite and non-negative",
+        )));
     }
-    Value::undefined()
+    let count = count as usize;
+    let length = string
+        .len()
+        .checked_mul(count)
+        .filter(|length| *length <= MAX_STRING_CODE_UNITS)
+        .ok_or_else(|| InterpError::Throw(range_error_value("repeated string is too large")))?;
+    let mut units = Vec::new();
+    units
+        .try_reserve_exact(length)
+        .map_err(|_| InterpError::Throw(range_error_value("repeated string is too large")))?;
+    for _ in 0..count {
+        units.extend_from_slice(string.code_units());
+    }
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(units),
+    )))
 }
 
 fn str_split(
@@ -14694,12 +14898,26 @@ fn str_split(
     Ok(make_array(parts, array_proto))
 }
 
-fn str_concat(this: &Value, args: Vec<Value>) -> Value {
-    let mut out = to_string(this);
-    for a in args {
-        out.push_str(&to_string(&a));
+fn str_concat(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "concat")?;
+    let mut units = string.code_units().to_vec();
+    for argument in args {
+        let converted = string_value(interp, module, argument.clone())?;
+        units.extend_from_slice(converted.code_units());
+        if units.len() > MAX_STRING_CODE_UNITS {
+            return Err(InterpError::Throw(range_error_value(
+                "concatenated string is too large",
+            )));
+        }
     }
-    Value::string(out)
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(units),
+    )))
 }
 
 // ---- sort / flat / fill / at (Array) --------------------------------------
@@ -14829,35 +15047,57 @@ fn arr_at(this: &Value, args: Vec<Value>) -> Value {
 
 // ---- pad / starts / ends / replace / at (String) -------------------------
 
-fn str_pad(this: &Value, args: Vec<Value>, is_start: bool) -> Value {
-    if let ValueData::String(s) = this.data() {
-        let target = arg_int(&args, 0).unwrap_or(0).max(0) as usize;
-        let pad = args
-            .get(1)
-            .map(to_string)
-            .unwrap_or_else(|| " ".to_string());
-        let chars: Vec<char> = s.as_str().chars().collect();
-        let mut chars = chars;
-        if chars.len() >= target || pad.is_empty() {
-            return Value::string(chars.into_iter().collect::<String>());
-        }
-        let need = target - chars.len();
-        let pad_chars: Vec<char> = pad.chars().collect();
-        let mut filler: Vec<char> = Vec::new();
-        while filler.len() < need {
-            filler.extend_from_slice(&pad_chars);
-        }
-        filler.truncate(need);
-        if is_start {
-            filler.extend_from_slice(&chars);
-            Value::string(filler.into_iter().collect::<String>())
-        } else {
-            chars.extend_from_slice(&filler);
-            Value::string(chars.into_iter().collect::<String>())
-        }
-    } else {
-        Value::undefined()
+fn str_pad(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    is_start: bool,
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(
+        interp,
+        module,
+        this,
+        if is_start { "padStart" } else { "padEnd" },
+    )?;
+    let target = interp.to_length_value(
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    if target <= string.len() {
+        return Ok(NativeResult::Value(Value::string(string)));
     }
+    if target > MAX_STRING_CODE_UNITS {
+        return Err(InterpError::Throw(range_error_value(
+            "padded string is too large",
+        )));
+    }
+    let fill = match args.get(1) {
+        None => JsString::from(" "),
+        Some(value) if value.is_undefined() => JsString::from(" "),
+        Some(value) => string_value(interp, module, value.clone())?,
+    };
+    if fill.is_empty() {
+        return Ok(NativeResult::Value(Value::string(string)));
+    }
+    let needed = target - string.len();
+    let mut filler = Vec::with_capacity(needed);
+    while filler.len() < needed {
+        let remaining = needed - filler.len();
+        let take = remaining.min(fill.len());
+        filler.extend_from_slice(&fill.code_units()[..take]);
+    }
+    let mut units = Vec::with_capacity(target);
+    if is_start {
+        units.extend(filler);
+        units.extend_from_slice(string.code_units());
+    } else {
+        units.extend_from_slice(string.code_units());
+        units.extend(filler);
+    }
+    Ok(NativeResult::Value(Value::string(
+        JsString::from_code_units(units),
+    )))
 }
 
 fn str_starts_ends(
@@ -15420,17 +15660,42 @@ fn substitute_replacement(
     out
 }
 
-fn str_at(this: &Value, args: Vec<Value>) -> Value {
-    if let ValueData::String(s) = this.data() {
-        let chars: Vec<char> = s.as_str().chars().collect();
-        let len = chars.len() as isize;
-        let i = arg_int(&args, 0).unwrap_or(0) as isize;
-        let idx = if i < 0 { len + i } else { i };
-        if idx >= 0 && idx < len {
-            return Value::string(chars[idx as usize].to_string());
-        }
+fn str_at(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if this.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "String.prototype.at called on null or undefined",
+        )));
     }
-    Value::undefined()
+    let primitive =
+        interp.to_primitive(module, this.clone(), crate::interp::ToPrimitiveHint::String)?;
+    let string = match primitive.data() {
+        ValueData::String(value) => value.clone(),
+        _ => JsString::from(crate::interp::to_string_of_primitive(&primitive)?),
+    };
+    let relative = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let length = string.len() as f64;
+    let index = if relative >= 0.0 {
+        relative
+    } else {
+        length + relative
+    };
+    let value = if index < 0.0 || index >= length {
+        Value::undefined()
+    } else {
+        Value::string(JsString::from_code_units(vec![
+            string.code_units()[index as usize],
+        ]))
+    };
+    Ok(NativeResult::Value(value))
 }
 
 // ---- Callback Array methods ----------------------------------------------
@@ -18677,14 +18942,34 @@ fn str_from_char_code(
     )))
 }
 
-fn str_code_point_at(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
-    let i = arg_int(args, 0).unwrap_or(0);
-    if let ValueData::String(s) = this.data() {
-        if let Some(c) = s.as_str().chars().nth(i.max(0) as usize) {
-            return Ok(NativeResult::Value(Value::integer(c as i32)));
-        }
+fn str_code_point_at(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "codePointAt")?;
+    let index = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    if index < 0.0 || index >= string.len() as f64 {
+        return Ok(NativeResult::Value(Value::undefined()));
     }
-    Ok(NativeResult::Value(Value::undefined()))
+    let index = index as usize;
+    let first = string.code_units()[index];
+    let code_point = if (0xd800..=0xdbff).contains(&first) {
+        match string.code_units().get(index + 1).copied() {
+            Some(second) if (0xdc00..=0xdfff).contains(&second) => {
+                0x10000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00)
+            }
+            _ => u32::from(first),
+        }
+    } else {
+        u32::from(first)
+    };
+    Ok(NativeResult::Value(Value::number(code_point as f64)))
 }
 
 // ---- Regex matching (.test / .exec / String.match / String.search) --------
@@ -22432,17 +22717,31 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                 }
                 PrimitiveBrand::String => {
                     for (name, native, length) in [
+                        ("at", STR_AT, 1),
                         ("charAt", STR_CHAR_AT, 1),
                         ("charCodeAt", STR_CHAR_CODE_AT, 1),
+                        ("codePointAt", STR_CODE_POINT_AT, 1),
+                        ("concat", STR_CONCAT, 1),
+                        ("endsWith", STR_ENDS_WITH, 1),
+                        ("includes", STR_INCLUDES, 1),
                         ("indexOf", STR_INDEX_OF, 1),
                         ("lastIndexOf", STR_LAST_INDEX_OF, 1),
-                        ("split", STR_SPLIT, 2),
+                        ("match", STR_MATCH, 1),
+                        ("padEnd", STR_PAD_END, 1),
+                        ("padStart", STR_PAD_START, 1),
                         ("replace", STR_REPLACE, 2),
                         ("replaceAll", STR_REPLACE_ALL, 2),
+                        ("repeat", STR_REPEAT, 1),
+                        ("search", STR_SEARCH, 1),
+                        ("slice", STR_SLICE, 2),
+                        ("split", STR_SPLIT, 2),
+                        ("startsWith", STR_STARTS_WITH, 1),
                         ("substring", STR_SUBSTRING, 2),
                         ("toLowerCase", STR_LOWER, 0),
                         ("toUpperCase", STR_UPPER, 0),
                         ("trim", STR_TRIM, 0),
+                        ("trimEnd", STR_TRIM_END, 0),
+                        ("trimStart", STR_TRIM_START, 0),
                     ] {
                         b.insert_string_property(
                             name.into(),
