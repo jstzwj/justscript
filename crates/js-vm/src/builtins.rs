@@ -680,7 +680,7 @@ impl Builtin {
             ARR_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, false),
             ARR_LAST_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, true),
             ARR_INCLUDES => Value::boolean(arr_find(&this, &args).is_some()),
-            ARR_REVERSE => arr_reverse(&this),
+            ARR_REVERSE => return arr_reverse(interp, module, &this),
             // Callback methods — drive the JS callback via call_value.
             ARR_MAP => return arr_map(interp, module, &this, args),
             ARR_FILTER => return arr_filter(interp, module, &this, args),
@@ -8008,19 +8008,46 @@ fn array_proto_concat(
     Ok(NativeResult::Value(result))
 }
 
-fn arr_reverse(this: &Value) -> Value {
-    let len = array_len(this);
-    let vals: Vec<Value> = (0..len).map(|i| array_get(this, i)).collect();
-    if let ValueData::Object(o) = this.data() {
-        let mut b = o.borrow_mut();
-        for (i, v) in vals.into_iter().enumerate() {
-            b.properties.insert(
-                (len - 1 - i).to_string(),
-                js_runtime::object::PropertyDescriptor::data(v),
-            );
+fn arr_reverse(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let (object, length) = array_like_object_and_length(interp, module, this)?;
+    let middle = length / 2;
+    for lower in 0..middle {
+        let upper = length - lower - 1;
+        let lower_key = array_index_value(lower);
+        let upper_key = array_index_value(upper);
+        let lower_exists = interp.has_property_value(module, &object, &lower_key)?;
+        let lower_value = if lower_exists {
+            Some(interp.get_property_value(module, &object, &lower_key, &object)?)
+        } else {
+            None
+        };
+        let upper_exists = interp.has_property_value(module, &object, &upper_key)?;
+        let upper_value = if upper_exists {
+            Some(interp.get_property_value(module, &object, &upper_key, &object)?)
+        } else {
+            None
+        };
+        match (lower_value, upper_value) {
+            (Some(lower_value), Some(upper_value)) => {
+                set_property_or_throw(interp, module, &object, &lower_key, upper_value)?;
+                set_property_or_throw(interp, module, &object, &upper_key, lower_value)?;
+            }
+            (None, Some(upper_value)) => {
+                set_property_or_throw(interp, module, &object, &lower_key, upper_value)?;
+                delete_property_or_throw(&object, &upper_key)?;
+            }
+            (Some(lower_value), None) => {
+                delete_property_or_throw(&object, &lower_key)?;
+                set_property_or_throw(interp, module, &object, &upper_key, lower_value)?;
+            }
+            (None, None) => {}
         }
     }
-    this.clone()
+    Ok(NativeResult::Value(object))
 }
 
 fn clamp_index(i: isize, len: isize) -> isize {
