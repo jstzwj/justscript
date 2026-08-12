@@ -508,6 +508,9 @@ pub struct GeneratorState {
     pub async_state: Option<AsyncGeneratorState>,
     /// `true` once the body has completed; further `.next()` returns done.
     pub done: bool,
+    /// `true` while the generator's saved state is checked out into a live VM
+    /// frame. A synchronous generator cannot be resumed while executing.
+    pub executing: bool,
     /// `false` until the first `.next()` (pc starts at 0).
     pub started: bool,
 }

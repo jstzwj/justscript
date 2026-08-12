@@ -2225,6 +2225,7 @@ impl Interpreter {
                         {
                             let mut state = generator.borrow_mut();
                             state.done = true;
+                            state.executing = false;
                             state.delegate = None;
                         }
                         let active_promise = frame.async_generator_promise.clone();
@@ -4682,7 +4683,11 @@ impl Interpreter {
         };
         // A generator body completing: mark done, return {value, done:true}.
         if let Some(g) = gen {
-            g.borrow_mut().done = true;
+            {
+                let mut state = g.borrow_mut();
+                state.done = true;
+                state.executing = false;
+            }
             self.frames.pop();
             if let Some(promise) = async_generator_promise {
                 crate::builtins::fulfill_promise(self, promise.clone(), iter_result(ret, true));
@@ -4765,6 +4770,7 @@ impl Interpreter {
         {
             let mut state = generator.borrow_mut();
             state.done = true;
+            state.executing = false;
             state.delegate = None;
         }
         self.frames.pop();
@@ -4814,6 +4820,7 @@ impl Interpreter {
         state.try_stack = Vec::new();
         state.pending_completion = None;
         state.done = false;
+        state.executing = false;
         state.started = false;
     }
 
@@ -4901,6 +4908,7 @@ impl Interpreter {
             state.disposable_scopes = disposable_scopes;
             state.pending_control = pending_control;
             state.done = false;
+            state.executing = false;
         }
         self.frames.pop();
         match suspend {
@@ -9236,6 +9244,7 @@ impl Interpreter {
         let promise = {
             let mut state = generator.borrow_mut();
             state.done = true;
+            state.executing = false;
             state.delegate = None;
             let async_state = state.async_state.as_mut().expect("async generator state");
             async_state.await_site = None;
@@ -11540,6 +11549,7 @@ impl Interpreter {
             pending_control: None,
             async_state: None,
             done: false,
+            executing: false,
             started: false,
         })
     }
@@ -11587,8 +11597,14 @@ impl Interpreter {
                 self.top().stack.push(iter_result(Value::undefined(), true));
                 return Ok(());
             }
+            if s.executing {
+                return Err(InterpError::Throw(type_error(
+                    "Generator is already executing",
+                )));
+            }
             let started = s.started;
             s.started = true;
+            s.executing = true;
             (
                 false,
                 started,

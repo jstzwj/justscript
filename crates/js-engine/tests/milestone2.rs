@@ -309,6 +309,45 @@ fn generator_done() {
 }
 
 #[test]
+fn generator_reentrant_resume_throws_and_completes_generator() {
+    match run(r#"
+        var iter;
+        function* generator() { iter.next(); }
+        iter = generator();
+        var threw = false;
+        try { iter.next(); } catch (error) { threw = error instanceof TypeError; }
+        var result = iter.next();
+        threw && result.value === undefined && result.done === true
+        "#)
+    {
+        ValueData::Boolean(true) => {}
+        v => panic!("expected Boolean(true), got {:?}", v),
+    }
+}
+
+#[test]
+fn generator_reentrant_return_and_throw_are_rejected() {
+    match run(r#"
+        var iter, returnThrew = false, throwThrew = false;
+        function* returner() {
+          try { iter.return(1); } catch (error) { returnThrew = error instanceof TypeError; }
+        }
+        iter = returner();
+        iter.next();
+        function* thrower() {
+          try { iter.throw(1); } catch (error) { throwThrew = error instanceof TypeError; }
+        }
+        iter = thrower();
+        iter.next();
+        returnThrew && throwThrew
+        "#)
+    {
+        ValueData::Boolean(true) => {}
+        v => panic!("expected Boolean(true), got {:?}", v),
+    }
+}
+
+#[test]
 fn generator_next_arg_is_yield_value() {
     // .next(v) sends v as the value of the yield expression.
     match run("function* g(){ var x = yield 1; return x } var it = g(); it.next().value; it.next(10).value") {
