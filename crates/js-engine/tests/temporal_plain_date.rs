@@ -601,3 +601,25 @@ for (const value of [monthDay, yearMonth]) {
 "#,
     ));
 }
+
+#[test]
+fn temporal_now_uses_precise_instants_and_date_now_uses_integer_milliseconds() {
+    assert!(pass(
+        r#"
+const before = Date.now();
+const instant = Temporal.Now.instant();
+const after = Date.now();
+const milliseconds = Number(instant.epochNanoseconds / 1000000n);
+assert.sameValue(Number.isInteger(before), true);
+assert.sameValue(Number.isInteger(after), true);
+assert(milliseconds >= before);
+assert(milliseconds <= after);
+assert.sameValue(instant instanceof Temporal.Instant, true);
+assert.sameValue(Temporal.Now.zonedDateTimeISO("UTC") instanceof Temporal.ZonedDateTime, true);
+assert.sameValue(Temporal.Now.plainDateTimeISO("UTC") instanceof Temporal.PlainDateTime, true);
+assert.sameValue(Temporal.Now.plainDateISO("UTC") instanceof Temporal.PlainDate, true);
+assert.sameValue(Temporal.Now.plainTimeISO("UTC") instanceof Temporal.PlainTime, true);
+assert.sameValue(typeof Temporal.Now.timeZoneId(), "string");
+"#,
+    ));
+}

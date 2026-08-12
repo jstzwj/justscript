@@ -720,7 +720,13 @@ pub mod id {
     pub const TEMPORAL_PLAIN_YEAR_MONTH_SUBTRACT: u16 = 602;
     pub const TEMPORAL_PLAIN_YEAR_MONTH_UNTIL: u16 = 603;
     pub const TEMPORAL_PLAIN_YEAR_MONTH_SINCE: u16 = 604;
-    pub const COUNT: u16 = 605;
+    pub const TEMPORAL_NOW_INSTANT: u16 = 605;
+    pub const TEMPORAL_NOW_ZONED_DATE_TIME_ISO: u16 = 606;
+    pub const TEMPORAL_NOW_PLAIN_DATE_TIME_ISO: u16 = 607;
+    pub const TEMPORAL_NOW_PLAIN_DATE_ISO: u16 = 608;
+    pub const TEMPORAL_NOW_PLAIN_TIME_ISO: u16 = 609;
+    pub const TEMPORAL_NOW_TIME_ZONE_ID: u16 = 610;
+    pub const COUNT: u16 = 611;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1639,7 +1645,7 @@ impl Builtin {
                     .map(NativeResult::Value)
             }
             DATE_CTOR => Value::string(format_date_string(current_time_millis())),
-            DATE_NOW => Value::number(current_time_millis()),
+            DATE_NOW => Value::number(time_clip(current_time_millis())),
             DATE_PARSE => {
                 let input = args.first().cloned().unwrap_or_else(Value::undefined);
                 let primitive =
@@ -2393,6 +2399,52 @@ impl Builtin {
                 }
                 .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_duration_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_NOW_INSTANT => {
+                let instant = temporal_now_instant()?;
+                return temporal_instant_object(interp, instant).map(NativeResult::Value);
+            }
+            TEMPORAL_NOW_ZONED_DATE_TIME_ISO
+            | TEMPORAL_NOW_PLAIN_DATE_TIME_ISO
+            | TEMPORAL_NOW_PLAIN_DATE_ISO
+            | TEMPORAL_NOW_PLAIN_TIME_ISO => {
+                let time_zone = temporal_now_time_zone(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let instant = temporal_now_instant()?;
+                let zoned = instant
+                    .to_zoned_date_time_iso_with_provider(
+                        time_zone,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return match self.id {
+                    TEMPORAL_NOW_ZONED_DATE_TIME_ISO => {
+                        temporal_zoned_date_time_object(interp, zoned).map(NativeResult::Value)
+                    }
+                    TEMPORAL_NOW_PLAIN_DATE_TIME_ISO => {
+                        temporal_plain_date_time_object(interp, zoned.to_plain_date_time())
+                            .map(NativeResult::Value)
+                    }
+                    TEMPORAL_NOW_PLAIN_DATE_ISO => {
+                        temporal_plain_date_object(interp, zoned.to_plain_date())
+                            .map(NativeResult::Value)
+                    }
+                    TEMPORAL_NOW_PLAIN_TIME_ISO => {
+                        temporal_plain_time_object(interp, zoned.to_plain_time())
+                            .map(NativeResult::Value)
+                    }
+                    _ => unreachable!(),
+                };
+            }
+            TEMPORAL_NOW_TIME_ZONE_ID => {
+                let time_zone = temporal_now_time_zone(interp, module, Value::undefined())?;
+                let identifier = time_zone
+                    .identifier_with_provider(&*temporal_rs::provider::COMPILED_TZ_PROVIDER)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(identifier)
             }
             TEMPORAL_DURATION_CTOR => {
                 return Err(InterpError::Throw(type_error_value(
@@ -4747,6 +4799,7 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         install_temporal_plain_month_day_intrinsic(realm, &function_proto, method_attr);
     let plain_year_month_constructor =
         install_temporal_plain_year_month_intrinsic(realm, &function_proto, method_attr);
+    let temporal_now = install_temporal_now_intrinsic(realm, &function_proto, method_attr);
 
     let temporal = js_runtime::object::ObjectData::new_handle();
     {
@@ -4762,6 +4815,7 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
             ("ZonedDateTime", zoned_constructor),
             ("PlainMonthDay", plain_month_day_constructor),
             ("PlainYearMonth", plain_year_month_constructor),
+            ("Now", temporal_now),
         ] {
             data.insert_string_property(
                 name.into(),
@@ -4786,6 +4840,52 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
     realm
         .globals
         .insert("Temporal".into(), Value::object(temporal));
+}
+
+fn install_temporal_now_intrinsic(
+    realm: &mut js_runtime::Realm,
+    function_proto: &Option<Value>,
+    method_attr: Attribute,
+) -> Value {
+    use id::*;
+    let now = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = now.borrow_mut();
+        data.class = "Temporal.Now";
+        data.proto = realm.object_proto.clone().map(Value::object);
+        for (name, native, length) in [
+            ("instant", TEMPORAL_NOW_INSTANT, 0),
+            ("zonedDateTimeISO", TEMPORAL_NOW_ZONED_DATE_TIME_ISO, 0),
+            ("plainDateTimeISO", TEMPORAL_NOW_PLAIN_DATE_TIME_ISO, 0),
+            ("plainDateISO", TEMPORAL_NOW_PLAIN_DATE_ISO, 0),
+            ("plainTimeISO", TEMPORAL_NOW_PLAIN_TIME_ISO, 0),
+            ("timeZoneId", TEMPORAL_NOW_TIME_ZONE_ID, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Temporal.Now"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    Value::object(now)
 }
 
 fn install_temporal_plain_month_day_intrinsic(
@@ -8619,6 +8719,35 @@ fn temporal_time_zone_identifier_from_value(
         &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
     )
     .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn temporal_now_instant() -> Result<temporal_rs::Instant, InterpError> {
+    let nanoseconds = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => {
+            i128::from(duration.as_secs()) * 1_000_000_000 + i128::from(duration.subsec_nanos())
+        }
+        Err(error) => {
+            let duration = error.duration();
+            -(i128::from(duration.as_secs()) * 1_000_000_000 + i128::from(duration.subsec_nanos()))
+        }
+    };
+    temporal_rs::Instant::try_new(nanoseconds)
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn temporal_now_time_zone(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<temporal_rs::TimeZone, InterpError> {
+    if value.is_undefined() {
+        return temporal_rs::TimeZone::try_from_identifier_str_with_provider(
+            "UTC",
+            &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+        )
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)));
+    }
+    to_temporal_time_zone_identifier(interp, module, value)
 }
 
 fn to_temporal_time_zone_identifier(
