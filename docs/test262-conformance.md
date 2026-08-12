@@ -15,6 +15,9 @@ Annex B and ECMA-402 measure different contracts and have different skip rules.
 Use the complete pinned checkout at `test262/test262`, not the sparse checkout
 at `test262`. Reports are written below `target/test262-results/<profile>/` and
 retain their own mode, Test262 revision, totals, skips and failure details.
+The matrix script builds `js-test262` in release mode once and uses that exact
+binary for every profile; debug-mode timings are not representative of runtime
+performance.
 
 ```bash
 # One profile

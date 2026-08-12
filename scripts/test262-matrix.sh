@@ -31,7 +31,11 @@ if [[ ! -d "$test262_root/test" ]]; then
   exit 2
 fi
 
-runner=(cargo run --quiet -p js-test262 --)
+# Runtime profiles execute tens of thousands of variants and deliberately
+# include stress loops. Build once with optimization, then invoke that exact
+# binary so profile timings are not dominated by Rust's debug-mode overhead.
+cargo build --quiet --release -p js-test262
+runner=(target/release/js-test262)
 
 front_end() {
   local group=$1
