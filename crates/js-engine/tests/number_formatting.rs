@@ -47,6 +47,28 @@ assert.sameValue((1e21).toFixed(100), "1e+21");
 }
 
 #[test]
+fn to_precision_formats_significant_digits_and_observes_conversion() {
+    assert!(pass(
+        r#"
+assert.sameValue((7).toPrecision(3), "7.00");
+assert.sameValue((123.45).toPrecision(2), "1.2e+2");
+assert.sameValue((0.0012345).toPrecision(5), "0.0012345");
+assert.sameValue((1e20).toPrecision(5), "1.0000e+20");
+assert.sameValue((-0).toPrecision(2), "0.0");
+assert.sameValue((Infinity).toPrecision(2), "Infinity");
+assert.sameValue((NaN).toPrecision(2), "NaN");
+assert.sameValue((1.25).toPrecision(), "1.25");
+let calls = 0;
+assert.sameValue((1.25).toPrecision({ valueOf() { calls++; return 2.9; } }), "1.3");
+assert.sameValue(calls, 1);
+assert.throws(RangeError, () => (1).toPrecision(0));
+assert.throws(RangeError, () => (1).toPrecision(101));
+assert.throws(TypeError, () => Number.prototype.toPrecision.call({}));
+"#,
+    ));
+}
+
+#[test]
 fn math_trunc_uses_observable_to_number_and_preserves_special_values() {
     assert!(pass(
         r#"
@@ -62,6 +84,25 @@ assert.sameValue(Math.trunc(Infinity), Infinity);
 assert.sameValue(Math.trunc(-Infinity), -Infinity);
 assert.throws(TypeError, () => Math.trunc(Symbol()));
 assert.throws(TypeError, () => Math.trunc(1n));
+"#,
+    ));
+}
+
+#[test]
+fn math_log10_uses_observable_to_number_and_preserves_special_values() {
+    assert!(pass(
+        r#"
+let calls = 0;
+const value = { valueOf() { calls++; return 1000; } };
+assert.sameValue(Math.log10(value), 3);
+assert.sameValue(calls, 1);
+assert.sameValue(Math.log10.length, 1);
+assert.sameValue(Math.log10.name, "log10");
+assert.sameValue(Math.log10(1), 0);
+assert.sameValue(Math.log10(0), -Infinity);
+assert.sameValue(Number.isNaN(Math.log10(-1)), true);
+assert.throws(TypeError, () => Math.log10(Symbol()));
+assert.throws(TypeError, () => Math.log10(1n));
 "#,
     ));
 }

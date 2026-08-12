@@ -735,7 +735,11 @@ pub mod id {
     pub const TEMPORAL_PLAIN_DATE_TO_PLAIN_YEAR_MONTH: u16 = 617;
     pub const TEMPORAL_PLAIN_DATE_TO_LOCALE_STRING: u16 = 618;
     pub const OBJECT_GET_OWN_DESCS: u16 = 619;
-    pub const COUNT: u16 = 620;
+    pub const TEMPORAL_DURATION_ROUND: u16 = 620;
+    pub const TEMPORAL_DURATION_TOTAL: u16 = 621;
+    pub const NUMBER_PROTO_TO_PRECISION: u16 = 622;
+    pub const MATH_LOG10: u16 = 623;
+    pub const COUNT: u16 = 624;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -909,6 +913,7 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
         }),
         ValueData::Integer(_) | ValueData::Number(_) => Some(match name {
             "toFixed" => NUM_TO_FIXED,
+            "toPrecision" => NUMBER_PROTO_TO_PRECISION,
             "toString" => NUM_TO_STRING,
             "valueOf" => NUMBER_PROTO_VALUE_OF,
             _ => return None,
@@ -1096,6 +1101,17 @@ impl Builtin {
             ),
             MATH_COS => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).cos()),
             MATH_LOG => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).ln()),
+            MATH_LOG10 => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let primitive =
+                    interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+                let number = crate::interp::to_number_of_primitive(&primitive)?;
+                Value::number(match number.data() {
+                    ValueData::Integer(value) => f64::from(*value).log10(),
+                    ValueData::Number(value) => value.log10(),
+                    _ => unreachable!("ToNumber returned a non-number"),
+                })
+            }
             MATH_RANDOM => {
                 let nanos = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1695,6 +1711,7 @@ impl Builtin {
             JSON_PARSE => return json_parse(interp, module, &args),
             NUM_TO_FIXED => return num_to_fixed(interp, module, &this, &args),
             NUMBER_PROTO_TO_EXPONENTIAL => return num_to_exponential(&this, &args),
+            NUMBER_PROTO_TO_PRECISION => return num_to_precision(interp, module, &this, &args),
             NUM_TO_STRING => {
                 let radix = resolve_radix(interp, module, &args)?;
                 return num_to_string(&this, radix);
@@ -2688,9 +2705,46 @@ impl Builtin {
                 .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_duration_object(interp, result).map(NativeResult::Value);
             }
-            TEMPORAL_DURATION_TO_STRING
-            | TEMPORAL_DURATION_TO_JSON
-            | TEMPORAL_DURATION_TO_LOCALE_STRING => {
+            TEMPORAL_DURATION_ROUND => {
+                let duration = temporal_duration_value(&this)?;
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let (options, relative_to) =
+                    temporal_duration_round_options(interp, module, value)?;
+                let result = duration
+                    .round_with_provider(
+                        options,
+                        relative_to,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_duration_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_DURATION_TOTAL => {
+                let duration = temporal_duration_value(&this)?;
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let (unit, relative_to) = temporal_duration_total_options(interp, module, value)?;
+                let result = duration
+                    .total_with_provider(
+                        unit,
+                        relative_to,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::number(result.as_inner())
+            }
+            TEMPORAL_DURATION_TO_STRING => {
+                let duration = temporal_duration_value(&this)?;
+                let options = temporal_options_object(
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                    "Duration.toString",
+                )?;
+                let rounding = temporal_to_string_rounding_options(interp, module, &options)?;
+                let result = duration
+                    .as_temporal_string(rounding)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(result)
+            }
+            TEMPORAL_DURATION_TO_JSON | TEMPORAL_DURATION_TO_LOCALE_STRING => {
                 let duration = temporal_duration_value(&this)?;
                 Value::string(duration.to_string())
             }
@@ -4362,6 +4416,8 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
             ("add", TEMPORAL_DURATION_ADD, 1),
             ("subtract", TEMPORAL_DURATION_SUBTRACT, 1),
             ("with", TEMPORAL_DURATION_WITH, 1),
+            ("round", TEMPORAL_DURATION_ROUND, 1),
+            ("total", TEMPORAL_DURATION_TOTAL, 1),
             ("negated", TEMPORAL_DURATION_NEGATED, 0),
             ("abs", TEMPORAL_DURATION_ABS, 0),
             ("toString", TEMPORAL_DURATION_TO_STRING, 0),
@@ -8725,12 +8781,222 @@ fn temporal_duration_relative_to(
         return Ok(Some(relative));
     }
     if value.is_object() {
-        let date = to_temporal_plain_date(interp, module, value, Value::undefined())?;
-        return Ok(Some(date.into()));
+        return temporal_duration_relative_to_property_bag(interp, module, &value).map(Some);
     }
     Err(InterpError::Throw(type_error_value(
         "Temporal relativeTo must be a date-like object or string",
     )))
+}
+
+fn temporal_duration_relative_to_property_bag(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: &Value,
+) -> Result<temporal_rs::options::RelativeTo, InterpError> {
+    let calendar_value =
+        interp.get_property_value(module, value, &Value::string("calendar"), value)?;
+    let calendar = temporal_calendar_from_value(Some(&calendar_value))?;
+    let day = temporal_small_integer_field::<u8>(interp, module, value, "day")?;
+    let hour = temporal_small_integer_field::<u8>(interp, module, value, "hour")?;
+    let microsecond = temporal_small_integer_field::<u16>(interp, module, value, "microsecond")?;
+    let millisecond = temporal_small_integer_field::<u16>(interp, module, value, "millisecond")?;
+    let minute = temporal_small_integer_field::<u8>(interp, module, value, "minute")?;
+    let month = temporal_small_integer_field::<u8>(interp, module, value, "month")?;
+    let month_code_value =
+        interp.get_property_value(module, value, &Value::string("monthCode"), value)?;
+    let month_code = if month_code_value.is_undefined() {
+        None
+    } else {
+        let string = temporal_string_field(interp, module, month_code_value, "monthCode")?;
+        Some(
+            string
+                .parse::<temporal_rs::MonthCode>()
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        )
+    };
+    let nanosecond = temporal_small_integer_field::<u16>(interp, module, value, "nanosecond")?;
+    let offset_value = interp.get_property_value(module, value, &Value::string("offset"), value)?;
+    let offset = if offset_value.is_undefined() {
+        None
+    } else {
+        let string = temporal_string_field(interp, module, offset_value, "offset")?;
+        Some(
+            temporal_rs::UtcOffset::from_utf8(string.as_bytes())
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        )
+    };
+    let second = temporal_small_integer_field::<u8>(interp, module, value, "second")?;
+    let time_zone_value =
+        interp.get_property_value(module, value, &Value::string("timeZone"), value)?;
+    let year = temporal_integer_field(interp, module, value, "year")?;
+
+    let fields = temporal_rs::fields::CalendarFields::new()
+        .with_optional_year(year)
+        .with_optional_month(month)
+        .with_optional_month_code(month_code)
+        .with_optional_day(day);
+    if time_zone_value.is_undefined() {
+        let partial = temporal_rs::partial::PartialDate {
+            calendar_fields: fields,
+            calendar,
+        };
+        let date = temporal_rs::PlainDate::from_partial(
+            partial,
+            Some(temporal_rs::options::Overflow::Constrain),
+        )
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        return Ok(date.into());
+    }
+
+    let time_zone = temporal_time_zone_from_value(&time_zone_value)?;
+    let time = temporal_rs::partial::PartialTime::new()
+        .with_hour(hour)
+        .with_minute(minute)
+        .with_second(second)
+        .with_millisecond(millisecond)
+        .with_microsecond(microsecond)
+        .with_nanosecond(nanosecond);
+    let mut partial = temporal_rs::partial::PartialZonedDateTime::new();
+    partial.calendar = calendar;
+    partial = partial
+        .with_calendar_fields(fields)
+        .with_time(time)
+        .with_timezone(Some(time_zone));
+    if let Some(offset) = offset {
+        partial = partial.with_offset(offset);
+    }
+    let zoned = temporal_rs::ZonedDateTime::from_partial_with_provider(
+        partial,
+        Some(temporal_rs::options::Overflow::Constrain),
+        Some(temporal_rs::options::Disambiguation::Compatible),
+        Some(temporal_rs::options::OffsetDisambiguation::Reject),
+        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+    )
+    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+    Ok(zoned.into())
+}
+
+fn temporal_duration_relative_to_value(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<Option<temporal_rs::options::RelativeTo>, InterpError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let options = js_runtime::object::ObjectData::new_handle();
+    options
+        .borrow_mut()
+        .insert_string_property("relativeTo".into(), PropertyDescriptor::data(value));
+    temporal_duration_relative_to(interp, module, Value::object(options))
+}
+
+fn temporal_duration_round_options(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<
+    (
+        temporal_rs::options::RoundingOptions,
+        Option<temporal_rs::options::RelativeTo>,
+    ),
+    InterpError,
+> {
+    if value.is_undefined() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.Duration.prototype.round requires an argument",
+        )));
+    }
+    if let ValueData::String(unit) = value.data() {
+        let mut options = temporal_rs::options::RoundingOptions::default();
+        options.smallest_unit =
+            Some(unit.parse().map_err(|_| {
+                InterpError::Throw(range_error_value("invalid Temporal smallestUnit"))
+            })?);
+        return Ok((options, None));
+    }
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.Duration round options must be a string or object",
+        )));
+    }
+
+    let largest_unit = temporal_option_string(interp, module, &value, "largestUnit")?
+        .map(|unit| unit.parse())
+        .transpose()
+        .map_err(|_| InterpError::Throw(range_error_value("invalid Temporal largestUnit")))?;
+    let relative_to_value =
+        interp.get_property_value(module, &value, &Value::string("relativeTo"), &value)?;
+    let relative_to = temporal_duration_relative_to_value(interp, module, relative_to_value)?;
+
+    let increment_value =
+        interp.get_property_value(module, &value, &Value::string("roundingIncrement"), &value)?;
+    let increment = if increment_value.is_undefined() {
+        None
+    } else {
+        let primitive = interp.to_primitive(
+            module,
+            increment_value,
+            crate::interp::ToPrimitiveHint::Number,
+        )?;
+        let number = crate::interp::to_number_of_primitive(&primitive)?;
+        let number = match number.data() {
+            ValueData::Integer(value) => f64::from(*value),
+            ValueData::Number(value) => *value,
+            _ => unreachable!("ToNumber returned a non-number"),
+        };
+        Some(
+            temporal_rs::options::RoundingIncrement::try_from(number)
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        )
+    };
+    let rounding_mode = temporal_option_string(interp, module, &value, "roundingMode")?
+        .map(|mode| mode.parse())
+        .transpose()
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+    let smallest_unit = temporal_option_string(interp, module, &value, "smallestUnit")?
+        .map(|unit| unit.parse())
+        .transpose()
+        .map_err(|_| InterpError::Throw(range_error_value("invalid Temporal smallestUnit")))?;
+
+    let mut options = temporal_rs::options::RoundingOptions::default();
+    options.largest_unit = largest_unit;
+    options.smallest_unit = smallest_unit;
+    options.rounding_mode = rounding_mode;
+    options.increment = increment;
+    Ok((options, relative_to))
+}
+
+fn temporal_duration_total_options(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<
+    (
+        temporal_rs::options::Unit,
+        Option<temporal_rs::options::RelativeTo>,
+    ),
+    InterpError,
+> {
+    if let ValueData::String(unit) = value.data() {
+        let unit = unit
+            .parse()
+            .map_err(|_| InterpError::Throw(range_error_value("invalid Temporal unit")))?;
+        return Ok((unit, None));
+    }
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.Duration total options must be a string or object",
+        )));
+    }
+    let relative_to_value =
+        interp.get_property_value(module, &value, &Value::string("relativeTo"), &value)?;
+    let relative_to = temporal_duration_relative_to_value(interp, module, relative_to_value)?;
+    let unit = temporal_option_string(interp, module, &value, "unit")?
+        .ok_or_else(|| InterpError::Throw(range_error_value("Temporal total unit is required")))?
+        .parse()
+        .map_err(|_| InterpError::Throw(range_error_value("invalid Temporal unit")))?;
+    Ok((unit, relative_to))
 }
 
 fn temporal_integer_value(value: i128) -> Value {
@@ -15734,6 +16000,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 ("atan2", native_fn("atan2", MATH_ATAN2)),
                 ("cos", native_fn("cos", MATH_COS)),
                 ("log", native_fn("log", MATH_LOG)),
+                ("log10", native_fn_with_length("log10", MATH_LOG10, 1)),
                 ("random", native_fn("random", MATH_RANDOM)),
                 ("tan", native_fn("tan", MATH_TAN)),
                 ("pow", native_fn("pow", MATH_POW)),
@@ -18005,7 +18272,7 @@ fn num_to_fixed(
 /// ratio from the IEEE-754 mantissa and exponent; no intermediate `f64`
 /// multiplication or host formatter is allowed to round it a second time.
 fn format_fixed_decimal(number: f64, fraction_digits: usize) -> String {
-    debug_assert!(number.is_finite() && number.abs() < 1e21);
+    debug_assert!(number.is_finite());
     let negative = number.is_sign_negative() && number != 0.0;
     let bits = number.abs().to_bits();
     let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
@@ -18075,6 +18342,79 @@ fn num_to_exponential(this: &Value, args: &[Value]) -> Result<NativeResult, Inte
     Ok(NativeResult::Value(Value::string(format!(
         "{mantissa}e{exponent:+}"
     ))))
+}
+
+fn num_to_precision(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let number = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::Number)?;
+    let n = arg_f64(&[number], 0).unwrap_or(f64::NAN);
+    let Some(precision) = args.first().filter(|value| !value.is_undefined()) else {
+        return Ok(NativeResult::Value(Value::string(format_number_simple(n))));
+    };
+    let precision = to_integer_or_infinity(interp, module, precision.clone())?;
+    if !n.is_finite() {
+        return Ok(NativeResult::Value(Value::string(format_number_simple(n))));
+    }
+    if !(1.0..=100.0).contains(&precision) {
+        return Err(InterpError::Throw(range_error_value(
+            "precision must be between 1 and 100",
+        )));
+    }
+
+    let precision = precision as usize;
+    let exponent = if n == 0.0 {
+        0
+    } else {
+        n.abs().log10().floor() as i32
+    };
+    if (-6..precision as i32).contains(&exponent) {
+        let fraction_digits = (precision as i32 - exponent - 1) as usize;
+        return Ok(NativeResult::Value(Value::string(format_fixed_decimal(
+            n,
+            fraction_digits,
+        ))));
+    }
+
+    let negative = n.is_sign_negative() && n != 0.0;
+    let raw = format!("{:.*e}", precision - 1, n.abs());
+    let (mantissa, exponent_text) = raw
+        .split_once('e')
+        .expect("Rust exponential formatting always contains an exponent");
+    let exponent = exponent_text.parse::<i32>().unwrap_or(exponent);
+    let digits: String = mantissa
+        .chars()
+        .filter(|character| *character != '.')
+        .collect();
+    let sign = if negative { "-" } else { "" };
+    let formatted = if exponent < -6 || exponent >= precision as i32 {
+        let mut coefficient = digits[..1].to_string();
+        if precision > 1 {
+            coefficient.push('.');
+            coefficient.push_str(&digits[1..]);
+        }
+        format!("{sign}{coefficient}e{exponent:+}")
+    } else if exponent >= 0 {
+        let integer_digits = exponent as usize + 1;
+        if integer_digits >= digits.len() {
+            format!(
+                "{sign}{digits}{}",
+                "0".repeat(integer_digits - digits.len())
+            )
+        } else {
+            format!(
+                "{sign}{}.{}",
+                &digits[..integer_digits],
+                &digits[integer_digits..]
+            )
+        }
+    } else {
+        format!("{sign}0.{}{}", "0".repeat((-exponent - 1) as usize), digits)
+    };
+    Ok(NativeResult::Value(Value::string(formatted)))
 }
 
 fn num_to_string(this: &Value, radix: i64) -> Result<NativeResult, InterpError> {
@@ -22073,6 +22413,17 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                             value: native_fn_with_length(
                                 "toExponential",
                                 NUMBER_PROTO_TO_EXPONENTIAL,
+                                1,
+                            ),
+                            attr: method_attr,
+                        },
+                    );
+                    b.insert_string_property(
+                        "toPrecision".into(),
+                        PropertyDescriptor::Data {
+                            value: native_fn_with_length(
+                                "toPrecision",
+                                NUMBER_PROTO_TO_PRECISION,
                                 1,
                             ),
                             attr: method_attr,
