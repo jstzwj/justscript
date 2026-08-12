@@ -479,3 +479,44 @@ assert.sameValue(Temporal.Duration.compare(result.add({ microseconds: 1 }), resu
 "#,
     ));
 }
+
+#[test]
+fn temporal_with_calendar_zone_and_transition_methods_preserve_slots() {
+    assert!(pass(
+        r#"
+const time = new Temporal.PlainTime(12, 34, 56, 987, 654, 321);
+assert.sameValue(time.with({ minute: 5 }).toString(), "12:05:56.987654321");
+
+const dateTime = new Temporal.PlainDateTime(2024, 2, 29, 12, 34, 56, 987, 654, 321);
+assert.sameValue(dateTime.with({ year: 2023 }, { overflow: "constrain" }).toString(),
+                 "2023-02-28T12:34:56.987654321");
+assert.sameValue(dateTime.withCalendar("ISO8601").calendarId, "iso8601");
+
+const zoned = dateTime.toZonedDateTime("America/New_York");
+assert.sameValue(zoned.timeZoneId, "America/New_York");
+assert.sameValue(zoned.with({ hour: 1 }).hour, 1);
+assert.sameValue(zoned.withCalendar("iso8601").calendarId, "iso8601");
+assert.sameValue(zoned.startOfDay().hour, 0);
+const transition = zoned.getTimeZoneTransition("next");
+assert.sameValue(transition instanceof Temporal.ZonedDateTime, true);
+assert.sameValue(new Temporal.ZonedDateTime(0n, "UTC")
+  .getTimeZoneTransition({ direction: "next" }), null);
+
+const log = [];
+const fields = {};
+for (const [name, value] of [
+  ["calendar", undefined], ["timeZone", undefined], ["day", 1], ["hour", 2],
+  ["microsecond", 3], ["millisecond", 4], ["minute", 5], ["month", 2],
+  ["monthCode", "M02"], ["nanosecond", 7], ["offset", zoned.offset],
+  ["second", 8], ["year", 2024]
+]) {
+  Object.defineProperty(fields, name, { get() { log.push(name); return value; } });
+}
+zoned.with(fields);
+assert.compareArray(log, [
+  "calendar", "timeZone", "day", "hour", "microsecond", "millisecond",
+  "minute", "month", "monthCode", "nanosecond", "offset", "second", "year"
+]);
+"#,
+    ));
+}

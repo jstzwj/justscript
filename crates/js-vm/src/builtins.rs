@@ -675,7 +675,15 @@ pub mod id {
     pub const TEMPORAL_INSTANT_SINCE: u16 = 557;
     pub const TEMPORAL_ZONED_DATE_TIME_UNTIL: u16 = 558;
     pub const TEMPORAL_ZONED_DATE_TIME_SINCE: u16 = 559;
-    pub const COUNT: u16 = 560;
+    pub const TEMPORAL_PLAIN_DATE_TIME_WITH_CALENDAR: u16 = 560;
+    pub const TEMPORAL_ZONED_DATE_TIME_WITH_CALENDAR: u16 = 561;
+    pub const TEMPORAL_PLAIN_DATE_TIME_TO_ZONED_DATE_TIME: u16 = 562;
+    pub const TEMPORAL_ZONED_DATE_TIME_START_OF_DAY: u16 = 563;
+    pub const TEMPORAL_ZONED_DATE_TIME_GET_TIME_ZONE_TRANSITION: u16 = 564;
+    pub const TEMPORAL_PLAIN_TIME_WITH: u16 = 565;
+    pub const TEMPORAL_PLAIN_DATE_TIME_WITH: u16 = 566;
+    pub const TEMPORAL_ZONED_DATE_TIME_WITH: u16 = 567;
+    pub const COUNT: u16 = 568;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -2880,6 +2888,257 @@ impl Builtin {
                 .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_duration_object(interp, result).map(NativeResult::Value);
             }
+            TEMPORAL_PLAIN_DATE_TIME_WITH_CALENDAR => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let calendar = to_temporal_calendar_identifier(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                return temporal_plain_date_time_object(interp, date_time.with_calendar(calendar))
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_WITH_CALENDAR => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let calendar = to_temporal_calendar_identifier(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                return temporal_zoned_date_time_object(interp, zoned.with_calendar(calendar))
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TIME_TO_ZONED_DATE_TIME => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let time_zone = to_temporal_time_zone_identifier(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let options = temporal_options_object(
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                    "toZonedDateTime",
+                )?;
+                let disambiguation = temporal_string_option(
+                    interp,
+                    module,
+                    &options,
+                    "disambiguation",
+                    temporal_rs::options::Disambiguation::Compatible,
+                )?;
+                let result = date_time
+                    .to_zoned_date_time_with_provider(
+                        time_zone,
+                        disambiguation,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_START_OF_DAY => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let result = zoned
+                    .start_of_day_with_provider(&*temporal_rs::provider::COMPILED_TZ_PROVIDER)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_GET_TIME_ZONE_TRANSITION => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let argument = args.first().cloned().unwrap_or_else(Value::undefined);
+                if argument.is_undefined() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "getTimeZoneTransition requires a direction",
+                    )));
+                }
+                let direction_value = if matches!(argument.data(), ValueData::String(_)) {
+                    argument
+                } else if argument.is_object() {
+                    interp.get_property_value(
+                        module,
+                        &argument,
+                        &Value::string("direction"),
+                        &argument,
+                    )?
+                } else {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Temporal transition options must be a string or object",
+                    )));
+                };
+                let primitive = interp.to_primitive(
+                    module,
+                    direction_value,
+                    crate::interp::ToPrimitiveHint::String,
+                )?;
+                let direction = crate::interp::to_string_of_primitive(&primitive)?
+                    .parse::<temporal_rs::provider::TransitionDirection>()
+                    .map_err(|_| {
+                        InterpError::Throw(range_error_value(
+                            "invalid Temporal transition direction",
+                        ))
+                    })?;
+                let result = zoned
+                    .get_time_zone_transition_with_provider(
+                        direction,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return match result {
+                    Some(result) => {
+                        temporal_zoned_date_time_object(interp, result).map(NativeResult::Value)
+                    }
+                    None => Ok(NativeResult::Value(Value::null())),
+                };
+            }
+            TEMPORAL_PLAIN_TIME_WITH => {
+                let time = temporal_plain_time_value(&this)?;
+                let fields = args.first().cloned().unwrap_or_else(Value::undefined);
+                temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
+                let partial = temporal_partial_time_fields(interp, module, &fields)?;
+                let overflow = temporal_overflow_option(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = time
+                    .with(partial, Some(overflow))
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_PLAIN_DATE_TIME_WITH => {
+                let date_time = temporal_plain_date_time_value(&this)?;
+                let fields = args.first().cloned().unwrap_or_else(Value::undefined);
+                temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
+                let day = temporal_small_integer_field::<u8>(interp, module, &fields, "day")?;
+                let hour = temporal_small_integer_field::<u8>(interp, module, &fields, "hour")?;
+                let microsecond =
+                    temporal_small_integer_field::<u16>(interp, module, &fields, "microsecond")?;
+                let millisecond =
+                    temporal_small_integer_field::<u16>(interp, module, &fields, "millisecond")?;
+                let minute = temporal_small_integer_field::<u8>(interp, module, &fields, "minute")?;
+                let month = temporal_small_integer_field::<u8>(interp, module, &fields, "month")?;
+                let month_code_value = interp.get_property_value(
+                    module,
+                    &fields,
+                    &Value::string("monthCode"),
+                    &fields,
+                )?;
+                let month_code = if month_code_value.is_undefined() {
+                    None
+                } else {
+                    Some(
+                        temporal_string_field(interp, module, month_code_value, "monthCode")?
+                            .parse::<temporal_rs::MonthCode>()
+                            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+                    )
+                };
+                let nanosecond =
+                    temporal_small_integer_field::<u16>(interp, module, &fields, "nanosecond")?;
+                let second = temporal_small_integer_field::<u8>(interp, module, &fields, "second")?;
+                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let overflow = temporal_overflow_option(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let date_fields = temporal_rs::fields::CalendarFields::new()
+                    .with_optional_year(year)
+                    .with_optional_month(month)
+                    .with_optional_month_code(month_code)
+                    .with_optional_day(day);
+                let time_fields = temporal_rs::partial::PartialTime::new()
+                    .with_hour(hour)
+                    .with_minute(minute)
+                    .with_second(second)
+                    .with_millisecond(millisecond)
+                    .with_microsecond(microsecond)
+                    .with_nanosecond(nanosecond);
+                let result = date_time
+                    .with(
+                        temporal_rs::fields::DateTimeFields::new()
+                            .with_partial_date(date_fields)
+                            .with_partial_time(time_fields),
+                        Some(overflow),
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_plain_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_WITH => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let fields = args.first().cloned().unwrap_or_else(Value::undefined);
+                temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
+                let day = temporal_small_integer_field::<u8>(interp, module, &fields, "day")?;
+                let hour = temporal_small_integer_field::<u8>(interp, module, &fields, "hour")?;
+                let microsecond =
+                    temporal_small_integer_field::<u16>(interp, module, &fields, "microsecond")?;
+                let millisecond =
+                    temporal_small_integer_field::<u16>(interp, module, &fields, "millisecond")?;
+                let minute = temporal_small_integer_field::<u8>(interp, module, &fields, "minute")?;
+                let month = temporal_small_integer_field::<u8>(interp, module, &fields, "month")?;
+                let month_code_value = interp.get_property_value(
+                    module,
+                    &fields,
+                    &Value::string("monthCode"),
+                    &fields,
+                )?;
+                let month_code = if month_code_value.is_undefined() {
+                    None
+                } else {
+                    Some(
+                        temporal_string_field(interp, module, month_code_value, "monthCode")?
+                            .parse::<temporal_rs::MonthCode>()
+                            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+                    )
+                };
+                let nanosecond =
+                    temporal_small_integer_field::<u16>(interp, module, &fields, "nanosecond")?;
+                let offset_value = interp.get_property_value(
+                    module,
+                    &fields,
+                    &Value::string("offset"),
+                    &fields,
+                )?;
+                let offset = if offset_value.is_undefined() {
+                    None
+                } else {
+                    let string = temporal_string_field(interp, module, offset_value, "offset")?;
+                    Some(
+                        temporal_rs::UtcOffset::from_utf8(string.as_bytes())
+                            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+                    )
+                };
+                let second = temporal_small_integer_field::<u8>(interp, module, &fields, "second")?;
+                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let options = temporal_options_object(
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                    "with",
+                )?;
+                let (disambiguation, offset_option, overflow) =
+                    temporal_zoned_options(interp, module, options)?;
+                let result = zoned
+                    .with_with_provider(
+                        temporal_rs::fields::ZonedDateTimeFields {
+                            calendar_fields: temporal_rs::fields::CalendarFields::new()
+                                .with_optional_year(year)
+                                .with_optional_month(month)
+                                .with_optional_month_code(month_code)
+                                .with_optional_day(day),
+                            time: temporal_rs::partial::PartialTime::new()
+                                .with_hour(hour)
+                                .with_minute(minute)
+                                .with_second(second)
+                                .with_millisecond(millisecond)
+                                .with_microsecond(microsecond)
+                                .with_nanosecond(nanosecond),
+                            offset,
+                        },
+                        Some(disambiguation),
+                        Some(offset_option),
+                        Some(overflow),
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
+            }
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
@@ -3676,9 +3935,16 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
         for (name, native, length) in [
             ("equals", TEMPORAL_PLAIN_DATE_TIME_EQUALS, 1),
+            ("with", TEMPORAL_PLAIN_DATE_TIME_WITH, 1),
             ("round", TEMPORAL_PLAIN_DATE_TIME_ROUND, 1),
             ("until", TEMPORAL_PLAIN_DATE_TIME_UNTIL, 1),
             ("since", TEMPORAL_PLAIN_DATE_TIME_SINCE, 1),
+            ("withCalendar", TEMPORAL_PLAIN_DATE_TIME_WITH_CALENDAR, 1),
+            (
+                "toZonedDateTime",
+                TEMPORAL_PLAIN_DATE_TIME_TO_ZONED_DATE_TIME,
+                1,
+            ),
             ("add", TEMPORAL_PLAIN_DATE_TIME_ADD, 1),
             ("subtract", TEMPORAL_PLAIN_DATE_TIME_SUBTRACT, 1),
             ("toPlainDate", TEMPORAL_PLAIN_DATE_TIME_TO_PLAIN_DATE, 0),
@@ -3805,6 +4071,7 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
         for (name, native, length) in [
             ("equals", TEMPORAL_PLAIN_TIME_EQUALS, 1),
+            ("with", TEMPORAL_PLAIN_TIME_WITH, 1),
             ("round", TEMPORAL_PLAIN_TIME_ROUND, 1),
             ("until", TEMPORAL_PLAIN_TIME_UNTIL, 1),
             ("since", TEMPORAL_PLAIN_TIME_SINCE, 1),
@@ -4029,9 +4296,17 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
         for (name, native, length) in [
             ("equals", TEMPORAL_ZONED_DATE_TIME_EQUALS, 1),
+            ("with", TEMPORAL_ZONED_DATE_TIME_WITH, 1),
             ("round", TEMPORAL_ZONED_DATE_TIME_ROUND, 1),
             ("until", TEMPORAL_ZONED_DATE_TIME_UNTIL, 1),
             ("since", TEMPORAL_ZONED_DATE_TIME_SINCE, 1),
+            ("withCalendar", TEMPORAL_ZONED_DATE_TIME_WITH_CALENDAR, 1),
+            ("startOfDay", TEMPORAL_ZONED_DATE_TIME_START_OF_DAY, 0),
+            (
+                "getTimeZoneTransition",
+                TEMPORAL_ZONED_DATE_TIME_GET_TIME_ZONE_TRANSITION,
+                1,
+            ),
             ("add", TEMPORAL_ZONED_DATE_TIME_ADD, 1),
             ("subtract", TEMPORAL_ZONED_DATE_TIME_SUBTRACT, 1),
             ("withTimeZone", TEMPORAL_ZONED_DATE_TIME_WITH_TIME_ZONE, 1),
@@ -7505,6 +7780,50 @@ fn temporal_time_zone_from_value(value: &Value) -> Result<temporal_rs::TimeZone,
     .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
 
+fn to_temporal_time_zone_identifier(
+    _interp: &mut Interpreter,
+    _module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<temporal_rs::TimeZone, InterpError> {
+    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
+        return Ok(*zoned.time_zone());
+    }
+    let ValueData::String(identifier) = value.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal timeZone must be a string",
+        )));
+    };
+    temporal_rs::TimeZone::try_from_str_with_provider(
+        identifier,
+        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+    )
+    .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn to_temporal_calendar_identifier(
+    _interp: &mut Interpreter,
+    _module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<temporal_rs::Calendar, InterpError> {
+    if let Ok(date) = temporal_plain_date_value(&value) {
+        return Ok(date.calendar().clone());
+    }
+    if let Ok(date_time) = temporal_plain_date_time_value(&value) {
+        return Ok(date_time.calendar().clone());
+    }
+    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
+        return Ok(zoned.calendar().clone());
+    }
+    let ValueData::String(identifier) = value.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal calendar must be a string",
+        )));
+    };
+    identifier
+        .parse::<temporal_rs::Calendar>()
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
 fn temporal_calendar_from_value(
     value: Option<&Value>,
 ) -> Result<temporal_rs::Calendar, InterpError> {
@@ -7814,6 +8133,62 @@ where
             })
         })
         .transpose()
+}
+
+fn temporal_reject_calendar_or_time_zone(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    fields: &Value,
+) -> Result<(), InterpError> {
+    if !fields.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal fields must be an object",
+        )));
+    }
+    let calendar = interp.get_property_value(module, fields, &Value::string("calendar"), fields)?;
+    let time_zone =
+        interp.get_property_value(module, fields, &Value::string("timeZone"), fields)?;
+    if !calendar.is_undefined() || !time_zone.is_undefined() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal fields must not contain calendar or timeZone",
+        )));
+    }
+    Ok(())
+}
+
+fn temporal_partial_time_fields(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    fields: &Value,
+) -> Result<temporal_rs::partial::PartialTime, InterpError> {
+    Ok(temporal_rs::partial::PartialTime::new()
+        .with_hour(temporal_small_integer_field::<u8>(
+            interp, module, fields, "hour",
+        )?)
+        .with_microsecond(temporal_small_integer_field::<u16>(
+            interp,
+            module,
+            fields,
+            "microsecond",
+        )?)
+        .with_millisecond(temporal_small_integer_field::<u16>(
+            interp,
+            module,
+            fields,
+            "millisecond",
+        )?)
+        .with_minute(temporal_small_integer_field::<u8>(
+            interp, module, fields, "minute",
+        )?)
+        .with_nanosecond(temporal_small_integer_field::<u16>(
+            interp,
+            module,
+            fields,
+            "nanosecond",
+        )?)
+        .with_second(temporal_small_integer_field::<u8>(
+            interp, module, fields, "second",
+        )?))
 }
 
 fn temporal_string_field(
