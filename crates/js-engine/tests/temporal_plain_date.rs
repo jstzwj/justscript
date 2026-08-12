@@ -38,7 +38,7 @@ fn temporal_intrinsic_descriptors_are_not_ordinary_assignments() {
 assert.sameValue(Object.prototype.toString.call(Temporal), "[object Temporal]");
 assert.sameValue(Object.keys(Temporal).length, 0);
 
-for (const name of ["PlainDate", "Duration"]) {
+for (const name of ["PlainDate", "Duration", "ZonedDateTime"]) {
   const desc = Object.getOwnPropertyDescriptor(Temporal, name);
   assert.sameValue(desc.writable, true);
   assert.sameValue(desc.enumerable, false);
@@ -53,12 +53,121 @@ assert.sameValue(Temporal.PlainDate.compare.length, 2);
 assert.sameValue(Temporal.Duration.name, "Duration");
 assert.sameValue(Temporal.Duration.length, 0);
 assert.sameValue(Temporal.Duration.compare.length, 2);
+assert.sameValue(Temporal.ZonedDateTime.name, "ZonedDateTime");
+assert.sameValue(Temporal.ZonedDateTime.length, 2);
+assert.sameValue(Temporal.ZonedDateTime.compare.length, 2);
 
 const year = Object.getOwnPropertyDescriptor(Temporal.PlainDate.prototype, "year");
 assert.sameValue(typeof year.get, "function");
 assert.sameValue(year.set, undefined);
 assert.sameValue(year.enumerable, false);
 assert.sameValue(year.configurable, true);
+"#,
+    ));
+}
+
+#[test]
+fn zoned_date_time_uses_internal_slots_and_compiled_time_zone_data() {
+    assert!(pass(
+        r#"
+const epoch = 1710055800123456789n;
+const utc = new Temporal.ZonedDateTime(epoch, "UTC");
+assert.sameValue(utc.epochNanoseconds, epoch);
+assert.sameValue(typeof utc.epochNanoseconds, "bigint");
+assert.sameValue(utc.epochMilliseconds, 1710055800123);
+assert.sameValue(utc.timeZoneId, "UTC");
+assert.sameValue(utc.calendarId, "iso8601");
+assert.sameValue(utc.offset, "+00:00");
+assert.sameValue(utc.offsetNanoseconds, 0);
+assert.sameValue(utc.year, 2024);
+assert.sameValue(utc.month, 3);
+assert.sameValue(utc.monthCode, "M03");
+assert.sameValue(utc.day, 10);
+assert.sameValue(utc.hour, 7);
+assert.sameValue(utc.minute, 30);
+assert.sameValue(utc.second, 0);
+assert.sameValue(utc.millisecond, 123);
+assert.sameValue(utc.microsecond, 456);
+assert.sameValue(utc.nanosecond, 789);
+
+const ny = new Temporal.ZonedDateTime(epoch, "America/New_York");
+assert.sameValue(ny.timeZoneId, "America/New_York");
+assert.sameValue(ny.offset, "-04:00");
+assert.sameValue(ny.hour, 3);
+assert.sameValue(ny.toPlainDate().toString(), "2024-03-10");
+assert.sameValue(Temporal.PlainDate.from(ny).toString(), "2024-03-10");
+const beforeDst = new Temporal.ZonedDateTime(1710048600000000000n, "America/New_York");
+assert.sameValue(beforeDst.hour, 0);
+assert.sameValue(Temporal.Duration.compare({ days: 1 }, { hours: 23 }, {
+  relativeTo: beforeDst
+}), 0);
+
+const clone = Temporal.ZonedDateTime.from(ny);
+assert.notSameValue(clone, ny);
+assert.sameValue(clone.equals(ny), true);
+assert.sameValue(Temporal.ZonedDateTime.compare(utc, ny), 0);
+assert.sameValue(ny.add({ hours: 1 }).epochNanoseconds, epoch + 3600000000000n);
+assert.sameValue(ny.subtract({ hours: 1 }).epochNanoseconds, epoch - 3600000000000n);
+assert.sameValue(typeof ny.toString(), "string");
+assert.sameValue(Object.getPrototypeOf(ny), Temporal.ZonedDateTime.prototype);
+assert.sameValue(Object.prototype.toString.call(ny), "[object Temporal.ZonedDateTime]");
+assert.throws(TypeError, () => Temporal.ZonedDateTime(epoch, "UTC"));
+assert.throws(TypeError, () => Temporal.ZonedDateTime.prototype.year);
+assert.throws(TypeError, () => Temporal.ZonedDateTime.prototype.valueOf.call(ny));
+assert.throws(TypeError, () => new Temporal.ZonedDateTime(1, "UTC"));
+assert.throws(RangeError, () => new Temporal.ZonedDateTime(0n, "Not/AZone"));
+"#,
+    ));
+}
+
+#[test]
+fn zoned_date_time_from_observes_property_bag_and_error_ordering() {
+    assert!(pass(
+        r#"
+const log = [];
+const bag = {};
+for (const [name, value] of Object.entries({
+  calendar: "iso8601", day: 18, hour: 15, microsecond: 6,
+  millisecond: 5, minute: 23, month: 11, monthCode: "M11",
+  nanosecond: 7, offset: "-05:00", second: 30,
+  timeZone: "America/New_York", year: 1976
+})) {
+  Object.defineProperty(bag, name, { get() { log.push(name); return value; } });
+}
+const result = Temporal.ZonedDateTime.from(bag);
+assert.compareArray(log, [
+  "calendar", "day", "hour", "microsecond", "millisecond", "minute",
+  "month", "monthCode", "nanosecond", "offset", "second", "timeZone", "year"
+]);
+assert.sameValue(result.toPlainDate().toString(), "1976-11-18");
+assert.sameValue(result.hour, 15);
+
+const sourceZone = new Temporal.ZonedDateTime(0n, "America/New_York");
+const fromObjectZone = Temporal.ZonedDateTime.from({
+  year: 1976, month: 11, day: 18, timeZone: sourceZone
+});
+assert.sameValue(fromObjectZone.timeZoneId, "America/New_York");
+assert.sameValue(fromObjectZone.withTimeZone("UTC").timeZoneId, "UTC");
+
+for (const value of [5, 5n, false, null, Symbol()]) {
+  assert.throws(TypeError, () => Temporal.ZonedDateTime.from({
+    year: 1976, month: 11, monthCode: value, day: 18, timeZone: "UTC"
+  }));
+  assert.throws(TypeError, () => Temporal.ZonedDateTime.from({
+    year: 1976, month: 11, day: 18, offset: value, timeZone: "UTC"
+  }));
+}
+assert.throws(TypeError, () => Temporal.ZonedDateTime.from({
+  year: 1976, month: 11, monthCode: { toString() { return 5; } },
+  day: 18, timeZone: "UTC"
+}));
+assert.throws(RangeError, () => Temporal.ZonedDateTime.from({
+  year: 1976, month: 11, day: 18, offset: {}, timeZone: "UTC"
+}));
+assert.throws(RangeError, () => Temporal.ZonedDateTime.from("1976-11-18Z", null));
+assert.throws(TypeError, () => Temporal.ZonedDateTime.from(
+  "1976-11-18T00:00[UTC]", null
+));
 "#,
     ));
 }

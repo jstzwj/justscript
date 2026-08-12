@@ -561,6 +561,7 @@ pub struct FinalizationRegistryData {
 pub enum TemporalValue {
     PlainDate(temporal_rs::PlainDate),
     Duration(temporal_rs::Duration),
+    ZonedDateTime(temporal_rs::ZonedDateTime),
 }
 
 /// The concrete object payload.

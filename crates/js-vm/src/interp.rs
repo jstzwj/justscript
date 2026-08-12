@@ -1250,6 +1250,15 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    pub(crate) fn temporal_zoned_date_time_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .temporal_zoned_date_time_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
     pub(crate) fn typed_array_instance_prototype(
         &self,
         kind: js_runtime::object::TypedArrayKind,

@@ -552,7 +552,47 @@ pub mod id {
     pub const TEMPORAL_DURATION_WITH: u16 = 434;
     pub const TEMPORAL_DURATION_TO_LOCALE_STRING: u16 = 435;
     pub const TEMPORAL_DURATION_COMPARE: u16 = 436;
-    pub const COUNT: u16 = 437;
+    pub const TEMPORAL_ZONED_DATE_TIME_CTOR: u16 = 437;
+    pub const TEMPORAL_ZONED_DATE_TIME_FROM: u16 = 438;
+    pub const TEMPORAL_ZONED_DATE_TIME_COMPARE: u16 = 439;
+    pub const TEMPORAL_ZONED_DATE_TIME_EPOCH_MILLISECONDS: u16 = 440;
+    pub const TEMPORAL_ZONED_DATE_TIME_EPOCH_NANOSECONDS: u16 = 441;
+    pub const TEMPORAL_ZONED_DATE_TIME_TIME_ZONE_ID: u16 = 442;
+    pub const TEMPORAL_ZONED_DATE_TIME_CALENDAR_ID: u16 = 443;
+    pub const TEMPORAL_ZONED_DATE_TIME_YEAR: u16 = 444;
+    pub const TEMPORAL_ZONED_DATE_TIME_MONTH: u16 = 445;
+    pub const TEMPORAL_ZONED_DATE_TIME_MONTH_CODE: u16 = 446;
+    pub const TEMPORAL_ZONED_DATE_TIME_DAY: u16 = 447;
+    pub const TEMPORAL_ZONED_DATE_TIME_HOUR: u16 = 448;
+    pub const TEMPORAL_ZONED_DATE_TIME_MINUTE: u16 = 449;
+    pub const TEMPORAL_ZONED_DATE_TIME_SECOND: u16 = 450;
+    pub const TEMPORAL_ZONED_DATE_TIME_MILLISECOND: u16 = 451;
+    pub const TEMPORAL_ZONED_DATE_TIME_MICROSECOND: u16 = 452;
+    pub const TEMPORAL_ZONED_DATE_TIME_NANOSECOND: u16 = 453;
+    pub const TEMPORAL_ZONED_DATE_TIME_OFFSET: u16 = 454;
+    pub const TEMPORAL_ZONED_DATE_TIME_OFFSET_NANOSECONDS: u16 = 455;
+    pub const TEMPORAL_ZONED_DATE_TIME_DAY_OF_WEEK: u16 = 456;
+    pub const TEMPORAL_ZONED_DATE_TIME_DAY_OF_YEAR: u16 = 457;
+    pub const TEMPORAL_ZONED_DATE_TIME_WEEK_OF_YEAR: u16 = 458;
+    pub const TEMPORAL_ZONED_DATE_TIME_YEAR_OF_WEEK: u16 = 459;
+    pub const TEMPORAL_ZONED_DATE_TIME_DAYS_IN_WEEK: u16 = 460;
+    pub const TEMPORAL_ZONED_DATE_TIME_DAYS_IN_MONTH: u16 = 461;
+    pub const TEMPORAL_ZONED_DATE_TIME_DAYS_IN_YEAR: u16 = 462;
+    pub const TEMPORAL_ZONED_DATE_TIME_MONTHS_IN_YEAR: u16 = 463;
+    pub const TEMPORAL_ZONED_DATE_TIME_IN_LEAP_YEAR: u16 = 464;
+    pub const TEMPORAL_ZONED_DATE_TIME_HOURS_IN_DAY: u16 = 465;
+    pub const TEMPORAL_ZONED_DATE_TIME_ERA: u16 = 466;
+    pub const TEMPORAL_ZONED_DATE_TIME_ERA_YEAR: u16 = 467;
+    pub const TEMPORAL_ZONED_DATE_TIME_EQUALS: u16 = 468;
+    pub const TEMPORAL_ZONED_DATE_TIME_ADD: u16 = 469;
+    pub const TEMPORAL_ZONED_DATE_TIME_SUBTRACT: u16 = 470;
+    pub const TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_DATE: u16 = 471;
+    pub const TEMPORAL_ZONED_DATE_TIME_TO_STRING: u16 = 472;
+    pub const TEMPORAL_ZONED_DATE_TIME_TO_JSON: u16 = 473;
+    pub const TEMPORAL_ZONED_DATE_TIME_TO_LOCALE_STRING: u16 = 474;
+    pub const TEMPORAL_ZONED_DATE_TIME_VALUE_OF: u16 = 475;
+    pub const TEMPORAL_ZONED_DATE_TIME_WITH_TIME_ZONE: u16 = 476;
+    pub const COUNT: u16 = 477;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -2034,6 +2074,137 @@ impl Builtin {
                     "Temporal.Duration cannot be converted to a primitive value",
                 )));
             }
+            TEMPORAL_ZONED_DATE_TIME_CTOR => {
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.ZonedDateTime constructor requires new",
+                )))
+            }
+            TEMPORAL_ZONED_DATE_TIME_FROM => {
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let options = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                let zoned =
+                    to_temporal_zoned_date_time_with_options(interp, module, value, options)?;
+                return temporal_zoned_date_time_object(interp, zoned).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_COMPARE => {
+                let one = to_temporal_zoned_date_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let two = to_temporal_zoned_date_time(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                Value::integer(match one.epoch_nanoseconds().cmp(two.epoch_nanoseconds()) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            TEMPORAL_ZONED_DATE_TIME_EPOCH_MILLISECONDS
+            | TEMPORAL_ZONED_DATE_TIME_EPOCH_NANOSECONDS
+            | TEMPORAL_ZONED_DATE_TIME_TIME_ZONE_ID
+            | TEMPORAL_ZONED_DATE_TIME_CALENDAR_ID
+            | TEMPORAL_ZONED_DATE_TIME_YEAR
+            | TEMPORAL_ZONED_DATE_TIME_MONTH
+            | TEMPORAL_ZONED_DATE_TIME_MONTH_CODE
+            | TEMPORAL_ZONED_DATE_TIME_DAY
+            | TEMPORAL_ZONED_DATE_TIME_HOUR
+            | TEMPORAL_ZONED_DATE_TIME_MINUTE
+            | TEMPORAL_ZONED_DATE_TIME_SECOND
+            | TEMPORAL_ZONED_DATE_TIME_MILLISECOND
+            | TEMPORAL_ZONED_DATE_TIME_MICROSECOND
+            | TEMPORAL_ZONED_DATE_TIME_NANOSECOND
+            | TEMPORAL_ZONED_DATE_TIME_OFFSET
+            | TEMPORAL_ZONED_DATE_TIME_OFFSET_NANOSECONDS
+            | TEMPORAL_ZONED_DATE_TIME_DAY_OF_WEEK
+            | TEMPORAL_ZONED_DATE_TIME_DAY_OF_YEAR
+            | TEMPORAL_ZONED_DATE_TIME_WEEK_OF_YEAR
+            | TEMPORAL_ZONED_DATE_TIME_YEAR_OF_WEEK
+            | TEMPORAL_ZONED_DATE_TIME_DAYS_IN_WEEK
+            | TEMPORAL_ZONED_DATE_TIME_DAYS_IN_MONTH
+            | TEMPORAL_ZONED_DATE_TIME_DAYS_IN_YEAR
+            | TEMPORAL_ZONED_DATE_TIME_MONTHS_IN_YEAR
+            | TEMPORAL_ZONED_DATE_TIME_IN_LEAP_YEAR
+            | TEMPORAL_ZONED_DATE_TIME_HOURS_IN_DAY
+            | TEMPORAL_ZONED_DATE_TIME_ERA
+            | TEMPORAL_ZONED_DATE_TIME_ERA_YEAR => {
+                return temporal_zoned_date_time_getter(&this, self.id).map(NativeResult::Value)
+            }
+            TEMPORAL_ZONED_DATE_TIME_EQUALS => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let other = to_temporal_zoned_date_time(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let equals = zoned
+                    .equals_with_provider(&other, &*temporal_rs::provider::COMPILED_TZ_PROVIDER)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::boolean(equals)
+            }
+            TEMPORAL_ZONED_DATE_TIME_ADD | TEMPORAL_ZONED_DATE_TIME_SUBTRACT => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let duration = to_temporal_duration(
+                    interp,
+                    module,
+                    args.first().cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let overflow = temporal_overflow_option(
+                    interp,
+                    module,
+                    args.get(1).cloned().unwrap_or_else(Value::undefined),
+                )?;
+                let result = if self.id == TEMPORAL_ZONED_DATE_TIME_ADD {
+                    zoned.add_with_provider(
+                        &duration,
+                        Some(overflow),
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                } else {
+                    zoned.subtract_with_provider(
+                        &duration,
+                        Some(overflow),
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                }
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_DATE => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                return temporal_plain_date_object(interp, zoned.to_plain_date())
+                    .map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_WITH_TIME_ZONE => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let time_zone = temporal_time_zone_from_value(&value)?;
+                let result = zoned
+                    .with_time_zone_with_provider(
+                        time_zone,
+                        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+                    )
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                return temporal_zoned_date_time_object(interp, result).map(NativeResult::Value);
+            }
+            TEMPORAL_ZONED_DATE_TIME_TO_STRING
+            | TEMPORAL_ZONED_DATE_TIME_TO_JSON
+            | TEMPORAL_ZONED_DATE_TIME_TO_LOCALE_STRING => {
+                let zoned = temporal_zoned_date_time_value(&this)?;
+                let string = zoned
+                    .to_string_with_provider(&*temporal_rs::provider::COMPILED_TZ_PROVIDER)
+                    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+                Value::string(string)
+            }
+            TEMPORAL_ZONED_DATE_TIME_VALUE_OF => {
+                temporal_zoned_date_time_value(&this)?;
+                return Err(InterpError::Throw(type_error_value(
+                    "Temporal.ZonedDateTime cannot be converted to a primitive value",
+                )));
+            }
             ARRAY_BUFFER_PROTO_BYTE_LENGTH => return array_buffer_slot_getter(&this, "byteLength"),
             ARRAY_BUFFER_PROTO_MAX_BYTE_LENGTH => {
                 return array_buffer_slot_getter(&this, "maxByteLength")
@@ -2783,6 +2954,148 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         );
     }
     realm.temporal_duration_proto = Some(duration_prototype);
+
+    let zoned_prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = zoned_prototype.borrow_mut();
+        data.class = "Temporal.ZonedDateTime";
+        data.proto = realm.object_proto.clone().map(Value::object);
+    }
+    let zoned_constructor =
+        native_fn_with_length("ZonedDateTime", TEMPORAL_ZONED_DATE_TIME_CTOR, 2);
+    if let Some(function) = zoned_constructor.as_function() {
+        let mut object = function.object.borrow_mut();
+        object.proto = function_proto.clone();
+        object.insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(zoned_prototype.clone()),
+                attr: Attribute::read_only(),
+            },
+        );
+        for (name, native, length) in [
+            ("from", TEMPORAL_ZONED_DATE_TIME_FROM, 1),
+            ("compare", TEMPORAL_ZONED_DATE_TIME_COMPARE, 2),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            object.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+    }
+    {
+        let mut data = zoned_prototype.borrow_mut();
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: zoned_constructor.clone(),
+                attr: method_attr,
+            },
+        );
+        for (name, native, length) in [
+            ("equals", TEMPORAL_ZONED_DATE_TIME_EQUALS, 1),
+            ("add", TEMPORAL_ZONED_DATE_TIME_ADD, 1),
+            ("subtract", TEMPORAL_ZONED_DATE_TIME_SUBTRACT, 1),
+            ("withTimeZone", TEMPORAL_ZONED_DATE_TIME_WITH_TIME_ZONE, 1),
+            ("toPlainDate", TEMPORAL_ZONED_DATE_TIME_TO_PLAIN_DATE, 0),
+            ("toString", TEMPORAL_ZONED_DATE_TIME_TO_STRING, 0),
+            ("toJSON", TEMPORAL_ZONED_DATE_TIME_TO_JSON, 0),
+            (
+                "toLocaleString",
+                TEMPORAL_ZONED_DATE_TIME_TO_LOCALE_STRING,
+                0,
+            ),
+            ("valueOf", TEMPORAL_ZONED_DATE_TIME_VALUE_OF, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        for (name, native) in [
+            (
+                "epochMilliseconds",
+                TEMPORAL_ZONED_DATE_TIME_EPOCH_MILLISECONDS,
+            ),
+            (
+                "epochNanoseconds",
+                TEMPORAL_ZONED_DATE_TIME_EPOCH_NANOSECONDS,
+            ),
+            ("timeZoneId", TEMPORAL_ZONED_DATE_TIME_TIME_ZONE_ID),
+            ("calendarId", TEMPORAL_ZONED_DATE_TIME_CALENDAR_ID),
+            ("year", TEMPORAL_ZONED_DATE_TIME_YEAR),
+            ("month", TEMPORAL_ZONED_DATE_TIME_MONTH),
+            ("monthCode", TEMPORAL_ZONED_DATE_TIME_MONTH_CODE),
+            ("day", TEMPORAL_ZONED_DATE_TIME_DAY),
+            ("hour", TEMPORAL_ZONED_DATE_TIME_HOUR),
+            ("minute", TEMPORAL_ZONED_DATE_TIME_MINUTE),
+            ("second", TEMPORAL_ZONED_DATE_TIME_SECOND),
+            ("millisecond", TEMPORAL_ZONED_DATE_TIME_MILLISECOND),
+            ("microsecond", TEMPORAL_ZONED_DATE_TIME_MICROSECOND),
+            ("nanosecond", TEMPORAL_ZONED_DATE_TIME_NANOSECOND),
+            ("offset", TEMPORAL_ZONED_DATE_TIME_OFFSET),
+            (
+                "offsetNanoseconds",
+                TEMPORAL_ZONED_DATE_TIME_OFFSET_NANOSECONDS,
+            ),
+            ("dayOfWeek", TEMPORAL_ZONED_DATE_TIME_DAY_OF_WEEK),
+            ("dayOfYear", TEMPORAL_ZONED_DATE_TIME_DAY_OF_YEAR),
+            ("weekOfYear", TEMPORAL_ZONED_DATE_TIME_WEEK_OF_YEAR),
+            ("yearOfWeek", TEMPORAL_ZONED_DATE_TIME_YEAR_OF_WEEK),
+            ("daysInWeek", TEMPORAL_ZONED_DATE_TIME_DAYS_IN_WEEK),
+            ("daysInMonth", TEMPORAL_ZONED_DATE_TIME_DAYS_IN_MONTH),
+            ("daysInYear", TEMPORAL_ZONED_DATE_TIME_DAYS_IN_YEAR),
+            ("monthsInYear", TEMPORAL_ZONED_DATE_TIME_MONTHS_IN_YEAR),
+            ("inLeapYear", TEMPORAL_ZONED_DATE_TIME_IN_LEAP_YEAR),
+            ("hoursInDay", TEMPORAL_ZONED_DATE_TIME_HOURS_IN_DAY),
+            ("era", TEMPORAL_ZONED_DATE_TIME_ERA),
+            ("eraYear", TEMPORAL_ZONED_DATE_TIME_ERA_YEAR),
+        ] {
+            let getter = native_fn_with_length(&format!("get {name}"), native, 0);
+            if let Some(function) = getter.as_function() {
+                function.object.borrow_mut().proto = function_proto.clone();
+            }
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(getter),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Temporal.ZonedDateTime"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    realm.temporal_zoned_date_time_proto = Some(zoned_prototype);
+
     let temporal = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = temporal.borrow_mut();
@@ -2791,6 +3104,7 @@ pub(crate) fn install_temporal_intrinsics(realm: &mut js_runtime::Realm) {
         for (name, value) in [
             ("PlainDate", constructor),
             ("Duration", duration_constructor),
+            ("ZonedDateTime", zoned_constructor),
         ] {
             data.insert_string_property(
                 name.into(),
@@ -5600,6 +5914,10 @@ fn to_temporal_plain_date(
         temporal_overflow_option(interp, module, options)?;
         return Ok(date);
     }
+    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(zoned.to_plain_date());
+    }
     if value.is_object() {
         let calendar_value =
             interp.get_property_value(module, &value, &Value::string("calendar"), &value)?;
@@ -5871,6 +6189,9 @@ fn temporal_duration_relative_to(
     if let Ok(date) = temporal_plain_date_value(&value) {
         return Ok(Some(date.into()));
     }
+    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
+        return Ok(Some(zoned.into()));
+    }
     if let ValueData::String(source) = value.data() {
         let relative = temporal_rs::options::RelativeTo::try_from_str_with_provider(
             source.as_str(),
@@ -5917,6 +6238,387 @@ fn temporal_duration_getter(this: &Value, native: u16) -> Result<Value, InterpEr
         }),
         TEMPORAL_DURATION_BLANK => Value::boolean(duration.is_zero()),
         _ => unreachable!("unknown Temporal.Duration getter"),
+    })
+}
+
+fn temporal_zoned_date_time_value(this: &Value) -> Result<temporal_rs::ZonedDateTime, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| match &object.borrow().temporal {
+            Some(js_runtime::object::TemporalValue::ZonedDateTime(zoned)) => Some(zoned.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Temporal.ZonedDateTime method called on incompatible receiver",
+            ))
+        })
+}
+
+fn temporal_zoned_date_time_object(
+    interp: &Interpreter,
+    zoned: temporal_rs::ZonedDateTime,
+) -> Result<Value, InterpError> {
+    let prototype = interp.temporal_zoned_date_time_prototype().ok_or_else(|| {
+        InterpError::Internal("Temporal.ZonedDateTime prototype is missing".into())
+    })?;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = "Temporal.ZonedDateTime";
+        data.proto = Some(prototype);
+        data.temporal = Some(js_runtime::object::TemporalValue::ZonedDateTime(zoned));
+    }
+    Ok(Value::object(object))
+}
+
+fn temporal_to_bigint_i128(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<i128, InterpError> {
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+    let bigint = match primitive.data() {
+        ValueData::BigInt(value) => value.clone(),
+        ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
+        ValueData::String(value) => {
+            js_runtime::value::JsBigInt::parse(value.as_str()).ok_or_else(|| {
+                InterpError::Throw(error_ctor(
+                    &Value::undefined(),
+                    &[Value::string("invalid BigInt string")],
+                    "SyntaxError",
+                ))
+            })?
+        }
+        _ => {
+            return Err(InterpError::Throw(type_error_value(
+                "Temporal epochNanoseconds must be convertible to BigInt",
+            )))
+        }
+    };
+    bigint.0.parse::<i128>().map_err(|_| {
+        InterpError::Throw(range_error_value(
+            "Temporal epochNanoseconds is outside the supported range",
+        ))
+    })
+}
+
+fn temporal_time_zone_from_value(value: &Value) -> Result<temporal_rs::TimeZone, InterpError> {
+    if let Ok(zoned) = temporal_zoned_date_time_value(value) {
+        return Ok(*zoned.time_zone());
+    }
+    let ValueData::String(identifier) = value.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal timeZone must be a string",
+        )));
+    };
+    temporal_rs::TimeZone::try_from_str_with_provider(
+        identifier,
+        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+    )
+    .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn temporal_calendar_from_value(
+    value: Option<&Value>,
+) -> Result<temporal_rs::Calendar, InterpError> {
+    let Some(value) = value.filter(|value| !value.is_undefined()) else {
+        return Ok(temporal_rs::Calendar::ISO);
+    };
+    let ValueData::String(identifier) = value.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal calendar must be a string",
+        )));
+    };
+    identifier
+        .parse::<temporal_rs::Calendar>()
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn to_temporal_zoned_date_time(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<temporal_rs::ZonedDateTime, InterpError> {
+    to_temporal_zoned_date_time_with_options(interp, module, value, Value::undefined())
+}
+
+fn temporal_string_option<T: std::str::FromStr>(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    options: &Value,
+    name: &str,
+    default: T,
+) -> Result<T, InterpError> {
+    let value = interp.get_property_value(module, options, &Value::string(name), options)?;
+    if value.is_undefined() {
+        return Ok(default);
+    }
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    let string = crate::interp::to_string_of_primitive(&primitive)?;
+    string.parse().map_err(|_| {
+        InterpError::Throw(range_error_value(&format!(
+            "invalid Temporal {name} option"
+        )))
+    })
+}
+
+fn temporal_zoned_options(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    options: Value,
+) -> Result<
+    (
+        temporal_rs::options::Disambiguation,
+        temporal_rs::options::OffsetDisambiguation,
+        temporal_rs::options::Overflow,
+    ),
+    InterpError,
+> {
+    if !options.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal options must be an object",
+        )));
+    }
+    let disambiguation = temporal_string_option(
+        interp,
+        module,
+        &options,
+        "disambiguation",
+        temporal_rs::options::Disambiguation::Compatible,
+    )?;
+    let offset = temporal_string_option(
+        interp,
+        module,
+        &options,
+        "offset",
+        temporal_rs::options::OffsetDisambiguation::Reject,
+    )?;
+    let overflow = temporal_string_option(
+        interp,
+        module,
+        &options,
+        "overflow",
+        temporal_rs::options::Overflow::Constrain,
+    )?;
+    Ok((disambiguation, offset, overflow))
+}
+
+fn temporal_small_integer_field<T>(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+    name: &str,
+) -> Result<Option<T>, InterpError>
+where
+    T: TryFrom<i32>,
+{
+    temporal_integer_field(interp, module, object, name)?
+        .map(|value| {
+            T::try_from(value).map_err(|_| {
+                InterpError::Throw(range_error_value(&format!(
+                    "Temporal {name} field is outside the supported range"
+                )))
+            })
+        })
+        .transpose()
+}
+
+fn temporal_string_field(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+    name: &str,
+) -> Result<String, InterpError> {
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+    let ValueData::String(value) = primitive.data() else {
+        return Err(InterpError::Throw(type_error_value(&format!(
+            "Temporal {name} field must be a string"
+        ))));
+    };
+    Ok(value.to_string())
+}
+
+fn to_temporal_zoned_date_time_with_options(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+    options: Value,
+) -> Result<temporal_rs::ZonedDateTime, InterpError> {
+    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
+        let options = if options.is_undefined() {
+            js_runtime::object::ObjectData::new_handle()
+        } else {
+            crate::interp::obj_as_object(&options)
+                .cloned()
+                .ok_or_else(|| {
+                    InterpError::Throw(type_error_value("Temporal options must be an object"))
+                })?
+        };
+        temporal_zoned_options(interp, module, Value::object(options))?;
+        return Ok(zoned);
+    }
+    if let ValueData::String(source) = value.data() {
+        // Parse before GetOptionsObject, but defer exact-time interpretation until
+        // after the options are known. In particular, offset="use" and "ignore"
+        // accept strings that the default "reject" interpretation does not.
+        temporal_rs::parsed_intermediates::ParsedZonedDateTime::from_utf8(source.as_bytes())
+            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        let options = if options.is_undefined() {
+            js_runtime::object::ObjectData::new_handle()
+        } else {
+            crate::interp::obj_as_object(&options)
+                .cloned()
+                .ok_or_else(|| {
+                    InterpError::Throw(type_error_value("Temporal options must be an object"))
+                })?
+        };
+        let (disambiguation, offset, _) =
+            temporal_zoned_options(interp, module, Value::object(options))?;
+        return temporal_rs::ZonedDateTime::from_utf8(source.as_bytes(), disambiguation, offset)
+            .map_err(|error| InterpError::Throw(temporal_error_value(error)));
+    }
+    if !value.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Temporal.ZonedDateTime input must be a string or object",
+        )));
+    }
+
+    let calendar_value =
+        interp.get_property_value(module, &value, &Value::string("calendar"), &value)?;
+    let calendar = temporal_calendar_from_value(Some(&calendar_value))?;
+    let day = temporal_small_integer_field::<u8>(interp, module, &value, "day")?;
+    let hour = temporal_small_integer_field::<u8>(interp, module, &value, "hour")?;
+    let microsecond = temporal_small_integer_field::<u16>(interp, module, &value, "microsecond")?;
+    let millisecond = temporal_small_integer_field::<u16>(interp, module, &value, "millisecond")?;
+    let minute = temporal_small_integer_field::<u8>(interp, module, &value, "minute")?;
+    let month = temporal_small_integer_field::<u8>(interp, module, &value, "month")?;
+    let month_code_value =
+        interp.get_property_value(module, &value, &Value::string("monthCode"), &value)?;
+    let month_code = if month_code_value.is_undefined() {
+        None
+    } else {
+        let string = temporal_string_field(interp, module, month_code_value, "monthCode")?;
+        Some(
+            string
+                .parse::<temporal_rs::MonthCode>()
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        )
+    };
+    let nanosecond = temporal_small_integer_field::<u16>(interp, module, &value, "nanosecond")?;
+    let offset_value =
+        interp.get_property_value(module, &value, &Value::string("offset"), &value)?;
+    let offset = if offset_value.is_undefined() {
+        None
+    } else {
+        let string = temporal_string_field(interp, module, offset_value, "offset")?;
+        Some(
+            temporal_rs::UtcOffset::from_utf8(string.as_bytes())
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        )
+    };
+    let second = temporal_small_integer_field::<u8>(interp, module, &value, "second")?;
+    let time_zone_value =
+        interp.get_property_value(module, &value, &Value::string("timeZone"), &value)?;
+    let time_zone = temporal_time_zone_from_value(&time_zone_value)?;
+    let year = temporal_integer_field(interp, module, &value, "year")?;
+
+    let options = if options.is_undefined() {
+        Value::object(js_runtime::object::ObjectData::new_handle())
+    } else {
+        options
+    };
+    let (disambiguation, offset_option, overflow) =
+        temporal_zoned_options(interp, module, options)?;
+    let calendar_fields = temporal_rs::fields::CalendarFields::new()
+        .with_optional_year(year)
+        .with_optional_month(month)
+        .with_optional_month_code(month_code)
+        .with_optional_day(day);
+    let time = temporal_rs::partial::PartialTime::new()
+        .with_hour(hour)
+        .with_minute(minute)
+        .with_second(second)
+        .with_millisecond(millisecond)
+        .with_microsecond(microsecond)
+        .with_nanosecond(nanosecond);
+    let mut partial = temporal_rs::partial::PartialZonedDateTime::new();
+    partial.calendar = calendar;
+    partial = partial
+        .with_calendar_fields(calendar_fields)
+        .with_time(time)
+        .with_timezone(Some(time_zone));
+    if let Some(offset) = offset {
+        partial = partial.with_offset(offset);
+    }
+    temporal_rs::ZonedDateTime::from_partial_with_provider(
+        partial,
+        Some(overflow),
+        Some(disambiguation),
+        Some(offset_option),
+        &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+    )
+    .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+fn temporal_zoned_date_time_getter(this: &Value, native: u16) -> Result<Value, InterpError> {
+    use id::*;
+    let zoned = temporal_zoned_date_time_value(this)?;
+    let int = |value: i64| {
+        i32::try_from(value)
+            .map(Value::integer)
+            .unwrap_or_else(|_| Value::number(value as f64))
+    };
+    Ok(match native {
+        TEMPORAL_ZONED_DATE_TIME_EPOCH_MILLISECONDS => int(zoned.epoch_milliseconds()),
+        TEMPORAL_ZONED_DATE_TIME_EPOCH_NANOSECONDS => Value::bigint(js_runtime::value::JsBigInt(
+            zoned.epoch_nanoseconds().as_i128().to_string(),
+        )),
+        TEMPORAL_ZONED_DATE_TIME_TIME_ZONE_ID => Value::string(
+            zoned
+                .time_zone()
+                .identifier_with_provider(&*temporal_rs::provider::COMPILED_TZ_PROVIDER)
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        ),
+        TEMPORAL_ZONED_DATE_TIME_CALENDAR_ID => Value::string(zoned.calendar().identifier()),
+        TEMPORAL_ZONED_DATE_TIME_YEAR => Value::integer(zoned.year()),
+        TEMPORAL_ZONED_DATE_TIME_MONTH => Value::integer(i32::from(zoned.month())),
+        TEMPORAL_ZONED_DATE_TIME_MONTH_CODE => Value::string(zoned.month_code().as_str()),
+        TEMPORAL_ZONED_DATE_TIME_DAY => Value::integer(i32::from(zoned.day())),
+        TEMPORAL_ZONED_DATE_TIME_HOUR => Value::integer(i32::from(zoned.hour())),
+        TEMPORAL_ZONED_DATE_TIME_MINUTE => Value::integer(i32::from(zoned.minute())),
+        TEMPORAL_ZONED_DATE_TIME_SECOND => Value::integer(i32::from(zoned.second())),
+        TEMPORAL_ZONED_DATE_TIME_MILLISECOND => Value::integer(i32::from(zoned.millisecond())),
+        TEMPORAL_ZONED_DATE_TIME_MICROSECOND => Value::integer(i32::from(zoned.microsecond())),
+        TEMPORAL_ZONED_DATE_TIME_NANOSECOND => Value::integer(i32::from(zoned.nanosecond())),
+        TEMPORAL_ZONED_DATE_TIME_OFFSET => Value::string(zoned.offset()),
+        TEMPORAL_ZONED_DATE_TIME_OFFSET_NANOSECONDS => int(zoned.offset_nanoseconds()),
+        TEMPORAL_ZONED_DATE_TIME_DAY_OF_WEEK => Value::integer(i32::from(zoned.day_of_week())),
+        TEMPORAL_ZONED_DATE_TIME_DAY_OF_YEAR => Value::integer(i32::from(zoned.day_of_year())),
+        TEMPORAL_ZONED_DATE_TIME_WEEK_OF_YEAR => zoned
+            .week_of_year()
+            .map_or_else(Value::undefined, |value| Value::integer(i32::from(value))),
+        TEMPORAL_ZONED_DATE_TIME_YEAR_OF_WEEK => zoned
+            .year_of_week()
+            .map_or_else(Value::undefined, Value::integer),
+        TEMPORAL_ZONED_DATE_TIME_DAYS_IN_WEEK => Value::integer(i32::from(zoned.days_in_week())),
+        TEMPORAL_ZONED_DATE_TIME_DAYS_IN_MONTH => Value::integer(i32::from(zoned.days_in_month())),
+        TEMPORAL_ZONED_DATE_TIME_DAYS_IN_YEAR => Value::integer(i32::from(zoned.days_in_year())),
+        TEMPORAL_ZONED_DATE_TIME_MONTHS_IN_YEAR => {
+            Value::integer(i32::from(zoned.months_in_year()))
+        }
+        TEMPORAL_ZONED_DATE_TIME_IN_LEAP_YEAR => Value::boolean(zoned.in_leap_year()),
+        TEMPORAL_ZONED_DATE_TIME_HOURS_IN_DAY => Value::number(
+            zoned
+                .hours_in_day_with_provider(&*temporal_rs::provider::COMPILED_TZ_PROVIDER)
+                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
+        ),
+        TEMPORAL_ZONED_DATE_TIME_ERA => zoned
+            .era()
+            .map_or_else(Value::undefined, |value| Value::string(value.to_string())),
+        TEMPORAL_ZONED_DATE_TIME_ERA_YEAR => zoned
+            .era_year()
+            .map_or_else(Value::undefined, Value::integer),
+        _ => unreachable!("unknown Temporal.ZonedDateTime getter"),
     })
 }
 
@@ -8859,6 +9561,24 @@ pub(crate) fn construct_builtin(
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
         return temporal_duration_object(interp, duration).map(Some);
     }
+    if native == TEMPORAL_ZONED_DATE_TIME_CTOR {
+        let nanoseconds = temporal_to_bigint_i128(
+            interp,
+            modules,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?;
+        let time_zone_value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+        let time_zone = temporal_time_zone_from_value(&time_zone_value)?;
+        let calendar = temporal_calendar_from_value(args.get(2))?;
+        let zoned = temporal_rs::ZonedDateTime::try_new_with_provider(
+            nanoseconds,
+            time_zone,
+            calendar,
+            &*temporal_rs::provider::COMPILED_TZ_PROVIDER,
+        )
+        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
+        return temporal_zoned_date_time_object(interp, zoned).map(Some);
+    }
     let (class, primitive) = match native {
         NUMBER_FN => {
             let p = match args.first() {
@@ -11503,6 +12223,7 @@ fn native_has_construct(id: u16) -> bool {
             | ITERATOR_CTOR
             | TEMPORAL_PLAIN_DATE_CTOR
             | TEMPORAL_DURATION_CTOR
+            | TEMPORAL_ZONED_DATE_TIME_CTOR
     )
 }
 

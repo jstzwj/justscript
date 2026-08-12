@@ -77,6 +77,8 @@ pub struct Realm {
     pub temporal_plain_date_proto: Option<JsObject>,
     /// `%Temporal.Duration.prototype%`.
     pub temporal_duration_proto: Option<JsObject>,
+    /// `%Temporal.ZonedDateTime.prototype%`.
+    pub temporal_zoned_date_time_proto: Option<JsObject>,
     /// `%WeakRefPrototype%`, used by GetPrototypeFromConstructor for WeakRef
     /// allocations whose `newTarget.prototype` is not an object.
     pub weak_ref_proto: Option<JsObject>,
@@ -202,6 +204,7 @@ impl Realm {
             date_proto: None,
             temporal_plain_date_proto: None,
             temporal_duration_proto: None,
+            temporal_zoned_date_time_proto: None,
             weak_ref_proto: None,
             finalization_registry_proto: None,
             iterator_proto: None,
