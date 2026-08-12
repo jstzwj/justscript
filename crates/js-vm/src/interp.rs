@@ -12599,7 +12599,7 @@ pub(crate) fn to_string(v: &Value) -> String {
     }
 }
 
-fn format_number(n: f64) -> String {
+pub(crate) fn format_number(n: f64) -> String {
     if n.is_nan() {
         "NaN".to_string()
     } else if n == f64::INFINITY {

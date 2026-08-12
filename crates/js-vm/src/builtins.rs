@@ -1351,7 +1351,7 @@ impl Builtin {
                 return date_prototype_method(interp, module, &this, &args, &_f.name)
             }
             JSON_PARSE => return json_parse(interp, module, &args),
-            NUM_TO_FIXED => return num_to_fixed(&this, &args),
+            NUM_TO_FIXED => return num_to_fixed(interp, module, &this, &args),
             NUMBER_PROTO_TO_EXPONENTIAL => return num_to_exponential(&this, &args),
             NUM_TO_STRING => {
                 let radix = resolve_radix(interp, module, &args)?;
@@ -11339,14 +11339,90 @@ impl JsonParser {
 
 // ---- Number prototype + statics ----
 
-fn num_to_fixed(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
+fn num_to_fixed(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
     let number = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::Number)?;
     let n = arg_f64(&[number], 0).unwrap_or(f64::NAN);
-    let digits = arg_int(args, 0).unwrap_or(0).max(0) as usize;
-    Ok(NativeResult::Value(Value::string(format!(
-        "{:.*}",
-        digits, n
+    let digits = match args.first() {
+        Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
+        None => 0.0,
+    };
+    if !(0.0..=100.0).contains(&digits) {
+        return Err(InterpError::Throw(range_error_value(
+            "fractionDigits must be between 0 and 100",
+        )));
+    }
+    let digits = digits as usize;
+    if !n.is_finite() || n.abs() >= 1e21 {
+        return Ok(NativeResult::Value(Value::string(format_number_simple(n))));
+    }
+    Ok(NativeResult::Value(Value::string(format_fixed_decimal(
+        n, digits,
     ))))
+}
+
+/// Format a finite binary64 with the exact rounding required by
+/// `Number.prototype.toFixed`. The scaled value is computed as an integer
+/// ratio from the IEEE-754 mantissa and exponent; no intermediate `f64`
+/// multiplication or host formatter is allowed to round it a second time.
+fn format_fixed_decimal(number: f64, fraction_digits: usize) -> String {
+    debug_assert!(number.is_finite() && number.abs() < 1e21);
+    let negative = number.is_sign_negative() && number != 0.0;
+    let bits = number.abs().to_bits();
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    let (mantissa, exponent) = if exponent_bits == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1_u64 << 52), exponent_bits - 1023 - 52)
+    };
+
+    let ten_scale = js_runtime::value::JsBigInt::from_i64(5)
+        .pow(&js_runtime::value::JsBigInt::from_i64(
+            fraction_digits as i64,
+        ))
+        .expect("fractionDigits is bounded to 100");
+    let mut scaled = js_runtime::value::JsBigInt::from_i64(mantissa as i64).mul(&ten_scale);
+    let binary_shift = exponent + fraction_digits as i32;
+    if binary_shift >= 0 {
+        scaled = scaled
+            .shl(&js_runtime::value::JsBigInt::from_i64(binary_shift as i64))
+            .expect("binary64 fixed-format shift is bounded");
+    } else {
+        let divisor = js_runtime::value::JsBigInt::from_i64(2)
+            .pow(&js_runtime::value::JsBigInt::from_i64(
+                (-binary_shift) as i64,
+            ))
+            .expect("binary64 denominator exponent is bounded");
+        let (quotient, remainder) = scaled
+            .div_rem(&divisor)
+            .expect("the power-of-two divisor is non-zero");
+        scaled = if remainder
+            .mul(&js_runtime::value::JsBigInt::from_i64(2))
+            .cmp_signed(&divisor)
+            != std::cmp::Ordering::Less
+        {
+            quotient.add(&js_runtime::value::JsBigInt::from_i64(1))
+        } else {
+            quotient
+        };
+    }
+
+    let mut digits = scaled.0;
+    if fraction_digits > 0 {
+        if digits.len() <= fraction_digits {
+            digits.insert_str(0, &"0".repeat(fraction_digits + 1 - digits.len()));
+        }
+        digits.insert(digits.len() - fraction_digits, '.');
+    }
+    if negative {
+        digits.insert(0, '-');
+    }
+    digits
 }
 
 fn num_to_exponential(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
@@ -11417,13 +11493,7 @@ fn num_to_string(this: &Value, radix: i64) -> Result<NativeResult, InterpError> 
 }
 
 fn format_number_simple(n: f64) -> String {
-    if n.is_nan() {
-        "NaN".into()
-    } else if n.fract() == 0.0 && n.abs() < 1e21 {
-        format!("{}", n as i64)
-    } else {
-        format!("{}", n)
-    }
+    crate::interp::format_number(n)
 }
 
 fn num_is_integer(args: &[Value]) -> bool {
