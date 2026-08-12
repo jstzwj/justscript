@@ -465,3 +465,17 @@ assert.compareArray(log, [
 "#,
     ));
 }
+
+#[test]
+fn temporal_duration_slots_canonicalize_to_float64_precision() {
+    assert!(pass(
+        r#"
+const start = new Temporal.Instant(0n);
+const end = new Temporal.Instant(18446744073709551616n);
+const result = start.until(end, { largestUnit: "microseconds" });
+assert.sameValue(result.microseconds, 18446744073709552);
+assert.sameValue(result.toString(), "PT18446744073.709552616S");
+assert.sameValue(Temporal.Duration.compare(result.add({ microseconds: 1 }), result), 0);
+"#,
+    ));
+}

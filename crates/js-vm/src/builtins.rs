@@ -7225,6 +7225,24 @@ fn temporal_duration_object(
     interp: &Interpreter,
     duration: temporal_rs::Duration,
 ) -> Result<Value, InterpError> {
+    // Temporal.Duration slots contain ECMAScript Numbers. `temporal_rs`
+    // stores integral components exactly, so canonicalize each component
+    // through binary64 at the JS boundary. This ensures getters, formatting,
+    // and later arithmetic all observe the same precision loss.
+    let number_integer = |value: i128| (value as f64) as i128;
+    let duration = temporal_rs::Duration::new(
+        number_integer(i128::from(duration.years())) as i64,
+        number_integer(i128::from(duration.months())) as i64,
+        number_integer(i128::from(duration.weeks())) as i64,
+        number_integer(i128::from(duration.days())) as i64,
+        number_integer(i128::from(duration.hours())) as i64,
+        number_integer(i128::from(duration.minutes())) as i64,
+        number_integer(i128::from(duration.seconds())) as i64,
+        number_integer(i128::from(duration.milliseconds())) as i64,
+        number_integer(duration.microseconds()),
+        number_integer(duration.nanoseconds()),
+    )
+    .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
     let prototype = interp
         .temporal_duration_prototype()
         .ok_or_else(|| InterpError::Internal("Temporal.Duration prototype is missing".into()))?;
