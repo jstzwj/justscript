@@ -288,7 +288,7 @@ impl Value {
         Value::new(ValueData::Object(o))
     }
     pub fn function(f: JsFunction) -> Value {
-        Value::new(ValueData::Function(f))
+        Value::new(ValueData::Function(Rc::new(f)))
     }
     pub fn generator(g: Rc<RefCell<GeneratorState>>) -> Value {
         Value::generator_with_object(g, ObjectData::new_handle())
@@ -333,13 +333,13 @@ impl Value {
     }
     pub fn as_function(&self) -> Option<&JsFunction> {
         match &self.data {
-            ValueData::Function(f) => Some(f),
+            ValueData::Function(f) => Some(f.as_ref()),
             _ => None,
         }
     }
     pub fn as_function_mut(&mut self) -> Option<&mut JsFunction> {
         match &mut self.data {
-            ValueData::Function(f) => Some(f),
+            ValueData::Function(f) => Some(Rc::make_mut(f)),
             _ => None,
         }
     }
@@ -432,7 +432,7 @@ pub enum ValueData {
     Object(JsObject),
     /// A callable function. For bytecode functions, [`JsFunction::id`] is the
     /// index used by the VM's function table (0 = top-level `<main>`).
-    Function(JsFunction),
+    Function(Rc<JsFunction>),
     /// A generator object. The first field is its suspended execution state;
     /// the second is its ordinary object identity, which owns properties and
     /// `[[Prototype]]` independently of the resumable frame.
@@ -1799,6 +1799,24 @@ mod tests {
         // Arithmetic right shift rounds toward -∞ on negatives.
         assert_eq!(b("-8").shr(&b("1")).unwrap().0.as_str(), "-4");
         assert_eq!(b("-1").shr(&b("100")).unwrap().0.as_str(), "-1");
+    }
+
+    #[test]
+    fn value_remains_a_small_handle_even_for_functions() {
+        // Operand stacks move Values on every bytecode. Function payloads must
+        // stay behind a shared handle; embedding JsFunction here previously
+        // made every Value roughly 300 bytes and turned stack traffic into a
+        // dominant memmove cost. Leave headroom for enum layout changes while
+        // pinning the handle-sized architecture.
+        assert!(std::mem::size_of::<Value>() <= 64);
+        let function = Value::function(JsFunction::new("f", 1, 0));
+        let clone = function.clone();
+        let (ValueData::Function(left), ValueData::Function(right)) =
+            (function.data(), clone.data())
+        else {
+            panic!("function values must retain their function payload");
+        };
+        assert!(Rc::ptr_eq(left, right));
     }
 
     #[test]
