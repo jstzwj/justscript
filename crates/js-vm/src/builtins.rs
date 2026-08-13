@@ -20403,7 +20403,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("Object".to_string(), object_constructor);
     globals.insert(
         "Reflect".to_string(),
-        namespace(vec![
+        tagged_namespace("Reflect", vec![
             ("apply", native_fn_with_length("apply", REFLECT_APPLY, 3)),
             (
                 "construct",
@@ -26915,6 +26915,24 @@ pub fn install_iterator_builtins(
             2,
         ),
     );
+    // §25.1.5.4 %ArrayBuffer.prototype%[@@toStringTag] is "ArrayBuffer" — a
+    // data property (writable:false, enumerable:false, configurable:true). It
+    // is what Object.prototype.toString observes (§20.1.3.6 step 9 Get), so a
+    // broken prototype chain must fall back to "Object" (matching V8/Node):
+    // `Object.setPrototypeOf(new ArrayBuffer(4), null)` is "[object Object]".
+    array_buffer_proto
+        .borrow_mut()
+        .insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("ArrayBuffer"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
     if let Some(constructor) = realm.globals.get("ArrayBuffer").cloned() {
         if let Some(function) = constructor.as_function() {
             let mut object = function.object.borrow_mut();
@@ -27085,6 +27103,23 @@ pub fn install_iterator_builtins(
     ] {
         install_method(&data_view_proto, name, make_method(name, native, 2));
     }
+    // §25.3.4.2 %DataView.prototype%[@@toStringTag] is "DataView" — a data
+    // property (writable:false, enumerable:false, configurable:true), observed
+    // by Object.prototype.toString step 9 Get. A broken prototype chain falls
+    // back to "Object".
+    data_view_proto
+        .borrow_mut()
+        .insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("DataView"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
     if let Some(constructor) = realm.globals.get("DataView").cloned() {
         if let Some(function) = constructor.as_function() {
             function.object.borrow_mut().insert_string_property(
