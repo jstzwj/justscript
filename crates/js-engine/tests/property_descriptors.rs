@@ -211,6 +211,79 @@ assert.sameValue(target[0], 'x');
 }
 
 #[test]
+fn enumerable_own_properties_observe_snapshot_then_live_descriptors() {
+    assert!(pass(
+        r#"
+var log = [];
+var target = {};
+Object.defineProperty(target, 'a', {
+  enumerable: true,
+  get: function () {
+    log.push('get:a');
+    delete target.b;
+    Object.defineProperty(target, 'c', {enumerable: false});
+    target.d = 4;
+    return 1;
+  }
+});
+target.b = 2;
+target.c = 3;
+assert.compareArray(Object.values(target), [1]);
+assert.compareArray(log, ['get:a']);
+assert.compareArray(Object.keys(target), ['a', 'd']);
+
+var thrown = {};
+Object.defineProperty(target, 'x', {
+  enumerable: true,
+  get: function () { throw thrown; }
+});
+try {
+  Object.entries(target);
+  throw new Test262Error('expected getter error');
+} catch (error) {
+  assert.sameValue(error, thrown);
+}
+"#,
+    ));
+}
+
+#[test]
+fn proxy_own_keys_enforces_target_invariants_and_drives_enumeration() {
+    assert!(pass(
+        r#"
+var fixed = {};
+Object.defineProperty(fixed, 'required', {
+  value: 1, enumerable: true, configurable: false
+});
+assert.throws(TypeError, function () {
+  Reflect.ownKeys(new Proxy(fixed, {ownKeys: function () { return []; }}));
+});
+
+var closed = {a: 1};
+Object.preventExtensions(closed);
+assert.throws(TypeError, function () {
+  Reflect.ownKeys(new Proxy(closed, {ownKeys: function () { return ['a', 'extra']; }}));
+});
+
+var log = [];
+var source = new Proxy({a: 1, b: 2}, {
+  ownKeys: function () { log.push('ownKeys'); return ['b', 'a']; },
+  getOwnPropertyDescriptor: function (target, key) {
+    log.push('desc:' + key);
+    return {value: target[key], enumerable: true, configurable: true};
+  },
+  get: function (target, key) { log.push('get:' + key); return target[key]; }
+});
+assert.compareArray(Object.values(source), [2, 1]);
+assert.compareArray(log, ['ownKeys', 'desc:b', 'get:b', 'desc:a', 'get:a']);
+
+var nested = new Proxy(new Proxy({0: 1, a: 2}, {}), {ownKeys: null});
+assert.compareArray(Object.keys(nested), ['0', 'a']);
+"#,
+    ));
+}
+
+#[test]
 fn define_property_validates_target_then_key_then_descriptor() {
     assert!(pass(
         r#"

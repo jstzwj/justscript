@@ -4112,7 +4112,7 @@ impl Interpreter {
                         &Value::string("defineProperty"),
                         &proxy.handler,
                     )?;
-                    if trap.is_undefined() {
+                    if trap.is_nullish() {
                         let target = obj_as_object(&proxy.target).cloned().ok_or_else(|| {
                             InterpError::Internal("Proxy target is not an object".into())
                         })?;
@@ -6411,6 +6411,45 @@ impl Interpreter {
         }
     }
 
+    /// ECMAScript `[[IsExtensible]]`, including the Proxy result invariant.
+    /// A proxy trap may observe the operation, but it may not report a result
+    /// different from its target's actual extensibility.
+    pub(crate) fn is_extensible_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: &Value,
+    ) -> Result<bool, InterpError> {
+        if let Some(proxy) = self.active_proxy(value)? {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("isExtensible"),
+                &proxy.handler,
+            )?;
+            if trap.is_nullish() {
+                return self.is_extensible_value(modules, &proxy.target);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy isExtensible trap is not callable",
+                )));
+            }
+            let trap_result = self
+                .call_value(modules, trap, vec![proxy.target.clone()], proxy.handler)?
+                .to_boolean();
+            let target_result = self.is_extensible_value(modules, &proxy.target)?;
+            if trap_result != target_result {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy isExtensible trap result does not match its target",
+                )));
+            }
+            return Ok(trap_result);
+        }
+        let object = obj_as_object(value)
+            .ok_or_else(|| InterpError::Throw(type_error("IsExtensible on a non-object")))?;
+        Ok(!object.borrow().non_extensible)
+    }
+
     pub(crate) fn get_property_value(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -6425,7 +6464,7 @@ impl Interpreter {
                 &Value::string("get"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.get_property_value(modules, &proxy.target, key, receiver);
             }
             if !trap.is_function() {
@@ -6663,7 +6702,7 @@ impl Interpreter {
                 &Value::string("ownKeys"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.own_property_keys(modules, &proxy.target);
             }
             if !trap.is_function() {
@@ -6671,25 +6710,21 @@ impl Interpreter {
                     "Proxy ownKeys trap is not callable",
                 )));
             }
-            let trap_result = self.call_value(modules, trap, vec![proxy.target], proxy.handler)?;
+            let trap_result =
+                self.call_value(modules, trap, vec![proxy.target.clone()], proxy.handler)?;
             if obj_as_object(&trap_result).is_none() {
                 return Err(InterpError::Throw(type_error(
                     "Proxy ownKeys trap must return an object",
                 )));
             }
-            // The trap must return an object (Array exotic). Iterate via the
-            // observed `length` and integer indices.
+            // CreateListFromArrayLike(trapResult, « String, Symbol »).
             let length = self.get_property_value(
                 modules,
                 &trap_result,
                 &Value::string("length"),
                 &trap_result,
             )?;
-            let n = match length.data() {
-                ValueData::Integer(i) => *i as usize,
-                ValueData::Number(n) => *n as usize,
-                _ => 0,
-            };
+            let n = self.to_length_value(modules, length)?;
             let mut keys: Vec<js_runtime::object::PropertyKey> = Vec::with_capacity(n);
             for i in 0..n {
                 let element = self.get_property_value(
@@ -6718,6 +6753,47 @@ impl Interpreter {
                 }
                 keys.push(key);
             }
+
+            // Proxy [[OwnPropertyKeys]] invariants. Every non-configurable
+            // target key must be present. If the target is non-extensible the
+            // trap result must contain exactly the target's keys, though its
+            // order remains the trap's order.
+            let target_keys = self.own_property_keys(modules, &proxy.target)?;
+            let mut non_configurable = Vec::new();
+            let mut configurable = Vec::new();
+            for key in target_keys {
+                match self.get_own_property(modules, &proxy.target, &key)? {
+                    Some(descriptor) if !descriptor.configurable() => non_configurable.push(key),
+                    Some(_) => configurable.push(key),
+                    None => {}
+                }
+            }
+            let extensible = self.is_extensible_value(modules, &proxy.target)?;
+            let mut unchecked = keys.clone();
+            for key in non_configurable {
+                let Some(index) = unchecked.iter().position(|item| item.same_key(&key)) else {
+                    return Err(InterpError::Throw(type_error(
+                        "Proxy ownKeys trap omitted a non-configurable key",
+                    )));
+                };
+                unchecked.remove(index);
+            }
+            if extensible {
+                return Ok(keys);
+            }
+            for key in configurable {
+                let Some(index) = unchecked.iter().position(|item| item.same_key(&key)) else {
+                    return Err(InterpError::Throw(type_error(
+                        "Proxy ownKeys trap omitted a key of a non-extensible target",
+                    )));
+                };
+                unchecked.remove(index);
+            }
+            if !unchecked.is_empty() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy ownKeys trap added a key to a non-extensible target",
+                )));
+            }
             Ok(keys)
         } else {
             // Ordinary object (or primitive wrapper once ToObject lands).
@@ -6725,10 +6801,23 @@ impl Interpreter {
             let handle = obj_as_object(source)
                 .ok_or_else(|| InterpError::Throw(type_error("OwnPropertyKeys on a non-object")))?
                 .clone();
-            let keys = {
-                let mut borrowed = handle.borrow_mut();
-                borrowed.own_property_keys_ordered()
-            };
+            let keys =
+                {
+                    let mut borrowed = handle.borrow_mut();
+                    if let Some(namespace) = &borrowed.module_namespace {
+                        let mut keys: Vec<_> = namespace
+                            .keys()
+                            .cloned()
+                            .map(js_runtime::object::PropertyKey::String)
+                            .collect();
+                        keys.extend(borrowed.own_property_keys_ordered().into_iter().filter(
+                            |key| matches!(key, js_runtime::object::PropertyKey::Symbol(_)),
+                        ));
+                        keys
+                    } else {
+                        borrowed.own_property_keys_ordered()
+                    }
+                };
             Ok(keys)
         }
     }
@@ -6808,7 +6897,7 @@ impl Interpreter {
                 &Value::string("getOwnPropertyDescriptor"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.get_own_property(modules, &proxy.target, key);
             }
             if !trap.is_function() {
@@ -6916,7 +7005,7 @@ impl Interpreter {
                 &Value::string("defineProperty"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.create_data_property(modules, &proxy.target, key, value);
             }
             if !trap.is_function() {
@@ -7123,7 +7212,7 @@ impl Interpreter {
                 &Value::string("has"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.has_property_value(modules, &proxy.target, key);
             }
             if !trap.is_function() {
@@ -7174,7 +7263,7 @@ impl Interpreter {
                 &Value::string("has"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.has_property_value_seen(modules, &proxy.target, key, seen);
             }
             if !trap.is_function() {
@@ -7677,7 +7766,7 @@ impl Interpreter {
                 &Value::string("set"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.set_property_value(modules, &proxy.target, key, value, receiver);
             }
             if !trap.is_function() {
@@ -7793,7 +7882,7 @@ impl Interpreter {
                 &Value::string("deleteProperty"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.delete_property_value(modules, &proxy.target, key);
             }
             if !trap.is_function() {
@@ -7953,7 +8042,7 @@ impl Interpreter {
             &Value::string("defineProperty"),
             &proxy.handler,
         )?;
-        if trap.is_undefined() {
+        if trap.is_nullish() {
             return self.set_receiver_data_property(modules, &proxy.target, key, value);
         }
         if !trap.is_function() {
@@ -8210,7 +8299,7 @@ impl Interpreter {
                 &Value::string("construct"),
                 &proxy.handler,
             )?;
-            if trap.is_undefined() {
+            if trap.is_nullish() {
                 return self.construct_value(modules, proxy.target, args, new_target);
             }
             if !trap.is_function() {
@@ -11234,7 +11323,7 @@ impl Interpreter {
                 &Value::string("apply"),
                 &proxy.handler,
             )?;
-            let result = if trap.is_undefined() {
+            let result = if trap.is_nullish() {
                 self.call_value(modules, proxy.target, args, this)?
             } else {
                 if !trap.is_function() {

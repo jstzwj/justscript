@@ -1147,21 +1147,34 @@ impl Builtin {
                     .powf(arg_f64(&args, 1).unwrap_or(0.0)),
             ),
             MATH_SIGN => math_sign(arg_f64(&args, 0).unwrap_or(f64::NAN)),
-            OBJECT_KEYS | OBJECT_VALUES | OBJECT_ENTRIES | OBJECT_ASSIGN => {
-                if let Some(target) = args.first() {
-                    interp.ensure_deferred_namespace(module, target)?;
-                    if matches!(self.id, OBJECT_KEYS | OBJECT_VALUES | OBJECT_ENTRIES) {
-                        validate_namespace_bindings(target)?;
-                    }
+            OBJECT_KEYS | OBJECT_VALUES | OBJECT_ENTRIES | OBJECT_ASSIGN => match self.id {
+                OBJECT_KEYS => {
+                    return enumerable_own_properties(
+                        interp,
+                        module,
+                        &args,
+                        EnumerableOwnKind::Keys,
+                    )
                 }
-                match self.id {
-                    OBJECT_KEYS => object_keys(&args, interp.array_prototype()),
-                    OBJECT_VALUES => object_values(&args, interp.array_prototype()),
-                    OBJECT_ENTRIES => object_entries(&args, interp.array_prototype()),
-                    OBJECT_ASSIGN => object_assign(args),
-                    _ => unreachable!(),
+                OBJECT_VALUES => {
+                    return enumerable_own_properties(
+                        interp,
+                        module,
+                        &args,
+                        EnumerableOwnKind::Values,
+                    )
                 }
-            }
+                OBJECT_ENTRIES => {
+                    return enumerable_own_properties(
+                        interp,
+                        module,
+                        &args,
+                        EnumerableOwnKind::Entries,
+                    )
+                }
+                OBJECT_ASSIGN => object_assign(args),
+                _ => unreachable!(),
+            },
             OBJECT_CREATE => return object_create(interp, module, &args),
             JSON_STRINGIFY => return json_stringify(interp, module, &args),
             PARSE_INT => parse_int(&args),
@@ -1609,16 +1622,10 @@ impl Builtin {
                 return object_define_properties(interp, module, &args);
             }
             OBJECT_GET_OWN_NAMES => {
-                if let Some(target) = args.first() {
-                    interp.ensure_deferred_namespace(module, target)?;
-                }
-                object_own_keys(&args, OwnKeyKind::Strings, interp.array_prototype())
+                return object_own_keys(interp, module, &args, OwnKeyKind::Strings, false);
             }
             OBJECT_GET_OWN_SYMBOLS => {
-                if let Some(target) = args.first() {
-                    interp.ensure_deferred_namespace(module, target)?;
-                }
-                object_own_keys(&args, OwnKeyKind::Symbols, interp.array_prototype())
+                return object_own_keys(interp, module, &args, OwnKeyKind::Symbols, false);
             }
             OBJECT_FREEZE => return object_freeze(&args),
             OBJECT_IS_FROZEN => Value::boolean(object_is_frozen(&args)),
@@ -1715,10 +1722,7 @@ impl Builtin {
                     .map(|written| NativeResult::Value(Value::boolean(written)));
             }
             REFLECT_OWN_KEYS => {
-                if let Some(target) = args.first() {
-                    interp.ensure_deferred_namespace(module, target)?;
-                }
-                object_own_keys(&args, OwnKeyKind::All, interp.array_prototype())
+                return object_own_keys(interp, module, &args, OwnKeyKind::All, true);
             }
             REFLECT_SET_PROTO => return object_set_prototype(&args, true),
             ARRAY_IS_ARRAY => Value::boolean(
@@ -13471,24 +13475,7 @@ fn array_constructor(args: &[Value], array_proto: Option<Value>) -> Result<Value
     Ok(crate::interp::make_array(args.to_vec(), array_proto))
 }
 
-fn validate_namespace_bindings(value: &Value) -> Result<(), InterpError> {
-    let ValueData::Object(object) = value.data() else {
-        return Ok(());
-    };
-    let object = object.borrow();
-    let Some(namespace) = &object.module_namespace else {
-        return Ok(());
-    };
-    if namespace.values().any(|binding| !binding.is_initialized()) {
-        return Err(InterpError::Throw(error_ctor(
-            &Value::undefined(),
-            &[Value::string("cannot access binding before initialization")],
-            "ReferenceError",
-        )));
-    }
-    Ok(())
-}
-
+#[derive(Clone, Copy)]
 enum OwnKeyKind {
     Strings,
     Symbols,
@@ -14464,50 +14451,37 @@ fn define_property_namespace(
     }
 }
 
-fn object_own_keys(args: &[Value], kind: OwnKeyKind, array_proto: Option<Value>) -> Value {
-    let Some(object) = args.first().and_then(crate::interp::obj_as_object) else {
-        return crate::interp::make_array(Vec::new(), array_proto);
+fn object_own_keys(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    kind: OwnKeyKind,
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
+    let argument = args.first().cloned().unwrap_or_else(Value::undefined);
+    let target = if reflect {
+        reflect_require_object(&argument)?;
+        argument
+    } else {
+        interp.to_object(&argument)?
     };
-    let mut object = object.borrow_mut();
-    let mut keys = Vec::new();
-    if matches!(kind, OwnKeyKind::Strings | OwnKeyKind::All) {
-        if let Some(namespace) = &object.module_namespace {
-            keys.extend(namespace.keys().cloned().map(Value::string));
-        } else {
-            keys.extend(object.own_property_keys_ordered().into_iter().filter_map(
-                |key| match key {
-                    PropertyKey::String(name) => Some(Value::string(name)),
-                    PropertyKey::Symbol(_) => None,
-                },
-            ));
-        }
-    }
-    if matches!(kind, OwnKeyKind::Symbols | OwnKeyKind::All) {
-        let mut symbols: Vec<_> = object.symbol_properties.keys().copied().collect();
-        symbols.sort_unstable();
-        keys.extend(symbols.into_iter().map(|id| {
-            let symbol = if id == js_runtime::value::JsSymbol::to_string_tag().id {
-                js_runtime::value::JsSymbol::to_string_tag()
-            } else if id == js_runtime::value::JsSymbol::iterator().id {
-                js_runtime::value::JsSymbol::iterator()
-            } else if id == js_runtime::value::JsSymbol::async_iterator().id {
-                js_runtime::value::JsSymbol::async_iterator()
-            } else if id == js_runtime::value::JsSymbol::to_primitive().id {
-                js_runtime::value::JsSymbol::to_primitive()
-            } else if id == js_runtime::value::JsSymbol::dispose().id {
-                js_runtime::value::JsSymbol::dispose()
-            } else if id == js_runtime::value::JsSymbol::async_dispose().id {
-                js_runtime::value::JsSymbol::async_dispose()
-            } else {
-                js_runtime::value::JsSymbol {
-                    id,
-                    description: None,
-                }
-            };
-            Value::symbol(symbol)
-        }));
-    }
-    crate::interp::make_array(keys, array_proto)
+    let keys = interp
+        .own_property_keys(module, &target)?
+        .into_iter()
+        .filter(|key| {
+            matches!(
+                (kind, key),
+                (OwnKeyKind::Strings, PropertyKey::String(_))
+                    | (OwnKeyKind::Symbols, PropertyKey::Symbol(_))
+                    | (OwnKeyKind::All, _)
+            )
+        })
+        .map(|key| key.to_value())
+        .collect();
+    Ok(NativeResult::Value(crate::interp::make_array(
+        keys,
+        interp.array_prototype(),
+    )))
 }
 
 fn object_freeze(args: &[Value]) -> Result<NativeResult, InterpError> {
@@ -17397,9 +17371,12 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         "Object",
         OBJECT_CTOR,
         vec![
-            ("keys", native_fn("keys", OBJECT_KEYS)),
-            ("values", native_fn("values", OBJECT_VALUES)),
-            ("entries", native_fn("entries", OBJECT_ENTRIES)),
+            ("keys", native_fn_with_length("keys", OBJECT_KEYS, 1)),
+            ("values", native_fn_with_length("values", OBJECT_VALUES, 1)),
+            (
+                "entries",
+                native_fn_with_length("entries", OBJECT_ENTRIES, 1),
+            ),
             ("assign", native_fn("assign", OBJECT_ASSIGN)),
             ("is", native_fn_with_length("is", OBJECT_IS, 2)),
             ("create", native_fn("create", OBJECT_CREATE)),
@@ -17912,186 +17889,64 @@ fn math_sign(n: f64) -> Value {
     })
 }
 
-fn object_keys(args: &[Value], array_proto: Option<Value>) -> Value {
-    let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    let keys: Vec<Value> = match target.data() {
-        ValueData::Object(o) => {
-            let handle = o.clone();
-            let (module_namespace, typed_array, is_exotic_array) = {
-                let data = handle.borrow();
-                (
-                    data.module_namespace.clone(),
-                    data.typed_array.clone(),
-                    data.is_exotic_array,
-                )
-            };
-            if let Some(namespace) = module_namespace {
-                namespace
-                    .keys()
-                    .map(|key| Value::string(key.clone()))
-                    .collect()
-            } else if let Some(view) = typed_array {
-                if view.storage.borrow().detached {
-                    Vec::new()
-                } else {
-                    (0..view.current_length().unwrap_or(0))
-                        .map(|i| Value::string(i.to_string()))
-                        .collect()
-                }
-            } else if is_exotic_array {
-                (0..array_len(&target))
-                    .map(|i| Value::string(i.to_string()))
-                    .collect()
-            } else {
-                // Use the spec's [[OwnPropertyKeys]] order (indices ascending,
-                // then strings in insertion order) and keep only enumerable
-                // own string keys — matching `Object.keys` semantics.
-                let ordered = handle.borrow_mut().own_property_keys_ordered();
-                let b = handle.borrow();
-                ordered
-                    .into_iter()
-                    .filter_map(|key| match key {
-                        PropertyKey::String(name) => {
-                            let desc = b.properties.get(&name)?;
-                            if desc.enumerable() {
-                                Some(Value::string(name))
-                            } else {
-                                None
-                            }
-                        }
-                        PropertyKey::Symbol(_) => None,
-                    })
-                    .collect()
-            }
-        }
-        ValueData::String(s) => (0..s.chars().count())
-            .map(|i| Value::string(i.to_string()))
-            .collect(),
-        _ => Vec::new(),
-    };
-    make_array(keys, array_proto)
+#[derive(Clone, Copy)]
+enum EnumerableOwnKind {
+    Keys,
+    Values,
+    Entries,
 }
 
-fn object_values(args: &[Value], array_proto: Option<Value>) -> Value {
-    let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    let vals: Vec<Value> = match target.data() {
-        ValueData::Object(o) => {
-            let handle = o.clone();
-            let (module_namespace, typed_array, is_exotic_array) = {
-                let data = handle.borrow();
-                (
-                    data.module_namespace.clone(),
-                    data.typed_array.clone(),
-                    data.is_exotic_array,
-                )
-            };
-            if let Some(namespace) = module_namespace {
-                namespace
-                    .values()
-                    .filter_map(|binding| binding.get().ok())
-                    .collect()
-            } else if let Some(view) = typed_array {
-                (0..view.current_length().unwrap_or(0))
-                    .filter_map(|i| view.get(i))
-                    .collect()
-            } else if is_exotic_array {
-                (0..array_len(&target))
-                    .map(|i| array_get(&target, i))
-                    .collect()
-            } else {
-                let ordered = handle.borrow_mut().own_property_keys_ordered();
-                let b = handle.borrow();
-                ordered
-                    .into_iter()
-                    .filter_map(|key| match key {
-                        PropertyKey::String(name) => {
-                            let desc = b.properties.get(&name)?;
-                            if !desc.enumerable() {
-                                return None;
-                            }
-                            match desc {
-                                js_runtime::object::PropertyDescriptor::Data { value, .. } => {
-                                    Some(value.clone())
-                                }
-                                _ => None,
-                            }
-                        }
-                        PropertyKey::Symbol(_) => None,
-                    })
-                    .collect()
-            }
-        }
-        _ => Vec::new(),
-    };
-    make_array(vals, array_proto)
-}
-
-fn object_entries(args: &[Value], array_proto: Option<Value>) -> Value {
-    let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    let mut entries: Vec<Value> = Vec::new();
-    if let ValueData::Object(o) = target.data() {
-        let handle = o.clone();
-        let (module_namespace, typed_array, is_exotic_array) = {
-            let data = handle.borrow();
-            (
-                data.module_namespace.clone(),
-                data.typed_array.clone(),
-                data.is_exotic_array,
-            )
+/// EnumerableOwnProperties: snapshot `[[OwnPropertyKeys]]`, then re-read each
+/// string key's current own descriptor before optionally performing `Get`.
+/// This ordering is observable when an earlier getter deletes a later key or
+/// changes its enumerability.
+fn enumerable_own_properties(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    kind: EnumerableOwnKind,
+) -> Result<NativeResult, InterpError> {
+    let argument = args.first().cloned().unwrap_or_else(Value::undefined);
+    let target = interp.to_object(&argument)?;
+    let keys = interp.own_property_keys(module, &target)?;
+    let mut result = Vec::new();
+    for key in keys {
+        let PropertyKey::String(name) = key else {
+            continue;
         };
-        if let Some(namespace) = module_namespace {
-            for (key, binding) in namespace.iter() {
-                if let Ok(value) = binding.get() {
-                    entries.push(make_array(
-                        vec![Value::string(key.clone()), value],
-                        array_proto.clone(),
-                    ));
-                }
-            }
-            return make_array(entries, array_proto);
+        let property_key = PropertyKey::String(name.clone());
+        let Some(descriptor) = interp.get_own_property(module, &target, &property_key)? else {
+            continue;
+        };
+        if !descriptor.enumerable() {
+            continue;
         }
-        if let Some(view) = typed_array {
-            for i in 0..view.current_length().unwrap_or(0) {
-                if let Some(value) = view.get(i) {
-                    entries.push(make_array(
-                        vec![Value::string(i.to_string()), value],
-                        array_proto.clone(),
-                    ));
-                }
-            }
-            return make_array(entries, array_proto);
-        }
-        if is_exotic_array {
-            let len = array_len(&target);
-            for i in 0..len {
-                entries.push(make_array(
-                    vec![Value::string(i.to_string()), array_get(&target, i)],
-                    array_proto.clone(),
-                ));
-            }
-            return make_array(entries, array_proto);
-        }
-        let ordered = handle.borrow_mut().own_property_keys_ordered();
-        let b = handle.borrow();
-        for key in ordered {
-            let PropertyKey::String(name) = key else {
-                continue;
-            };
-            let Some(desc) = b.properties.get(&name) else {
-                continue;
-            };
-            if !desc.enumerable() {
-                continue;
-            }
-            if let js_runtime::object::PropertyDescriptor::Data { value, .. } = desc {
-                entries.push(make_array(
-                    vec![Value::string(name.clone()), value.clone()],
-                    array_proto.clone(),
+        match kind {
+            EnumerableOwnKind::Keys => result.push(Value::string(name)),
+            EnumerableOwnKind::Values => result.push(interp.get_property_value(
+                module,
+                &target,
+                &Value::string(name),
+                &target,
+            )?),
+            EnumerableOwnKind::Entries => {
+                let value = interp.get_property_value(
+                    module,
+                    &target,
+                    &Value::string(name.clone()),
+                    &target,
+                )?;
+                result.push(make_array(
+                    vec![Value::string(name), value],
+                    interp.array_prototype(),
                 ));
             }
         }
     }
-    make_array(entries, array_proto)
+    Ok(NativeResult::Value(make_array(
+        result,
+        interp.array_prototype(),
+    )))
 }
 
 fn object_assign(args: Vec<Value>) -> Value {
