@@ -100,6 +100,7 @@ pub struct Realm {
     pub iterator_wrapper_proto: Option<JsObject>,
     pub array_iterator_proto: Option<JsObject>,
     pub string_iterator_proto: Option<JsObject>,
+    pub regexp_string_iterator_proto: Option<JsObject>,
     pub map_iterator_proto: Option<JsObject>,
     pub set_iterator_proto: Option<JsObject>,
     /// `%MapPrototype%` / `%SetPrototype%`.
@@ -227,6 +228,7 @@ impl Realm {
             iterator_wrapper_proto: None,
             array_iterator_proto: None,
             string_iterator_proto: None,
+            regexp_string_iterator_proto: None,
             map_iterator_proto: None,
             set_iterator_proto: None,
             map_proto: None,

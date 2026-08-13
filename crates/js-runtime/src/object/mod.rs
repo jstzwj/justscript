@@ -184,6 +184,15 @@ pub struct IteratorData {
     pub kind: CollectionIteratorKind,
 }
 
+#[derive(Clone, Debug)]
+pub struct RegExpStringIteratorData {
+    pub regexp: Value,
+    pub string: crate::value::JsString,
+    pub global: bool,
+    pub unicode: bool,
+    pub done: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IteratorHelperState {
     SuspendedStart,
@@ -673,6 +682,8 @@ pub struct ObjectData {
     /// `__it_src`/`__it_idx` properties and is validated by the intrinsic
     /// iterator `next` method.
     pub iterator: Option<IteratorData>,
+    /// `%RegExpStringIteratorPrototype%` state for `RegExp.prototype[@@matchAll]`.
+    pub regexp_string_iterator: Option<RegExpStringIteratorData>,
     /// `[[UnderlyingIterators]]` plus generator-style execution state for
     /// Iterator Helper objects (`map`, `filter`, `take`, ...).
     pub iterator_helper: Option<IteratorHelperData>,

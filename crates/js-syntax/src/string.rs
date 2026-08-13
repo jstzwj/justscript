@@ -46,6 +46,37 @@ impl Utf16String {
     pub fn is_empty(&self) -> bool {
         self.code_units.is_empty()
     }
+
+    /// Lossless scalar text for the RegExp grammar parsers. Valid surrogate
+    /// pairs become their Unicode scalar; lone surrogates become `\uXXXX`,
+    /// which the RegExp parser maps back to its internal code-unit symbol.
+    pub fn regexp_pattern_text(&self) -> String {
+        let mut result = String::new();
+        let mut index = 0;
+        while index < self.code_units.len() {
+            let unit = self.code_units[index];
+            if (0xd800..=0xdbff).contains(&unit)
+                && self
+                    .code_units
+                    .get(index + 1)
+                    .is_some_and(|trail| (0xdc00..=0xdfff).contains(trail))
+            {
+                let trail = self.code_units[index + 1];
+                let scalar =
+                    0x10000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(trail) - 0xdc00);
+                result.push(char::from_u32(scalar).expect("valid surrogate pair"));
+                index += 2;
+            } else if (0xd800..=0xdfff).contains(&unit) {
+                use std::fmt::Write;
+                write!(result, "\\u{unit:04x}").expect("writing to String cannot fail");
+                index += 1;
+            } else {
+                result.push(char::from_u32(u32::from(unit)).expect("BMP scalar"));
+                index += 1;
+            }
+        }
+        result
+    }
 }
 
 impl From<String> for Utf16String {
@@ -129,5 +160,11 @@ mod tests {
         assert_eq!(value.code_units(), &[0xd800, 0x0061, 0xdc00]);
         assert_eq!(value.len(), 3);
         assert_eq!(value.as_str(), "\u{fffd}a\u{fffd}");
+    }
+
+    #[test]
+    fn regexp_pattern_text_preserves_pairs_and_escapes_lone_surrogates() {
+        let value = Utf16String::from_code_units(vec![0xd800, 0x61, 0xd83d, 0xde00, 0xdc00]);
+        assert_eq!(value.regexp_pattern_text(), "\\ud800a😀\\udc00");
     }
 }

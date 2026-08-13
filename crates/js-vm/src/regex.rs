@@ -15,6 +15,8 @@
 //! and the rare advanced features fall back to a clean backtracker rather than
 //! being rejected (à la RE2).
 
+use js_runtime::value::JsString;
+
 // ---- AST ------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -22,12 +24,12 @@ enum Ast {
     Empty,
     Char(char, bool),
     Dot(bool),
-    Class(Vec<(char, char)>, bool, bool), // ranges, negated, ignore-case
-    Start(bool),                          // ^, multiline
-    End(bool),                            // $, multiline
-    WordBoundary(bool),                   // \b, ignore-case
-    NotWordBoundary(bool),                // \B, ignore-case
-    UnicodeProperty(String, bool, bool),  // property, negated, ignore-case
+    Class(Vec<(u32, u32)>, bool, bool), // ranges, negated, ignore-case
+    Start(bool),                        // ^, multiline
+    End(bool),                          // $, multiline
+    WordBoundary(bool),                 // \b, ignore-case
+    NotWordBoundary(bool),              // \B, ignore-case
+    UnicodeProperty(Vec<(u32, u32)>, bool, bool), // ranges, negated, ignore-case
     Concat(Vec<Ast>),
     Alt(Vec<Ast>),
     Star(Box<Ast>, bool), // greedy?
@@ -78,13 +80,13 @@ fn update_modifier(value: bool, add: u8, remove: u8, bit: u8) -> bool {
 #[derive(Debug, Clone)]
 pub enum Insn {
     Char(char, bool),
-    Class(Vec<(char, char)>, bool, bool),
+    Class(Vec<(u32, u32)>, bool, bool),
     Dot(bool),
     Start(bool),    // ^ (checks position)
     End(bool),      // $ (checks position)
     WordB(bool),    // \b, ignore-case
     NotWordB(bool), // \B, ignore-case
-    UnicodeProperty(String, bool, bool),
+    UnicodeProperty(Vec<(u32, u32)>, bool, bool),
     Jmp(usize),
     Split(usize, usize),
     Save(usize),
@@ -115,12 +117,19 @@ pub struct RegexProgram {
 /// A match result: capture group (start, end) byte-offsets in the input.
 #[derive(Debug, Clone)]
 pub struct RegexMatch {
+    /// UTF-8 byte offsets used only for slicing the engine's lossy host view.
     pub captures: Vec<Option<(usize, usize)>>,
+    /// ECMAScript string indices (UTF-16 code units).
+    pub captures_utf16: Vec<Option<(usize, usize)>>,
 }
 
 impl RegexMatch {
     pub fn full_match(&self) -> Option<(usize, usize)> {
         self.captures.get(0).copied().flatten()
+    }
+
+    pub fn full_match_utf16(&self) -> Option<(usize, usize)> {
+        self.captures_utf16.first().copied().flatten()
     }
 
     /// Text of a capture group (group 0 = whole match), if it participated.
@@ -169,6 +178,7 @@ struct Parser<'a> {
     group_count: usize,
     names: Vec<(String, usize)>,
     unicode: bool,
+    unicode_sets: bool,
     modifiers: Modifiers,
 }
 
@@ -176,15 +186,17 @@ impl<'a> Parser<'a> {
     fn parse(
         pattern: &'a str,
         unicode: bool,
+        unicode_sets: bool,
         modifiers: Modifiers,
     ) -> Result<(Ast, usize, Vec<(String, usize)>), String> {
-        let chars = regex_tape(pattern, unicode).0;
+        let chars: Vec<char> = pattern.chars().collect();
         let mut p = Parser {
             chars: &chars,
             pos: 0,
             group_count: 0,
             names: Vec::new(),
             unicode,
+            unicode_sets,
             modifiers,
         };
         let mut ast = p.parse_alt()?;
@@ -561,11 +573,6 @@ impl<'a> Parser<'a> {
             self.bump();
         }
         let mut ranges = Vec::new();
-        let first = self.peek() == Some(']');
-        if first {
-            self.bump();
-            ranges.push((']', ']'));
-        }
         loop {
             match self.peek() {
                 None => return Err("unterminated class".into()),
@@ -575,18 +582,29 @@ impl<'a> Parser<'a> {
                 }
                 Some('\\') => {
                     self.bump();
-                    let c = self.class_escape_char()?;
-                    if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+                    let escaped = self.class_escape_ranges()?;
+                    if escaped.len() == 1
+                        && escaped[0].0 == escaped[0].1
+                        && self.peek() == Some('-')
+                        && self.chars.get(self.pos + 1) != Some(&']')
+                    {
+                        let c = escaped[0].0;
                         self.bump();
                         let end = if self.peek() == Some('\\') {
                             self.bump();
-                            self.class_escape_char()?
+                            let end = self.class_escape_ranges()?;
+                            if end.len() != 1 || end[0].0 != end[0].1 {
+                                return Err(
+                                    "character class escape cannot be a range endpoint".into()
+                                );
+                            }
+                            end[0].0
                         } else {
-                            self.bump().unwrap_or('\0')
+                            pattern_code_point(self.bump().unwrap_or('\0'))
                         };
                         ranges.push((c, end));
                     } else {
-                        ranges.push((c, c));
+                        ranges.extend(escaped);
                     }
                 }
                 Some(c) => {
@@ -594,8 +612,9 @@ impl<'a> Parser<'a> {
                     if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
                         self.bump();
                         let end = self.bump().unwrap_or(c);
-                        ranges.push((c, end));
+                        ranges.push((pattern_code_point(c), pattern_code_point(end)));
                     } else {
+                        let c = pattern_code_point(c);
                         ranges.push((c, c));
                     }
                 }
@@ -604,18 +623,58 @@ impl<'a> Parser<'a> {
         Ok(Ast::Class(ranges, negated, self.modifiers.ignore_case))
     }
 
-    fn class_escape_char(&mut self) -> Result<char, String> {
+    fn class_escape_ranges(&mut self) -> Result<Vec<(u32, u32)>, String> {
         let c = self.bump().ok_or("bad class escape")?;
+        let singleton = |value: char| {
+            let value = pattern_code_point(value);
+            vec![(value, value)]
+        };
+        let digits = vec![(u32::from('0'), u32::from('9'))];
+        let word = vec![
+            (u32::from('0'), u32::from('9')),
+            (u32::from('A'), u32::from('Z')),
+            (u32::from('_'), u32::from('_')),
+            (u32::from('a'), u32::from('z')),
+        ];
+        let whitespace = regexp_whitespace_ranges();
         Ok(match c {
-            '0' => '\0',
-            'f' => '\u{000C}',
-            'n' => '\n',
-            't' => '\t',
-            'r' => '\r',
-            'v' => '\u{000B}',
-            'x' => self.read_fixed_hex_escape(2)?,
-            'u' => self.read_unicode_escape()?,
-            _ => c,
+            'd' => digits,
+            'D' => complement_code_point_ranges(&digits),
+            'w' => word,
+            'W' => complement_code_point_ranges(&word),
+            's' => whitespace,
+            'S' => complement_code_point_ranges(&whitespace),
+            '0' => singleton('\0'),
+            'b' => singleton('\u{0008}'),
+            'f' => singleton('\u{000C}'),
+            'n' => singleton('\n'),
+            't' => singleton('\t'),
+            'r' => singleton('\r'),
+            'v' => singleton('\u{000B}'),
+            'x' => singleton(self.read_fixed_hex_escape(2)?),
+            'u' => singleton(self.read_unicode_escape()?),
+            'p' | 'P' if self.unicode && !self.unicode_sets => {
+                let negated = c == 'P';
+                if self.bump() != Some('{') {
+                    return Err("invalid Unicode property escape".into());
+                }
+                let start = self.pos;
+                while self.peek().is_some_and(|ch| ch != '}') {
+                    self.bump();
+                }
+                if start == self.pos || self.bump() != Some('}') {
+                    return Err("invalid Unicode property escape".into());
+                }
+                let property: String = self.chars[start..self.pos - 1].iter().collect();
+                let ranges = unicode_property_ranges(&property)
+                    .ok_or_else(|| format!("invalid Unicode property escape: {property}"))?;
+                if negated {
+                    complement_code_point_ranges(&ranges)
+                } else {
+                    ranges
+                }
+            }
+            _ => singleton(c),
         })
     }
 
@@ -623,39 +682,42 @@ impl<'a> Parser<'a> {
         let c = self.bump().ok_or("trailing backslash")?;
         match c {
             'd' => Ok(Ast::Class(
-                vec![('0', '9')],
+                vec![(u32::from('0'), u32::from('9'))],
                 false,
                 self.modifiers.ignore_case,
             )),
             'D' => Ok(Ast::Class(
-                vec![('0', '9')],
+                vec![(u32::from('0'), u32::from('9'))],
                 true,
                 self.modifiers.ignore_case,
             )),
             'w' => Ok(Ast::Class(
-                vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-                false,
-                self.modifiers.ignore_case,
-            )),
-            'W' => Ok(Ast::Class(
-                vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-                true,
-                self.modifiers.ignore_case,
-            )),
-            's' => Ok(Ast::Class(
                 vec![
-                    (' ', ' '),
-                    ('\t', '\t'),
-                    ('\n', '\n'),
-                    ('\r', '\r'),
-                    ('\u{000B}', '\u{000B}'),
-                    ('\u{000C}', '\u{000C}'),
+                    (u32::from('a'), u32::from('z')),
+                    (u32::from('A'), u32::from('Z')),
+                    (u32::from('0'), u32::from('9')),
+                    (u32::from('_'), u32::from('_')),
                 ],
                 false,
                 self.modifiers.ignore_case,
             )),
+            'W' => Ok(Ast::Class(
+                vec![
+                    (u32::from('a'), u32::from('z')),
+                    (u32::from('A'), u32::from('Z')),
+                    (u32::from('0'), u32::from('9')),
+                    (u32::from('_'), u32::from('_')),
+                ],
+                true,
+                self.modifiers.ignore_case,
+            )),
+            's' => Ok(Ast::Class(
+                regexp_whitespace_ranges(),
+                false,
+                self.modifiers.ignore_case,
+            )),
             'S' => Ok(Ast::Class(
-                vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
+                regexp_whitespace_ranges(),
                 true,
                 self.modifiers.ignore_case,
             )),
@@ -673,9 +735,11 @@ impl<'a> Parser<'a> {
                 if start == self.pos || self.bump() != Some('}') {
                     return Err("invalid Unicode property escape".into());
                 }
-                let property = self.chars[start..self.pos - 1].iter().collect();
+                let property: String = self.chars[start..self.pos - 1].iter().collect();
+                let ranges = unicode_property_ranges(&property)
+                    .ok_or_else(|| format!("invalid Unicode property escape: {property}"))?;
                 Ok(Ast::UnicodeProperty(
-                    property,
+                    ranges,
                     negated,
                     self.modifiers.ignore_case,
                 ))
@@ -777,7 +841,11 @@ impl<'a> Parser<'a> {
             }
         }
 
-        char::from_u32(value).ok_or_else(|| "invalid Unicode escape".into())
+        if (0xD800..=0xDFFF).contains(&value) {
+            Ok(code_unit_tape_char(value as u16))
+        } else {
+            char::from_u32(value).ok_or_else(|| "invalid Unicode escape".into())
+        }
     }
 
     fn read_unicode_escape(&mut self) -> Result<char, String> {
@@ -971,9 +1039,12 @@ fn needs_backtrack(ast: &Ast) -> bool {
         | Ast::NotWordBoundary(_)
         | Ast::UnicodeProperty(..) => false,
         Ast::Concat(xs) | Ast::Alt(xs) => xs.iter().any(needs_backtrack),
-        Ast::Star(x, _) | Ast::Plus(x, _) | Ast::Quest(x, _) | Ast::ResetCaptures(x, _) => {
-            needs_backtrack(x)
-        }
+        // RepeatMatcher must distinguish paths that arrive at the same input
+        // position with different repetition state. Pike's (pc, position)
+        // deduplication deliberately erases that state, so nullable star/plus
+        // bodies use the continuation matcher.
+        Ast::Star(x, _) | Ast::Plus(x, _) => min_match_width(x) == 0 || needs_backtrack(x),
+        Ast::Quest(x, _) | Ast::ResetCaptures(x, _) => needs_backtrack(x),
         // Large bounded repetitions use the compact continuation matcher. The
         // common small form is expanded above and remains on the Pike path.
         Ast::Repeat(..) => true,
@@ -1076,9 +1147,9 @@ impl Compiler {
             Ast::NotWordBoundary(ignore_case) => {
                 self.emit(Insn::NotWordB(*ignore_case));
             }
-            Ast::UnicodeProperty(property, negated, ignore_case) => {
+            Ast::UnicodeProperty(ranges, negated, ignore_case) => {
                 self.emit(Insn::UnicodeProperty(
-                    property.clone(),
+                    ranges.clone(),
                     *negated,
                     *ignore_case,
                 ));
@@ -1166,7 +1237,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<RegexProgram, String> {
         multiline: flags.contains('m'),
         dotall: flags.contains('s'),
     };
-    let (ast, num_groups, names) = Parser::parse(pattern, unicode, modifiers)?;
+    let (ast, num_groups, names) = Parser::parse(pattern, unicode, flags.contains('v'), modifiers)?;
     let nb = needs_backtrack(&ast);
     let insns = if nb {
         Vec::new()
@@ -1191,16 +1262,53 @@ pub fn compile(pattern: &str, flags: &str) -> Result<RegexProgram, String> {
     })
 }
 
+/// Compile an ECMAScript UTF-16 pattern without conflating lone surrogates
+/// with valid Unicode scalar values used by the parser's internal tape.
+pub fn compile_js_string(pattern: &JsString, flags: &str) -> Result<RegexProgram, String> {
+    let mut source = String::new();
+    for &unit in pattern.code_units() {
+        if (0xd800..=0xdfff).contains(&unit) {
+            source.push_str(&format!("\\u{unit:04x}"));
+        } else {
+            source.push(char::from_u32(u32::from(unit)).expect("BMP scalar"));
+        }
+    }
+    compile(&source, flags)
+}
+
 // ---- Execution: dispatch ---------------------------------------------------
 
 impl RegexProgram {
     /// Run the program against `input` starting at byte offset `start`.
     /// Tries each position from `start` onward (unanchored leftmost match).
     pub fn run(&self, input: &str, start: usize) -> Option<RegexMatch> {
+        let tape = regex_tape(input, self.unicode);
+        let (_, byte_of, _) = (&tape.chars, &tape.byte_of, &tape.utf16_of);
+        let start_idx = tape_index_for_offset(&byte_of, start);
+        self.run_from_tape(input, &tape, start_idx)
+    }
+
+    /// Run starting at an ECMAScript string index (UTF-16 code units).
+    pub fn run_utf16(&self, input: &str, start: usize) -> Option<RegexMatch> {
+        let tape = regex_tape(input, self.unicode);
+        let utf16_of = &tape.utf16_of;
+        let start_idx = tape_index_for_offset(&utf16_of, start);
+        self.run_from_tape(input, &tape, start_idx)
+    }
+
+    /// Run against an ECMAScript UTF-16 string without conflating lone
+    /// surrogates with valid Unicode scalar values.
+    pub fn run_js_string(&self, input: &JsString, start: usize) -> Option<RegexMatch> {
+        let tape = regex_tape_js_string(input, self.unicode);
+        let start_idx = tape_index_for_offset(&tape.utf16_of, start);
+        self.run_from_tape(input.as_str(), &tape, start_idx)
+    }
+
+    fn run_from_tape(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
         if self.needs_backtrack {
-            self.run_backtrack(input, start)
+            self.run_backtrack(input, tape, start)
         } else {
-            self.run_pike(input, start)
+            self.run_pike(input, tape, start)
         }
     }
 
@@ -1235,11 +1343,10 @@ impl RegexProgram {
 
     // ---- Pike VM (linear path) ---------------------------------------------
 
-    fn run_pike(&self, input: &str, start: usize) -> Option<RegexMatch> {
-        let (chars, byte_of) = regex_tape(input, self.unicode);
-        let start_idx = tape_index_for_byte(&byte_of, start);
-        for s in start_idx..=chars.len() {
-            if let Some(m) = self.pike_chars(&chars, &byte_of, s, input) {
+    fn run_pike(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
+        let (chars, byte_of, utf16_of) = (&tape.chars, &tape.byte_of, &tape.utf16_of);
+        for s in start..=chars.len() {
+            if let Some(m) = self.pike_chars(&chars, &byte_of, &utf16_of, s, input) {
                 return Some(m);
             }
         }
@@ -1248,8 +1355,9 @@ impl RegexProgram {
 
     fn pike_chars(
         &self,
-        chars: &[char],
+        chars: &[RegexChar],
         byte_of: &[usize],
+        utf16_of: &[usize],
         start: usize,
         input: &str,
     ) -> Option<RegexMatch> {
@@ -1266,7 +1374,8 @@ impl RegexProgram {
         let mut nlist: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
         let mut cvisited = vec![false; self.insns.len()];
         let mut nvisited = vec![false; self.insns.len()];
-        let mut matched: Option<Vec<Option<usize>>> = None;
+        let mut accepted: Option<Vec<Option<usize>>> = None;
+        let mut initial_match = None;
 
         vm.add(
             0,
@@ -1274,11 +1383,15 @@ impl RegexProgram {
             &mut clist,
             &mut cvisited,
             start,
-            &mut matched,
+            &mut initial_match,
         );
+        if initial_match.is_some() {
+            accepted = initial_match;
+        }
 
         for pos in start..n {
             let c = chars[pos];
+            let mut next_match = None;
             for &(pc, ref caps) in &clist {
                 match &self.insns[pc] {
                     Insn::Char(ch, ignore_case) => {
@@ -1289,7 +1402,7 @@ impl RegexProgram {
                                 &mut nlist,
                                 &mut nvisited,
                                 pos + 1,
-                                &mut matched,
+                                &mut next_match,
                             );
                         }
                     }
@@ -1301,7 +1414,7 @@ impl RegexProgram {
                                 &mut nlist,
                                 &mut nvisited,
                                 pos + 1,
-                                &mut matched,
+                                &mut next_match,
                             );
                         }
                     }
@@ -1313,24 +1426,30 @@ impl RegexProgram {
                                 &mut nlist,
                                 &mut nvisited,
                                 pos + 1,
-                                &mut matched,
+                                &mut next_match,
                             );
                         }
                     }
-                    Insn::UnicodeProperty(property, negated, ignore_case) => {
-                        if unicode_property_matches(c, property, *negated, *ignore_case) {
+                    Insn::UnicodeProperty(ranges, negated, ignore_case) => {
+                        if unicode_property_matches(c, ranges, *negated, *ignore_case) {
                             vm.add(
                                 pc + 1,
                                 caps.clone(),
                                 &mut nlist,
                                 &mut nvisited,
                                 pos + 1,
-                                &mut matched,
+                                &mut next_match,
                             );
                         }
                     }
                     _ => {}
                 }
+                if next_match.is_some() {
+                    break;
+                }
+            }
+            if next_match.is_some() {
+                accepted = next_match;
             }
             std::mem::swap(&mut clist, &mut nlist);
             nlist.clear();
@@ -1341,23 +1460,15 @@ impl RegexProgram {
             }
         }
 
-        for &(pc, ref caps) in &clist {
-            if matches!(self.insns[pc], Insn::Match) {
-                matched = Some(caps.clone());
-                break;
-            }
-        }
-
-        matched.map(|caps| build_match(input, byte_of, &caps))
+        accepted.map(|caps| build_match(input, byte_of, utf16_of, &caps))
     }
 
     // ---- Backtracking simulator (lookaround + backrefs) --------------------
 
-    fn run_backtrack(&self, input: &str, start: usize) -> Option<RegexMatch> {
-        let (chars, byte_of) = regex_tape(input, self.unicode);
-        let start_idx = tape_index_for_byte(&byte_of, start);
+    fn run_backtrack(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
+        let (chars, byte_of, utf16_of) = (&tape.chars, &tape.byte_of, &tape.utf16_of);
         let num_slots = (self.num_groups + 1) * 2;
-        for s in start_idx..=chars.len() {
+        for s in start..=chars.len() {
             let mut caps: Vec<Option<usize>> = vec![None; num_slots];
             let origin = s;
             // The top continuation records group 0 (whole match) and accepts.
@@ -1367,7 +1478,7 @@ impl RegexProgram {
                 Some(p)
             };
             if let Some(_) = self.match_at(&self.ast, &chars, s, &mut caps, &done) {
-                return Some(build_match(input, &byte_of, &caps));
+                return Some(build_match(input, &byte_of, &utf16_of, &caps));
             }
         }
         None
@@ -1383,7 +1494,7 @@ impl RegexProgram {
     fn match_at(
         &self,
         node: &Ast,
-        chars: &[char],
+        chars: &[RegexChar],
         pos: usize,
         caps: &mut Vec<Option<usize>>,
         cont: &dyn Fn(usize, &mut Vec<Option<usize>>) -> Option<usize>,
@@ -1414,14 +1525,14 @@ impl RegexProgram {
                 }
             }
             Ast::Start(multiline) => {
-                if pos == 0 || (*multiline && pos > 0 && chars[pos - 1] == '\n') {
+                if pos == 0 || (*multiline && pos > 0 && chars[pos - 1].is('\n')) {
                     cont(pos, caps)
                 } else {
                     None
                 }
             }
             Ast::End(multiline) => {
-                if pos == chars.len() || (*multiline && pos < chars.len() && chars[pos] == '\n') {
+                if pos == chars.len() || (*multiline && pos < chars.len() && chars[pos].is('\n')) {
                     cont(pos, caps)
                 } else {
                     None
@@ -1441,9 +1552,9 @@ impl RegexProgram {
                     None
                 }
             }
-            Ast::UnicodeProperty(property, negated, ignore_case) => {
+            Ast::UnicodeProperty(ranges, negated, ignore_case) => {
                 if pos < chars.len()
-                    && unicode_property_matches(chars[pos], property, *negated, *ignore_case)
+                    && unicode_property_matches(chars[pos], ranges, *negated, *ignore_case)
                 {
                     cont(pos + 1, caps)
                 } else {
@@ -1568,7 +1679,7 @@ impl RegexProgram {
                             && chars[pos..pos + glen]
                                 .iter()
                                 .zip(&chars[s..e])
-                                .all(|(a, b)| char_eq(*a, *b, *ignore_case, self.unicode))
+                                .all(|(a, b)| regex_char_eq(*a, *b, *ignore_case, self.unicode))
                         {
                             cont(pos + glen, caps)
                         } else {
@@ -1591,7 +1702,7 @@ impl RegexProgram {
         &self,
         parts: &[Ast],
         i: usize,
-        chars: &[char],
+        chars: &[RegexChar],
         pos: usize,
         caps: &mut Vec<Option<usize>>,
         cont: &dyn Fn(usize, &mut Vec<Option<usize>>) -> Option<usize>,
@@ -1610,7 +1721,7 @@ impl RegexProgram {
         &self,
         body: &Ast,
         greedy: bool,
-        chars: &[char],
+        chars: &[RegexChar],
         pos: usize,
         caps: &mut Vec<Option<usize>>,
         cont: &dyn Fn(usize, &mut Vec<Option<usize>>) -> Option<usize>,
@@ -1652,7 +1763,7 @@ impl RegexProgram {
         min: usize,
         max: Option<usize>,
         greedy: bool,
-        chars: &[char],
+        chars: &[RegexChar],
         pos: usize,
         caps: &mut Vec<Option<usize>>,
         cont: &dyn Fn(usize, &mut Vec<Option<usize>>) -> Option<usize>,
@@ -1674,7 +1785,7 @@ impl RegexProgram {
         min: usize,
         max: Option<usize>,
         greedy: bool,
-        chars: &[char],
+        chars: &[RegexChar],
         pos: usize,
         caps: &mut Vec<Option<usize>>,
         cont: &dyn Fn(usize, &mut Vec<Option<usize>>) -> Option<usize>,
@@ -1753,7 +1864,7 @@ impl RegexProgram {
         inner: &Ast,
         ahead: bool,
         positive: bool,
-        chars: &[char],
+        chars: &[RegexChar],
         pos: usize,
         caps: &mut Vec<Option<usize>>,
         cont: &dyn Fn(usize, &mut Vec<Option<usize>>) -> Option<usize>,
@@ -1786,7 +1897,7 @@ impl RegexProgram {
             // Lookbehind evaluates its Pattern in reverse matching direction.
             // Run a structurally reversed AST over the complete reversed input,
             // then translate captures back to forward input coordinates.
-            let reversed_chars: Vec<char> = chars.iter().rev().copied().collect();
+            let reversed_chars: Vec<RegexChar> = chars.iter().rev().copied().collect();
             let reversed_pos = chars.len() - pos;
             let reversed_inner = reverse_for_lookbehind(inner);
             let mut lookbehind_groups = Vec::new();
@@ -1859,30 +1970,34 @@ fn reverse_for_lookbehind(ast: &Ast) -> Ast {
 }
 
 /// Convert a char-offset capture vector into a byte-offset `RegexMatch`.
-fn build_match(input: &str, byte_of: &[usize], caps: &[Option<usize>]) -> RegexMatch {
-    let to_byte = |ci: usize| {
-        if ci < byte_of.len() {
-            byte_of[ci]
-        } else {
-            input.len()
-        }
+fn build_match(
+    input: &str,
+    byte_of: &[usize],
+    utf16_of: &[usize],
+    caps: &[Option<usize>],
+) -> RegexMatch {
+    let captures_for = |offsets: &[usize], end: usize| {
+        caps.chunks(2)
+            .map(|chunk| match (chunk[0], chunk[1]) {
+                (Some(s), Some(e)) => Some((
+                    offsets.get(s).copied().unwrap_or(end),
+                    offsets.get(e).copied().unwrap_or(end),
+                )),
+                _ => None,
+            })
+            .collect()
     };
-
-    let captures = caps
-        .chunks(2)
-        .map(|chunk| match (chunk[0], chunk[1]) {
-            (Some(s), Some(e)) => Some((to_byte(s), to_byte(e))),
-            _ => None,
-        })
-        .collect();
-    RegexMatch { captures }
+    RegexMatch {
+        captures: captures_for(byte_of, input.len()),
+        captures_utf16: captures_for(utf16_of, utf16_of.last().copied().unwrap_or(0)),
+    }
 }
 
 // ---- Pike VM thread runner (follows non-consuming instructions) -----------
 
 struct VmCtx<'a> {
     insns: &'a [Insn],
-    chars: &'a [char],
+    chars: &'a [RegexChar],
     n: usize,
     unicode: bool,
 }
@@ -1898,7 +2013,7 @@ impl<'a> VmCtx<'a> {
         matched: &mut Option<Vec<Option<usize>>>,
     ) {
         loop {
-            if pc >= self.insns.len() || visited[pc] {
+            if matched.is_some() || pc >= self.insns.len() || visited[pc] {
                 break;
             }
             visited[pc] = true;
@@ -1933,14 +2048,14 @@ impl<'a> VmCtx<'a> {
                     return;
                 }
                 Insn::Start(multiline) => {
-                    if pos == 0 || (*multiline && pos > 0 && self.chars[pos - 1] == '\n') {
+                    if pos == 0 || (*multiline && pos > 0 && self.chars[pos - 1].is('\n')) {
                         pc += 1;
                     } else {
                         return;
                     }
                 }
                 Insn::End(multiline) => {
-                    if pos == self.n || (*multiline && pos < self.n && self.chars[pos] == '\n') {
+                    if pos == self.n || (*multiline && pos < self.n && self.chars[pos].is('\n')) {
                         pc += 1;
                     } else {
                         return;
@@ -1971,43 +2086,23 @@ impl<'a> VmCtx<'a> {
 
 // ---- Shared helpers -------------------------------------------------------
 
-fn is_boundary(chars: &[char], pos: usize, ignore_case: bool, unicode: bool) -> bool {
+fn is_boundary(chars: &[RegexChar], pos: usize, ignore_case: bool, unicode: bool) -> bool {
     let prev = pos > 0 && is_word_char(chars[pos - 1], ignore_case, unicode);
     let curr = pos < chars.len() && is_word_char(chars[pos], ignore_case, unicode);
     prev != curr
 }
 
-const SURROGATE_TAPE_BASE: u32 = 0xF0000;
-
-fn regex_tape(input: &str, unicode: bool) -> (Vec<char>, Vec<usize>) {
-    if unicode {
-        let mut chars = Vec::new();
-        let mut byte_of = Vec::new();
-        for (byte, character) in input.char_indices() {
-            byte_of.push(byte);
-            chars.push(character);
-        }
-        byte_of.push(input.len());
-        return (chars, byte_of);
-    }
-
-    let mut chars = Vec::new();
-    let mut byte_of = Vec::new();
-    for (byte, character) in input.char_indices() {
-        let mut units = [0u16; 2];
-        let encoded = character.encode_utf16(&mut units);
-        for (index, unit) in encoded.iter().enumerate() {
-            byte_of.push(if index == 0 { byte } else { byte });
-            chars.push(code_unit_tape_char(*unit));
-        }
-    }
-    byte_of.push(input.len());
-    (chars, byte_of)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegexChar {
+    Scalar(char),
+    Surrogate(u16),
 }
 
+const PATTERN_SURROGATE_BASE: u32 = 0xF0000;
+
 fn code_unit_tape_char(unit: u16) -> char {
-    if (0xD800..=0xDFFF).contains(&unit) {
-        char::from_u32(SURROGATE_TAPE_BASE + u32::from(unit)).unwrap()
+    if (0xd800..=0xdfff).contains(&unit) {
+        char::from_u32(PATTERN_SURROGATE_BASE + u32::from(unit)).unwrap()
     } else {
         char::from_u32(u32::from(unit)).unwrap()
     }
@@ -2015,92 +2110,374 @@ fn code_unit_tape_char(unit: u16) -> char {
 
 fn tape_surrogate_unit(character: char) -> Option<u16> {
     let value = character as u32;
-    (SURROGATE_TAPE_BASE + 0xD800..=SURROGATE_TAPE_BASE + 0xDFFF)
+    (PATTERN_SURROGATE_BASE + 0xd800..=PATTERN_SURROGATE_BASE + 0xdfff)
         .contains(&value)
-        .then(|| (value - SURROGATE_TAPE_BASE) as u16)
+        .then(|| (value - PATTERN_SURROGATE_BASE) as u16)
 }
 
-fn tape_index_for_byte(byte_of: &[usize], byte: usize) -> usize {
-    byte_of
+impl RegexChar {
+    fn code_point(self) -> u32 {
+        match self {
+            Self::Scalar(character) => character as u32,
+            Self::Surrogate(unit) => u32::from(unit),
+        }
+    }
+
+    fn is(self, character: char) -> bool {
+        matches!(self, Self::Scalar(candidate) if candidate == character)
+    }
+}
+
+struct RegexTape {
+    chars: Vec<RegexChar>,
+    byte_of: Vec<usize>,
+    utf16_of: Vec<usize>,
+}
+
+fn regex_tape(input: &str, unicode: bool) -> RegexTape {
+    if unicode {
+        let mut chars = Vec::new();
+        let mut byte_of = Vec::new();
+        let mut utf16_of = Vec::new();
+        let mut utf16 = 0;
+        for (byte, character) in input.char_indices() {
+            byte_of.push(byte);
+            utf16_of.push(utf16);
+            chars.push(RegexChar::Scalar(character));
+            utf16 += character.len_utf16();
+        }
+        byte_of.push(input.len());
+        utf16_of.push(utf16);
+        return RegexTape {
+            chars,
+            byte_of,
+            utf16_of,
+        };
+    }
+
+    let mut chars = Vec::new();
+    let mut byte_of = Vec::new();
+    let mut utf16_of = Vec::new();
+    let mut utf16 = 0;
+    for (byte, character) in input.char_indices() {
+        let mut units = [0u16; 2];
+        let encoded = character.encode_utf16(&mut units);
+        for (index, unit) in encoded.iter().enumerate() {
+            let _ = index;
+            byte_of.push(byte);
+            utf16_of.push(utf16);
+            chars.push(regex_char_from_code_unit(*unit));
+            utf16 += 1;
+        }
+    }
+    byte_of.push(input.len());
+    utf16_of.push(utf16);
+    RegexTape {
+        chars,
+        byte_of,
+        utf16_of,
+    }
+}
+
+fn regex_tape_js_string(input: &JsString, unicode: bool) -> RegexTape {
+    let mut chars = Vec::new();
+    let mut byte_of = Vec::new();
+    let mut utf16_of = Vec::new();
+    let mut index = 0;
+    while index < input.len() {
+        byte_of.push(index);
+        utf16_of.push(index);
+        let unit = input.code_units()[index];
+        if unicode
+            && (0xd800..=0xdbff).contains(&unit)
+            && input
+                .code_units()
+                .get(index + 1)
+                .is_some_and(|trail| (0xdc00..=0xdfff).contains(trail))
+        {
+            let trail = input.code_units()[index + 1];
+            let scalar = 0x10000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(trail) - 0xdc00);
+            chars.push(RegexChar::Scalar(
+                char::from_u32(scalar).expect("valid surrogate pair"),
+            ));
+            index += 2;
+        } else {
+            chars.push(regex_char_from_code_unit(unit));
+            index += 1;
+        }
+    }
+    byte_of.push(input.len());
+    utf16_of.push(input.len());
+    RegexTape {
+        chars,
+        byte_of,
+        utf16_of,
+    }
+}
+
+fn regex_char_from_code_unit(unit: u16) -> RegexChar {
+    if (0xD800..=0xDFFF).contains(&unit) {
+        RegexChar::Surrogate(unit)
+    } else {
+        RegexChar::Scalar(char::from_u32(u32::from(unit)).unwrap())
+    }
+}
+
+fn tape_index_for_offset(offsets: &[usize], offset: usize) -> usize {
+    offsets
         .iter()
-        .position(|candidate| *candidate >= byte)
-        .unwrap_or_else(|| byte_of.len().saturating_sub(1))
+        .position(|candidate| *candidate >= offset)
+        .unwrap_or_else(|| offsets.len().saturating_sub(1))
 }
 
-fn is_regex_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+fn is_regex_line_terminator(c: RegexChar) -> bool {
+    matches!(c, RegexChar::Scalar('\n' | '\r' | '\u{2028}' | '\u{2029}'))
 }
 
-fn is_word_char(c: char, ignore_case: bool, unicode: bool) -> bool {
+fn is_word_char(c: RegexChar, ignore_case: bool, unicode: bool) -> bool {
+    let RegexChar::Scalar(c) = c else {
+        return false;
+    };
     c.is_ascii_alphanumeric()
         || c == '_'
         || (ignore_case && unicode && matches!(c, '\u{017f}' | '\u{212a}'))
 }
 
-fn unicode_property_matches(c: char, property: &str, negated: bool, ignore_case: bool) -> bool {
-    let base_matches = |candidate: char| match property {
-        "Lu" | "Uppercase_Letter" | "General_Category=Uppercase_Letter" => candidate.is_uppercase(),
-        "Ll" | "Lowercase_Letter" | "General_Category=Lowercase_Letter" => candidate.is_lowercase(),
-        _ => false,
+fn unicode_property_matches(
+    c: RegexChar,
+    ranges: &[(u32, u32)],
+    negated: bool,
+    ignore_case: bool,
+) -> bool {
+    // Unicode property tables are sorted, disjoint ranges. Binary lookup is
+    // essential for generated Test262 cases that match hundreds of thousands
+    // of code points against properties containing thousands of ranges.
+    let base_matches = |candidate: u32| {
+        let index = ranges.partition_point(|(_, end)| *end < candidate);
+        ranges
+            .get(index)
+            .is_some_and(|(start, end)| *start <= candidate && candidate <= *end)
     };
-    let mut candidates = vec![c];
-    if ignore_case {
-        candidates.extend(c.to_lowercase());
-        candidates.extend(c.to_uppercase());
-    }
-    if negated {
-        candidates
-            .into_iter()
-            .any(|candidate| !base_matches(candidate))
+    let matched = if ignore_case {
+        match c {
+            RegexChar::Scalar(c) => {
+                base_matches(c as u32)
+                    || c.to_lowercase()
+                        .any(|candidate| base_matches(candidate as u32))
+                    || c.to_uppercase()
+                        .any(|candidate| base_matches(candidate as u32))
+            }
+            RegexChar::Surrogate(unit) => base_matches(u32::from(unit)),
+        }
     } else {
-        candidates.into_iter().any(base_matches)
-    }
+        base_matches(c.code_point())
+    };
+    matched != negated
 }
 
-fn char_eq(a: char, b: char, ignore_case: bool, unicode: bool) -> bool {
-    if a == b {
+fn unicode_property_ranges(property: &str) -> Option<Vec<(u32, u32)>> {
+    use regex_syntax::hir::{Class, HirKind};
+
+    fn parse_property(property: &str) -> Option<regex_syntax::hir::Hir> {
+        let pattern = format!(r"\p{{{property}}}");
+        regex_syntax::ParserBuilder::new()
+            .unicode(true)
+            .build()
+            .parse(&pattern)
+            .ok()
+    }
+
+    if let Some((name, value)) = property.split_once('=') {
+        if matches!(name, "Script" | "sc") {
+            return icu_script_ranges(value, false);
+        }
+        if matches!(name, "Script_Extensions" | "scx") {
+            return icu_script_ranges(value, true);
+        }
+        if matches!(name, "General_Category" | "gc") {
+            return icu_general_category_ranges(value);
+        }
+        return None;
+    }
+
+    if property == "Any" {
+        return Some(vec![(0, 0x10ffff)]);
+    }
+    if property == "ASCII" {
+        return Some(vec![(0, 0x7f)]);
+    }
+    if property == "Assigned" {
+        return icu_general_category_ranges("Unassigned")
+            .map(|ranges| complement_code_point_ranges(&ranges));
+    }
+    let binary_property = match property {
+        "IDSB" | "IDS_Binary_Operator" => "Ids_Binary_Operator",
+        "IDST" | "IDS_Trinary_Operator" => "Ids_Trinary_Operator",
+        "IDC" | "ID_Continue" => "Id_Continue",
+        "IDS" | "ID_Start" => "Id_Start",
+        _ => property,
+    };
+    if let Some(set) = icu_properties::CodePointSetData::new_for_ecma262(binary_property.as_bytes())
+    {
+        return Some(
+            set.iter_ranges()
+                .map(|range| (*range.start(), *range.end()))
+                .collect(),
+        );
+    }
+    if let Some(ranges) = icu_general_category_ranges(property) {
+        return Some(ranges);
+    }
+
+    let hir = parse_property(property)?;
+    let HirKind::Class(Class::Unicode(class)) = hir.kind() else {
+        return None;
+    };
+    Some(
+        class
+            .iter()
+            .map(|range| (range.start() as u32, range.end() as u32))
+            .collect(),
+    )
+}
+
+fn icu_general_category_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
+    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+    use icu_properties::{CodePointMapData, PropertyParser};
+
+    let map = CodePointMapData::<GeneralCategory>::new();
+    let group = match value {
+        "C" | "Other" => Some(GeneralCategoryGroup::Other),
+        "LC" | "Cased_Letter" => Some(GeneralCategoryGroup::CasedLetter),
+        "L" | "Letter" => Some(GeneralCategoryGroup::Letter),
+        "M" | "Mark" | "Combining_Mark" => Some(GeneralCategoryGroup::Mark),
+        "N" | "Number" => Some(GeneralCategoryGroup::Number),
+        "P" | "Punctuation" | "punct" => Some(GeneralCategoryGroup::Punctuation),
+        "S" | "Symbol" => Some(GeneralCategoryGroup::Symbol),
+        "Z" | "Separator" => Some(GeneralCategoryGroup::Separator),
+        _ => None,
+    };
+    let ranges: Box<dyn Iterator<Item = std::ops::RangeInclusive<u32>>> = if let Some(group) = group
+    {
+        Box::new(map.iter_ranges_for_group(group))
+    } else {
+        let category = PropertyParser::<GeneralCategory>::new().get_strict(value)?;
+        Box::new(map.iter_ranges_for_value(category))
+    };
+    Some(ranges.map(|range| (*range.start(), *range.end())).collect())
+}
+
+fn icu_script_ranges(value: &str, extensions: bool) -> Option<Vec<(u32, u32)>> {
+    use icu_properties::props::Script;
+    use icu_properties::script::ScriptWithExtensions;
+    use icu_properties::{CodePointMapData, PropertyParser};
+
+    let script = PropertyParser::<Script>::new().get_strict(value)?;
+    let ranges: Box<dyn Iterator<Item = std::ops::RangeInclusive<u32>>> = if extensions {
+        Box::new(ScriptWithExtensions::new().get_script_extensions_ranges(script))
+    } else {
+        Box::new(CodePointMapData::<Script>::new().iter_ranges_for_value(script))
+    };
+    Some(ranges.map(|range| (*range.start(), *range.end())).collect())
+}
+
+fn pattern_code_point(character: char) -> u32 {
+    tape_surrogate_unit(character).map_or(character as u32, u32::from)
+}
+
+fn char_eq(a: RegexChar, b: char, ignore_case: bool, unicode: bool) -> bool {
+    if a.code_point() == pattern_code_point(b) {
         return true;
     }
-    if ignore_case && unicode {
-        a.to_lowercase().eq(b.to_lowercase())
-    } else if ignore_case {
-        a.to_ascii_lowercase() == b.to_ascii_lowercase()
-    } else {
-        false
+    let RegexChar::Scalar(a) = a else {
+        return false;
+    };
+    if tape_surrogate_unit(b).is_some() {
+        return false;
+    }
+    ignore_case
+        && if unicode {
+            a.to_lowercase().eq(b.to_lowercase())
+        } else {
+            a.to_ascii_lowercase() == b.to_ascii_lowercase()
+        }
+}
+
+fn regex_char_eq(a: RegexChar, b: RegexChar, ignore_case: bool, unicode: bool) -> bool {
+    match b {
+        RegexChar::Scalar(b) => char_eq(a, b, ignore_case, unicode),
+        RegexChar::Surrogate(b) => a == RegexChar::Surrogate(b),
     }
 }
 
 fn class_matches(
-    c: char,
-    ranges: &[(char, char)],
+    c: RegexChar,
+    ranges: &[(u32, u32)],
     negated: bool,
     ignore_case: bool,
     unicode: bool,
 ) -> bool {
+    let code_point = c.code_point();
     let mut found = false;
     for &(lo, hi) in ranges {
-        if c >= lo && c <= hi {
+        if code_point >= lo && code_point <= hi {
             found = true;
             break;
         }
         if ignore_case {
-            let cl = if unicode {
-                c.to_lowercase().next().unwrap_or(c)
-            } else {
-                c.to_ascii_lowercase()
-            };
-            let cu = if unicode {
-                c.to_uppercase().next().unwrap_or(c)
-            } else {
-                c.to_ascii_uppercase()
-            };
-            if (cl >= lo && cl <= hi) || (cu >= lo && cu <= hi) {
-                found = true;
-                break;
+            if let RegexChar::Scalar(c) = c {
+                let cl = if unicode {
+                    c.to_lowercase().next().unwrap_or(c)
+                } else {
+                    c.to_ascii_lowercase()
+                };
+                let cu = if unicode {
+                    c.to_uppercase().next().unwrap_or(c)
+                } else {
+                    c.to_ascii_uppercase()
+                };
+                if ((cl as u32) >= lo && (cl as u32) <= hi)
+                    || ((cu as u32) >= lo && (cu as u32) <= hi)
+                {
+                    found = true;
+                    break;
+                }
             }
         }
     }
     found != negated
+}
+
+fn regexp_whitespace_ranges() -> Vec<(u32, u32)> {
+    vec![
+        (0x0009, 0x000d),
+        (0x0020, 0x0020),
+        (0x00a0, 0x00a0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200a),
+        (0x2028, 0x2029),
+        (0x202f, 0x202f),
+        (0x205f, 0x205f),
+        (0x3000, 0x3000),
+        (0xfeff, 0xfeff),
+    ]
+}
+
+fn complement_code_point_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut result = Vec::new();
+    let mut next = 0u32;
+    for (start, end) in sorted {
+        if next < start {
+            result.push((next, start - 1));
+        }
+        next = next.max(end.saturating_add(1));
+    }
+    if next <= 0x10ffff {
+        result.push((next, 0x10ffff));
+    }
+    result
 }
 
 // ---- Tests ----------------------------------------------------------------
@@ -2111,6 +2488,26 @@ mod tests {
 
     fn m(pattern: &str, input: &str) -> bool {
         compile(pattern, "").unwrap().run(input, 0).is_some()
+    }
+
+    #[test]
+    fn character_class_set_escapes_expand_to_ranges() {
+        assert!(m(r"[\d]+", "123"));
+        assert!(!m(r"[\d]+", "abc"));
+        assert!(m(r"[\D]+", "abc"));
+        assert!(!m(r"[\D]+", "123"));
+        assert!(m(r"[\w]+", "a_9"));
+        assert!(m(r"[\W]+", "!?"));
+        assert!(m(r"[\s]+", "\u{FEFF}\n"));
+        assert!(m(r"[\S]+", "abc"));
+        assert!(m(r"[\b]", "\u{0008}"));
+    }
+
+    #[test]
+    fn whitespace_escape_uses_the_complete_ecmascript_set() {
+        let whitespace = "\u{9}\u{a}\u{b}\u{c}\u{d} \u{a0}\u{1680}\u{2000}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
+        assert!(compile(r"^\s+$", "").unwrap().run(whitespace, 0).is_some());
+        assert!(compile(r"\S", "").unwrap().run(whitespace, 0).is_none());
     }
 
     #[test]
@@ -2223,6 +2620,31 @@ mod tests {
     }
 
     #[test]
+    fn lone_surrogate_pattern_and_input_remain_distinct_from_surrogate_pair() {
+        let pattern = JsString::from_code_units(vec![0xdf06]);
+        let input = JsString::from_code_units(vec![0xd834, 0xdf06]);
+        let plain = compile(&pattern.regexp_pattern_text(), "").unwrap();
+        let unicode = compile(&pattern.regexp_pattern_text(), "u").unwrap();
+        assert_eq!(
+            plain.run_js_string(&input, 0).unwrap().full_match_utf16(),
+            Some((1, 2))
+        );
+        assert!(unicode.run_js_string(&input, 0).is_none());
+    }
+
+    #[test]
+    fn private_use_scalar_does_not_alias_lone_surrogate() {
+        let scalar = JsString::from("\u{fd800}");
+        let surrogate = JsString::from_code_units(vec![0xd800]);
+        let private_use = compile("^\\p{Private_Use}$", "u").unwrap();
+        let surrogate_category = compile("^\\p{Surrogate}$", "u").unwrap();
+        assert!(private_use.run_js_string(&scalar, 0).is_some());
+        assert!(private_use.run_js_string(&surrogate, 0).is_none());
+        assert!(surrogate_category.run_js_string(&surrogate, 0).is_some());
+        assert!(surrogate_category.run_js_string(&scalar, 0).is_none());
+    }
+
+    #[test]
     fn groups() {
         let prog = compile("(\\d+)-(\\d+)", "").unwrap();
         let r = prog.run("12-34", 0).unwrap();
@@ -2249,6 +2671,63 @@ mod tests {
         assert!(compile("\\u212a", "iu").unwrap().run("k", 0).is_some());
         assert!(!compile("\\u212a", "i").unwrap().run("k", 0).is_some());
         assert!(compile("\\k<a>(?<a>x)", "").unwrap().run("x", 0).is_some());
+    }
+
+    #[test]
+    fn unicode_property_escapes_compile_to_static_ranges() {
+        let han = compile("^\\p{Script=Han}$", "u").unwrap();
+        assert!(han.run("漢", 0).is_some());
+        assert!(han.run("𠮷", 0).is_some());
+        assert!(han.run("a", 0).is_none());
+
+        let not_han = compile("^\\P{Script=Han}$", "v").unwrap();
+        assert!(not_han.run("a", 0).is_some());
+        assert!(not_han.run("漢", 0).is_none());
+        assert!(compile("\\p{Definitely_Not_A_Property}", "u").is_err());
+
+        for property in [
+            "Script_Extensions=Unknown",
+            "Script_Extensions=Zzzz",
+            "scx=Unknown",
+            "scx=Zzzz",
+            "IDSB",
+            "IDST",
+            "IDC",
+            "IDS",
+            "Combining_Mark",
+            "punct",
+        ] {
+            assert!(
+                compile(&format!("\\p{{{property}}}"), "u").is_ok(),
+                "property alias {property} should compile"
+            );
+        }
+
+        let han = compile("^\\p{scx=Han}$", "u").unwrap();
+        assert!(han.run("\u{33479}", 0).is_some());
+        for (property, sample) in [
+            ("Script=Beria_Erfe", '\u{16ea0}'),
+            ("Script=Tai_Yo", '\u{1e6c0}'),
+            ("Script=Tolong_Siki", '\u{11db0}'),
+        ] {
+            assert!(compile(&format!("^\\p{{{property}}}$"), "u")
+                .unwrap()
+                .run(&sample.to_string(), 0)
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn empty_character_class_never_matches() {
+        assert!(compile("[]", "").unwrap().run("]", 0).is_none());
+        assert!(compile("[]a", "").unwrap().run("]a", 0).is_none());
+        assert!(compile(r"[\]]", "").unwrap().run("]", 0).is_some());
+    }
+
+    #[test]
+    fn nullable_quantifier_preserves_repeatmatcher_paths() {
+        let matched = compile("^(a?b??)*$", "").unwrap().run("ab", 0).unwrap();
+        assert_eq!(matched.full_match(), Some((0, 2)));
     }
 
     // ---- new feature tests ----

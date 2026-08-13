@@ -1152,6 +1152,12 @@ impl Interpreter {
             .map(Value::object)
     }
 
+    /// The current realm's `%RegExp%` intrinsic, used as the
+    /// `defaultConstructor` argument to `SpeciesConstructor`.
+    pub(crate) fn regexp_constructor(&self) -> Option<Value> {
+        self.ctx.realm.borrow().globals.get("RegExp").cloned()
+    }
+
     /// The current realm's `%StringPrototype%`. Primitive-string wrappers link
     /// here so they resolve `@@iterator` (and other inherited methods) through
     /// the proper prototype chain. Returns `None` only before realm
@@ -1205,6 +1211,15 @@ impl Interpreter {
             .realm
             .borrow()
             .string_iterator_proto
+            .as_ref()
+            .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn regexp_string_iterator_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .regexp_string_iterator_proto
             .as_ref()
             .map(|handle| Value::object(handle.clone()))
     }
@@ -6421,6 +6436,10 @@ impl Interpreter {
                 proxy.handler,
             );
         }
+        // `native_static_value` already honours own properties first (it checks
+        // `!properties.contains_key(name)` before consulting the RegExp internal
+        // slot), so an own accessor installed with `Object.defineProperty` is
+        // observable. Keep the fast path here for the unshadowed common case.
         if let ValueData::String(name) = key.data() {
             if let Some(value) = crate::builtins::native_static_value(object, name.as_str()) {
                 return Ok(value);

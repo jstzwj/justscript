@@ -801,6 +801,10 @@ impl Engine {
         js_vm::builtins::install_test262_harness(&mut realm);
     }
 
+    pub fn install_test262_regexp_utils(&mut self) {
+        js_vm::builtins::install_test262_regexp_utils(&mut self.ctx.realm.borrow_mut());
+    }
+
     /// Whether `$DONE` was observed in this engine's dedicated Test262 realm.
     pub fn test262_done_called(&self) -> bool {
         self.ctx.realm.borrow().test262_done_called

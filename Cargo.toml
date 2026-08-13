@@ -44,6 +44,9 @@ serde_json = "1"
 serde_yaml = "0.9"
 temporal_rs = { version = "=0.2.1", default-features = false, features = ["compiled_data"] }
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["unicode-gencat", "unicode-script"] }
+icu_properties = { version = "=2.1.1", default-features = false, features = ["compiled_data", "alloc"] }
+unicode-normalization = "0.1"
 
 # Cranelift — JIT + AOT backend (versions kept in lock-step).
 cranelift-codegen = "0.115"

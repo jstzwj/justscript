@@ -332,6 +332,8 @@ const SUPPORTED_INCLUDES: &[&str] = &[
     "assert.js",
     "sta.js",
     "compareArray.js",
+    "compareIterator.js",
+    "regExpUtils.js",
     "asyncHelpers.js",
     "testTypedArray.js",
     "resizableArrayBufferUtils.js",
@@ -341,6 +343,8 @@ const SUPPORTED_INCLUDES: &[&str] = &[
 /// Harness files that must be evaluated as independent Scripts before the test
 /// source, as opposed to those provided natively (`assert.js`, `sta.js`).
 const PREAMBLE_INCLUDES: &[&str] = &[
+    "compareIterator.js",
+    "regExpUtils.js",
     "asyncHelpers.js",
     "testTypedArray.js",
     "resizableArrayBufferUtils.js",
@@ -761,6 +765,7 @@ pub fn execute_test_file(
     path: &Path,
     src: &str,
     includes: &[String],
+    native_regexp_utils: bool,
     expect: &Option<RuntimeExpect>,
     variant: Variant,
     async_test: bool,
@@ -777,6 +782,9 @@ pub fn execute_test_file(
             if let js_engine::ExecutionOutcome::Failed(err) = engine.execute(inc) {
                 return Err(format!("harness include failed: {err}"));
             }
+        }
+        if native_regexp_utils {
+            engine.install_test262_regexp_utils();
         }
         let loader = Test262ModuleLoader::new();
         let execution = if variant == Variant::Module {
@@ -1006,7 +1014,7 @@ mod tests {
                    });";
         let path = std::path::Path::new("done-error.js");
         let expect = Some(RuntimeExpect::CleanRun);
-        let outcome = execute_test_file(path, src, &[], &expect, Variant::Sloppy, true);
+        let outcome = execute_test_file(path, src, &[], false, &expect, Variant::Sloppy, true);
         match outcome {
             RuntimeOutcome::Fail(msg) => assert!(
                 msg.contains("$DONE"),
@@ -1023,7 +1031,7 @@ mod tests {
         let src = "Promise.resolve().then(function () { $DONE(); });";
         let path = std::path::Path::new("done-ok.js");
         let expect = Some(RuntimeExpect::CleanRun);
-        let outcome = execute_test_file(path, src, &[], &expect, Variant::Sloppy, true);
+        let outcome = execute_test_file(path, src, &[], false, &expect, Variant::Sloppy, true);
         assert!(
             matches!(outcome, RuntimeOutcome::Pass),
             "expected Pass, got {outcome:?}"
@@ -1070,6 +1078,7 @@ function asyncTest(testFunc) {
             &path,
             "",
             &[include.to_string()],
+            false,
             &expect,
             Variant::Module,
             true,
@@ -1105,6 +1114,7 @@ function asyncTest(testFunc) {
             &dir.join("main.js"),
             "",
             &[include.to_string()],
+            false,
             &expect,
             Variant::Module,
             false,

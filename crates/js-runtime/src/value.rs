@@ -980,6 +980,41 @@ impl JsSymbol {
             description: Some("Symbol.isConcatSpreadable".into()),
         }
     }
+
+    pub fn r#match() -> JsSymbol {
+        JsSymbol {
+            id: 11,
+            description: Some("Symbol.match".into()),
+        }
+    }
+
+    pub fn match_all() -> JsSymbol {
+        JsSymbol {
+            id: 12,
+            description: Some("Symbol.matchAll".into()),
+        }
+    }
+
+    pub fn replace() -> JsSymbol {
+        JsSymbol {
+            id: 13,
+            description: Some("Symbol.replace".into()),
+        }
+    }
+
+    pub fn search() -> JsSymbol {
+        JsSymbol {
+            id: 14,
+            description: Some("Symbol.search".into()),
+        }
+    }
+
+    pub fn split() -> JsSymbol {
+        JsSymbol {
+            id: 15,
+            description: Some("Symbol.split".into()),
+        }
+    }
 }
 
 /// ECMA-262 §11.2 `StrWhiteSpace` predicate (the union of `WhiteSpace`

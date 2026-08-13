@@ -401,8 +401,10 @@ fn run_execute_one(args: &[String]) -> ExitCode {
     // INCOMPLETE (never silently dropped): the test cannot be judged if its
     // helpers are missing.
     let mut includes: Vec<String> = Vec::new();
+    let mut native_regexp_utils = false;
     if let Some(inc_names) = fm.as_ref().map(|metadata| &metadata.includes) {
         for inc in inc_names {
+            native_regexp_utils |= inc == "regExpUtils.js";
             if js_test262::is_preamble_include(inc) {
                 let helper_path = root.join("harness").join(inc);
                 match std::fs::read_to_string(&helper_path) {
@@ -415,8 +417,15 @@ fn run_execute_one(args: &[String]) -> ExitCode {
             }
         }
     }
-    let outcome =
-        js_test262::execute_test_file(&path, &src, &includes, &expect, variant, async_test);
+    let outcome = js_test262::execute_test_file(
+        &path,
+        &src,
+        &includes,
+        native_regexp_utils,
+        &expect,
+        variant,
+        async_test,
+    );
     match outcome {
         js_test262::RuntimeOutcome::Pass => println!("PASS"),
         js_test262::RuntimeOutcome::Fail(r) => println!("FAIL\t{}", one_line(&r)),
