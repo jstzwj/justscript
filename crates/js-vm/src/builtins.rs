@@ -1178,7 +1178,7 @@ impl Builtin {
                         EnumerableOwnKind::Entries,
                     )
                 }
-                OBJECT_ASSIGN => object_assign(args),
+                OBJECT_ASSIGN => return object_assign(interp, module, &args),
                 _ => unreachable!(),
             },
             OBJECT_CREATE => return object_create(interp, module, &args),
@@ -17507,7 +17507,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 "entries",
                 native_fn_with_length("entries", OBJECT_ENTRIES, 1),
             ),
-            ("assign", native_fn("assign", OBJECT_ASSIGN)),
+            ("assign", native_fn_with_length("assign", OBJECT_ASSIGN, 2)),
             ("is", native_fn_with_length("is", OBJECT_IS, 2)),
             (
                 "hasOwn",
@@ -18096,43 +18096,38 @@ fn enumerable_own_properties(
     )))
 }
 
-fn object_assign(args: Vec<Value>) -> Value {
-    let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    for src in args.iter().skip(1) {
-        if let ValueData::Object(o) = src.data() {
-            let handle = o.clone();
-            if handle.borrow().is_exotic_array {
-                // Arrays: copy enumerable integer-indexed data properties.
-                let len = array_len(src);
-                for i in 0..len {
-                    let v = array_get(src, i);
-                    crate::interp::set_property(&target, &Value::string(i.to_string()), v);
-                }
+fn object_assign(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    let target = interp.to_object(&target)?;
+
+    for source in args.iter().skip(1) {
+        if source.is_nullish() {
+            continue;
+        }
+        let source = interp.to_object(source)?;
+        let keys = interp.own_property_keys(module, &source)?;
+        for key in keys {
+            let Some(descriptor) = interp.get_own_property(module, &source, &key)? else {
+                continue;
+            };
+            if !descriptor.enumerable() {
                 continue;
             }
-            let ordered = handle.borrow_mut().own_property_keys_ordered();
-            let b = handle.borrow();
-            for key in ordered {
-                let PropertyKey::String(name) = key else {
-                    continue;
-                };
-                let Some(desc) = b.properties.get(&name) else {
-                    continue;
-                };
-                if !desc.enumerable() {
-                    continue;
-                }
-                if let js_runtime::object::PropertyDescriptor::Data { value, .. } = desc {
-                    crate::interp::set_property(
-                        &target,
-                        &Value::string(name.clone()),
-                        value.clone(),
-                    );
-                }
+            let key = key.to_value();
+            let value = interp.get_property_value(module, &source, &key, &source)?;
+            if !interp.set_property_value(module, &target, &key, value, &target)? {
+                return Err(InterpError::Throw(type_error_value(
+                    "Object.assign could not set target property",
+                )));
             }
         }
     }
-    target
+
+    Ok(NativeResult::Value(target))
 }
 
 fn parse_int(args: &[Value]) -> Value {

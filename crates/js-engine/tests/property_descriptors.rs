@@ -543,3 +543,58 @@ assert.compareArray(log, []);
 "#,
     ));
 }
+
+#[test]
+fn object_assign_uses_observable_internal_methods_in_key_order() {
+    assert!(pass(
+        r#"
+var symbol = Symbol('s');
+var log = [];
+var sourceTarget = {};
+Object.defineProperty(sourceTarget, 'hidden', {value: 0, enumerable: false});
+Object.defineProperty(sourceTarget, 'a', {
+  enumerable: true,
+  get: function () { log.push('get:a'); return 1; }
+});
+Object.defineProperty(sourceTarget, symbol, {
+  enumerable: true,
+  value: 2
+});
+var source = new Proxy(sourceTarget, {
+  ownKeys: function () { log.push('ownKeys'); return [symbol, 'a', 'hidden']; },
+  getOwnPropertyDescriptor: function (target, key) {
+    log.push('desc:' + String(key));
+    return Reflect.getOwnPropertyDescriptor(target, key);
+  },
+  get: function (target, key, receiver) {
+    log.push('proxyGet:' + String(key));
+    return Reflect.get(target, key, receiver);
+  }
+});
+var writes = [];
+var target = new Proxy({}, {
+  set: function (object, key, value, receiver) {
+    writes.push(String(key) + ':' + value);
+    return Reflect.set(object, key, value, receiver);
+  }
+});
+assert.sameValue(Object.assign(target, source), target);
+assert.compareArray(log, [
+  'ownKeys', 'desc:Symbol(s)', 'proxyGet:Symbol(s)',
+  'desc:a', 'proxyGet:a', 'get:a', 'desc:hidden'
+]);
+assert.compareArray(writes, ['Symbol(s):2', 'a:1']);
+assert.sameValue(target[symbol], 2);
+assert.sameValue(target.a, 1);
+
+assert.sameValue(Object.assign({}, null, undefined).constructor, Object);
+var boxed = Object.assign('abc', {x: 1});
+assert.sameValue(typeof boxed, 'object');
+assert.sameValue(boxed.x, 1);
+assert.throws(TypeError, function () { Object.assign(null, {x: 1}); });
+
+var frozen = Object.preventExtensions({});
+assert.throws(TypeError, function () { Object.assign(frozen, {x: 1}); });
+"#,
+    ));
+}
