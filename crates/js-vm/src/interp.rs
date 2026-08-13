@@ -652,7 +652,23 @@ impl Interpreter {
                 // `Object.getPrototypeOf(Array.prototype) === Object.prototype`.
                 let object_proto = realm.object_proto.clone();
                 let array_proto = js_runtime::object::ObjectData::new_handle();
-                array_proto.borrow_mut().proto = object_proto.clone().map(Value::object);
+                {
+                    let mut prototype = array_proto.borrow_mut();
+                    prototype.class = "Array";
+                    prototype.is_exotic_array = true;
+                    prototype.proto = object_proto.clone().map(Value::object);
+                    prototype.insert_string_property(
+                        "length".into(),
+                        PropertyDescriptor::data_with(
+                            Value::integer(0),
+                            js_runtime::object::Attribute {
+                                writable: true,
+                                enumerable: false,
+                                configurable: false,
+                            },
+                        ),
+                    );
+                }
                 realm.array_proto = Some(array_proto.clone());
                 // `%StringPrototype%`: a fresh ordinary object whose
                 // `[[Prototype]]` is `%ObjectPrototype%` (mirroring
@@ -2729,10 +2745,10 @@ impl Interpreter {
                 self.ensure_deferred_namespace(modules, &v)?;
                 let keys: Vec<String> = match v.data() {
                     ValueData::String(s) => (0..s.len()).map(|i| i.to_string()).collect(),
-                    _ => match obj_as_object(&v) {
-                        Some(object) => enumerate_object_properties(object.clone())?,
-                        None => Vec::new(),
-                    },
+                    _ if obj_as_object(&v).is_some() => {
+                        self.enumerate_object_properties(modules, v)?
+                    }
+                    _ => Vec::new(),
                 };
                 let o = js_runtime::object::ObjectData::new_handle();
                 {
@@ -7063,13 +7079,56 @@ impl Interpreter {
                 )));
             }
             let key_value = key.to_value();
-            let descriptor_obj =
-                self.call_value(modules, trap, vec![proxy.target, key_value], proxy.handler)?;
+            let descriptor_obj = self.call_value(
+                modules,
+                trap,
+                vec![proxy.target.clone(), key_value],
+                proxy.handler,
+            )?;
             if descriptor_obj.is_undefined() {
+                let target_descriptor = self.get_own_property(modules, &proxy.target, key)?;
+                if let Some(target_descriptor) = target_descriptor {
+                    if !target_descriptor.configurable()
+                        || !self.is_extensible_value(modules, &proxy.target)?
+                    {
+                        return Err(InterpError::Throw(type_error(
+                            "Proxy getOwnPropertyDescriptor trap cannot hide target property",
+                        )));
+                    }
+                }
                 return Ok(None);
             }
             let record =
                 crate::builtins::to_property_descriptor_record(self, modules, &descriptor_obj)?;
+            let record = crate::builtins::complete_property_descriptor_record(record);
+            let target_descriptor = self.get_own_property(modules, &proxy.target, key)?;
+            let extensible = self.is_extensible_value(modules, &proxy.target)?;
+            if !crate::builtins::is_compatible_property_descriptor(
+                extensible,
+                &record,
+                target_descriptor.clone(),
+            ) {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy getOwnPropertyDescriptor trap returned an incompatible descriptor",
+                )));
+            }
+            if !record.descriptor.configurable() {
+                let Some(target_descriptor) = target_descriptor else {
+                    return Err(InterpError::Throw(type_error(
+                        "Proxy reported a new non-configurable property",
+                    )));
+                };
+                if target_descriptor.configurable()
+                    || (record.descriptor.is_data()
+                        && !record.descriptor.writable()
+                        && target_descriptor.is_data()
+                        && target_descriptor.writable())
+                {
+                    return Err(InterpError::Throw(type_error(
+                        "Proxy reported an invalid non-configurable property",
+                    )));
+                }
+            }
             Ok(Some(record.descriptor))
         } else {
             self.ensure_deferred_namespace_for_key(modules, source, &key.to_value())?;
@@ -7171,14 +7230,14 @@ impl Interpreter {
                 )));
             }
             let descriptor = PropertyDescriptor::Data {
-                value,
+                value: value.clone(),
                 attr: js_runtime::object::Attribute::writable(),
             };
             let accepted = self.call_value(
                 modules,
                 trap,
                 vec![
-                    proxy.target,
+                    proxy.target.clone(),
                     key.to_value(),
                     property_descriptor_value(&descriptor),
                 ],
@@ -7187,6 +7246,27 @@ impl Interpreter {
             if !is_truthy(&accepted) {
                 return Err(InterpError::Throw(type_error(
                     "Proxy rejected CreateDataProperty",
+                )));
+            }
+            let target_descriptor = self.get_own_property(modules, &proxy.target, key)?;
+            let extensible = self.is_extensible_value(modules, &proxy.target)?;
+            let record = crate::builtins::DescriptorRecord {
+                descriptor,
+                presence: crate::builtins::Presence {
+                    value: true,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                    ..crate::builtins::Presence::default()
+                },
+            };
+            if !crate::builtins::proxy_define_property_is_valid(
+                extensible,
+                &record,
+                target_descriptor,
+            ) {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy defineProperty trap violated the target invariant",
                 )));
             }
             return Ok(());
@@ -7362,31 +7442,54 @@ impl Interpreter {
         object: &Value,
         key: &Value,
     ) -> Result<bool, InterpError> {
-        if let Some(proxy) = self.active_proxy(object)? {
-            let trap = self.get_property_value(
-                modules,
-                &proxy.handler,
-                &Value::string("has"),
-                &proxy.handler,
-            )?;
-            if trap.is_nullish() {
-                return self.has_property_value(modules, &proxy.target, key);
+        self.has_property_value_seen(modules, object, key, &mut Vec::new())
+    }
+
+    /// EnumerateObjectProperties through observable internal methods. Candidate
+    /// keys are snapshotted per prototype level, while enumerability is read
+    /// live through `[[GetOwnProperty]]`; visited names shadow prototype names
+    /// even when the nearer descriptor is non-enumerable.
+    fn enumerate_object_properties(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        start: Value,
+    ) -> Result<Vec<String>, InterpError> {
+        let mut result = Vec::new();
+        let mut visited = HashSet::new();
+        let mut seen_objects = HashSet::new();
+        let mut current = start;
+        loop {
+            let object = obj_as_object(&current).ok_or_else(|| {
+                InterpError::Internal("EnumerateObjectProperties reached a non-object".into())
+            })?;
+            if !seen_objects.insert(Rc::as_ptr(object) as usize) {
+                break;
             }
-            if !trap.is_function() {
-                return Err(InterpError::Throw(type_error(
-                    "Proxy has trap is not callable",
-                )));
+            for key in self.own_property_keys(modules, &current)? {
+                let js_runtime::object::PropertyKey::String(name) = key else {
+                    continue;
+                };
+                if !visited.insert(name.clone()) {
+                    continue;
+                }
+                if self
+                    .get_own_property(
+                        modules,
+                        &current,
+                        &js_runtime::object::PropertyKey::String(name.clone()),
+                    )?
+                    .is_some_and(|descriptor| descriptor.enumerable())
+                {
+                    result.push(name);
+                }
             }
-            return self
-                .call_value(
-                    modules,
-                    trap,
-                    vec![proxy.target, key.clone()],
-                    proxy.handler,
-                )
-                .map(|result| result.to_boolean());
+            let prototype = self.get_prototype_of_value(modules, &current)?;
+            if prototype.is_null() {
+                break;
+            }
+            current = prototype;
         }
-        Ok(has_property(object, key))
+        Ok(result)
     }
 
     pub(crate) fn has_property_observable(
@@ -7428,14 +7531,31 @@ impl Interpreter {
                     "Proxy has trap is not callable",
                 )));
             }
-            return self
+            let result = self
                 .call_value(
                     modules,
                     trap,
-                    vec![proxy.target, key.clone()],
+                    vec![proxy.target.clone(), key.clone()],
                     proxy.handler,
-                )
-                .map(|result| result.to_boolean());
+                )?
+                .to_boolean();
+            if !result {
+                let property_key = self.value_to_property_key(key).ok_or_else(|| {
+                    InterpError::Internal("Proxy has received a non-property key".into())
+                })?;
+                if let Some(target_descriptor) =
+                    self.get_own_property(modules, &proxy.target, &property_key)?
+                {
+                    if !target_descriptor.configurable()
+                        || !self.is_extensible_value(modules, &proxy.target)?
+                    {
+                        return Err(InterpError::Throw(type_error(
+                            "Proxy has trap cannot hide target property",
+                        )));
+                    }
+                }
+            }
+            return Ok(result);
         }
         self.ensure_deferred_namespace_for_key(modules, object, key)?;
         let (has_own, prototype) = {
@@ -7931,14 +8051,50 @@ impl Interpreter {
                     "Proxy set trap is not callable",
                 )));
             }
-            return self
+            let accepted = self
                 .call_value(
                     modules,
                     trap,
-                    vec![proxy.target, key.clone(), value, receiver.clone()],
+                    vec![
+                        proxy.target.clone(),
+                        key.clone(),
+                        value.clone(),
+                        receiver.clone(),
+                    ],
                     proxy.handler,
                 )
-                .map(|result| is_truthy(&result));
+                .map(|result| is_truthy(&result))?;
+            if accepted {
+                let property_key = self.value_to_property_key(key).ok_or_else(|| {
+                    InterpError::Internal("Proxy set received a non-property key".into())
+                })?;
+                if let Some(target_descriptor) =
+                    self.get_own_property(modules, &proxy.target, &property_key)?
+                {
+                    match target_descriptor {
+                        PropertyDescriptor::Data {
+                            value: current,
+                            attr,
+                        } if !attr.configurable
+                            && !attr.writable
+                            && !same_value_runtime(&value, &current) =>
+                        {
+                            return Err(InterpError::Throw(type_error(
+                                "Proxy set trap changed a frozen data property",
+                            )));
+                        }
+                        PropertyDescriptor::Accessor {
+                            set: None, attr, ..
+                        } if !attr.configurable => {
+                            return Err(InterpError::Throw(type_error(
+                                "Proxy set trap changed an accessor without a setter",
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(accepted);
         }
         let Some(handle) = obj_as_object(object).cloned() else {
             return self.set_receiver_data_property(modules, receiver, key, value);
@@ -8047,14 +8203,31 @@ impl Interpreter {
                     "Proxy deleteProperty trap is not callable",
                 )));
             }
-            return self
+            let accepted = self
                 .call_value(
                     modules,
                     trap,
-                    vec![proxy.target, key.clone()],
+                    vec![proxy.target.clone(), key.clone()],
                     proxy.handler,
                 )
-                .map(|result| result.to_boolean());
+                .map(|result| result.to_boolean())?;
+            if accepted {
+                let property_key = self.value_to_property_key(key).ok_or_else(|| {
+                    InterpError::Internal("Proxy delete received a non-property key".into())
+                })?;
+                if let Some(target_descriptor) =
+                    self.get_own_property(modules, &proxy.target, &property_key)?
+                {
+                    if !target_descriptor.configurable()
+                        || !self.is_extensible_value(modules, &proxy.target)?
+                    {
+                        return Err(InterpError::Throw(type_error(
+                            "Proxy deleteProperty trap cannot delete target property",
+                        )));
+                    }
+                }
+            }
+            return Ok(accepted);
         }
         delete_property_strict(object, key, false)
     }
@@ -8110,7 +8283,21 @@ impl Interpreter {
             return Ok(false);
         }
         if let Some(proxy) = self.active_proxy(receiver)? {
-            return self.define_proxy_receiver_property(modules, proxy, key, value);
+            let property_key = self.value_to_property_key(key).ok_or_else(|| {
+                InterpError::Internal("Proxy receiver received a non-property key".into())
+            })?;
+            let existing = self.get_own_property(modules, receiver, &property_key)?;
+            if let Some(existing) = existing {
+                match existing {
+                    PropertyDescriptor::Accessor { .. } => return Ok(false),
+                    PropertyDescriptor::Data { attr, .. } if !attr.writable => return Ok(false),
+                    PropertyDescriptor::Data { .. } => {
+                        return self
+                            .define_proxy_receiver_property(modules, proxy, key, value, false);
+                    }
+                }
+            }
+            return self.define_proxy_receiver_property(modules, proxy, key, value, true);
         }
         if let Some(view) =
             obj_as_object(receiver).and_then(|object| object.borrow().typed_array.clone())
@@ -8192,6 +8379,7 @@ impl Interpreter {
         proxy: js_runtime::object::ProxyData,
         key: &Value,
         value: Value,
+        create: bool,
     ) -> Result<bool, InterpError> {
         let trap = self.get_property_value(
             modules,
@@ -8207,30 +8395,67 @@ impl Interpreter {
                 "Proxy defineProperty trap is not callable",
             )));
         }
-        let descriptor = Value::object(js_runtime::object::ObjectData::new_handle());
-        set_property(&descriptor, &Value::string("value"), value);
-        set_property(
-            &descriptor,
-            &Value::string("writable"),
-            Value::boolean(true),
-        );
-        set_property(
-            &descriptor,
-            &Value::string("enumerable"),
-            Value::boolean(true),
-        );
-        set_property(
-            &descriptor,
-            &Value::string("configurable"),
-            Value::boolean(true),
-        );
-        self.call_value(
-            modules,
-            trap,
-            vec![proxy.target, key.clone(), descriptor],
-            proxy.handler,
-        )
-        .map(|result| is_truthy(&result))
+        let descriptor_object = js_runtime::object::ObjectData::new_handle();
+        descriptor_object.borrow_mut().proto = self.object_prototype();
+        let descriptor = Value::object(descriptor_object);
+        set_property(&descriptor, &Value::string("value"), value.clone());
+        if create {
+            set_property(
+                &descriptor,
+                &Value::string("writable"),
+                Value::boolean(true),
+            );
+            set_property(
+                &descriptor,
+                &Value::string("enumerable"),
+                Value::boolean(true),
+            );
+            set_property(
+                &descriptor,
+                &Value::string("configurable"),
+                Value::boolean(true),
+            );
+        }
+        let accepted = self
+            .call_value(
+                modules,
+                trap,
+                vec![proxy.target.clone(), key.clone(), descriptor],
+                proxy.handler,
+            )
+            .map(|result| is_truthy(&result))?;
+        if !accepted {
+            return Ok(false);
+        }
+        let property_key = self.value_to_property_key(key).ok_or_else(|| {
+            InterpError::Internal("Proxy defineProperty received a non-property key".into())
+        })?;
+        let target_descriptor = self.get_own_property(modules, &proxy.target, &property_key)?;
+        let extensible = self.is_extensible_value(modules, &proxy.target)?;
+        let record = crate::builtins::DescriptorRecord {
+            descriptor: PropertyDescriptor::Data {
+                value,
+                attr: js_runtime::object::Attribute {
+                    writable: create,
+                    enumerable: create,
+                    configurable: create,
+                },
+            },
+            presence: crate::builtins::Presence {
+                value: true,
+                writable: create,
+                enumerable: create,
+                configurable: create,
+                ..crate::builtins::Presence::default()
+            },
+        };
+        if !crate::builtins::proxy_define_property_is_valid(extensible, &record, target_descriptor)
+        {
+            return Err(InterpError::Throw(type_error(
+                "Proxy defineProperty trap violated the target invariant",
+            )));
+        }
+        Ok(true)
     }
 
     fn initialize_instance_elements(
@@ -13633,82 +13858,6 @@ pub(crate) fn delete_property_strict(
 /// Sloppy-mode delete: never throws, returns whether the property was removed.
 pub(crate) fn delete_property(obj: &Value, key: &Value) -> bool {
     delete_property_strict(obj, key, false).unwrap_or(false)
-}
-
-/// EnumerateObjectProperties over an ordinary prototype chain. Every own
-/// string key is marked visited before its enumerable attribute is considered,
-/// so a non-enumerable own property correctly shadows an enumerable property
-/// of the same name on a prototype. Each level contributes keys in its
-/// [[OwnPropertyKeys]] order.
-fn enumerate_object_properties(
-    start: js_runtime::object::JsObject,
-) -> Result<Vec<String>, InterpError> {
-    let mut result = Vec::new();
-    let mut visited = HashSet::new();
-    let mut current = Some(start);
-    while let Some(object) = current {
-        let namespace = object.borrow().module_namespace.clone();
-        if let Some(namespace) = namespace {
-            // Module namespace [[OwnPropertyKeys]] comes from the sorted export
-            // table rather than the ordinary property map. Its
-            // [[GetOwnProperty]] reads each live binding, so enumeration must
-            // surface a TDZ ReferenceError before yielding any key.
-            for (name, binding) in namespace {
-                binding.get().map_err(binding_error_value)?;
-                if visited.insert(name.clone()) {
-                    result.push(name);
-                }
-            }
-            current = object
-                .borrow()
-                .proto
-                .as_ref()
-                .and_then(obj_as_object)
-                .cloned();
-            continue;
-        }
-        let ordered = object.borrow_mut().own_property_keys_ordered();
-        for key in ordered {
-            let js_runtime::object::PropertyKey::String(name) = key else {
-                continue;
-            };
-            if !visited.insert(name.clone()) {
-                continue;
-            }
-            let enumerable = {
-                let data = object.borrow();
-                if data.is_exotic_array && name == "length" {
-                    // ArraySetLength is represented by a dictionary entry in
-                    // this runtime, but the exotic descriptor is always
-                    // non-enumerable.
-                    false
-                } else if let Some(view) = &data.typed_array {
-                    matches!(typed_array_index(view, &name), TypedArrayIndex::Valid(_))
-                        || descriptor_is_enumerable(data.properties.get(&name))
-                } else {
-                    descriptor_is_enumerable(data.properties.get(&name))
-                }
-            };
-            if enumerable {
-                result.push(name);
-            }
-        }
-        current = object
-            .borrow()
-            .proto
-            .as_ref()
-            .and_then(obj_as_object)
-            .cloned();
-    }
-    Ok(result)
-}
-
-fn descriptor_is_enumerable(descriptor: Option<&PropertyDescriptor>) -> bool {
-    matches!(
-        descriptor,
-        Some(PropertyDescriptor::Data { attr, .. } | PropertyDescriptor::Accessor { attr, .. })
-            if attr.enumerable
-    )
 }
 
 fn type_error(message: &str) -> Value {

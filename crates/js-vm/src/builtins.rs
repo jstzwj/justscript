@@ -1021,7 +1021,7 @@ impl Builtin {
             ARR_CONCAT => return array_proto_concat(interp, module, &this, args),
             ARR_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, false),
             ARR_LAST_INDEX_OF => return arr_index_of_spec(interp, module, &this, args, true),
-            ARR_INCLUDES => Value::boolean(arr_find(&this, &args).is_some()),
+            ARR_INCLUDES => return arr_includes(interp, module, &this, &args),
             ARR_REVERSE => return arr_reverse(interp, module, &this),
             // Callback methods — drive the JS callback via call_value.
             ARR_MAP => return arr_map(interp, module, &this, args),
@@ -1035,7 +1035,7 @@ impl Builtin {
             ARR_SORT => return arr_sort(interp, module, &this, args),
             ARR_TO_LOCALE_STRING => return array_to_locale_string(interp, module, &this),
             ARR_FLAT => arr_flat(&this, args, interp.array_prototype()),
-            ARR_FILL => arr_fill(&this, args),
+            ARR_FILL => return arr_fill(interp, module, &this, args),
             ARR_AT => arr_at(&this, args),
             ARRAY_PROTO_SPLICE => return array_proto_splice(interp, module, &this, &args),
             ARRAY_BUFFER_IS_VIEW => Value::boolean(
@@ -1546,7 +1546,13 @@ impl Builtin {
             }
             TEST262_CREATE_REALM => return interp.create_test262_realm().map(NativeResult::Value),
             OBJECT_HAS_OWN | OBJECT_PROP_ENUM => {
-                return object_prototype_query(&this, &args, self.id == OBJECT_PROP_ENUM)
+                return object_prototype_query(
+                    interp,
+                    module,
+                    &this,
+                    &args,
+                    self.id == OBJECT_PROP_ENUM,
+                )
             }
             OBJECT_LOOKUP_GETTER => {
                 let key = to_property_key_arg(interp, module, args, 0)?;
@@ -13501,92 +13507,6 @@ enum OwnKeyKind {
     All,
 }
 
-fn own_descriptor(target: &Value, key: &Value) -> Result<Option<PropertyDescriptor>, InterpError> {
-    let Some(object) = crate::interp::obj_as_object(target) else {
-        return Ok(None);
-    };
-    let data = object.borrow();
-    match key.data() {
-        ValueData::Symbol(symbol) => Ok(data.symbol_properties.get(&symbol.id).cloned()),
-        _ => {
-            let name = crate::interp::prop_name(key);
-            if let Some(namespace) = &data.module_namespace {
-                let Some(binding) = namespace.get(&name) else {
-                    return Ok(None);
-                };
-                let value = binding.get().map_err(|_| {
-                    InterpError::Throw(error_ctor(
-                        &Value::undefined(),
-                        &[Value::string("cannot access binding before initialization")],
-                        "ReferenceError",
-                    ))
-                })?;
-                return Ok(Some(PropertyDescriptor::Data {
-                    value,
-                    attr: Attribute {
-                        writable: true,
-                        enumerable: true,
-                        configurable: false,
-                    },
-                }));
-            }
-            if let Some(view) = &data.typed_array {
-                return match crate::interp::typed_array_index(view, &name) {
-                    crate::interp::TypedArrayIndex::Valid(index) => {
-                        Ok(view.get(index).map(|value| PropertyDescriptor::Data {
-                            value,
-                            attr: Attribute {
-                                writable: true,
-                                enumerable: true,
-                                configurable: true,
-                            },
-                        }))
-                    }
-                    crate::interp::TypedArrayIndex::Invalid => Ok(None),
-                    crate::interp::TypedArrayIndex::Ordinary => {
-                        Ok(data.properties.get(&name).cloned())
-                    }
-                };
-            }
-            // Arguments Exotic [[GetOwnProperty]]: a live mapped index's value
-            // reflects the shared parameter cell (two-way binding with the
-            // formal), while the own snapshot (for enumeration) holds the value
-            // captured at call entry. The snapshot is installed with
-            // `{writable, enumerable, configurable} = true`; attribute changes
-            // from `defineProperty` land in `properties` and must be returned
-            // as-is.
-            if let Some(descriptor) = data.properties.get(&name).cloned() {
-                if let Some(args) = &data.arguments {
-                    if let Some(i) = crate::interp::array_index(&name) {
-                        if args.mapped
-                            && i < args.parameter_cells.len()
-                            && args.parameter_cells[i].is_some()
-                            && !args.deleted.get(i).copied().unwrap_or(true)
-                        {
-                            if let PropertyDescriptor::Data {
-                                value: snapshot,
-                                attr,
-                            } = &descriptor
-                            {
-                                let live = args.parameter_cells[i]
-                                    .as_ref()
-                                    .and_then(|c| c.get().ok())
-                                    .unwrap_or_else(|| snapshot.clone());
-                                return Ok(Some(PropertyDescriptor::Data {
-                                    value: live,
-                                    attr: *attr,
-                                }));
-                            }
-                        }
-                    }
-                }
-                return Ok(Some(descriptor));
-            }
-            Ok(None)
-        }
-    }
-}
-
 fn descriptor_value(descriptor: PropertyDescriptor) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
     let value = Value::object(object);
@@ -13636,12 +13556,20 @@ fn descriptor_value(descriptor: PropertyDescriptor) -> Value {
 }
 
 fn object_prototype_query(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
     this: &Value,
     args: &[Value],
     enumerable: bool,
 ) -> Result<NativeResult, InterpError> {
+    let object = interp.to_object(this)?;
     let key = args.first().cloned().unwrap_or_else(Value::undefined);
-    let descriptor = own_descriptor(this, &key)?;
+    let key = interp.to_property_key_value(module, key)?;
+    let property_key = match key.data() {
+        ValueData::Symbol(symbol) => PropertyKey::Symbol(symbol.clone()),
+        _ => PropertyKey::String(crate::interp::prop_name(&key)),
+    };
+    let descriptor = interp.get_own_property(module, &object, &property_key)?;
     let result = if enumerable {
         descriptor.is_some_and(|descriptor| match descriptor {
             PropertyDescriptor::Data { attr, .. } | PropertyDescriptor::Accessor { attr, .. } => {
@@ -14005,6 +13933,80 @@ pub(crate) fn to_property_descriptor_record(
     })
 }
 
+/// CompletePropertyDescriptor. Proxy `[[GetOwnProperty]]` exposes a complete
+/// descriptor even when the trap result omitted fields; data and accessor
+/// descriptors have different completion sets.
+pub(crate) fn complete_property_descriptor_record(
+    mut record: DescriptorRecord,
+) -> DescriptorRecord {
+    record.presence = match record.descriptor {
+        PropertyDescriptor::Accessor { .. } => Presence {
+            get: true,
+            set: true,
+            enumerable: true,
+            configurable: true,
+            ..Presence::default()
+        },
+        PropertyDescriptor::Data { .. } => Presence {
+            value: true,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+            ..Presence::default()
+        },
+    };
+    record
+}
+
+/// IsCompatiblePropertyDescriptor, kept on the same validation path as
+/// ordinary `[[DefineOwnProperty]]`. The temporary ordinary object makes the
+/// check side-effect-free while preventing the compatibility rules from
+/// drifting into a second implementation.
+pub(crate) fn is_compatible_property_descriptor(
+    extensible: bool,
+    record: &DescriptorRecord,
+    current: Option<PropertyDescriptor>,
+) -> bool {
+    let object = js_runtime::object::ObjectData::new_handle();
+    object.borrow_mut().non_extensible = !extensible;
+    let key = PropertyKey::String("proxy compatibility".into());
+    if let Some(current) = current {
+        write_own_descriptor(&object, &key, current);
+    }
+    validate_and_apply_property_descriptor(
+        &object,
+        key,
+        record.descriptor.clone(),
+        record.presence,
+        extensible,
+    )
+    .is_ok()
+}
+
+/// The post-trap invariant shared by every Proxy `[[DefineOwnProperty]]`
+/// entry. `true` means a truthy trap result is consistent with the target;
+/// `false` must become a TypeError even for `Reflect.defineProperty`.
+pub(crate) fn proxy_define_property_is_valid(
+    extensible: bool,
+    record: &DescriptorRecord,
+    target: Option<PropertyDescriptor>,
+) -> bool {
+    let setting_config_false = record.presence.configurable && !record.descriptor.configurable();
+    let setting_writable_false =
+        record.presence.writable && record.descriptor.is_data() && !record.descriptor.writable();
+    match target {
+        None => extensible && !setting_config_false,
+        Some(current) => {
+            is_compatible_property_descriptor(extensible, record, Some(current.clone()))
+                && !(setting_config_false && current.configurable())
+                && !(setting_writable_false
+                    && !current.configurable()
+                    && current.is_data()
+                    && current.writable())
+        }
+    }
+}
+
 fn object_define_property_record(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -14031,7 +14033,7 @@ fn object_define_property_record(
             &Value::string("defineProperty"),
             &proxy.handler,
         )?;
-        if trap.is_undefined() {
+        if trap.is_nullish() {
             return object_define_property_record(
                 interp,
                 module,
@@ -14051,11 +14053,18 @@ fn object_define_property_record(
             .call_value(
                 module,
                 trap,
-                vec![proxy.target, key.to_value(), descriptor_object],
+                vec![proxy.target.clone(), key.to_value(), descriptor_object],
                 proxy.handler,
             )?
             .to_boolean();
         if accepted {
+            let target_descriptor = interp.get_own_property(module, &proxy.target, &key)?;
+            let extensible = interp.is_extensible_value(module, &proxy.target)?;
+            if !proxy_define_property_is_valid(extensible, &record, target_descriptor) {
+                return Err(InterpError::Throw(type_error_value(
+                    "Proxy defineProperty trap violated the target invariant",
+                )));
+            }
             return Ok(NativeResult::Value(if reflect {
                 Value::boolean(true)
             } else {
@@ -14685,10 +14694,37 @@ fn value_eq_strict(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn arr_find(this: &Value, args: &[Value]) -> Option<usize> {
-    let target = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    let len = array_len(this);
-    (0..len).find(|&i| value_eq_strict(&array_get(this, i), &target))
+fn arr_includes(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    if len == 0 {
+        return Ok(NativeResult::Value(Value::boolean(false)));
+    }
+    let search = args.first().cloned().unwrap_or_else(Value::undefined);
+    let from = match args.get(1) {
+        Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
+        None => 0.0,
+    };
+    if from == f64::INFINITY {
+        return Ok(NativeResult::Value(Value::boolean(false)));
+    }
+    let start = if from >= 0.0 {
+        (from as usize).min(len)
+    } else {
+        (len as f64 + from).max(0.0) as usize
+    };
+    for index in start..len {
+        let value =
+            interp.get_property_value(module, &object, &array_index_value(index), &object)?;
+        if same_value_zero(&value, &search) {
+            return Ok(NativeResult::Value(Value::boolean(true)));
+        }
+    }
+    Ok(NativeResult::Value(Value::boolean(false)))
 }
 
 fn arr_index_of_spec(
@@ -15729,23 +15765,34 @@ fn arr_flat(this: &Value, args: Vec<Value>, array_proto: Option<Value>) -> Value
     make_array(out, array_proto)
 }
 
-fn arr_fill(this: &Value, args: Vec<Value>) -> Value {
+fn arr_fill(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
     let value = args.get(0).cloned().unwrap_or_else(Value::undefined);
-    let len = array_len(this);
-    let start = arg_int(&args, 1).unwrap_or(0).max(0) as usize;
-    let end = arg_int(&args, 2)
-        .map(|e| (e.max(0) as usize).min(len))
-        .unwrap_or(len);
-    if let ValueData::Object(o) = this.data() {
-        let mut b = o.borrow_mut();
-        for i in start..end {
-            b.properties.insert(
-                i.to_string(),
-                js_runtime::object::PropertyDescriptor::data(value.clone()),
-            );
+    let start = match args.get(1) {
+        Some(value) => relative_index(to_integer_or_infinity(interp, module, value.clone())?, len),
+        None => 0,
+    };
+    let end = match args.get(2) {
+        Some(value) if !value.is_undefined() => {
+            relative_index(to_integer_or_infinity(interp, module, value.clone())?, len)
+        }
+        None => len,
+        Some(_) => len,
+    };
+    for index in start..end {
+        let key = array_index_value(index);
+        if !interp.set_property_value(module, &object, &key, value.clone(), &object)? {
+            return Err(InterpError::Throw(type_error_value(
+                "Array.prototype.fill could not set an element",
+            )));
         }
     }
-    this.clone()
+    Ok(NativeResult::Value(object))
 }
 
 fn arr_at(this: &Value, args: Vec<Value>) -> Value {
@@ -16947,12 +16994,23 @@ fn arr_find_cb(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let cb = args.get(0).cloned().unwrap_or_else(Value::undefined);
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let cb = require_array_callback(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
     let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let len = array_len(this);
     for i in 0..len {
-        let elt = array_get(this, i);
-        let found = call_cb(interp, module, &cb, this, elt.clone(), i, this_arg.clone())?;
+        let elt = interp.get_property_value(module, &object, &array_index_value(i), &object)?;
+        let found = call_cb(
+            interp,
+            module,
+            &cb,
+            &object,
+            elt.clone(),
+            i,
+            this_arg.clone(),
+        )?;
         if is_truthy(&found) {
             return Ok(NativeResult::Value(elt));
         }

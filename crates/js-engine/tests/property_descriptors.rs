@@ -378,3 +378,126 @@ assert.compareArray(log, []);
 "#,
     ));
 }
+
+#[test]
+fn proxy_get_own_property_descriptor_enforces_target_invariants() {
+    assert!(pass(
+        r#"
+var fixed = {};
+Object.defineProperty(fixed, 'x', {value: 1, configurable: false});
+assert.throws(TypeError, function () {
+  Object.getOwnPropertyDescriptor(new Proxy(fixed, {
+    getOwnPropertyDescriptor: function () { return undefined; }
+  }), 'x');
+});
+assert.throws(TypeError, function () {
+  Object.getOwnPropertyDescriptor(new Proxy({}, {
+    getOwnPropertyDescriptor: function () {
+      return {value: 1, configurable: false};
+    }
+  }), 'x');
+});
+var closed = Object.preventExtensions({x: 1});
+assert.throws(TypeError, function () {
+  Object.getOwnPropertyDescriptor(new Proxy(closed, {
+    getOwnPropertyDescriptor: function () { return undefined; }
+  }), 'x');
+});
+"#,
+    ));
+}
+
+#[test]
+fn proxy_define_property_enforces_target_invariants_after_true_trap() {
+    assert!(pass(
+        r#"
+var closed = Object.preventExtensions({});
+assert.throws(TypeError, function () {
+  Reflect.defineProperty(new Proxy(closed, {
+    defineProperty: function () { return true; }
+  }), 'x', {value: 1});
+});
+var configurable = {};
+Object.defineProperty(configurable, 'x', {configurable: true});
+assert.throws(TypeError, function () {
+  Object.defineProperty(new Proxy(configurable, {
+    defineProperty: function () { return true; }
+  }), 'x', {configurable: false});
+});
+var frozen = {};
+Object.defineProperty(frozen, 'x', {value: 1, writable: false, configurable: false});
+assert.throws(TypeError, function () {
+  Reflect.defineProperty(new Proxy(frozen, {
+    defineProperty: function () { return true; }
+  }), 'x', {value: 2});
+});
+assert.sameValue(Reflect.defineProperty(new Proxy({}, {
+  defineProperty: function () { return false; }
+}), 'x', {value: 1}), false);
+"#,
+    ));
+}
+
+#[test]
+fn proxy_has_and_delete_cannot_hide_fixed_target_properties() {
+    assert!(pass(
+        r#"
+var target = {};
+Object.defineProperty(target, 'fixed', {value: 1, configurable: false});
+var hidden = new Proxy(target, {
+  has: function () { return false; },
+  deleteProperty: function () { return true; }
+});
+assert.throws(TypeError, function () { 'fixed' in hidden; });
+assert.throws(TypeError, function () { Reflect.deleteProperty(hidden, 'fixed'); });
+
+var closed = Object.preventExtensions({loose: 1});
+var closedProxy = new Proxy(closed, {
+  has: function () { return false; },
+  deleteProperty: function () { return true; }
+});
+assert.throws(TypeError, function () { 'loose' in closedProxy; });
+assert.throws(TypeError, function () { Reflect.deleteProperty(closedProxy, 'loose'); });
+"#,
+    ));
+}
+
+#[test]
+fn proxy_set_cannot_lie_about_frozen_data_or_accessor_properties() {
+    assert!(pass(
+        r#"
+var data = {};
+Object.defineProperty(data, 'x', {
+  value: 1, writable: false, configurable: false
+});
+var dataProxy = new Proxy(data, {set: function () { return true; }});
+assert.sameValue(Reflect.set(dataProxy, 'x', 1), true);
+assert.throws(TypeError, function () { Reflect.set(dataProxy, 'x', 2); });
+
+var accessor = {};
+Object.defineProperty(accessor, 'x', {
+  get: function () { return 1; }, configurable: false
+});
+assert.throws(TypeError, function () {
+  Reflect.set(new Proxy(accessor, {set: function () { return true; }}), 'x', 1);
+});
+"#,
+    ));
+}
+
+#[test]
+fn array_prototype_is_an_array_exotic_with_real_length() {
+    assert!(pass(
+        r#"
+assert.sameValue(Array.isArray(Array.prototype), true);
+assert.sameValue('length' in Array.prototype, true);
+assert.sameValue(Array.prototype.length, 0);
+assert.sameValue(Object.prototype.hasOwnProperty.call(Array.prototype, 'length'), true);
+assert.sameValue(Object.prototype.propertyIsEnumerable.call(Array.prototype, 'length'), false);
+var descriptor = Object.getOwnPropertyDescriptor(Array.prototype, 'length');
+assert.sameValue(descriptor.writable, true);
+assert.sameValue(descriptor.enumerable, false);
+assert.sameValue(descriptor.configurable, false);
+"#,
+    ));
+}

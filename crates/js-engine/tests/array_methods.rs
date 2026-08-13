@@ -203,3 +203,32 @@ assert.sameValue(speciesReads, 0);
 "#,
     ));
 }
+
+#[test]
+fn includes_find_and_fill_share_observable_array_like_semantics() {
+    assert!(pass(
+        r#"
+for (const method of [Array.prototype.includes, Array.prototype.find, Array.prototype.fill]) {
+  assert.throws(TypeError, function () { method.call(null, function () {}); });
+  assert.throws(TypeError, function () { method.call(undefined, function () {}); });
+}
+assert.sameValue([NaN].includes(NaN), true);
+
+var gets = [];
+var found = Array.prototype.find.call(new Proxy({length: 2}, {
+  get: function (target, key, receiver) {
+    gets.push(String(key));
+    return Reflect.get(target, key, receiver);
+  }
+}), function (value, index) { return index === 1 && value === undefined; });
+assert.sameValue(found, undefined);
+assert.compareArray(gets, ['length', '0', '1']);
+
+var writes = [];
+var target = {length: 2};
+Object.defineProperty(target, '0', {set: function (value) { writes.push(value); }});
+Array.prototype.fill.call(target, 7, 0, 1);
+assert.compareArray(writes, [7]);
+"#,
+    ));
+}
