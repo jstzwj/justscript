@@ -1335,7 +1335,7 @@ impl Checker {
             } => {
                 // Strict mode: `eval`/`arguments` are not assignment targets.
                 if self.strict {
-                    if let AssignTarget::Ident { name, span } = left {
+                    if let AssignTarget::Ident { name, span, .. } = left {
                         if name == "eval" || name == "arguments" {
                             self.err(
                                 *span,
@@ -1597,7 +1597,7 @@ impl Checker {
                 }
                 self.check_member(m);
             }
-            AssignTarget::Ident { name, span } => {
+            AssignTarget::Ident { name, span, .. } => {
                 if self.strict && is_strict_future_reserved_word(name) {
                     self.err(
                         *span,

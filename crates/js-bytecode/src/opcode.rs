@@ -339,6 +339,11 @@ pub enum Opcode {
     PrepareMemberRef,
     /// Define a public class field (`enumerable: true`).
     DefineDataProperty,
+    /// Define an object-literal property value that may need SetFunctionName:
+    /// when the value is an anonymous function/class/arrow, name it after the
+    /// property key (string directly, Symbol as `[desc]`). Stack `[obj, value,
+    /// key]`. Enumeration matches DefineDataProperty (enumerable: true).
+    DefineObjectPropertyNamed,
     /// Define a public class method (`enumerable: false`).
     DefineMethod,
     /// Define an object-literal method (`enumerable: true`) and install its

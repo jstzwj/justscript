@@ -1653,7 +1653,9 @@ fn compile_class_value(
     // `compile_class_definition` established the class-wide strict region.
     // `compile_function_value` reads it for method/accessor BytecodeFunctions;
     // the inline ctor and initializers also set `is_strict` explicitly.
-    let fname = name.unwrap_or("<class>").to_string();
+    // An anonymous ClassExpression has an empty observable `name`; a binding
+    // or NamedEvaluation site supplies its own name via `display_name`.
+    let fname = name.unwrap_or("").to_string();
     let mut ctor = BytecodeFunction::new(span, fname, ctor_params.len() as u16);
     ctor.function_length = expected_argument_count(&ctor_params);
     // A class constructor (user-written or the implicit default) is only
@@ -1828,10 +1830,21 @@ fn compile_class_value(
             }
             match &member.value {
                 ClassMemberValue::Method(method) => {
-                    let method_name = match &member.key {
-                        js_syntax::ast::pat::PropKey::Ident(name)
-                        | js_syntax::ast::pat::PropKey::String(name) => Some(name.clone()),
-                        js_syntax::ast::pat::PropKey::Private(name) => Some(format!("#{name}")),
+                    // Accessors prefix their name with "get "/"set " for a
+                    // static key (SetFunctionName for MethodDefinition accessors).
+                    let method_name = match (&member.key, member.kind) {
+                        (
+                            js_syntax::ast::pat::PropKey::Ident(name)
+                            | js_syntax::ast::pat::PropKey::String(name),
+                            kind,
+                        ) => Some(match kind {
+                            ClassMemberKind::Get => format!("get {name}"),
+                            ClassMemberKind::Set => format!("set {name}"),
+                            _ => name.clone(),
+                        }),
+                        (js_syntax::ast::pat::PropKey::Private(name), _) => {
+                            Some(format!("#{name}"))
+                        }
                         _ => None,
                     };
                     let method_id = compile_function_value(
@@ -2439,25 +2452,47 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                             func.emit_bare(Opcode::Swap); // [obj, value, obj]
                             func.emit(Instruction::new(Opcode::LdaLocal, key_slot));
                             // [obj, value, obj, key]
-                            func.emit_bare(Opcode::DefineDataProperty); // [obj]
+                            // A computed property key names an anonymous
+                            // function value at runtime (SetFunctionName with
+                            // the computed key, including Symbol `[desc]`).
+                            func.emit_bare(Opcode::DefineObjectPropertyNamed); // [obj]
                         } else {
                             func.emit_bare(Opcode::Dup);
-                            compile_expr(value, func, ctx);
+                            // NamedEvaluation for a property value that is an
+                            // anonymous function/class/arrow (13.2.5.5 step 6.a).
+                            let prop_name = static_prop_key_name(&p.key);
+                            if let Some(name) = &prop_name {
+                                compile_named_evaluation(value, name, func, ctx);
+                            } else {
+                                compile_expr(value, func, ctx);
+                            }
                             func.emit_bare(Opcode::Swap);
                             compile_prop_key_push(&p.key, false, func, ctx);
                             func.emit_bare(Opcode::DefineDataProperty);
                         }
                     }
                     ObjectPropValue::Method(method) => {
-                        let name = match &p.key {
+                        // MethodDefinition assigns the accessor prefix to the
+                        // function's name for static keys (SetFunctionName is
+                        // "get " / "set " + key for accessors).
+                        let raw_name = match &p.key {
                             js_syntax::ast::pat::PropKey::Ident(name)
                             | js_syntax::ast::pat::PropKey::String(name)
                             | js_syntax::ast::pat::PropKey::Private(name) => Some(name.as_str()),
                             _ => None,
                         };
+                        let name = match (p.kind, raw_name) {
+                            (js_syntax::ast::expr::ObjectPropKind::Get, Some(n)) => {
+                                Some(format!("get {n}").into_boxed_str())
+                            }
+                            (js_syntax::ast::expr::ObjectPropKind::Set, Some(n)) => {
+                                Some(format!("set {n}").into_boxed_str())
+                            }
+                            _ => raw_name.map(|s| s.into()),
+                        };
                         let id = compile_function_value(
                             method.span,
-                            name,
+                            name.as_deref(),
                             None,
                             &method.params,
                             FunctionBody::Block(&method.body),
@@ -2557,11 +2592,24 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
                 return;
             }
             match left {
-                AssignTarget::Ident { .. } => {
+                AssignTarget::Ident {
+                    name,
+                    parenthesized,
+                    ..
+                } => {
                     if *op == AssignOp::Assign {
                         let target = prepare_assign_target(left, func, ctx)
                             .expect("identifier assignment target must prepare");
-                        compile_expr(right, func, ctx);
+                        // NamedEvaluation: `f = function(){}` applies SetFunctionName
+                        // with the identifier name (13.15.4 step 1.e, IsIdentifierRef
+                        // is true for an identifier assignment target). A
+                        // parenthesized target `(f) = …` is not an IdentifierRef,
+                        // so no name is inferred.
+                        if !*parenthesized {
+                            compile_named_evaluation(right, name, func, ctx);
+                        } else {
+                            compile_expr(right, func, ctx);
+                        }
                         func.emit_bare(Opcode::Dup);
                         put_prepared_assignment(target, func, ctx);
                     } else {
@@ -4261,16 +4309,18 @@ fn lower_pattern(pat: &Pat, mode: PatternMode, func: &mut BytecodeFunction, ctx:
 }
 
 /// Determine the inferred name to apply to an anonymous default initializer.
-/// For `{ a: b.c = () => {} }` the function-name source is `c`; for `{ a = ... }`
-/// it is `a`. Member/ident leaves expose a name; nested patterns do not.
+/// For `{ a = () => {} }` the function-name source is the binding `a`; for a
+/// member target (`{ a: b.c = () => {} }`) the AssignmentElement rule names
+/// only IdentifierReference targets — a member expression is not an identifier
+/// ref, so the function stays anonymous (name ""), hence None here. Nested
+/// patterns (array/object) have no leaf name of their own.
 fn pattern_leaf_name(pat: &Pat) -> Option<String> {
     match pat {
         Pat::Ident { name, .. } => Some(name.clone()),
         Pat::Assignment { left, .. } | Pat::Rest { arg: left, .. } => pattern_leaf_name(left),
-        Pat::Member(member) => match &member.property {
-            MemberProp::Ident(n) | MemberProp::Private(n) => Some(n.clone()),
-            MemberProp::Computed(_) => None,
-        },
+        // Member/private targets are not IdentifierReferences: the initializer
+        // remains anonymous per the AssignmentElement IsIdentifierRef gate.
+        Pat::Member(_) => None,
         Pat::Array { .. } | Pat::Object { .. } => None,
     }
 }
@@ -5012,10 +5062,14 @@ fn lower_object_pattern(
                 }
 
                 // NamedEvaluation: anonymous default initializers in an
-                // object pattern take their inferred name from the PROPERTY
-                // KEY (when it is a static ident/string/number), not the
-                // target binding. Computed keys have no static name.
-                let inferred = static_prop_key_name(key);
+                // object pattern take their inferred name from the ASSIGNMENT
+                // TARGET binding (`{ x: arrow = () => {} }` names the arrow
+                // `arrow`), per the AssignmentElement rule: when the Initializer
+                // is IsAnonymousFunctionDefinition and the target is an
+                // IdentifierReference, SetFunctionName(rhsValue,
+                // GetReferencedName(lref)) — the referenced name, NOT the
+                // property key. Computed keys have no static name.
+                let inferred = pattern_leaf_name(value);
                 lower_pattern_value(value, prepared, mode, inferred.as_deref(), func, ctx);
             }
             ObjectPatProp::Rest { arg, .. } => {

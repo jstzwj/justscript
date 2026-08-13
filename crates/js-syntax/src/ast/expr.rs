@@ -196,6 +196,10 @@ pub enum AssignTarget {
     Ident {
         span: Span,
         name: String,
+        /// `true` when the identifier was parenthesized at the assignment
+        /// target (`(x) = …`). ECMA-262's IsIdentifierRef is false for such a
+        /// target, so NamedEvaluation/SetFunctionName must not apply.
+        parenthesized: bool,
     },
     Member(Box<MemberExpr>),
     /// A destructuring pattern — resolved to a [`crate::ast::pat::Pat`] by the parser.

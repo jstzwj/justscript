@@ -4154,7 +4154,10 @@ impl Interpreter {
                     .set_mutable(converted)
                     .map_err(binding_error_value)?;
             }
-            Opcode::DefineDataProperty | Opcode::DefineMethod | Opcode::DefineObjectMethod => {
+            Opcode::DefineDataProperty
+            | Opcode::DefineObjectPropertyNamed
+            | Opcode::DefineMethod
+            | Opcode::DefineObjectMethod => {
                 let key = self.top().stack.pop();
                 let key = self.to_property_key_value(modules, key)?;
                 let object = self.top().stack.pop();
@@ -4168,13 +4171,36 @@ impl Interpreter {
                         function.home_object = Some(Box::new(object.clone()));
                     }
                 }
+                // MethodDefinition's SetFunctionName with the runtime key: a
+                // computed method key names the closure after the computed
+                // key, even a Symbol (`[namedSym]() {}` -> `"[test262]"`).
+                if matches!(ins.op, Opcode::DefineMethod | Opcode::DefineObjectMethod)
+                    && value
+                        .as_function()
+                        .map(|f| f.name.is_empty())
+                        .unwrap_or(false)
+                {
+                    set_function_name_from_key(&mut value, &key);
+                }
+                // Object-literal property values: an anonymous function value
+                // under a computed key is named after the key at runtime.
+                if ins.op == Opcode::DefineObjectPropertyNamed
+                    && value
+                        .as_function()
+                        .map(|f| f.name.is_empty())
+                        .unwrap_or(false)
+                {
+                    set_function_name_from_key(&mut value, &key);
+                }
                 let descriptor = PropertyDescriptor::Data {
                     value,
                     attr: js_runtime::object::Attribute {
                         writable: true,
                         enumerable: matches!(
                             ins.op,
-                            Opcode::DefineDataProperty | Opcode::DefineObjectMethod
+                            Opcode::DefineDataProperty
+                                | Opcode::DefineObjectPropertyNamed
+                                | Opcode::DefineObjectMethod
                         ),
                         configurable: true,
                     },
@@ -4240,6 +4266,16 @@ impl Interpreter {
                     ins.op,
                     Opcode::DefineObjectGetter | Opcode::DefineObjectSetter
                 );
+                // Accessor MethodDefinition assigns the "get "/"set " prefix +
+                // runtime key as the closure name (computed accessor keys).
+                if function
+                    .as_function()
+                    .map(|f| f.name.is_empty())
+                    .unwrap_or(false)
+                {
+                    let prefix = if getter { "get " } else { "set " };
+                    set_class_element_name(&mut function, &key, prefix);
+                }
                 if !define_accessor(&object, &key, function, getter, enumerable) {
                     return Err(InterpError::Throw(type_error(
                         "accessor property cannot be defined",
@@ -7328,6 +7364,22 @@ impl Interpreter {
         }
         let mut current = Some(handle.clone());
         while let Some(candidate) = current {
+            // A Proxy on the prototype chain must be read through its [[Get]]
+            // trap, not by peering into its internal property tables. Peeking
+            // would silently skip the `get` trap and, for nested chains, miss
+            // e.g. `Symbol.toPrimitive` inherited through a Proxy. Delegate back
+            // to `get_property_value` so the trap path (and revocation check)
+            // runs with the original receiver.
+            if obj_as_object(&Value::object(candidate.clone()))
+                .is_some_and(|o| o.borrow().proxy.is_some())
+            {
+                return self.get_property_value(
+                    modules,
+                    &Value::object(candidate.clone()),
+                    key,
+                    receiver,
+                );
+            }
             self.ensure_deferred_namespace_for_key(
                 modules,
                 &Value::object(candidate.clone()),
@@ -14712,6 +14764,75 @@ fn type_error_named(name: &str, message: &str) -> Value {
 /// `obj[key] = value` for object/array targets.
 pub(crate) fn set_property(obj: &Value, key: &Value, value: Value) {
     let _ = set_property_checked(obj, key, value);
+}
+
+/// ECMA-262 §9.2.10 SetFunctionName for a property key that is already a
+/// string or Symbol (the `name` argument). For a Symbol key the function name
+/// becomes `"[" + Description + "]"`; for a string key it is the string.
+/// Only applied when the function has no own `name` property (the compiler
+/// supplies static keys up front, so this only fills computed keys at
+/// runtime).
+fn set_function_name_from_key(function: &mut Value, key: &Value) {
+    let Some(callable) = function.as_function_mut() else {
+        return;
+    };
+    let name = match key.data() {
+        ValueData::String(s) => s.as_str().to_string(),
+        ValueData::Symbol(symbol) => match symbol.description.as_deref() {
+            // A Symbol with no [[Description]] names the function with the
+            // empty string, not "[]" (§9.2.10 SetFunctionName step 4).
+            Some(desc) => format!("[{desc}]"),
+            None => String::new(),
+        },
+        _ => return,
+    };
+    callable.name = name.clone();
+    callable.object.borrow_mut().insert_string_property(
+        "name".into(),
+        js_runtime::object::PropertyDescriptor::Data {
+            value: Value::string(name),
+            attr: js_runtime::object::Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+}
+
+/// ECMA-262 §9.2.10 SetFunctionName for a class element whose key was
+/// computed at runtime. `prefix` is `""` for methods/fields and `"get "/"set "`
+/// for accessors. Applies the prefix + key-derived name only when the function
+/// has no own `name` property.
+fn set_class_element_name(function: &mut Value, key: &Value, prefix: &str) {
+    let Some(callable) = function.as_function_mut() else {
+        return;
+    };
+    // SetFunctionName resolves the key-derived base name first (§9.2.10
+    // step 3: a Symbol with no [[Description]] becomes the empty string),
+    // then appends the accessor prefix (step 4). So `get [anonSym]() {}`
+    // with an underscripted Symbol yields the name "get ".
+    let base = match key.data() {
+        ValueData::String(s) => s.as_str().to_string(),
+        ValueData::Symbol(symbol) => match symbol.description.as_deref() {
+            Some(desc) => format!("[{desc}]"),
+            None => String::new(),
+        },
+        _ => return,
+    };
+    let name = format!("{prefix}{base}");
+    callable.name = name.clone();
+    callable.object.borrow_mut().insert_string_property(
+        "name".into(),
+        js_runtime::object::PropertyDescriptor::Data {
+            value: Value::string(name),
+            attr: js_runtime::object::Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
 }
 
 fn define_accessor(

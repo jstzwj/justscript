@@ -122,8 +122,16 @@ fn parse_assignment_inner(
     let rhs = parse_assignment_inner(tokens, in_ok)?;
     let target_pattern = assignment_pattern_from_expr(&lhs)
         .map_err(|_| vec![Diagnostic::error(eq_span, "invalid assignment target")])?;
+    let parenthesized_ident = matches!(
+        &lhs,
+        Expr::Paren { expr, .. } if matches!(expr.as_ref(), Expr::Ident { .. })
+    );
     let target = match target_pattern {
-        Pat::Ident { span, name } => AssignTarget::Ident { span, name },
+        Pat::Ident { span, name } => AssignTarget::Ident {
+            span,
+            name,
+            parenthesized: parenthesized_ident,
+        },
         Pat::Member(member) => AssignTarget::Member(member),
         pattern @ (Pat::Array { .. } | Pat::Object { .. }) if op == AssignOp::Assign => {
             AssignTarget::Pat(pattern)
@@ -1625,6 +1633,7 @@ fn parse_object_prop(tokens: &mut ParserTokenStream) -> Result<ObjectProp, Vec<D
             left: AssignTarget::Ident {
                 span: prop_start,
                 name: shorthand_name.clone(),
+                parenthesized: false,
             },
             right: Box::new(d),
         },
@@ -2272,7 +2281,7 @@ fn expr_to_assignment_pat(e: &Expr) -> Result<Pat, Diagnostic> {
 /// into a [`Pat`], for nested defaults like `[a = 1, b = 2] = x`.
 fn assign_target_to_pat(t: &AssignTarget) -> Result<Pat, Diagnostic> {
     match t {
-        AssignTarget::Ident { span, name } => Ok(Pat::Ident {
+        AssignTarget::Ident { span, name, .. } => Ok(Pat::Ident {
             span: *span,
             name: name.clone(),
         }),

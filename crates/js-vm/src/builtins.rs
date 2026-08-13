@@ -967,27 +967,6 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
             "toString" => REGEX_TO_STRING,
             _ => return None,
         }),
-        ValueData::Object(o)
-            if name == "valueOf"
-                && matches!(
-                    o.borrow().class,
-                    "Number" | "String" | "Boolean" | "Symbol" | "BigInt"
-                ) =>
-        {
-            // A wrapper's own valueOf is the family's brand-checked native (the
-            // fast path fires only for a matching receiver, where the brand
-            // check trivially passes; cross-family `.call(...)` rejects via the
-            // prototype-installed native).
-            let class = o.borrow().class;
-            Some(match class {
-                "Number" => NUMBER_PROTO_VALUE_OF,
-                "Boolean" => BOOLEAN_PROTO_VALUE_OF,
-                "String" => STRING_PROTO_VALUE_OF,
-                "Symbol" => SYMBOL_PROTO_VALUE_OF,
-                "BigInt" => BIGINT_PROTO_VALUE_OF,
-                _ => return None,
-            })
-        }
         ValueData::String(_) => Some(match name {
             "toString" => SYMBOL_TO_STRING,
             "valueOf" => STRING_PROTO_VALUE_OF,
@@ -21090,6 +21069,28 @@ fn json_replacer_property_list(
 
 impl JsonStringifyContext<'_, '_> {
     fn serialize(&mut self, value: &Value) -> Result<Option<String>, InterpError> {
+        // ECMA-262 SerializeJSONProperty step 1: for an Object or BigInt, if a
+        // callable `toJSON` is present it is invoked (with the property key) and
+        // the rest of serialization operates on the RESULT. Date.prototype.toJSON
+        // routes through this — it performs a number-hint ToPrimitive on the
+        // receiver before returning toISOString(), so the user hook observes the
+        // conversion order.
+        let value = match value.data() {
+            ValueData::Object(_) | ValueData::BigInt(_) => {
+                let to_json = self.interp.get_property_value(
+                    self.module,
+                    value,
+                    &Value::string("toJSON"),
+                    value,
+                )?;
+                if to_json.is_function() {
+                    self.interp.call_value(self.module, to_json, Vec::new(), value.clone())?
+                } else {
+                    value.clone()
+                }
+            }
+            _ => value.clone(),
+        };
         Ok(match value.data() {
             ValueData::Undefined | ValueData::Function(_) | ValueData::Symbol(_) => None,
             ValueData::Null => Some("null".to_string()),
@@ -21102,7 +21103,11 @@ impl JsonStringifyContext<'_, '_> {
             }),
             ValueData::String(value) => Some(json_quote(value.as_str())),
             ValueData::BigInt(_) | ValueData::Generator(_, _) => None,
-            ValueData::Object(object) => Some(self.serialize_object(object.clone())?),
+            ValueData::Object(_) => Some(self.serialize_object(
+                crate::interp::obj_as_object(&value)
+                    .expect("Object branch holds an object")
+                    .clone(),
+            )?),
         })
     }
 
