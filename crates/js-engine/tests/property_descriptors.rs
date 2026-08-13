@@ -94,6 +94,66 @@ for (const field of ['get', 'set']) {
 }
 
 #[test]
+fn array_set_length_coerces_once_and_deletes_trailing_elements() {
+    assert!(pass(
+        r#"
+let calls = 0;
+const array = [0, 1, 2, 3];
+Object.defineProperty(array, "length", {
+  value: { valueOf() { calls++; return 2; } }
+});
+assert.sameValue(calls, 1);
+assert.sameValue(array.length, 2);
+assert.sameValue(2 in array, false);
+assert.sameValue(3 in array, false);
+"#,
+    ));
+}
+
+#[test]
+fn array_set_length_rolls_back_at_non_configurable_index() {
+    assert!(pass(
+        r#"
+const array = [0, 1, 2, 3];
+Object.defineProperty(array, "2", { configurable: false });
+assert.throws(TypeError, () => Object.defineProperty(array, "length", {
+  value: 1,
+  writable: false
+}));
+assert.sameValue(array.length, 3);
+assert.sameValue(Object.getOwnPropertyDescriptor(array, "length").writable, false);
+assert.sameValue(3 in array, false);
+assert.sameValue(2 in array, true);
+"#,
+    ));
+}
+
+#[test]
+fn array_non_writable_length_rejects_index_growth_before_writing() {
+    assert!(pass(
+        r#"
+const array = [0];
+Object.defineProperty(array, "length", { writable: false });
+assert.throws(TypeError, () => Object.defineProperty(array, "1", { value: 1 }));
+assert.sameValue(Reflect.defineProperty(array, "1", { value: 1 }), false);
+assert.sameValue(array.length, 1);
+assert.sameValue(1 in array, false);
+"#,
+    ));
+}
+
+#[test]
+fn array_set_length_rejects_non_uint32_values() {
+    assert!(pass(
+        r#"
+for (const value of [undefined, -1, 1.5, Infinity, 2 ** 32, "nope"]) {
+  assert.throws(RangeError, () => Object.defineProperty([], "length", { value }));
+}
+"#,
+    ));
+}
+
+#[test]
 fn define_properties_converts_every_descriptor_before_writing() {
     assert!(pass(
         r#"
@@ -124,6 +184,28 @@ var target = new Proxy({}, {
 assert.sameValue(Reflect.defineProperty(target, 'x', { value: 3 }), true);
 assert.sameValue(seen.value, 3);
 assert.compareArray(Object.keys(seen), ['value']);
+"#,
+    ));
+}
+
+#[test]
+fn proxy_delete_trap_is_shared_by_reflect_and_array_methods() {
+    assert!(pass(
+        r#"
+var calls = [];
+var target = {0: 'x', length: 1};
+var proxy = new Proxy(target, {
+  deleteProperty: function (object, key) {
+    calls.push(key);
+    return false;
+  }
+});
+assert.sameValue(Reflect.deleteProperty(proxy, '0'), false);
+assert.throws(TypeError, function () {
+  Array.prototype.pop.call(proxy);
+});
+assert.compareArray(calls, ['0', '0']);
+assert.sameValue(target[0], 'x');
 "#,
     ));
 }

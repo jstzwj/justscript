@@ -636,6 +636,7 @@ impl Interpreter {
                     .get("Object")
                     .map(|ctor| get_property(ctor, &Value::string("prototype")));
                 realm.object_proto = object_proto_value.as_ref().and_then(obj_as_object).cloned();
+                crate::builtins::wire_intrinsic_namespace_prototypes(&mut realm);
                 crate::builtins::wire_regexp_constructor(&mut realm);
                 crate::builtins::wire_date_constructor(&mut realm);
                 crate::builtins::wire_weak_ref_constructor(&mut realm);
@@ -709,11 +710,7 @@ impl Interpreter {
                         "prototype".into(),
                         js_runtime::object::PropertyDescriptor::Data {
                             value: Value::object(array_proto.clone()),
-                            attr: js_runtime::object::Attribute {
-                                writable: true,
-                                enumerable: false,
-                                configurable: false,
-                            },
+                            attr: js_runtime::object::Attribute::read_only(),
                         },
                     );
                 }
@@ -2731,9 +2728,11 @@ impl Interpreter {
                 let v = self.top().stack.pop();
                 self.ensure_deferred_namespace(modules, &v)?;
                 let keys: Vec<String> = match v.data() {
-                    ValueData::Object(o) => enumerate_object_properties(o.clone())?,
                     ValueData::String(s) => (0..s.len()).map(|i| i.to_string()).collect(),
-                    _ => Vec::new(),
+                    _ => match obj_as_object(&v) {
+                        Some(object) => enumerate_object_properties(object.clone())?,
+                        None => Vec::new(),
+                    },
                 };
                 let o = js_runtime::object::ObjectData::new_handle();
                 {
@@ -4318,7 +4317,12 @@ impl Interpreter {
                         f.is_strict
                     }
                     || module.is_module;
-                let deleted = delete_property_strict(&object, &key, strict)?;
+                let deleted = self.delete_property_value(modules, &object, &key)?;
+                if strict && !deleted {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot delete property: property is non-configurable",
+                    )));
+                }
                 self.top().stack.push(Value::boolean(deleted));
             }
             Opcode::DeleteSuperProp => {
@@ -7771,6 +7775,42 @@ impl Interpreter {
             current = prototype.as_ref().and_then(obj_as_object).cloned();
         }
         self.set_receiver_data_property(modules, receiver, key, value)
+    }
+
+    /// ECMAScript object `[[Delete]]`, including an observable Proxy
+    /// `deleteProperty` trap. Callers decide whether a false result becomes a
+    /// TypeError (strict delete and DeletePropertyOrThrow do; Reflect does not).
+    pub(crate) fn delete_property_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        object: &Value,
+        key: &Value,
+    ) -> Result<bool, InterpError> {
+        if let Some(proxy) = self.active_proxy(object)? {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("deleteProperty"),
+                &proxy.handler,
+            )?;
+            if trap.is_undefined() {
+                return self.delete_property_value(modules, &proxy.target, key);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy deleteProperty trap is not callable",
+                )));
+            }
+            return self
+                .call_value(
+                    modules,
+                    trap,
+                    vec![proxy.target, key.clone()],
+                    proxy.handler,
+                )
+                .map(|result| result.to_boolean());
+        }
+        delete_property_strict(object, key, false)
     }
 
     fn set_typed_array_target_property(

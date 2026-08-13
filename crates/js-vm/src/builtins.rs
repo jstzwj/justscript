@@ -770,7 +770,10 @@ pub mod id {
     pub const STR_FROM_CODE_POINT: u16 = 644;
     pub const TEST262_REGEXP_BUILD_STRING: u16 = 645;
     pub const REGEXP_ESCAPE: u16 = 646;
-    pub const COUNT: u16 = 647;
+    pub const OBJECT_PROTO_TO_LOCALE_STRING: u16 = 647;
+    pub const FUNCTION_PROTO_TO_STRING: u16 = 648;
+    pub const STR_LOCALE_COMPARE: u16 = 649;
+    pub const COUNT: u16 = 650;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1007,10 +1010,10 @@ impl Builtin {
     ) -> Result<NativeResult, InterpError> {
         use id::*;
         let result = match self.id {
-            ARR_PUSH => arr_push(&this, args),
-            ARR_POP => arr_pop(&this),
-            ARR_SHIFT => arr_shift(&this),
-            ARR_UNSHIFT => return arr_unshift(&this, args),
+            ARR_PUSH => return arr_push(interp, module, &this, args),
+            ARR_POP => return arr_pop(interp, module, &this),
+            ARR_SHIFT => return arr_shift(interp, module, &this),
+            ARR_UNSHIFT => return arr_unshift(interp, module, &this, args),
             ARR_JOIN => return arr_join(interp, module, &this, &args),
             ARR_SLICE => return array_proto_slice(interp, module, &this, &args),
             ARR_CONCAT => return array_proto_concat(interp, module, &this, args),
@@ -1329,6 +1332,23 @@ impl Builtin {
                     tag
                 ))));
             }
+            OBJECT_PROTO_TO_LOCALE_STRING => {
+                if this.is_nullish() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Object.prototype.toLocaleString receiver is null or undefined",
+                    )));
+                }
+                let method =
+                    interp.get_property_value(module, &this, &Value::string("toString"), &this)?;
+                if !interp.is_callable_value(&method)? {
+                    return Err(InterpError::Throw(type_error_value(
+                        "receiver toString is not callable",
+                    )));
+                }
+                return interp
+                    .call_value(module, method, Vec::new(), this)
+                    .map(NativeResult::Value);
+            }
             OBJECT_PROTO_IS_PROTOTYPE_OF => {
                 return Ok(NativeResult::Value(Value::boolean(
                     object_proto_is_prototype_of(interp, &this, args.first())?,
@@ -1467,6 +1487,36 @@ impl Builtin {
                     .map(NativeResult::Value)
             }
             FUNCTION_PROTO_CALL => Value::undefined(),
+            FUNCTION_PROTO_TO_STRING => {
+                if !interp.is_callable_value(&this)? {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Function.prototype.toString receiver is not callable",
+                    )));
+                }
+                let name = this
+                    .as_function()
+                    .map(|function| function.name.as_str())
+                    .unwrap_or("");
+                Value::string(format!("function {name}() {{ [native code] }}"))
+            }
+            STR_LOCALE_COMPARE => {
+                let left = string_this_value(interp, module, &this, "localeCompare")?;
+                let right_value = args.first().cloned().unwrap_or_else(Value::undefined);
+                let right = interp.to_primitive(
+                    module,
+                    right_value,
+                    crate::interp::ToPrimitiveHint::String,
+                )?;
+                let right = match right.data() {
+                    ValueData::String(string) => string.clone(),
+                    _ => JsString::from(crate::interp::to_string_of_primitive(&right)?),
+                };
+                Value::integer(match left.code_units().cmp(right.code_units()) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
             EVAL => {
                 let value = args.into_iter().next().unwrap_or_else(Value::undefined);
                 return interp
@@ -1583,7 +1633,9 @@ impl Builtin {
                 let args = to_property_key_arg(interp, module, args, 1)?;
                 let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
                 interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
-                Value::boolean(reflect_delete_property(&args))
+                return interp
+                    .delete_property_value(module, &target, &key)
+                    .map(|deleted| NativeResult::Value(Value::boolean(deleted)));
             }
             REFLECT_GET => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -4094,6 +4146,7 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
         ("apply", id::FUNCTION_APPLY, 2),
         ("bind", id::FUNCTION_BIND, 1),
         ("call", id::FUNCTION_CALL, 1),
+        ("toString", id::FUNCTION_PROTO_TO_STRING, 0),
     ] {
         let method = native_fn_with_length(name, id, length);
         if let Some(function) = method.as_function() {
@@ -4221,6 +4274,30 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
     );
     realm.generator_proto = Some(generator_prototype);
     realm.generator_function_proto = Some(generator_function_prototype);
+}
+
+/// Give every realm-owned intrinsic namespace its ordinary object prototype.
+/// `install_globals` must run before `%ObjectPrototype%` is known, so namespace
+/// objects such as Math/JSON/Reflect are initially created with a null internal
+/// prototype. Once the Object constructor is wired, connect those direct
+/// global ordinary objects to the realm's `%ObjectPrototype%`. Callable globals
+/// are deliberately excluded: `wire_function_constructor` assigns those
+/// `%FunctionPrototype%` instead.
+pub(crate) fn wire_intrinsic_namespace_prototypes(realm: &mut js_runtime::Realm) {
+    let Some(object_proto) = realm.object_proto.clone() else {
+        return;
+    };
+    for value in realm.globals.values() {
+        if value.is_function() {
+            continue;
+        }
+        let Some(object) = crate::interp::obj_as_object(value) else {
+            continue;
+        };
+        if object.borrow().proto.is_none() && !Rc::ptr_eq(object, &object_proto) {
+            object.borrow_mut().proto = Some(Value::object(object_proto.clone()));
+        }
+    }
 }
 
 /// Turn the Date constructor's placeholder prototype into the realm's
@@ -10865,8 +10942,13 @@ fn create_index_data_property_or_throw(
     )
 }
 
-fn delete_property_or_throw(object: &Value, key: &Value) -> Result<(), InterpError> {
-    if crate::interp::delete_property_strict(object, key, false)? {
+fn delete_property_or_throw(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+    key: &Value,
+) -> Result<(), InterpError> {
+    if interp.delete_property_value(module, object, key)? {
         Ok(())
     } else {
         Err(InterpError::Throw(type_error_value(
@@ -11052,11 +11134,11 @@ fn array_proto_splice(
                 let value = interp.get_property_value(module, this, &from, this)?;
                 set_property_or_throw(interp, module, this, &to, value)?;
             } else {
-                delete_property_or_throw(this, &to)?;
+                delete_property_or_throw(interp, module, this, &to)?;
             }
         }
         for index in (new_length..length).rev() {
-            delete_property_or_throw(this, &array_index_value(index))?;
+            delete_property_or_throw(interp, module, this, &array_index_value(index))?;
         }
     } else if insert_count > actual_delete_count {
         for index in (actual_start..(length - actual_delete_count)).rev() {
@@ -11066,7 +11148,7 @@ fn array_proto_splice(
                 let value = interp.get_property_value(module, this, &from, this)?;
                 set_property_or_throw(interp, module, this, &to, value)?;
             } else {
-                delete_property_or_throw(this, &to)?;
+                delete_property_or_throw(interp, module, this, &to)?;
             }
         }
     }
@@ -13970,52 +14052,204 @@ fn object_define_property_record(
         }
     }
 
-    let extensible = !obj.borrow().non_extensible;
-    let array_index = match &key {
-        PropertyKey::String(name) if obj.borrow().is_exotic_array => {
-            crate::interp::array_index(name)
-        }
-        _ => None,
+    let accepted = if obj.borrow().is_exotic_array {
+        array_define_own_property(interp, module, &obj, key, record)?
+    } else {
+        ordinary_define_own_property(&obj, key, record)?
     };
+    if accepted {
+        Ok(NativeResult::Value(if reflect {
+            Value::boolean(true)
+        } else {
+            target
+        }))
+    } else if reflect {
+        Ok(NativeResult::Value(Value::boolean(false)))
+    } else {
+        Err(InterpError::Throw(type_error_value(
+            "Cannot define property",
+        )))
+    }
+}
+
+fn ordinary_define_own_property(
+    object: &JsObject,
+    key: PropertyKey,
+    record: DescriptorRecord,
+) -> Result<bool, InterpError> {
+    let extensible = !object.borrow().non_extensible;
     match validate_and_apply_property_descriptor(
-        &obj,
+        object,
         key,
         record.descriptor,
         record.presence,
         extensible,
     ) {
-        Ok(()) => {
-            if let Some(index) = array_index {
-                let mut data = obj.borrow_mut();
-                let current = data
-                    .properties
-                    .get("length")
-                    .and_then(|descriptor| match descriptor {
-                        PropertyDescriptor::Data { value, .. } => match value.data() {
-                            ValueData::Integer(value) => Some(*value as usize),
-                            ValueData::Number(value) => Some(*value as usize),
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                if index >= current {
-                    if let Some(PropertyDescriptor::Data { value, .. }) =
-                        data.properties.get_mut("length")
-                    {
-                        *value = Value::number((index + 1) as f64);
-                    }
-                }
-            }
-            Ok(NativeResult::Value(if reflect {
-                Value::boolean(true)
-            } else {
-                target
-            }))
-        }
-        Err(InterpError::Throw(_)) if reflect => Ok(NativeResult::Value(Value::boolean(false))),
-        Err(e) => Err(e),
+        Ok(()) => Ok(true),
+        Err(InterpError::Throw(_)) => Ok(false),
+        Err(error) => Err(error),
     }
+}
+
+fn array_length_descriptor(object: &JsObject) -> Result<(u32, Attribute), InterpError> {
+    let borrowed = object.borrow();
+    let Some(PropertyDescriptor::Data { value, attr }) = borrowed.properties.get("length") else {
+        return Err(InterpError::Internal(
+            "Array exotic object lost its length data property".into(),
+        ));
+    };
+    let length = match value.data() {
+        ValueData::Integer(value) if *value >= 0 => *value as u32,
+        ValueData::Number(value)
+            if value.is_finite()
+                && *value >= 0.0
+                && value.fract() == 0.0
+                && *value <= u32::MAX as f64 =>
+        {
+            *value as u32
+        }
+        _ => {
+            return Err(InterpError::Internal(
+                "Array exotic length is not a uint32".into(),
+            ));
+        }
+    };
+    Ok((length, *attr))
+}
+
+fn array_length_number(value: &Value) -> Result<f64, InterpError> {
+    match value.data() {
+        ValueData::Integer(value) => Ok(f64::from(*value)),
+        ValueData::Number(value) => Ok(*value),
+        _ => Err(InterpError::Internal(
+            "ToNumber returned a non-number for array length".into(),
+        )),
+    }
+}
+
+fn array_define_own_property(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &JsObject,
+    key: PropertyKey,
+    mut record: DescriptorRecord,
+) -> Result<bool, InterpError> {
+    let PropertyKey::String(name) = &key else {
+        return ordinary_define_own_property(object, key, record);
+    };
+
+    if name == "length" {
+        if !record.presence.value {
+            return ordinary_define_own_property(object, key, record);
+        }
+
+        let raw_value = match &record.descriptor {
+            PropertyDescriptor::Data { value, .. } => value.clone(),
+            PropertyDescriptor::Accessor { .. } => {
+                return ordinary_define_own_property(object, key, record);
+            }
+        };
+        let primitive =
+            interp.to_primitive(module, raw_value, crate::interp::ToPrimitiveHint::Number)?;
+        let number = crate::interp::to_number_of_primitive(&primitive)?;
+        let number = array_length_number(&number)?;
+        if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > u32::MAX as f64
+        {
+            return Err(InterpError::Throw(range_error_value(
+                "invalid array length",
+            )));
+        }
+        let new_length = number as u32;
+        if let PropertyDescriptor::Data { value, .. } = &mut record.descriptor {
+            *value = Value::number(f64::from(new_length));
+        }
+
+        let (old_length, old_attr) = array_length_descriptor(object)?;
+        if new_length >= old_length {
+            return ordinary_define_own_property(object, key, record);
+        }
+        if !old_attr.writable {
+            return Ok(false);
+        }
+
+        let new_writable = !record.presence.writable || record.descriptor.writable();
+        if !new_writable {
+            if let PropertyDescriptor::Data { attr, .. } = &mut record.descriptor {
+                attr.writable = true;
+            }
+        }
+        if !ordinary_define_own_property(object, key.clone(), record.clone())? {
+            return Ok(false);
+        }
+
+        let mut index = old_length;
+        while index > new_length {
+            index -= 1;
+            let property = index.to_string();
+            let configurable = object
+                .borrow()
+                .properties
+                .get(&property)
+                .is_none_or(PropertyDescriptor::configurable);
+            if !configurable {
+                let restore = DescriptorRecord {
+                    descriptor: PropertyDescriptor::Data {
+                        value: Value::number(f64::from(index + 1)),
+                        attr: Attribute {
+                            writable: new_writable,
+                            enumerable: false,
+                            configurable: false,
+                        },
+                    },
+                    presence: Presence {
+                        value: true,
+                        writable: true,
+                        ..Presence::default()
+                    },
+                };
+                let _ = ordinary_define_own_property(object, key, restore)?;
+                return Ok(false);
+            }
+            object.borrow_mut().remove_string_property(&property);
+        }
+
+        if !new_writable {
+            let freeze = DescriptorRecord {
+                descriptor: PropertyDescriptor::Data {
+                    value: Value::number(f64::from(new_length)),
+                    attr: Attribute::read_only(),
+                },
+                presence: Presence {
+                    writable: true,
+                    ..Presence::default()
+                },
+            };
+            let _ = ordinary_define_own_property(object, key, freeze)?;
+        }
+        return Ok(true);
+    }
+
+    let Some(index) = crate::interp::array_index(name) else {
+        return ordinary_define_own_property(object, key, record);
+    };
+    let (old_length, old_attr) = array_length_descriptor(object)?;
+    if index as u32 >= old_length && !old_attr.writable {
+        return Ok(false);
+    }
+    if !ordinary_define_own_property(object, key, record)? {
+        return Ok(false);
+    }
+    if index as u32 >= old_length {
+        let mut borrowed = object.borrow_mut();
+        let Some(PropertyDescriptor::Data { value, .. }) = borrowed.properties.get_mut("length")
+        else {
+            return Err(InterpError::Internal(
+                "Array exotic object lost its length data property".into(),
+            ));
+        };
+        *value = Value::number(index as f64 + 1.0);
+    }
+    Ok(true)
 }
 
 fn descriptor_record_value(record: &DescriptorRecord) -> Value {
@@ -14377,14 +14611,6 @@ fn object_is_sealed(args: &[Value]) -> bool {
             })
 }
 
-fn reflect_delete_property(args: &[Value]) -> bool {
-    let Some(target) = args.first() else {
-        return false;
-    };
-    let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    crate::interp::delete_property(target, &key)
-}
-
 /// The Reflect operations (§27.1) throw TypeError if `target` is not an
 /// Object — and they do so BEFORE `ToPropertyKey(key)`, so a throwing key
 /// conversion is never observed for a bad target.
@@ -14498,108 +14724,151 @@ fn arr_index_of_spec(
 
 // ---- Array methods --------------------------------------------------------
 
-fn arr_push(this: &Value, args: Vec<Value>) -> Value {
-    for a in args {
-        crate::interp::array_append(this, a);
+fn arr_push(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    const MAX_SAFE_INTEGER: usize = 9_007_199_254_740_991;
+
+    let (object, length) = array_like_object_and_length(interp, module, this)?;
+    if args.len() > MAX_SAFE_INTEGER - length {
+        return Err(InterpError::Throw(type_error_value(
+            "Array.prototype.push exceeds the maximum safe length",
+        )));
     }
-    Value::integer(array_len(this) as i32)
+    let new_length = length + args.len();
+    for (offset, value) in args.into_iter().enumerate() {
+        set_property_or_throw(
+            interp,
+            module,
+            &object,
+            &array_index_value(length + offset),
+            value,
+        )?;
+    }
+    set_property_or_throw(
+        interp,
+        module,
+        &object,
+        &Value::string("length"),
+        array_length_value(new_length),
+    )?;
+    Ok(NativeResult::Value(array_length_value(new_length)))
 }
 
-fn arr_pop(this: &Value) -> Value {
-    let len = array_len(this);
-    if len == 0 {
-        return Value::undefined();
+fn arr_pop(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let (object, length) = array_like_object_and_length(interp, module, this)?;
+    if length == 0 {
+        set_property_or_throw(
+            interp,
+            module,
+            &object,
+            &Value::string("length"),
+            Value::integer(0),
+        )?;
+        return Ok(NativeResult::Value(Value::undefined()));
     }
-    let last = array_get(this, len - 1);
-    if let ValueData::Object(o) = this.data() {
-        let mut b = o.borrow_mut();
-        b.properties.remove(&(len - 1).to_string());
-        b.properties.insert(
-            "length".to_string(),
-            js_runtime::object::PropertyDescriptor::data(Value::integer((len - 1) as i32)),
-        );
-    }
-    last
+
+    let new_length = length - 1;
+    let key = array_index_value(new_length);
+    let value = interp.get_property_value(module, &object, &key, &object)?;
+    delete_property_or_throw(interp, module, &object, &key)?;
+    set_property_or_throw(
+        interp,
+        module,
+        &object,
+        &Value::string("length"),
+        array_length_value(new_length),
+    )?;
+    Ok(NativeResult::Value(value))
 }
 
-fn arr_shift(this: &Value) -> Value {
-    let len = array_len(this);
-    if len == 0 {
-        return Value::undefined();
+fn arr_shift(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let (object, length) = array_like_object_and_length(interp, module, this)?;
+    if length == 0 {
+        set_property_or_throw(
+            interp,
+            module,
+            &object,
+            &Value::string("length"),
+            Value::integer(0),
+        )?;
+        return Ok(NativeResult::Value(Value::undefined()));
     }
-    let first = array_get(this, 0);
-    if let ValueData::Object(o) = this.data() {
-        let mut b = o.borrow_mut();
-        // Re-index: i -> i-1.
-        let mut new_props = std::collections::HashMap::new();
-        let keys: Vec<String> = b.properties.keys().cloned().collect();
-        for k in keys {
-            if let Ok(i) = k.parse::<usize>() {
-                if let Some(d) = b.properties.remove(&k) {
-                    if i > 0 {
-                        new_props.insert((i - 1).to_string(), d);
-                    }
-                }
-            } else {
-                let d = b.properties.remove(&k).unwrap();
-                new_props.insert(k, d);
-            }
+
+    let first = interp.get_property_value(module, &object, &Value::string("0"), &object)?;
+    for index in 1..length {
+        let from = array_index_value(index);
+        let to = array_index_value(index - 1);
+        if interp.has_property_value(module, &object, &from)? {
+            let value = interp.get_property_value(module, &object, &from, &object)?;
+            set_property_or_throw(interp, module, &object, &to, value)?;
+        } else {
+            delete_property_or_throw(interp, module, &object, &to)?;
         }
-        b.properties = new_props;
-        b.properties.insert(
-            "length".to_string(),
-            js_runtime::object::PropertyDescriptor::data(Value::integer((len - 1) as i32)),
-        );
     }
-    first
+    delete_property_or_throw(interp, module, &object, &array_index_value(length - 1))?;
+    set_property_or_throw(
+        interp,
+        module,
+        &object,
+        &Value::string("length"),
+        array_length_value(length - 1),
+    )?;
+    Ok(NativeResult::Value(first))
 }
 
-fn arr_unshift(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
-    let len = array_len(this);
+fn arr_unshift(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    const MAX_SAFE_INTEGER: usize = 9_007_199_254_740_991;
+
+    let (object, length) = array_like_object_and_length(interp, module, this)?;
     let count = args.len();
-    if let ValueData::Object(object) = this.data() {
-        let mut data = object.borrow_mut();
-        if data
-            .properties
-            .get("length")
-            .is_some_and(|descriptor| !descriptor.writable())
-        {
-            return Err(InterpError::Throw(type_error_value(
-                "cannot assign to read-only array length",
-            )));
-        }
-        if count != 0 {
-            for index in (0..len).rev() {
-                let source = index.to_string();
-                let target = (index + count).to_string();
-                if let Some(descriptor) = data.properties.remove(&source) {
-                    data.insert_string_property(target, descriptor);
-                } else {
-                    data.remove_string_property(&target);
-                }
-            }
-            for (index, value) in args.into_iter().enumerate() {
-                data.insert_string_property(index.to_string(), PropertyDescriptor::data(value));
-            }
-        }
-        let new_length = Value::number((len + count) as f64);
-        match data.properties.get_mut("length") {
-            Some(PropertyDescriptor::Data { value, .. }) => *value = new_length,
-            _ => data.insert_string_property(
-                "length".into(),
-                PropertyDescriptor::data_with(
-                    new_length,
-                    Attribute {
-                        writable: true,
-                        enumerable: false,
-                        configurable: false,
-                    },
-                ),
-            ),
-        }
-        return Ok(NativeResult::Value(Value::number((len + count) as f64)));
+    if count > MAX_SAFE_INTEGER - length {
+        return Err(InterpError::Throw(type_error_value(
+            "Array.prototype.unshift exceeds the maximum safe length",
+        )));
     }
-    Ok(NativeResult::Value(Value::number(len as f64)))
+
+    if count != 0 {
+        for index in (0..length).rev() {
+            let from = array_index_value(index);
+            let to = array_index_value(index + count);
+            if interp.has_property_value(module, &object, &from)? {
+                let value = interp.get_property_value(module, &object, &from, &object)?;
+                set_property_or_throw(interp, module, &object, &to, value)?;
+            } else {
+                delete_property_or_throw(interp, module, &object, &to)?;
+            }
+        }
+        for (index, value) in args.into_iter().enumerate() {
+            set_property_or_throw(interp, module, &object, &array_index_value(index), value)?;
+        }
+    }
+
+    let new_length = length + count;
+    set_property_or_throw(
+        interp,
+        module,
+        &object,
+        &Value::string("length"),
+        array_length_value(new_length),
+    )?;
+    Ok(NativeResult::Value(array_length_value(new_length)))
 }
 
 fn arr_join(
@@ -14732,10 +15001,10 @@ fn arr_reverse(
             }
             (None, Some(upper_value)) => {
                 set_property_or_throw(interp, module, &object, &lower_key, upper_value)?;
-                delete_property_or_throw(&object, &upper_key)?;
+                delete_property_or_throw(interp, module, &object, &upper_key)?;
             }
             (Some(lower_value), None) => {
-                delete_property_or_throw(&object, &lower_key)?;
+                delete_property_or_throw(interp, module, &object, &lower_key)?;
                 set_property_or_throw(interp, module, &object, &upper_key, lower_value)?;
             }
             (None, None) => {}
@@ -16721,6 +16990,10 @@ fn native_fn(name: &str, id: u16) -> Value {
     // `undefined`, while `new Proxy(target, handler)` remains valid.
     if !f.is_constructor || id == id::PROXY_CTOR {
         f.object.borrow_mut().remove_string_property("prototype");
+    } else if let Some(PropertyDescriptor::Data { attr, .. }) =
+        f.object.borrow_mut().properties.get_mut("prototype")
+    {
+        *attr = Attribute::read_only();
     }
     Value::function(f)
 }
@@ -16731,6 +17004,10 @@ fn native_fn_with_length(name: &str, id: u16, length: u16) -> Value {
     f.is_constructor = native_has_construct(id);
     if !f.is_constructor {
         f.object.borrow_mut().remove_string_property("prototype");
+    } else if let Some(PropertyDescriptor::Data { attr, .. }) =
+        f.object.borrow_mut().properties.get_mut("prototype")
+    {
+        *attr = Attribute::read_only();
     }
     Value::function(f)
 }
@@ -16893,13 +17170,21 @@ fn namespace(props: Vec<(&str, Value)>) -> Value {
     {
         let mut b = o.borrow_mut();
         for (k, v) in props {
-            b.properties.insert(
-                k.to_string(),
-                js_runtime::object::PropertyDescriptor::data(v),
-            );
+            b.properties.insert(k.to_string(), intrinsic_method(v));
         }
     }
     Value::object(o)
+}
+
+fn intrinsic_method(value: Value) -> PropertyDescriptor {
+    PropertyDescriptor::Data {
+        value,
+        attr: Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        },
+    }
 }
 
 fn tagged_namespace(tag: &'static str, props: Vec<(&str, Value)>) -> Value {
@@ -16932,7 +17217,7 @@ fn namespace_with_read_only_constants(props: Vec<(&str, Value)>, read_only: &[&s
             let descriptor = if read_only.contains(&key) {
                 PropertyDescriptor::data_with(value, Attribute::read_only())
             } else {
-                PropertyDescriptor::data(value)
+                intrinsic_method(value)
             };
             b.properties.insert(key.to_string(), descriptor);
         }
@@ -16947,10 +17232,15 @@ fn native_function_namespace(name: &str, native: u16, props: Vec<(&str, Value)>)
         .expect("native function namespace must be callable")
         .object;
     for (key, property) in props {
-        object.borrow_mut().properties.insert(
-            key.to_string(),
-            js_runtime::object::PropertyDescriptor::data(property),
-        );
+        let descriptor = if key == "prototype" {
+            PropertyDescriptor::data_with(property, Attribute::read_only())
+        } else {
+            intrinsic_method(property)
+        };
+        object
+            .borrow_mut()
+            .properties
+            .insert(key.to_string(), descriptor);
     }
     value
 }
@@ -17132,7 +17422,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ),
             (
                 "getOwnPropertyDescriptor",
-                native_fn("getOwnPropertyDescriptor", OBJECT_GET_OWN_DESC),
+                native_fn_with_length("getOwnPropertyDescriptor", OBJECT_GET_OWN_DESC, 2),
             ),
             (
                 "getOwnPropertyDescriptors",
@@ -17140,11 +17430,11 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ),
             (
                 "defineProperty",
-                native_fn("defineProperty", OBJECT_DEFINE_PROP),
+                native_fn_with_length("defineProperty", OBJECT_DEFINE_PROP, 3),
             ),
             (
                 "defineProperties",
-                native_fn("defineProperties", OBJECT_DEFINE_PROPS),
+                native_fn_with_length("defineProperties", OBJECT_DEFINE_PROPS, 2),
             ),
             (
                 "getOwnPropertyNames",
@@ -17220,6 +17510,13 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             "toString".to_string(),
             js_runtime::object::PropertyDescriptor::Data {
                 value: native_fn("toString", OBJECT_PROTO_TO_STRING),
+                attr,
+            },
+        );
+        proto.insert_string_property(
+            "toLocaleString".to_string(),
+            js_runtime::object::PropertyDescriptor::Data {
+                value: native_fn("toLocaleString", OBJECT_PROTO_TO_LOCALE_STRING),
                 attr,
             },
         );
@@ -23039,6 +23336,10 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
         },
     );
     for (name, native, length) in [
+        ("push", id::ARR_PUSH, 1),
+        ("pop", id::ARR_POP, 0),
+        ("shift", id::ARR_SHIFT, 0),
+        ("unshift", id::ARR_UNSHIFT, 1),
         ("join", id::ARR_JOIN, 1),
         ("reverse", id::ARR_REVERSE, 0),
         ("sort", id::ARR_SORT, 1),
@@ -24242,6 +24543,9 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                         ("startsWith", STR_STARTS_WITH, 1),
                         ("substring", STR_SUBSTRING, 2),
                         ("toLowerCase", STR_LOWER, 0),
+                        ("toLocaleLowerCase", STR_LOWER, 0),
+                        ("toLocaleUpperCase", STR_UPPER, 0),
+                        ("localeCompare", STR_LOCALE_COMPARE, 1),
                         ("toWellFormed", STR_TO_WELL_FORMED, 0),
                         ("toUpperCase", STR_UPPER, 0),
                         ("trim", STR_TRIM, 0),
@@ -24296,11 +24600,7 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                             "prototype".into(),
                             PropertyDescriptor::Data {
                                 value: Value::object(proto.clone()),
-                                attr: Attribute {
-                                    writable: true,
-                                    enumerable: false,
-                                    configurable: false,
-                                },
+                                attr: Attribute::read_only(),
                             },
                         );
                     }
