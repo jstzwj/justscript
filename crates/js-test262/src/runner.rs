@@ -325,9 +325,9 @@ fn test262_engine() -> js_engine::Engine {
 /// `compareArray.js` is a deprecated empty stub upstream — `compareArray` is
 /// defined natively (and on `assert`) — so listing it here only stops the
 /// include gate from skipping tests that pull it in. `deepEqual.js` /
-/// `propertyHelper.js` additionally depend on native `assert` internals
-/// (`_formatIdentityFreeValue`, `fail`, …) the engine does not expose yet, so
-/// they stay unsupported.
+/// `propertyHelper.js` and `isConstructor.js` are executed verbatim: their
+/// current upstream implementations only depend on the native assertion core
+/// and ordinary reflection APIs the engine already provides.
 const SUPPORTED_INCLUDES: &[&str] = &[
     "assert.js",
     "sta.js",
@@ -338,6 +338,9 @@ const SUPPORTED_INCLUDES: &[&str] = &[
     "testTypedArray.js",
     "resizableArrayBufferUtils.js",
     "decimalToHexString.js",
+    "propertyHelper.js",
+    "isConstructor.js",
+    "deepEqual.js",
 ];
 
 /// Harness files that must be evaluated as independent Scripts before the test
@@ -349,6 +352,9 @@ const PREAMBLE_INCLUDES: &[&str] = &[
     "testTypedArray.js",
     "resizableArrayBufferUtils.js",
     "decimalToHexString.js",
+    "propertyHelper.js",
+    "isConstructor.js",
+    "deepEqual.js",
 ];
 
 /// Features backed by proposals this engine has not implemented. Tests
@@ -963,6 +969,14 @@ mod tests {
         assert_eq!(files, [dir.join("case.js")]);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reflection_harness_helpers_run_as_script_preambles() {
+        for helper in ["propertyHelper.js", "isConstructor.js", "deepEqual.js"] {
+            assert!(SUPPORTED_INCLUDES.contains(&helper), "{helper}");
+            assert!(is_preamble_include(helper), "{helper}");
+        }
     }
 
     /// The Test262 host wrapper resolves the virtual `<module source>`
