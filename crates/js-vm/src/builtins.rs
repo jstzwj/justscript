@@ -775,7 +775,11 @@ pub mod id {
     pub const STR_LOCALE_COMPARE: u16 = 649;
     pub const REFLECT_GET_PROTO: u16 = 650;
     pub const REFLECT_IS_EXTENSIBLE: u16 = 651;
-    pub const COUNT: u16 = 652;
+    /// `Object.hasOwn(O, P)` — the static operation is distinct from
+    /// `%ObjectPrototype%.hasOwnProperty`, because its object and key are its
+    /// first two arguments rather than its receiver and first argument.
+    pub const OBJECT_HAS_OWN_STATIC: u16 = 652;
+    pub const COUNT: u16 = 653;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1553,6 +1557,11 @@ impl Builtin {
                     &args,
                     self.id == OBJECT_PROP_ENUM,
                 )
+            }
+            OBJECT_HAS_OWN_STATIC => {
+                let object = args.first().cloned().unwrap_or_else(Value::undefined);
+                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                return object_has_own(interp, module, object, key);
             }
             OBJECT_LOOKUP_GETTER => {
                 let key = to_property_key_arg(interp, module, args, 0)?;
@@ -13582,6 +13591,25 @@ fn object_prototype_query(
     Ok(NativeResult::Value(Value::boolean(result)))
 }
 
+fn object_has_own(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: Value,
+    key: Value,
+) -> Result<NativeResult, InterpError> {
+    // Object.hasOwn performs ToObject before ToPropertyKey. Besides matching
+    // the specified abrupt-completion order, this keeps a key conversion from
+    // running when O is null or undefined.
+    let object = interp.to_object(&object)?;
+    let key = interp.to_property_key_value(module, key)?;
+    let property_key = match key.data() {
+        ValueData::Symbol(symbol) => PropertyKey::Symbol(symbol.clone()),
+        _ => PropertyKey::String(crate::interp::prop_name(&key)),
+    };
+    let descriptor = interp.get_own_property(module, &object, &property_key)?;
+    Ok(NativeResult::Value(Value::boolean(descriptor.is_some())))
+}
+
 fn object_proto_is_prototype_of(
     interp: &mut Interpreter,
     this: &Value,
@@ -17481,6 +17509,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ),
             ("assign", native_fn("assign", OBJECT_ASSIGN)),
             ("is", native_fn_with_length("is", OBJECT_IS, 2)),
+            (
+                "hasOwn",
+                native_fn_with_length("hasOwn", OBJECT_HAS_OWN_STATIC, 2),
+            ),
             ("create", native_fn("create", OBJECT_CREATE)),
             ("prototype", object_prototype.clone()),
             (

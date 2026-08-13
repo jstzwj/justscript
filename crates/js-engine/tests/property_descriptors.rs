@@ -501,3 +501,45 @@ assert.sameValue(descriptor.configurable, false);
 "#,
     ));
 }
+
+#[test]
+fn object_has_own_uses_the_observable_own_property_operation() {
+    assert!(pass(
+        r#"
+var descriptor = Object.getOwnPropertyDescriptor(Object, 'hasOwn');
+assert.sameValue(Object.hasOwn.name, 'hasOwn');
+assert.sameValue(Object.hasOwn.length, 2);
+assert.sameValue(descriptor.writable, true);
+assert.sameValue(descriptor.enumerable, false);
+assert.sameValue(descriptor.configurable, true);
+
+var proto = {inherited: true};
+var object = Object.create(proto);
+object.own = 1;
+var symbol = Symbol('own');
+object[symbol] = 2;
+assert.sameValue(Object.hasOwn(object, 'own'), true);
+assert.sameValue(Object.hasOwn(object, 'inherited'), false);
+assert.sameValue(Object.hasOwn(object, symbol), true);
+assert.sameValue(Object.hasOwn('abc', 1), true);
+assert.sameValue(Object.hasOwn('abc', 'length'), true);
+
+var log = [];
+var key = {toString: function () { log.push('key'); return 'x'; }};
+var proxy = new Proxy({x: 1}, {
+  getOwnPropertyDescriptor: function (target, property) {
+    log.push('trap:' + property);
+    return Reflect.getOwnPropertyDescriptor(target, property);
+  }
+});
+assert.sameValue(Object.hasOwn(proxy, key), true);
+assert.compareArray(log, ['key', 'trap:x']);
+
+log = [];
+assert.throws(TypeError, function () { Object.hasOwn(null, key); });
+assert.compareArray(log, []);
+assert.throws(TypeError, function () { Object.hasOwn(undefined, key); });
+assert.compareArray(log, []);
+"#,
+    ));
+}
