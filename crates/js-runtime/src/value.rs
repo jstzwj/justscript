@@ -768,6 +768,11 @@ pub struct JsFunction {
     pub bound_object: Option<JsObject>,
     /// Internal closure state for a Promise.all resolve-element function.
     pub promise_all_resolve: Option<crate::object::PromiseAllResolveElement>,
+    /// Internal closure state for a Promise.allSettled resolve/reject-element
+    /// function.
+    pub promise_all_settled: Option<crate::object::PromiseAllSettledElement>,
+    /// Internal closure state for a Promise.any reject-element function.
+    pub promise_any: Option<crate::object::PromiseAnyElement>,
     /// Bound-function internal slots.
     pub bound_target: Option<Box<Value>>,
     pub bound_this: Option<Box<Value>>,
@@ -867,6 +872,8 @@ impl JsFunction {
             bound_generator: None,
             bound_object: None,
             promise_all_resolve: None,
+            promise_all_settled: None,
+            promise_any: None,
             bound_target: None,
             bound_this: None,
             bound_args: Vec::new(),

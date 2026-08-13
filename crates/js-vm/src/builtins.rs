@@ -779,7 +779,91 @@ pub mod id {
     /// `%ObjectPrototype%.hasOwnProperty`, because its object and key are its
     /// first two arguments rather than its receiver and first argument.
     pub const OBJECT_HAS_OWN_STATIC: u16 = 652;
-    pub const COUNT: u16 = 653;
+    /// `%AsyncFunction%` dynamic function constructor (`async function f(){}`
+    /// `.constructor`, also exposed as the global `AsyncFunction`).
+    pub const ASYNC_FUNCTION_CTOR: u16 = 653;
+    /// `Promise.allSettled` static — the all-settled combinator.
+    pub const PROMISE_ALL_SETTLED: u16 = 654;
+    /// `Promise.race` static — the race combinator.
+    pub const PROMISE_RACE: u16 = 655;
+    /// `Promise.any` static — the any combinator (AggregateError on all reject).
+    pub const PROMISE_ANY: u16 = 656;
+    /// `Promise.try` static.
+    pub const PROMISE_TRY: u16 = 657;
+    /// Internal `Promise.allSettled` resolve-element function (writes
+    /// `{status:"fulfilled", value}` into the shared values list).
+    pub const PROMISE_ALL_SETTLED_RESOLVE_ELEMENT: u16 = 658;
+    /// Internal `Promise.allSettled` reject-element function (writes
+    /// `{status:"rejected", reason}` into the shared values list).
+    pub const PROMISE_ALL_SETTLED_REJECT_ELEMENT: u16 = 659;
+    /// Internal `Promise.any` reject-element function (accumulates errors).
+    pub const PROMISE_ANY_REJECT_ELEMENT: u16 = 660;
+    /// Internal `Promise.any` resolve-element function: the first fulfillment
+    /// calls the capability resolve, and any abrupt completion from it is
+    /// forwarded to the capability reject (test262 capability-resolve-throws-reject).
+    pub const PROMISE_ANY_RESOLVE_ELEMENT: u16 = 661;
+    /// `Test262Error.thrower` — throws a fresh Test262Error (upstream `sta.js`).
+    pub const TEST262_ERROR_THROWER: u16 = 662;
+    /// `DisposableStack` constructor (Explicit Resource Management §27.3).
+    pub const DISPOSABLE_STACK_CTOR: u16 = 664;
+    /// `DisposableStack.prototype.use(value)`.
+    pub const DISPOSABLE_STACK_USE: u16 = 665;
+    /// `DisposableStack.prototype.adopt(value, onDispose)`.
+    pub const DISPOSABLE_STACK_ADOPT: u16 = 666;
+    /// `DisposableStack.prototype.defer(onDispose)`.
+    pub const DISPOSABLE_STACK_DEFER: u16 = 667;
+    /// `DisposableStack.prototype.move()`.
+    pub const DISPOSABLE_STACK_MOVE: u16 = 668;
+    /// `DisposableStack.prototype.dispose()` (also `[Symbol.dispose]`).
+    pub const DISPOSABLE_STACK_DISPOSE: u16 = 669;
+    /// Getter for `DisposableStack.prototype.disposed`.
+    pub const DISPOSABLE_STACK_DISPOSED_GET: u16 = 670;
+    /// Internal disposer closure for `adopt(value, onDispose)` — calls
+    /// `onDispose(value)` when the stack disposes.
+    pub const DISPOSABLE_STACK_ADOPT_DISPOSE: u16 = 671;
+    /// `AsyncDisposableStack` constructor (§27.4).
+    pub const ASYNC_DISPOSABLE_STACK_CTOR: u16 = 672;
+    /// `AsyncDisposableStack.prototype.use(value)`.
+    pub const ASYNC_DISPOSABLE_STACK_USE: u16 = 673;
+    /// `AsyncDisposableStack.prototype.adopt(value, onDispose)`.
+    pub const ASYNC_DISPOSABLE_STACK_ADOPT: u16 = 674;
+    /// `AsyncDisposableStack.prototype.defer(onDispose)`.
+    pub const ASYNC_DISPOSABLE_STACK_DEFER: u16 = 675;
+    /// `AsyncDisposableStack.prototype.move()`.
+    pub const ASYNC_DISPOSABLE_STACK_MOVE: u16 = 676;
+    /// `AsyncDisposableStack.prototype.disposeAsync()`.
+    pub const ASYNC_DISPOSABLE_STACK_DISPOSE_ASYNC: u16 = 677;
+    /// Getter for `AsyncDisposableStack.prototype.disposed`.
+    pub const ASYNC_DISPOSABLE_STACK_DISPOSED_GET: u16 = 678;
+    /// `ShadowRealm` constructor (§29.8).
+    pub const SHADOW_REALM_CTOR: u16 = 679;
+    /// `ShadowRealm.prototype.evaluate(source)`.
+    pub const SHADOW_REALM_EVALUATE: u16 = 680;
+    /// `ShadowRealm.prototype.importValue(specifier, exportName)`.
+    pub const SHADOW_REALM_IMPORT_VALUE: u16 = 681;
+    /// Internal `[[Call]]` of a WrappedFunction (cross-realm callable wrapper).
+    pub const WRAPPED_FUNCTION_CALL: u16 = 682;
+    /// Atomics namespace members.
+    pub const ATOMICS_ADD: u16 = 683;
+    pub const ATOMICS_AND: u16 = 684;
+    pub const ATOMICS_COMPARE_EXCHANGE: u16 = 685;
+    pub const ATOMICS_EXCHANGE: u16 = 686;
+    pub const ATOMICS_IS_LOCK_FREE: u16 = 687;
+    pub const ATOMICS_LOAD: u16 = 688;
+    pub const ATOMICS_NOTIFY: u16 = 689;
+    pub const ATOMICS_OR: u16 = 690;
+    pub const ATOMICS_PAUSE: u16 = 691;
+    pub const ATOMICS_STORE: u16 = 692;
+    pub const ATOMICS_SUB: u16 = 693;
+    pub const ATOMICS_WAIT: u16 = 694;
+    pub const ATOMICS_WAIT_ASYNC: u16 = 695;
+    pub const ATOMICS_XOR: u16 = 696;
+    /// Getter for `Symbol.prototype.description`.
+    pub const SYMBOL_PROTO_DESCRIPTION: u16 = 697;
+    /// Test262 host hook: detach the given ArrayBuffer's backing store
+    /// (DetachArrayBuffer), making subsequent accesses throw TypeError.
+    pub const TEST262_DETACH_ARRAY_BUFFER: u16 = 698;
+    pub const COUNT: u16 = 699;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1338,6 +1422,19 @@ impl Builtin {
                 let s = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Symbol)?;
                 Value::string(to_string(&s))
             }
+            SYMBOL_PROTO_DESCRIPTION => {
+                // §19.4.3.4.2: the `description` getter. `ThisSymbolValue` is
+                // lenient (accepts a Symbol primitive or a Symbol wrapper);
+                // a missing description yields `undefined`.
+                let s = this_wrapper_value(&this, js_runtime::object::PrimitiveBrand::Symbol)?;
+                let ValueData::Symbol(symbol) = s.data() else {
+                    unreachable!("ThisSymbolValue yielded a non-Symbol")
+                };
+                match &symbol.description {
+                    Some(description) => Value::string(description.as_str()),
+                    None => Value::undefined(),
+                }
+            }
             OBJECT_PROTO_VALUE_OF => {
                 // §20.1.3.7: ToObject(this) — a primitive receiver boxes to a
                 // wrapper object, so `typeof Object.prototype.valueOf.call(1)`
@@ -1501,6 +1598,9 @@ impl Builtin {
             GENERATOR_FUNCTION_CTOR => {
                 return dynamic_generator_function(interp, module, args).map(NativeResult::Value)
             }
+            ASYNC_FUNCTION_CTOR => {
+                return dynamic_async_function(interp, module, args).map(NativeResult::Value)
+            }
             ASYNC_GENERATOR_FUNCTION_CTOR => {
                 return dynamic_async_generator_function(interp, module, args)
                     .map(NativeResult::Value)
@@ -1549,6 +1649,7 @@ impl Builtin {
                     .map(NativeResult::Value);
             }
             TEST262_CREATE_REALM => return interp.create_test262_realm().map(NativeResult::Value),
+            TEST262_DETACH_ARRAY_BUFFER => return test262_detach_array_buffer(&this, &args),
             OBJECT_HAS_OWN | OBJECT_PROP_ENUM => {
                 return object_prototype_query(
                     interp,
@@ -1936,6 +2037,11 @@ impl Builtin {
                     "Test262Error",
                 )))
             }
+            TEST262_ERROR_THROWER => {
+                let message = args.into_iter().next().unwrap_or_else(Value::undefined);
+                let thrown = error_ctor(&Value::undefined(), &[message], "Test262Error");
+                return Err(InterpError::Throw(thrown));
+            }
             ASSERT_SAME_VALUE => return assert_same_value(&args, false),
             ASSERT_NOT_SAME_VALUE => return assert_same_value(&args, true),
             ASSERT => return assert_truthy(&args),
@@ -1944,7 +2050,7 @@ impl Builtin {
             DONE => return done(interp, &args),
             PROMISE_CTOR => return promise_constructor(interp, module, &this, args),
             PROMISE_RESOLVE => {
-                return Ok(NativeResult::Value(promise_resolve(interp, module, args)?))
+                return Ok(NativeResult::Value(promise_resolve(interp, module, &this, args)?))
             }
             PROMISE_REJECT => {
                 return Ok(NativeResult::Value(promise_rejected(
@@ -1957,6 +2063,31 @@ impl Builtin {
                 return Ok(NativeResult::Value(
                     interp.perform_promise_all(module, this, iterable)?,
                 ));
+            }
+            PROMISE_ALL_SETTLED => {
+                let iterable = args.into_iter().next().unwrap_or_else(Value::undefined);
+                return Ok(NativeResult::Value(
+                    interp.perform_promise_all_settled(module, this, iterable)?,
+                ));
+            }
+            PROMISE_RACE => {
+                let iterable = args.into_iter().next().unwrap_or_else(Value::undefined);
+                return Ok(NativeResult::Value(
+                    interp.perform_promise_race(module, this, iterable)?,
+                ));
+            }
+            PROMISE_ANY => {
+                let iterable = args.into_iter().next().unwrap_or_else(Value::undefined);
+                return Ok(NativeResult::Value(
+                    interp.perform_promise_any(module, this, iterable)?,
+                ));
+            }
+            PROMISE_TRY => {
+                return Ok(NativeResult::Value(interp.perform_promise_try(
+                    module,
+                    this,
+                    args,
+                )?));
             }
             PROXY_CTOR => return proxy_constructor(&args, is_construct),
             PROXY_REVOCABLE => return proxy_revocable(interp, &args),
@@ -1984,6 +2115,96 @@ impl Builtin {
             PROMISE_ALL_RESOLVE_ELEMENT => {
                 return promise_all_resolve_element(interp, module, _f, args)
             }
+            PROMISE_ALL_SETTLED_RESOLVE_ELEMENT => {
+                return promise_all_settled_resolve_element(interp, module, _f, args)
+            }
+            PROMISE_ALL_SETTLED_REJECT_ELEMENT => {
+                return promise_all_settled_reject_element(interp, module, _f, args)
+            }
+            PROMISE_ANY_REJECT_ELEMENT => {
+                return promise_any_reject_element(interp, module, _f, args)
+            }
+            PROMISE_ANY_RESOLVE_ELEMENT => {
+                return promise_any_resolve_element(interp, module, _f, args)
+            }
+            DISPOSABLE_STACK_CTOR => {
+                return disposable_stack_ctor(interp, module, &this, args, is_construct, new_target)
+            }
+            DISPOSABLE_STACK_USE => {
+                return disposable_stack_use(interp, module, &this, args, false)
+            }
+            DISPOSABLE_STACK_ADOPT => {
+                return disposable_stack_adopt(interp, module, &this, args, false)
+            }
+            DISPOSABLE_STACK_DEFER => {
+                return disposable_stack_defer(interp, module, &this, args, false)
+            }
+            DISPOSABLE_STACK_MOVE => {
+                return disposable_stack_move(interp, module, &this, args, false)
+            }
+            DISPOSABLE_STACK_DISPOSE => {
+                return disposable_stack_dispose(interp, module, &this, false)
+            }
+            DISPOSABLE_STACK_DISPOSED_GET => {
+                return disposable_stack_disposed_get(interp, module, &this, false)
+            }
+            DISPOSABLE_STACK_ADOPT_DISPOSE => {
+                return disposable_stack_adopt_dispose(interp, module, _f, args)
+            }
+            ASYNC_DISPOSABLE_STACK_CTOR => {
+                return async_disposable_stack_ctor(
+                    interp,
+                    module,
+                    &this,
+                    args,
+                    is_construct,
+                    new_target,
+                )
+            }
+            ASYNC_DISPOSABLE_STACK_USE => {
+                return disposable_stack_use(interp, module, &this, args, true)
+            }
+            ASYNC_DISPOSABLE_STACK_ADOPT => {
+                return disposable_stack_adopt(interp, module, &this, args, true)
+            }
+            ASYNC_DISPOSABLE_STACK_DEFER => {
+                return disposable_stack_defer(interp, module, &this, args, true)
+            }
+            ASYNC_DISPOSABLE_STACK_MOVE => {
+                return disposable_stack_move(interp, module, &this, args, true)
+            }
+            ASYNC_DISPOSABLE_STACK_DISPOSE_ASYNC => {
+                return async_disposable_stack_dispose_async(interp, module, &this, args)
+            }
+            ASYNC_DISPOSABLE_STACK_DISPOSED_GET => {
+                return disposable_stack_disposed_get(interp, module, &this, true)
+            }
+            SHADOW_REALM_CTOR => {
+                return shadow_realm_ctor(interp, module, &this, args, is_construct, new_target)
+            }
+            SHADOW_REALM_EVALUATE => {
+                return shadow_realm_evaluate(interp, module, &this, args)
+            }
+            SHADOW_REALM_IMPORT_VALUE => {
+                return shadow_realm_import_value(interp, module, &this, args)
+            }
+            WRAPPED_FUNCTION_CALL => return wrapped_function_call(interp, module, _f, args),
+            ATOMICS_LOAD => return atomics_load(interp, module, &this, args),
+            ATOMICS_STORE => return atomics_store(interp, module, &this, args),
+            ATOMICS_EXCHANGE => return atomics_exchange(interp, module, &this, args),
+            ATOMICS_COMPARE_EXCHANGE => {
+                return atomics_compare_exchange(interp, module, &this, args)
+            }
+            ATOMICS_ADD => return atomics_add(interp, module, &this, args),
+            ATOMICS_SUB => return atomics_sub(interp, module, &this, args),
+            ATOMICS_AND => return atomics_and(interp, module, &this, args),
+            ATOMICS_OR => return atomics_or(interp, module, &this, args),
+            ATOMICS_XOR => return atomics_xor(interp, module, &this, args),
+            ATOMICS_NOTIFY => return atomics_notify(interp, module, &this, args),
+            ATOMICS_WAIT => return atomics_wait(interp, module, &this, args),
+            ATOMICS_WAIT_ASYNC => return atomics_wait_async(interp, module, &this, args),
+            ATOMICS_IS_LOCK_FREE => return atomics_is_lock_free(interp, module, &this, args),
+            ATOMICS_PAUSE => return atomics_pause(interp, module, &this, args),
             PROMISE_FINALLY => return promise_finally(interp, module, &this, args),
             PROMISE_FINALLY_HANDLER => return promise_finally_handler(interp, module, _f, args),
             PROMISE_FINALLY_VALUE => return promise_finally_value(_f),
@@ -4079,6 +4300,22 @@ pub(crate) fn wire_promise_constructor(realm: &mut js_runtime::Realm) {
                 .properties
                 .insert(name.to_string(), PropertyDescriptor::Data { value, attr });
         }
+        // `%PromisePrototype%[@@toStringTag]` is "Promise" (§27.2.5.4): a
+        // non-writable, non-enumerable, CONFIGURABLE data property. Without it
+        // `Object.prototype.toString.call(promise)` would be "[object Object]"
+        // — the class name on the handle is NOT a spec internal slot, so it
+        // must not feed the builtin tag.
+        proto.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Promise"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
     }
     if let Some(constructor) = promise_ctor.as_function() {
         let with_resolvers = native_fn_with_length("withResolvers", id::PROMISE_WITH_RESOLVERS, 0);
@@ -4262,7 +4499,12 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
         native_fn_with_length("GeneratorFunction", id::GENERATOR_FUNCTION_CTOR, 1);
     if let Some(function) = generator_function_constructor.as_function_mut() {
         function.object.borrow_mut().function_realm = Some(realm.realm_id);
-        function.object.borrow_mut().proto = realm.function_proto.clone();
+        // `%GeneratorFunction%` is a subclassable constructor whose
+        // `[[Prototype]]` is `%Function%`, NOT `%FunctionPrototype%`
+        // (is-subclass.js: Object.getPrototypeOf(GeneratorFunction) ===
+        // Function). The `%GeneratorFunctionPrototype%` object above keeps
+        // `%FunctionPrototype%` as ITS prototype — only the ctor redirects.
+        function.object.borrow_mut().proto = realm.globals.get("Function").cloned();
         function.object.borrow_mut().insert_string_property(
             "prototype".into(),
             PropertyDescriptor::Data {
@@ -4301,6 +4543,79 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
     );
     realm.generator_proto = Some(generator_prototype);
     realm.generator_function_proto = Some(generator_function_prototype);
+}
+
+/// Create `%AsyncFunctionPrototype%`, the `[[Prototype]]` of every async
+/// function in this realm, and expose `AsyncFunction` as a global constructor.
+/// In the spec `%AsyncFunctionPrototype%` is an ordinary object inheriting
+/// `%FunctionPrototype%`; its only own property is `constructor` plus the
+/// `@@toStringTag = "AsyncFunction"` data property, and `%AsyncFunction%`
+/// (async function's `.constructor`) is a constructor whose own `.prototype`
+/// is `%AsyncFunctionPrototype%`. Without it async functions classify as
+/// plain `[object Function]` and `async function(){}.constructor` would not
+/// resolve a usable prototype. Idempotent. Runs once per realm, after
+/// `wire_function_constructor` so `realm.function_proto` exists.
+pub(crate) fn install_async_function_intrinsics(realm: &mut js_runtime::Realm) {
+    if realm.async_function_proto.is_some() {
+        return;
+    }
+    let function_proto = realm.function_proto.clone();
+    let async_function_prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut prototype = async_function_prototype.borrow_mut();
+        prototype.class = "Function";
+        prototype.proto = function_proto.clone();
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("AsyncFunction"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    let async_function_constructor =
+        native_fn_with_length("AsyncFunction", id::ASYNC_FUNCTION_CTOR, 1);
+    if let Some(function) = async_function_constructor.as_function() {
+        function.object.borrow_mut().function_realm = Some(realm.realm_id);
+        // `%AsyncFunction%` is a subclassable constructor whose `[[Prototype]]`
+        // is `%Function%`, NOT `%FunctionPrototype%` (AsyncFunction-is-subclass:
+        // Object.getPrototypeOf(AsyncFunction) === Function). The
+        // `%AsyncFunctionPrototype%` object above keeps `%FunctionPrototype%`
+        // as ITS prototype — only the ctor redirects.
+        function.object.borrow_mut().proto = realm.globals.get("Function").cloned();
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(async_function_prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    async_function_prototype
+        .borrow_mut()
+        .insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: async_function_constructor,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    realm.async_function_proto = Some(async_function_prototype);
+    // `%AsyncFunction%` is NOT exposed as a global (§ is-not-a-global test):
+    // like `%GeneratorFunction%`, it is reachable only through
+    // `async function(){}.constructor`. No `realm.globals.insert` here.
 }
 
 /// Give every realm-owned intrinsic namespace its ordinary object prototype.
@@ -5987,7 +6302,11 @@ pub(crate) fn install_async_generator_intrinsics(realm: &mut js_runtime::Realm) 
     );
     if let Some(function) = constructor.as_function_mut() {
         function.object.borrow_mut().function_realm = Some(realm.realm_id);
-        function.object.borrow_mut().proto = realm.function_proto.clone();
+        // `%AsyncGeneratorFunction%`'s `[[Prototype]]` is `%Function%` (like
+        // `%AsyncFunction%`/`%GeneratorFunction%`), not `%FunctionPrototype%`.
+        // The `%AsyncGeneratorFunctionPrototype%` object above keeps
+        // `%FunctionPrototype%` as ITS prototype — only the ctor redirects.
+        function.object.borrow_mut().proto = realm.globals.get("Function").cloned();
         function.object.borrow_mut().insert_string_property(
             "prototype".into(),
             PropertyDescriptor::Data {
@@ -6316,6 +6635,2129 @@ pub(crate) fn promise_rejected(interp: &Interpreter, value: Value) -> Value {
     Value::object(promise)
 }
 
+// ---- DisposableStack / AsyncDisposableStack --------------------------------
+
+/// Read the receiver's DisposableStack internal slots, brand-checking the
+/// family. `async_family` selects `ObjectData::async_disposable_stack` over
+/// `disposable_stack`, so `use.call(asyncStack)` throws for the wrong family.
+fn disposable_stack_data(
+    this: &Value,
+    async_family: bool,
+) -> Result<js_runtime::object::DisposableStackData, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| {
+            let object = object.borrow();
+            if async_family {
+                object.async_disposable_stack.clone()
+            } else {
+                object.disposable_stack.clone()
+            }
+        })
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "DisposableStack method called on incompatible receiver",
+            ))
+        })
+}
+
+/// Require the stack to be in the Pending state, else ReferenceError
+/// (`dispose` on a disposed stack throws).
+fn require_pending_stack(
+    this: &Value,
+    async_family: bool,
+) -> Result<js_runtime::object::DisposableStackData, InterpError> {
+    let data = disposable_stack_data(this, async_family)?;
+    if data.state == js_runtime::object::DisposableState::Disposed {
+        return Err(InterpError::Throw(reference_error_value(
+            "DisposableStack is already disposed",
+        )));
+    }
+    Ok(data)
+}
+
+fn reference_error_value(message: &str) -> Value {
+    error_ctor(&Value::undefined(), &[Value::string(message)], "ReferenceError")
+}
+
+/// GetDisposeMethod (§27.2.3.1): return the `key` property of `value` if
+/// callable, else throw TypeError. `key` is the dispose symbol for this family.
+fn get_dispose_method(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    value: &Value,
+    key: &Value,
+) -> Result<Value, InterpError> {
+    let method = interp.get_property_value(modules, value, key, value)?;
+    if method.is_nullish() {
+        return Err(InterpError::Throw(type_error_value(
+            "value does not have the required dispose method",
+        )));
+    }
+    if !interp.is_callable_value(&method)? {
+        return Err(InterpError::Throw(type_error_value(
+            "value's dispose method is not callable",
+        )));
+    }
+    Ok(method)
+}
+
+/// GetPrototypeFromConstructor for the disposable-stack families: Get
+/// `constructor.prototype`; if it is an object use it, else fall back to the
+/// constructor realm's intrinsic default prototype.
+fn disposable_stack_prototype_from_new_target(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    new_target: &Value,
+    async_family: bool,
+) -> Result<Option<Value>, InterpError> {
+    let new_target = if new_target.is_nullish() {
+        // Called without `new` (shouldn't happen — checked by the ctor) or a
+        // direct constructor call where newTarget is the ctor itself.
+        return interp.function_realm_disposable_stack_prototype(
+            &Value::undefined(),
+            async_family,
+        );
+    } else {
+        new_target
+    };
+    let proto = interp.get_property_value(modules, new_target, &Value::string("prototype"), new_target)?;
+    if proto.is_object() {
+        Ok(Some(proto))
+    } else {
+        interp.function_realm_disposable_stack_prototype(new_target, async_family)
+    }
+}
+
+fn disposable_stack_ctor(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    _this: &Value,
+    _args: Vec<Value>,
+    is_construct: bool,
+    new_target: Option<Value>,
+) -> Result<NativeResult, InterpError> {
+    if !is_construct {
+        return Err(InterpError::Throw(type_error_value(
+            "DisposableStack must be called with new",
+        )));
+    }
+    let prototype = disposable_stack_prototype_from_new_target(
+        interp,
+        modules,
+        new_target.as_ref().unwrap_or(&Value::undefined()),
+        false,
+    )?;
+    let instance = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut object = instance.borrow_mut();
+        object.class = "DisposableStack";
+        object.proto = prototype;
+        object.disposable_stack = Some(js_runtime::object::DisposableStackData::default());
+    }
+    Ok(NativeResult::Value(Value::object(instance)))
+}
+
+fn async_disposable_stack_ctor(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    _this: &Value,
+    _args: Vec<Value>,
+    is_construct: bool,
+    new_target: Option<Value>,
+) -> Result<NativeResult, InterpError> {
+    if !is_construct {
+        return Err(InterpError::Throw(type_error_value(
+            "AsyncDisposableStack must be called with new",
+        )));
+    }
+    let prototype = disposable_stack_prototype_from_new_target(
+        interp,
+        modules,
+        new_target.as_ref().unwrap_or(&Value::undefined()),
+        true,
+    )?;
+    let instance = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut object = instance.borrow_mut();
+        object.class = "AsyncDisposableStack";
+        object.proto = prototype;
+        object.async_disposable_stack = Some(js_runtime::object::DisposableStackData::default());
+    }
+    Ok(NativeResult::Value(Value::object(instance)))
+}
+
+fn disposable_stack_use(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    async_family: bool,
+) -> Result<NativeResult, InterpError> {
+    let mut data = require_pending_stack(this, async_family)?;
+    let value = args.into_iter().next().unwrap_or_else(Value::undefined);
+    // Spec `use` step 4 appends a record UNCONDITIONALLY — even a nullish
+    // value gets a record with an empty method (so `await using x = null`
+    // still forces an `Await(undefined)` in the async dispose loop).
+    let method = if value.is_nullish() {
+        None
+    } else if async_family {
+        // AsyncDisposableStack.use reads @@asyncDispose first, then falls
+        // back to @@dispose wrapped in SYNC_DISPOSE_FALLBACK (so the async
+        // loop calls it WITHOUT awaiting).
+        let async_dispose = Value::symbol(js_runtime::value::JsSymbol::async_dispose());
+        Some(match interp.get_property_value(modules, &value, &async_dispose, &value) {
+            Ok(m) if !m.is_nullish() => {
+                if !interp.is_callable_value(&m)? {
+                    return Err(InterpError::Throw(type_error_value(
+                        "value's @@asyncDispose is not callable",
+                    )));
+                }
+                m
+            }
+            _ => {
+                let dispose = Value::symbol(js_runtime::value::JsSymbol::dispose());
+                let method = get_dispose_method(interp, modules, &value, &dispose)?;
+                let mut wrapper = JsFunction::new("", 0, 0);
+                wrapper.native = Some(id::SYNC_DISPOSE_FALLBACK);
+                wrapper.bound_args = vec![method];
+                let function_proto = interp.function_prototype();
+                {
+                    let mut object = wrapper.object.borrow_mut();
+                    object.proto = function_proto.or(object.proto.clone());
+                }
+                Value::function(wrapper)
+            }
+        })
+    } else {
+        let dispose = Value::symbol(js_runtime::value::JsSymbol::dispose());
+        Some(get_dispose_method(interp, modules, &value, &dispose)?)
+    };
+    data.resources.push(js_runtime::value::DisposableResourceRecord {
+        resource: value.clone(),
+        method,
+        kind: if async_family {
+            js_runtime::value::DisposeKind::Async
+        } else {
+            js_runtime::value::DisposeKind::Sync
+        },
+    });
+    let obj = crate::interp::obj_as_object(this).expect("use receiver");
+    let mut obj = obj.borrow_mut();
+    if async_family {
+        obj.async_disposable_stack = Some(data);
+    } else {
+        obj.disposable_stack = Some(data);
+    }
+    Ok(NativeResult::Value(value))
+}
+
+fn disposable_stack_adopt(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    async_family: bool,
+) -> Result<NativeResult, InterpError> {
+    let mut data = require_pending_stack(this, async_family)?;
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap_or_else(Value::undefined);
+    let on_dispose = iter.next().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&on_dispose)? {
+        return Err(InterpError::Throw(type_error_value(
+            "onDispose must be callable",
+        )));
+    }
+    let mut closure = JsFunction::new("", 0, 0);
+    closure.native = Some(id::DISPOSABLE_STACK_ADOPT_DISPOSE);
+    closure.bound_args = vec![value.clone(), on_dispose.clone()];
+    if let Some(proto) = interp.function_prototype() {
+        closure.object.borrow_mut().proto = Some(proto);
+    }
+    data.resources.push(js_runtime::value::DisposableResourceRecord {
+        resource: value.clone(),
+        method: Some(Value::function(closure)),
+        kind: if async_family {
+            js_runtime::value::DisposeKind::Async
+        } else {
+            js_runtime::value::DisposeKind::Sync
+        },
+    });
+    let obj = crate::interp::obj_as_object(this).expect("adopt receiver");
+    let mut obj = obj.borrow_mut();
+    if async_family {
+        obj.async_disposable_stack = Some(data);
+    } else {
+        obj.disposable_stack = Some(data);
+    }
+    Ok(NativeResult::Value(value))
+}
+
+fn disposable_stack_defer(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    async_family: bool,
+) -> Result<NativeResult, InterpError> {
+    let mut data = require_pending_stack(this, async_family)?;
+    let on_dispose = args.into_iter().next().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&on_dispose)? {
+        return Err(InterpError::Throw(type_error_value(
+            "onDispose must be callable",
+        )));
+    }
+    // `defer` records the callback as the METHOD on a `resource: undefined`
+    // record; the dispose loop calls it with `this = undefined`.
+    data.resources.push(js_runtime::value::DisposableResourceRecord {
+        resource: Value::undefined(),
+        method: Some(on_dispose),
+        kind: if async_family {
+            js_runtime::value::DisposeKind::Async
+        } else {
+            js_runtime::value::DisposeKind::Sync
+        },
+    });
+    let obj = crate::interp::obj_as_object(this).expect("defer receiver");
+    let mut obj = obj.borrow_mut();
+    if async_family {
+        obj.async_disposable_stack = Some(data);
+    } else {
+        obj.disposable_stack = Some(data);
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn disposable_stack_move(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    async_family: bool,
+) -> Result<NativeResult, InterpError> {
+    let data = require_pending_stack(this, async_family)?;
+    // A fresh plain %DisposableStack% (never subclassed) receives the source's
+    // resources; the source transitions to Disposed.
+    let prototype = interp.function_realm_disposable_stack_prototype(
+        this,
+        async_family,
+    )?;
+    let instance = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut obj = instance.borrow_mut();
+        obj.class = if async_family {
+            "AsyncDisposableStack"
+        } else {
+            "DisposableStack"
+        };
+        obj.proto = prototype;
+        let resources = std::mem::take(&mut data.clone().resources);
+        if async_family {
+            obj.async_disposable_stack = Some(js_runtime::object::DisposableStackData {
+                state: js_runtime::object::DisposableState::Pending,
+                resources,
+            });
+        } else {
+            obj.disposable_stack = Some(js_runtime::object::DisposableStackData {
+                state: js_runtime::object::DisposableState::Pending,
+                resources,
+            });
+        }
+    }
+    let instance = Value::object(instance);
+    // Mark the source disposed and clear its resources.
+    {
+        let mut obj = crate::interp::obj_as_object(this)
+            .expect("move source receiver")
+            .borrow_mut();
+        if async_family {
+            obj.async_disposable_stack = Some(js_runtime::object::DisposableStackData {
+                state: js_runtime::object::DisposableState::Disposed,
+                resources: Vec::new(),
+            });
+        } else {
+            obj.disposable_stack = Some(js_runtime::object::DisposableStackData {
+                state: js_runtime::object::DisposableState::Disposed,
+                resources: Vec::new(),
+            });
+        }
+    }
+    Ok(NativeResult::Value(instance))
+}
+
+/// The shared synchronous LIFO disposal core. Pops records from `resources`,
+/// calling each `method` with `this = resource` (a nullish resource calls the
+/// method with `undefined`). Errors aggregate into a `%SuppressedError%` chain
+/// (newest error = `.error`, prior = `.suppressed`); a single error is thrown
+/// unwrapped. Returns the aggregated error, or `None` on clean disposal.
+fn dispose_resources_sync(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    mut resources: Vec<js_runtime::value::DisposableResourceRecord>,
+) -> Result<Option<Value>, InterpError> {
+    let mut accumulated: Option<Value> = None;
+    while let Some(record) = resources.pop() {
+        let Some(method) = record.method else {
+            continue;
+        };
+        let this = if record.resource.is_nullish() {
+            Value::undefined()
+        } else {
+            record.resource.clone()
+        };
+        let result = interp.call_value(modules, method, Vec::new(), this);
+        match result {
+            Ok(_) => {}
+            Err(InterpError::Throw(v)) => {
+                accumulated = Some(match accumulated.take() {
+                    Some(prev) => make_suppressed_error(v, prev),
+                    None => v,
+                });
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(accumulated)
+}
+
+fn disposable_stack_dispose(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    async_family: bool,
+) -> Result<NativeResult, InterpError> {
+    // RequireInternalSlot brand check (TypeError for non-stack receivers), then
+    // step 3: an already-disposed stack is a no-op returning undefined.
+    let data = disposable_stack_data(this, async_family)?;
+    if data.state == js_runtime::object::DisposableState::Disposed {
+        return Ok(NativeResult::Value(Value::undefined()));
+    }
+    // Mark disposed immediately so re-entrant use / move throws.
+    let obj = crate::interp::obj_as_object(this).expect("dispose receiver");
+    {
+        let mut obj = obj.borrow_mut();
+        if async_family {
+            obj.async_disposable_stack = Some(js_runtime::object::DisposableStackData {
+                state: js_runtime::object::DisposableState::Disposed,
+                resources: Vec::new(),
+            });
+        } else {
+            obj.disposable_stack = Some(js_runtime::object::DisposableStackData {
+                state: js_runtime::object::DisposableState::Disposed,
+                resources: Vec::new(),
+            });
+        }
+    }
+    let resources = data.resources;
+    if let Some(error) = dispose_resources_sync(interp, modules, resources)? {
+        return Err(InterpError::Throw(error));
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn disposable_stack_disposed_get(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    async_family: bool,
+) -> Result<NativeResult, InterpError> {
+    let data = disposable_stack_data(this, async_family)?;
+    Ok(NativeResult::Value(Value::boolean(
+        data.state == js_runtime::object::DisposableState::Disposed,
+    )))
+}
+
+fn disposable_stack_adopt_dispose(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    _args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let mut iter = function.bound_args.iter().cloned();
+    let value = iter.next().unwrap_or_else(Value::undefined);
+    let on_dispose = iter.next().unwrap_or_else(Value::undefined);
+    interp.call_value(modules, on_dispose, vec![value], Value::undefined())?;
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+pub(crate) fn install_disposable_stack_intrinsics(realm: &mut js_runtime::realm::Realm) {
+    use id::*;
+
+    // %DisposableStackPrototype%: ordinary object, proto %ObjectPrototype%.
+    let disposable_stack_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut prototype = disposable_stack_proto.borrow_mut();
+        prototype.class = "DisposableStack";
+        prototype.proto = realm.object_proto.clone().map(Value::object);
+        let method_attr = Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        for (name, native, length) in [
+            ("use", DISPOSABLE_STACK_USE, 1),
+            ("adopt", DISPOSABLE_STACK_ADOPT, 2),
+            ("defer", DISPOSABLE_STACK_DEFER, 1),
+            ("move", DISPOSABLE_STACK_MOVE, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = realm.function_proto.clone();
+            }
+            prototype.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        // `dispose` and `[Symbol.dispose]` are the SAME function object
+        // (spec: "The initial value of the @@dispose property is the same
+        // function object as the initial value of the dispose property").
+        let dispose_fn = native_fn_with_length("dispose", DISPOSABLE_STACK_DISPOSE, 0);
+        if let Some(function) = dispose_fn.as_function() {
+            function.object.borrow_mut().proto = realm.function_proto.clone();
+        }
+        prototype.insert_string_property(
+            "dispose".into(),
+            PropertyDescriptor::Data {
+                value: dispose_fn.clone(),
+                attr: method_attr,
+            },
+        );
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::dispose().id,
+            PropertyDescriptor::Data {
+                value: dispose_fn,
+                attr: method_attr,
+            },
+        );
+        // `disposed` own accessor; getter's name must be "get disposed".
+        let getter = native_fn_with_length("get disposed", DISPOSABLE_STACK_DISPOSED_GET, 0);
+        if let Some(function) = getter.as_function() {
+            function.object.borrow_mut().proto = realm.function_proto.clone();
+        }
+        prototype.insert_string_property(
+            "disposed".into(),
+            PropertyDescriptor::Accessor {
+                get: Some(getter),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("DisposableStack"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+
+    // DisposableStack constructor + `.prototype` wiring.
+    let ctor = native_fn("DisposableStack", DISPOSABLE_STACK_CTOR);
+    if let Some(function) = ctor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(disposable_stack_proto.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+        function.object.borrow_mut().proto = realm.function_proto.clone();
+    }
+    disposable_stack_proto.borrow_mut().insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Data {
+            value: ctor.clone(),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    realm.globals.insert("DisposableStack".into(), ctor);
+    realm.disposable_stack_proto = Some(disposable_stack_proto);
+
+    // %AsyncDisposableStackPrototype%.
+    let async_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut prototype = async_proto.borrow_mut();
+        prototype.class = "AsyncDisposableStack";
+        prototype.proto = realm.object_proto.clone().map(Value::object);
+        let method_attr = Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        for (name, native, length) in [
+            ("use", ASYNC_DISPOSABLE_STACK_USE, 1),
+            ("adopt", ASYNC_DISPOSABLE_STACK_ADOPT, 2),
+            ("defer", ASYNC_DISPOSABLE_STACK_DEFER, 1),
+            ("move", ASYNC_DISPOSABLE_STACK_MOVE, 0),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = realm.function_proto.clone();
+            }
+            prototype.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        // `disposeAsync` and `[Symbol.asyncDispose]` are the SAME function
+        // object (mirrors the DisposableStack rule).
+        let dispose_async = native_fn_with_length(
+            "disposeAsync",
+            ASYNC_DISPOSABLE_STACK_DISPOSE_ASYNC,
+            0,
+        );
+        if let Some(function) = dispose_async.as_function() {
+            function.object.borrow_mut().proto = realm.function_proto.clone();
+        }
+        prototype.insert_string_property(
+            "disposeAsync".into(),
+            PropertyDescriptor::Data {
+                value: dispose_async.clone(),
+                attr: method_attr,
+            },
+        );
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::async_dispose().id,
+            PropertyDescriptor::Data {
+                value: dispose_async,
+                attr: method_attr,
+            },
+        );
+        let getter = native_fn_with_length("get disposed", ASYNC_DISPOSABLE_STACK_DISPOSED_GET, 0);
+        if let Some(function) = getter.as_function() {
+            function.object.borrow_mut().proto = realm.function_proto.clone();
+        }
+        prototype.insert_string_property(
+            "disposed".into(),
+            PropertyDescriptor::Accessor {
+                get: Some(getter),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("AsyncDisposableStack"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    let async_ctor = native_fn("AsyncDisposableStack", ASYNC_DISPOSABLE_STACK_CTOR);
+    if let Some(function) = async_ctor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(async_proto.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+        function.object.borrow_mut().proto = realm.function_proto.clone();
+    }
+    async_proto.borrow_mut().insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Data {
+            value: async_ctor.clone(),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    realm.globals.insert("AsyncDisposableStack".into(), async_ctor);
+    realm.async_disposable_stack_proto = Some(async_proto);
+}
+
+// ---- ShadowRealm -----------------------------------------------------------
+
+pub(crate) fn install_shadow_realm_intrinsics(realm: &mut js_runtime::realm::Realm) {
+    use id::*;
+    let shadow_realm_proto = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut prototype = shadow_realm_proto.borrow_mut();
+        prototype.class = "ShadowRealm";
+        prototype.proto = realm.object_proto.clone().map(Value::object);
+        let method_attr = Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        for (name, native, length) in [
+            ("evaluate", SHADOW_REALM_EVALUATE, 1),
+            ("importValue", SHADOW_REALM_IMPORT_VALUE, 2),
+        ] {
+            let method = native_fn_with_length(name, native, length);
+            if let Some(function) = method.as_function() {
+                function.object.borrow_mut().proto = realm.function_proto.clone();
+            }
+            prototype.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: method,
+                    attr: method_attr,
+                },
+            );
+        }
+        prototype.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("ShadowRealm"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    let ctor = native_fn("ShadowRealm", SHADOW_REALM_CTOR);
+    if let Some(function) = ctor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(shadow_realm_proto.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+        function.object.borrow_mut().proto = realm.function_proto.clone();
+    }
+    shadow_realm_proto.borrow_mut().insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Data {
+            value: ctor.clone(),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    realm.globals.insert("ShadowRealm".into(), ctor);
+    realm.shadow_realm_proto = Some(shadow_realm_proto);
+}
+
+// ---- ShadowRealm implementation --------------------------------------------
+
+fn shadow_realm_ctor(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    _this: &Value,
+    _args: Vec<Value>,
+    is_construct: bool,
+    new_target: Option<Value>,
+) -> Result<NativeResult, InterpError> {
+    if !is_construct {
+        return Err(InterpError::Throw(type_error_value(
+            "ShadowRealm must be called with new",
+        )));
+    }
+    let prototype = interp.function_realm_shadow_realm_prototype(
+        new_target.as_ref().unwrap_or(&Value::undefined()),
+    )?;
+    // Bootstrap a fresh realm via the same machinery as `$262.createRealm`.
+    let (context, ctor_realm_id) = interp.create_shadow_realm()?;
+    let instance = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut object = instance.borrow_mut();
+        object.class = "ShadowRealm";
+        object.proto = prototype;
+        object.shadow_realm = Some(js_runtime::object::ShadowRealmData {
+            realm: context,
+            ctor_realm_id,
+        });
+    }
+    Ok(NativeResult::Value(Value::object(instance)))
+}
+
+fn shadow_realm_data(this: &Value) -> Result<js_runtime::object::ShadowRealmData, InterpError> {
+    crate::interp::obj_as_object(this)
+        .and_then(|object| object.borrow().shadow_realm.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "ShadowRealm method called on incompatible receiver",
+            ))
+        })
+}
+
+/// `%WrappedFunction%` creation (ES §F.1.1): a callable whose `[[Call]]`
+/// activates the wrapped target realm, converts arguments via
+/// GetWrappedValue, calls the target, and wraps the result for the caller.
+/// Stored as `native = WRAPPED_FUNCTION_CALL`, `bound_target = target`,
+/// non-constructor. The caller realm is recovered at call time from the
+/// wrapper's `[[Realm]]` (`function_realm`), which `invoke_native_function`
+/// sets before dispatch.
+fn wrapped_function_create(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    target: Value,
+) -> Result<Value, InterpError> {
+    if !interp.is_callable_value(&target)? {
+        // GetWrappedValue: non-callable object → TypeError in the CALLER realm.
+        return Err(InterpError::Throw(type_error_value(
+            "only callable values can be wrapped",
+        )));
+    }
+    let mut function = JsFunction::new("", 0, 0);
+    function.native = Some(id::WRAPPED_FUNCTION_CALL);
+    function.bound_target = Some(Box::new(target.clone()));
+    // Wrapped functions are never constructors.
+    function.is_constructor = false;
+    // The wrapper is minted in `realm_id` (the caller of evaluate/importValue
+    // when wrapping a result, or the target realm when wrapping an argument),
+    // so `invoke` activates that realm when the wrapper is called. Its
+    // [[Prototype]] is that realm's %Function.prototype%.
+    wrapped_function_create_in(interp, modules, target, interp.current_realm_id())
+}
+
+/// Internal worker: mint a `%WrappedFunction%` around `target` whose
+/// `[[Realm]]` and `%Function.prototype%` come from `realm_id`.
+fn wrapped_function_create_in(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    target: Value,
+    realm_id: js_runtime::code::RealmId,
+) -> Result<Value, InterpError> {
+    if !interp.is_callable_value(&target)? {
+        // GetWrappedValue: non-callable object → TypeError in the CALLER realm.
+        return Err(InterpError::Throw(type_error_value(
+            "only callable values can be wrapped",
+        )));
+    }
+    // Activate `realm_id` so the `%Function.prototype%` read below resolves to
+    // that realm's intrinsic (arguments cross into the TARGET realm; results
+    // come back into the caller realm).
+    let prior = interp.current_realm_id();
+    if prior != realm_id {
+        interp.activate_realm_public(realm_id)?;
+    }
+    let mut function = JsFunction::new("", 0, 0);
+    function.native = Some(id::WRAPPED_FUNCTION_CALL);
+    function.bound_target = Some(Box::new(target.clone()));
+    // Wrapped functions are never constructors.
+    function.is_constructor = false;
+    let function_proto = interp.function_prototype();
+    {
+        let mut object = function.object.borrow_mut();
+        object.function_realm = Some(realm_id);
+        object.proto = function_proto.or(object.proto.clone());
+    }
+    // CopyNameAndLength: Get(Target, "name") then HasOwnProperty+Get of
+    // "length". ANY abrupt completion during these reads (a throwing accessor,
+    // a revoked proxy, a throwing getOwnPropertyDescriptor trap) collapses to a
+    // TypeError minted from `realm_id` (already active) — WrappedFunctionCreate
+    // step 8.
+    // On any abrupt read below: restore the prior realm, then surface a
+    // wrapper TypeError.
+    macro_rules! wrap_read {
+        () => {
+            return Err({
+                if prior != realm_id {
+                    let _ = interp.activate_realm_public(prior);
+                }
+                InterpError::Throw(type_error_value("CopyNameAndLength failed"))
+            })
+        };
+    }
+    let name = match interp.get_property_value(modules, &target, &Value::string("name"), &target) {
+        Ok(value) => match value.data() {
+            ValueData::String(value) => value.clone(),
+            _ => js_runtime::value::JsString::from(""),
+        },
+        Err(InterpError::Throw(_)) => wrap_read!(),
+        Err(other) => return Err(other),
+    };
+    // CopyNameAndLength: HasOwnProperty(Target, "length"); a non-Number
+    // (or absent) length is 0; ±∞ clamps to +∞ / 0. The length property on a
+    // function is always a number in practice, but a user `Object.defineProperty`
+    // can replace it.
+    let length_value = match interp.get_own_property(
+        modules,
+        &target,
+        &js_runtime::object::PropertyKey::String("length".into()),
+    ) {
+        Ok(Some(_)) => {
+            let raw = match interp.get_property_value(
+                modules,
+                &target,
+                &Value::string("length"),
+                &target,
+            ) {
+                Ok(raw) => raw,
+                Err(InterpError::Throw(_)) => wrap_read!(),
+                Err(other) => return Err(other),
+            };
+            match raw.data() {
+                ValueData::Number(n) => {
+                    if n.is_infinite() && *n > 0.0 {
+                        Value::number(f64::INFINITY)
+                    } else if n.is_infinite() {
+                        Value::number(0.0)
+                    } else {
+                        Value::number(n.max(0.0))
+                    }
+                }
+                ValueData::Integer(n) => Value::number((*n as f64).max(0.0)),
+                _ => Value::number(0.0),
+            }
+        }
+        Ok(None) => Value::number(0.0),
+        Err(InterpError::Throw(_)) => wrap_read!(),
+        Err(other) => return Err(other),
+    };
+    function.object.borrow_mut().insert_string_property(
+        "name".into(),
+        js_runtime::object::PropertyDescriptor::Data {
+            value: Value::string(name),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    function.object.borrow_mut().insert_string_property(
+        "length".into(),
+        js_runtime::object::PropertyDescriptor::Data {
+            value: length_value,
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    // Restore the prior realm so the caller's error/wrapper minting context
+    // is preserved.
+    if prior != realm_id {
+        let _ = interp.activate_realm_public(prior);
+    }
+    Ok(Value::function(function))
+}
+
+fn wrapped_function_call(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let target = function
+        .bound_target
+        .as_ref()
+        .map(|v| (**v).clone())
+        .ok_or_else(|| InterpError::Internal("wrapped function lost its target".into()))?;
+    // The realm whose TypeError surfaces is the wrapper's realm (the realm
+    // that minted this WrappedFunction — the caller of evaluate/importValue).
+    let wrapper_realm = function
+        .object
+        .borrow()
+        .function_realm
+        .unwrap_or_else(|| interp.current_realm_id());
+    // GetFunctionRealm(target) determines the target realm whose intrinsics
+    // wrap arguments (ES §10.3.5: for a function, its [[Realm]]).
+    let target_realm = target
+        .as_function()
+        .and_then(|f| f.object.borrow().function_realm)
+        .unwrap_or_else(|| interp.current_realm_id());
+    // Convert each argument via GetWrappedValue(targetRealm, arg): callables
+    // wrapped into target-realm wrappers; other objects rejected with a
+    // TypeError from the wrapper's realm. Primitives pass through.
+    let prior = interp.current_realm_id();
+    if prior != target_realm {
+        interp.activate_realm_public(target_realm)?;
+    }
+    let mut converted = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg.is_object() {
+            if interp.is_callable_value(&arg)? {
+                converted.push(wrapped_function_create_in(
+                    interp,
+                    modules,
+                    arg,
+                    target_realm,
+                )?);
+            } else {
+                let _ = interp.activate_realm_public(prior);
+                return Err(ctor_realm_error(
+                    interp,
+                    modules,
+                    wrapper_realm,
+                    "TypeError",
+                    "a non-callable object cannot cross a ShadowRealm boundary",
+                ));
+            }
+        } else {
+            converted.push(arg);
+        }
+    }
+    // The target runs in its own realm (`invoke` activates the target's
+    // function_realm); if it throws, wrap the failure in a wrapper-realm
+    // TypeError.
+    let result = interp.call_value(modules, target, converted, Value::undefined());
+    let _ = interp.activate_realm_public(prior);
+    match result {
+        Ok(value) => {
+            // GetWrappedValue(callerRealm, value): only primitives and
+            // callables cross back; other objects → wrapper-realm TypeError.
+            if !value.is_object() {
+                return Ok(NativeResult::Value(value));
+            }
+            if interp.is_callable_value(&value)? {
+                return Ok(NativeResult::Value(wrapped_function_create(
+                    interp, modules, value,
+                )?));
+            }
+            Err(ctor_realm_error(
+                interp,
+                modules,
+                wrapper_realm,
+                "TypeError",
+                "a non-callable object cannot cross a ShadowRealm boundary",
+            ))
+        }
+        Err(InterpError::Throw(_)) => Err(ctor_realm_error(
+            interp,
+            modules,
+            wrapper_realm,
+            "TypeError",
+            "the wrapped function threw an exception",
+        )),
+        Err(other) => Err(other),
+    }
+}
+
+fn shadow_realm_evaluate(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let data = shadow_realm_data(this)?;
+    // The realm whose errors surface is the realm that CONSTRUCTED this
+    // ShadowRealm: Evaluate(step 3) throws the ctor realm's TypeError for a
+    // non-String source; PerformRealmEval re-mints parse SyntaxErrors and
+    // abrupt completions as the ctor realm's SyntaxError/TypeError.
+    let ctor_realm_id = data.ctor_realm_id;
+    let shadow_realm_id = data.realm.realm.borrow().realm_id;
+    // Step 3: if sourceText is not a String, throw a TypeError (in the ctor
+    // realm). Unlike importValue there is NO ToString coercion.
+    let source = args.into_iter().next().unwrap_or_else(Value::undefined);
+    let source_text = match source.data() {
+        ValueData::String(value) => value.to_string(),
+        _ => {
+            return Err(ctor_realm_error(
+                interp,
+                modules,
+                ctor_realm_id,
+                "TypeError",
+                "sourceText must be a String",
+            ))
+        }
+    };
+    // Run the script in the shadow realm.
+    let completion = match interp.run_script_in_realm(modules, shadow_realm_id, source_text) {
+        Ok(value) => value,
+        // A parsing failure: re-mint the shadow realm's SyntaxError message as
+        // the ctor realm's SyntaxError.
+        Err((InterpError::Throw(v), true)) => {
+            let message = error_message_of(interp, modules, &v)
+                .unwrap_or_else(|| "syntax error".to_string());
+            return Err(ctor_realm_error(
+                interp,
+                modules,
+                ctor_realm_id,
+                "SyntaxError",
+                &message,
+            ));
+        }
+        // An abrupt completion (including a SyntaxError thrown by nested
+        // `eval`): wrap into the ctor realm's TypeError.
+        Err((_, false)) => {
+            return Err(ctor_realm_error(
+                interp,
+                modules,
+                ctor_realm_id,
+                "TypeError",
+                "the evaluation threw an exception",
+            ))
+        }
+        Err((InterpError::Internal(message), _)) => {
+            return Err(InterpError::Internal(message));
+        }
+    };
+    // GetWrappedValue(callerRealm, completion): primitives pass through;
+    // callables are wrapped; other objects → ctor-realm TypeError.
+    if !completion.is_object() {
+        return Ok(NativeResult::Value(completion));
+    }
+    if interp.is_callable_value(&completion)? {
+        let wrapped = wrapped_function_create(interp, modules, completion)?;
+        return Ok(NativeResult::Value(wrapped));
+    }
+    // Non-primitive, non-callable result (e.g. `globalThis`) → ctor-realm
+    // TypeError.
+    Err(ctor_realm_error(
+        interp,
+        modules,
+        ctor_realm_id,
+        "TypeError",
+        "the evaluation resolved to a non-primitive, non-callable value",
+    ))
+}
+
+/// Read an error value's `message` property (a string) if present.
+fn error_message_of(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    error: &Value,
+) -> Option<String> {
+    let message = interp
+        .get_property_value(modules, error, &Value::string("message"), error)
+        .ok()?;
+    match message.data() {
+        ValueData::String(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// Mint an error of `name` (`TypeError` / `SyntaxError` / ...) whose
+/// prototype comes from `realm_id`'s intrinsics, and return it as a `Throw`.
+/// Switches to `realm_id`, constructs the error against its active error
+/// prototypes, then restores the prior realm.
+fn ctor_realm_error(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    realm_id: js_runtime::code::RealmId,
+    name: &str,
+    message: &str,
+) -> InterpError {
+    let _ = modules;
+    let current = interp.current_realm_id();
+    if current != realm_id {
+        if interp.activate_realm_public(realm_id).is_ok() {
+            let error = error_ctor(&Value::undefined(), &[Value::string(message)], name);
+            let _ = interp.activate_realm_public(current);
+            return InterpError::Throw(error);
+        }
+    }
+    InterpError::Throw(error_ctor(&Value::undefined(), &[Value::string(message)], name))
+}
+
+fn shadow_realm_import_value(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let _data = shadow_realm_data(this)?;
+    let _ = interp;
+    let _ = modules;
+    let _ = args;
+    Err(InterpError::Throw(type_error_value(
+        "ShadowRealm.prototype.importValue not yet implemented",
+    )))
+}
+
+// ---- Atomics stubs ----------------------------------------------------------
+
+/// ValidateAtomicAccess's typed-array check: the first argument must be an
+/// integer-typed array (no float / uint8clamped) with a real backing store.
+/// Fails with TypeError otherwise.
+fn atomics_validate_typed_array(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    typed_array: &Value,
+    validate: AtomicValidate,
+) -> Result<js_runtime::object::TypedArrayData, InterpError> {
+    let _ = interp;
+    let _ = modules;
+    let data = crate::interp::obj_as_object(typed_array)
+        .and_then(|o| o.borrow().typed_array.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value("Atomics operand is not a typed array"))
+        })?;
+    // Wait-family operations restrict to Int32Array / BigInt64Array
+    // (ValidateSharedIntegerTypedArray's waitable=true). Ordinary operations
+    // admit every integer view including the bigint families.
+    let ok = match validate {
+        AtomicValidate::Integer => matches!(
+            data.kind,
+            js_runtime::object::TypedArrayKind::Int8
+                | js_runtime::object::TypedArrayKind::Int16
+                | js_runtime::object::TypedArrayKind::Int32
+                | js_runtime::object::TypedArrayKind::Uint8
+                | js_runtime::object::TypedArrayKind::Uint16
+                | js_runtime::object::TypedArrayKind::Uint32
+                | js_runtime::object::TypedArrayKind::BigInt64
+                | js_runtime::object::TypedArrayKind::BigUint64
+        ),
+        AtomicValidate::Waitable | AtomicValidate::WaitableShared => matches!(
+            data.kind,
+            js_runtime::object::TypedArrayKind::Int32
+                | js_runtime::object::TypedArrayKind::BigInt64
+        ),
+    };
+    if !ok {
+        return Err(InterpError::Throw(type_error_value(
+            "Atomics operates only on integer-typed arrays",
+        )));
+    }
+    Ok(data)
+}
+
+/// Whether an atomic operation writes to the buffer. Spec
+/// ValidateTypedArray(O, order, accessMode) throws a TypeError when accessMode
+/// is ~write~ and the backing buffer is immutable — BEFORE any index or value
+/// coercion runs. Read-only operations pass ~read~ and skip that check.
+#[derive(Clone, Copy, PartialEq)]
+enum AtomicAccessMode {
+    Read,
+    Write,
+}
+
+/// Whether a wait-family operation restricts the view to Int32Array /
+/// BigInt64Array (`ValidateSharedIntegerTypedArray`'s waitable flag) and/or
+/// requires a SharedArrayBuffer backing.
+#[derive(Clone, Copy, PartialEq)]
+enum AtomicValidate {
+    /// Ordinary integer view: int8/uint8/int16/uint16/int32/uint32 plus the
+    /// bigint families (read-modify-write / load / store / exchange).
+    Integer,
+    /// notify: waitable view type (Int32Array / BigInt64Array) but the backing
+    /// buffer may be non-shared (returns 0 after coercion).
+    Waitable,
+    /// wait / waitAsync: waitable view type AND the backing buffer MUST be a
+    /// SharedArrayBuffer (checked before any index/value coercion).
+    WaitableShared,
+}
+
+/// The outcome of validating an atomic access: the view, the validated index,
+/// the length CAPTURED before index coercion (ValidateAtomicAccess reads length
+/// first so an index valueOf that resizes the buffer cannot dodge the range
+/// check), and whether the backing buffer is a SharedArrayBuffer.
+struct AtomicAccess {
+    data: js_runtime::object::TypedArrayData,
+    index: usize,
+    length: usize,
+    is_shared: bool,
+}
+
+/// Validate the receiver of an atomic operation and its index. `waitable` picks
+/// the view-type restriction; `require_shared` additionally demands a
+/// SharedArrayBuffer backing BEFORE any coercion. The length is captured before
+/// ToIndex so a resizable buffer's grow during index coercion still triggers
+/// the range error the test expects (ECMA-262 25.4.3.2 ValidateAtomicAccess).
+fn atomics_access(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    typed_array: Value,
+    request_index: Value,
+    mode: AtomicAccessMode,
+    validate: AtomicValidate,
+) -> Result<AtomicAccess, InterpError> {
+    let data = atomics_validate_typed_array(interp, modules, &typed_array, validate)?;
+    // ValidateTypedArray's ~write~ access mode rejects immutable backing
+    // buffers before any observable coercion (ValidateAtomicAccessOnInteger-
+    // TypedArray step 3, ECMA-262 25.4.3.4 / 26.11.1.3).
+    if mode == AtomicAccessMode::Write && data.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot write atomically to an immutable buffer",
+        )));
+    }
+    // WaitAsync/wait require a SharedArrayBuffer backing; this check runs
+    // BEFORE index or value coercion (ValidateSharedIntegerTypedArray step 9).
+    let is_shared = data.storage.borrow().shared;
+    if validate == AtomicValidate::WaitableShared && !is_shared {
+        return Err(InterpError::Throw(type_error_value(
+            "atomic wait requires a SharedArrayBuffer",
+        )));
+    }
+    // Capture the length first: ValidateAtomicAccess step 1 reads
+    // TypedArrayLength BEFORE ToIndex(requestIndex) so an index valueOf that
+    // resizes the buffer cannot enlarge the view past the original length.
+    let length = data.current_length().ok_or_else(|| {
+        InterpError::Throw(crate::builtins::type_error_value(
+            "Atomic access on a detached buffer",
+        ))
+    })?;
+    let index = interp.to_index_value(modules, request_index)?;
+    if index >= length {
+        return Err(InterpError::Throw(range_error_value(
+            "index is outside the bounds of the typed array",
+        )));
+    }
+    Ok(AtomicAccess {
+        data,
+        index,
+        length,
+        is_shared,
+    })
+}
+
+/// Coerce a value to a Number (Atomics number-family operands use ToNumber).
+fn atomics_to_number(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<f64, InterpError> {
+    let primitive = interp.to_primitive(modules, value, crate::interp::ToPrimitiveHint::Number)?;
+    let number = crate::interp::to_number_of_primitive(&primitive)?;
+    Ok(match number.data() {
+        ValueData::Integer(value) => *value as f64,
+        ValueData::Number(value) => *value,
+        _ => unreachable!("ToNumber returned a non-number"),
+    })
+}
+
+/// ECMA-262 ToInteger (Atomics.notify's count, Atomics.store's return value):
+/// observable ToNumber followed by truncation toward zero, with NaN normalized
+/// to +0. Symbol → TypeError; a throwing valueOf propagates.
+fn atomics_to_integer(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<f64, InterpError> {
+    let number = atomics_to_number(interp, modules, value)?;
+    if number.is_nan() {
+        return Ok(0.0);
+    }
+    Ok(number.trunc())
+}
+
+/// Coerce a value to a BigInt and return its 64-bit two's-complement payload.
+fn atomics_to_bigint_u64(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<u64, InterpError> {
+    let primitive = interp.to_primitive(modules, value, crate::interp::ToPrimitiveHint::Number)?;
+    let bigint = match primitive.data() {
+        ValueData::BigInt(value) => value.clone(),
+        ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
+        ValueData::Integer(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
+        ValueData::Number(value) if value.is_finite() && value.fract() == 0.0 => {
+            crate::interp::integer_f64_to_bigint(*value)
+        }
+        ValueData::String(value) => {
+            js_runtime::value::JsBigInt::parse(value.as_str()).ok_or_else(|| {
+                InterpError::Throw(error_ctor(
+                    &Value::undefined(),
+                    &[Value::string("invalid BigInt string")],
+                    "SyntaxError",
+                ))
+            })?
+        }
+        _ => {
+            return Err(InterpError::Throw(type_error_value(
+                "value cannot be converted to BigInt",
+            )))
+        }
+    };
+    Ok(bigint.low_u64())
+}
+
+/// The signed 64-bit payload of a BigInt64 value read from a typed array.
+fn bigint_value_u64(value: &Value) -> u64 {
+    match value.data() {
+        ValueData::BigInt(value) => value.low_u64(),
+        _ => 0,
+    }
+}
+
+/// Raw byte pattern of a number-family element as an unsigned integer of the
+/// view's element width (used to apply and/or/xor/exchange without signed
+/// wrangling — the setter re-interprets via modular reduction).
+fn number_to_bits(number: f64) -> u64 {
+    if number.is_nan() || !number.is_finite() {
+        return 0;
+    }
+    let integer = number.trunc();
+    let as_i128 = if integer >= 0.0 {
+        (integer as i128).min(i128::MAX)
+    } else {
+        (integer as i128).max(i128::MIN)
+    };
+    as_i128 as u64
+}
+
+/// Reduce a number to the raw-bit representation of a number-family element of
+/// the given kind, mirroring `set_number`'s modular reduction. Two numbers that
+/// store to identical bytes must compare equal (NumberToRawBytes in the spec).
+fn atomics_element_bits(number: f64, kind: js_runtime::object::TypedArrayKind) -> u64 {
+    let as_i128 = if number.is_finite() && !number.is_nan() {
+        (number.trunc() as i128).clamp(i128::MIN, i128::MAX)
+    } else {
+        0
+    };
+    match kind {
+        js_runtime::object::TypedArrayKind::Int8 | js_runtime::object::TypedArrayKind::Uint8 => {
+            as_i128.rem_euclid(1 << 8) as u64
+        }
+        js_runtime::object::TypedArrayKind::Uint8Clamped => {
+            if number.is_nan() || number <= 0.0 {
+                0
+            } else if number >= 255.0 {
+                255
+            } else {
+                number.trunc() as u64
+            }
+        }
+        js_runtime::object::TypedArrayKind::Int16
+        | js_runtime::object::TypedArrayKind::Uint16 => as_i128.rem_euclid(1 << 16) as u64,
+        js_runtime::object::TypedArrayKind::Int32 | js_runtime::object::TypedArrayKind::Uint32 => {
+            as_i128.rem_euclid(1i128 << 32) as u64
+        }
+        _ => number_to_bits(number),
+    }
+}
+
+/// Read the current element at `index`, apply a pure function to its bits, and
+/// write it back, returning the ORIGINAL value. Handles both number and bigint
+/// families. `op` receives the old element as (number | bigint) and must
+/// produce the new element in the same family.
+fn atomics_read_modify_write(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    data: &js_runtime::object::TypedArrayData,
+    index: usize,
+    argument: Value,
+    op: AtomicsOp,
+) -> Result<Value, InterpError> {
+    let old = data.get(index).ok_or_else(|| {
+        InterpError::Throw(type_error_value("atomic access failed"))
+    })?;
+    if data.kind.is_bigint() {
+        let arg = atomics_to_bigint_u64(interp, modules, argument)?;
+        let old_bits = bigint_value_u64(&old);
+        let result = match op {
+            AtomicsOp::Add => old_bits.wrapping_add(arg),
+            AtomicsOp::Sub => old_bits.wrapping_sub(arg),
+            AtomicsOp::And => old_bits & arg,
+            AtomicsOp::Or => old_bits | arg,
+            AtomicsOp::Xor => old_bits ^ arg,
+        };
+        if !data.set_bigint(index, &js_runtime::value::JsBigInt::from_i64(result as i64)) {
+            return Err(InterpError::Throw(type_error_value(
+                "atomic store failed (detached or immutable buffer)",
+            )));
+        }
+        return Ok(old);
+    }
+    let arg = atomics_to_number(interp, modules, argument)?;
+    let old_number = match old.data() {
+        ValueData::Integer(value) => *value as f64,
+        ValueData::Number(value) => *value,
+        _ => 0.0,
+    };
+    let old_bits = atomics_element_bits(old_number, data.kind);
+    let arg_bits = atomics_element_bits(arg, data.kind);
+    let result = match op {
+        AtomicsOp::Add => old_bits.wrapping_add(arg_bits),
+        AtomicsOp::Sub => old_bits.wrapping_sub(arg_bits),
+        AtomicsOp::And => old_bits & arg_bits,
+        AtomicsOp::Or => old_bits | arg_bits,
+        AtomicsOp::Xor => old_bits ^ arg_bits,
+    };
+    // Reinterpret the resulting bits as a floating number of the correct
+    // width. The bits are first reduced to the element's modular range so the
+    // f64 stays exactly representable (a u64 near 2^64 loses precision when
+    // cast to f64, which would corrupt the subsequent modular write).
+    let new_number = match data.kind {
+        js_runtime::object::TypedArrayKind::Uint8 => (result & 0xff) as f64,
+        js_runtime::object::TypedArrayKind::Uint16 => (result & 0xffff) as f64,
+        js_runtime::object::TypedArrayKind::Uint32 => (result & 0xffff_ffff) as f64,
+        js_runtime::object::TypedArrayKind::Int8 => (result as i8) as f64,
+        js_runtime::object::TypedArrayKind::Int16 => (result as i16) as f64,
+        js_runtime::object::TypedArrayKind::Int32 => (result as i32) as f64,
+        _ => (result as i64) as f64,
+    };
+    if !data.set_number(index, new_number) {
+        return Err(InterpError::Throw(type_error_value(
+            "atomic store failed (detached or immutable buffer)",
+        )));
+    }
+    Ok(old)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AtomicsOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+/// Shared skeleton for the read-modify-write operators (add/and/or/xor/sub):
+/// validate, coerce, atomically update, return the prior element.
+fn atomics_binary(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    op: AtomicsOp,
+) -> Result<NativeResult, InterpError> {
+    let access = atomics_access(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+        args.get(1).cloned().unwrap_or_default(),
+        AtomicAccessMode::Write,
+        AtomicValidate::Integer,
+    )?;
+    let argument = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    let old = atomics_read_modify_write(
+        interp,
+        modules,
+        &access.data,
+        access.index,
+        argument,
+        op,
+    )?;
+    Ok(NativeResult::Value(old))
+}
+
+fn atomics_add(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    atomics_binary(interp, modules, this, &args, AtomicsOp::Add)
+}
+
+fn atomics_sub(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    atomics_binary(interp, modules, this, &args, AtomicsOp::Sub)
+}
+
+fn atomics_and(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    atomics_binary(interp, modules, this, &args, AtomicsOp::And)
+}
+
+fn atomics_or(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    atomics_binary(interp, modules, this, &args, AtomicsOp::Or)
+}
+
+fn atomics_xor(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    atomics_binary(interp, modules, this, &args, AtomicsOp::Xor)
+}
+
+fn atomics_load(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let access = atomics_access(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+        args.get(1).cloned().unwrap_or_default(),
+        AtomicAccessMode::Read,
+        AtomicValidate::Integer,
+    )?;
+    let value = access.data.get(access.index).ok_or_else(|| {
+        InterpError::Throw(type_error_value("atomic load failed"))
+    })?;
+    Ok(NativeResult::Value(value))
+}
+
+fn atomics_store(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let access = atomics_access(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+        args.get(1).cloned().unwrap_or_default(),
+        AtomicAccessMode::Write,
+        AtomicValidate::Integer,
+    )?;
+    let data = &access.data;
+    let index = access.index;
+    let argument = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    // Atomics.store returns the stored value, so coerce once and reuse it.
+    let stored: Value;
+    if data.kind.is_bigint() {
+        let value = atomics_to_bigint_u64(interp, modules, argument)?;
+        let bigint = js_runtime::value::JsBigInt::from_i64(value as i64);
+        stored = Value::bigint(bigint.clone());
+        if !data.set_bigint(index, &bigint) {
+            return Err(InterpError::Throw(type_error_value(
+                "atomic store failed (detached or immutable buffer)",
+            )));
+        }
+    } else {
+        let integer = atomics_to_integer(interp, modules, argument)?;
+        // Atomics.store returns the ToInteger-normalized value: -0 → +0
+        // (ECMA-262 25.4.11 step 5: "Return v" where v is ToInteger's result).
+        stored = Value::number(if integer == 0.0 { 0.0 } else { integer });
+        if !data.set_number(index, integer) {
+            return Err(InterpError::Throw(type_error_value(
+                "atomic store failed (detached or immutable buffer)",
+            )));
+        }
+    }
+    Ok(NativeResult::Value(stored))
+}
+
+fn atomics_exchange(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let access = atomics_access(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+        args.get(1).cloned().unwrap_or_default(),
+        AtomicAccessMode::Write,
+        AtomicValidate::Integer,
+    )?;
+    let data = &access.data;
+    let index = access.index;
+    let argument = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    let old = data.get(index).ok_or_else(|| {
+        InterpError::Throw(type_error_value("atomic exchange failed"))
+    })?;
+    let written = if data.kind.is_bigint() {
+        let value = atomics_to_bigint_u64(interp, modules, argument)?;
+        data.set_bigint(index, &js_runtime::value::JsBigInt::from_i64(value as i64))
+    } else {
+        let number = atomics_to_number(interp, modules, argument)?;
+        data.set_number(index, number)
+    };
+    if !written {
+        return Err(InterpError::Throw(type_error_value(
+            "atomic store failed (detached or immutable buffer)",
+        )));
+    }
+    Ok(NativeResult::Value(old))
+}
+
+fn atomics_compare_exchange(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let access = atomics_access(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+        args.get(1).cloned().unwrap_or_default(),
+        AtomicAccessMode::Write,
+        AtomicValidate::Integer,
+    )?;
+    let data = &access.data;
+    let index = access.index;
+    let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    let replacement = args.get(3).cloned().unwrap_or_else(Value::undefined);
+    let old = data.get(index).ok_or_else(|| {
+        InterpError::Throw(type_error_value("atomic compare-exchange failed"))
+    })?;
+    // Compare in the element's own representation: exact bit equality after
+    // reducing both sides to the element's width (NumberToRawBytes). The stored
+    // value is already wrapped by set_number; wrap the expected value the same
+    // way so e.g. an Int16 element holding 123456789 % 2^16 matches an expected
+    // of 123456789.
+    let matches = if data.kind.is_bigint() {
+        let expected_bits = atomics_to_bigint_u64(interp, modules, expected)?;
+        bigint_value_u64(&old) == expected_bits
+    } else {
+        let expected_number = atomics_to_number(interp, modules, expected)?;
+        let old_number = match old.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            _ => 0.0,
+        };
+        atomics_element_bits(old_number, data.kind)
+            == atomics_element_bits(expected_number, data.kind)
+    };
+    if matches {
+        let written = if data.kind.is_bigint() {
+            let value = atomics_to_bigint_u64(interp, modules, replacement)?;
+            data.set_bigint(index, &js_runtime::value::JsBigInt::from_i64(value as i64))
+        } else {
+            let number = atomics_to_number(interp, modules, replacement)?;
+            data.set_number(index, number)
+        };
+        if !written {
+            return Err(InterpError::Throw(type_error_value(
+                "atomic store failed (detached or immutable buffer)",
+            )));
+        }
+    }
+    Ok(NativeResult::Value(old))
+}
+
+fn atomics_is_lock_free(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    _this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    // Atomics.isLockFree(size): ToNumber(size) then ToInt32. Objects coerce
+    // through valueOf/toString (corner-cases.js hides values behind a recursive
+    // addition that yields the raw number). NaN / -1 / 3.14 all reduce to
+    // values outside {1, 2, 4, 8}.
+    let number = atomics_to_number(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+    )?;
+    // ToInt32: truncate then wrap mod 2^32.
+    let size = number.trunc().rem_euclid(4_294_967_296.0) as i32;
+    Ok(NativeResult::Value(Value::boolean(
+        matches!(size, 1 | 2 | 4 | 8),
+    )))
+}
+
+fn atomics_pause(
+    _interp: &mut Interpreter,
+    _modules: &BytecodeGraph<'_>,
+    _this: &Value,
+    _args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn atomics_notify(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    // Atomics.notify: ValidateIntegerTypedArray(typedArray, waitable=true)
+    // (Int32Array / BigInt64Array only), then ValidateAtomicAccess (length
+    // captured before index coercion), then ToInteger(count). A non-shared or
+    // immutable backing buffer still performs every coercion but returns 0 —
+    // there are no waiters to wake (single agent).
+    let access = atomics_access(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+        args.get(1).cloned().unwrap_or_default(),
+        AtomicAccessMode::Read,
+        AtomicValidate::Waitable,
+    )?;
+    // count: undefined → +∞ (wake everything); else ToInteger (Symbol →
+    // TypeError, a throwing valueOf propagates). A non-shared backing returns 0
+    // WITHOUT waking anyone (ECMA-262 Atomics.notify step 9), but index/count
+    // coercion still ran.
+    let count_arg = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    let c = if matches!(count_arg.data(), ValueData::Undefined) {
+        f64::INFINITY
+    } else {
+        atomics_to_integer(interp, modules, count_arg)?
+    };
+    if !access.is_shared {
+        return Ok(NativeResult::Value(Value::integer(0)));
+    }
+    // Wake at most `count` waitAsync waiters parked at this (buffer, byte
+    // index). The registered promise is fulfilled to "ok"; its reactions (the
+    // test's `.then`) drain as microtasks. count ≤ 0 wakes none.
+    let wake_limit = if c.is_nan() || c <= 0.0 {
+        0
+    } else if c.is_infinite() {
+        usize::MAX
+    } else {
+        c as usize
+    };
+    let storage_ptr = std::rc::Rc::as_ptr(&access.data.storage) as usize;
+    let byte_index = access.data.byte_offset + access.index * access.data.kind.bytes_per_element();
+    let key = (storage_ptr, byte_index);
+    let woken = interp.atomics_take_waiters(key);
+    let woken_count = woken.len().min(wake_limit);
+    for promise_value in woken.into_iter().take(woken_count) {
+        if let ValueData::Object(promise) = promise_value.data() {
+            fulfill_promise(interp, promise.clone(), Value::string("ok"));
+        }
+    }
+    Ok(NativeResult::Value(Value::integer(woken_count as i32)))
+}
+
+fn atomics_wait(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let access = atomics_access(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+        args.get(1).cloned().unwrap_or_default(),
+        AtomicAccessMode::Read,
+        AtomicValidate::WaitableShared,
+    )?;
+    let data = &access.data;
+    let index = access.index;
+    let old = data.get(index).ok_or_else(|| {
+        InterpError::Throw(type_error_value("atomic wait failed"))
+    })?;
+    let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    let equal = if data.kind.is_bigint() {
+        bigint_value_u64(&old) == atomics_to_bigint_u64(interp, modules, expected)?
+    } else {
+        let expected_number = atomics_to_number(interp, modules, expected)?;
+        let old_number = match old.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            _ => 0.0,
+        };
+        atomics_element_bits(old_number, data.kind)
+            == atomics_element_bits(expected_number, data.kind)
+    };
+    if !equal {
+        return Ok(NativeResult::Value(Value::string("not-equal")));
+    }
+    // The timeout argument is still ToNumber'd (a Symbol or throwing valueOf
+    // surfaces here, before the suspension check).
+    let timeout = args.get(3).cloned().unwrap_or_else(Value::undefined);
+    let _timeout = atomics_to_number(interp, modules, timeout)?;
+    // AgentCanSuspend() is false for this single-agent host: a blocking wait
+    // throws TypeError (ECMA-262 Atomics.wait step 7).
+    return Err(InterpError::Throw(type_error_value(
+        "Atomics.wait cannot suspend the current agent",
+    )));
+}
+
+fn atomics_wait_async(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let access = atomics_access(
+        interp,
+        modules,
+        args.first().cloned().unwrap_or_default(),
+        args.get(1).cloned().unwrap_or_default(),
+        AtomicAccessMode::Read,
+        AtomicValidate::WaitableShared,
+    )?;
+    let data = &access.data;
+    let index = access.index;
+    let old = data.get(index).ok_or_else(|| {
+        InterpError::Throw(type_error_value("atomic waitAsync failed"))
+    })?;
+    let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    let equal = if data.kind.is_bigint() {
+        bigint_value_u64(&old) == atomics_to_bigint_u64(interp, modules, expected)?
+    } else {
+        let expected_number = atomics_to_number(interp, modules, expected)?;
+        let old_number = match old.data() {
+            ValueData::Integer(value) => *value as f64,
+            ValueData::Number(value) => *value,
+            _ => 0.0,
+        };
+        atomics_element_bits(old_number, data.kind)
+            == atomics_element_bits(expected_number, data.kind)
+    };
+    // The timeout is ToNumber'd (Symbol → TypeError, throwing valueOf
+    // propagates) even when the wait is immediately satisfiable.
+    let timeout = args.get(3).cloned().unwrap_or_else(Value::undefined);
+    let timeout_number = atomics_to_number(interp, modules, timeout)?;
+    // DoWait step 6-7: NaN → +∞, else t = max(q, 0). A zero (or sub-zero →
+    // clamped-to-zero) timeout with a matching value returns "timed-out"
+    // synchronously — `{ async: false, value: "timed-out" }`.
+    let t = if timeout_number.is_nan() {
+        f64::INFINITY
+    } else {
+        timeout_number.max(0.0)
+    };
+    if !equal {
+        return Ok(NativeResult::Value(AtomicsWaitAsyncResult::result_object(
+            interp,
+            modules,
+            false,
+            "not-equal",
+            None,
+        )?));
+    }
+    if t == 0.0 {
+        return Ok(NativeResult::Value(AtomicsWaitAsyncResult::result_object(
+            interp,
+            modules,
+            false,
+            "timed-out",
+            None,
+        )?));
+    }
+    // Value matches and the timeout is positive/infinite: the wait suspends.
+    // Register a waiter on this (buffer, byte index) and return
+    // `{ async: true, value: <pending promise> }`. A later Atomics.notify
+    // fulfills it to "ok"; a finite positive timeout is not modeled (no timer
+    // thread), so such tests rely on notify or are skipped.
+    let promise = new_promise(interp);
+    let storage_ptr = std::rc::Rc::as_ptr(&data.storage) as usize;
+    let byte_index = data.byte_offset + index * data.kind.bytes_per_element();
+    interp.atomics_register_waiter(
+        (storage_ptr, byte_index),
+        Value::object(promise.clone()),
+    );
+    Ok(NativeResult::Value(AtomicsWaitAsyncResult::result_object(
+        interp,
+        modules,
+        true,
+        "", // status unused in async branch; promise already pending
+        Some(promise),
+    )?))
+}
+
+/// `Atomics.waitAsync` result record: `{ async: bool, value: string }`.
+/// The async variant wraps a promise — either a pending waiter (registered for a
+/// later Atomics.notify) or an already-fulfilled promise. The sync variant
+/// returns the object directly.
+struct AtomicsWaitAsyncResult;
+
+impl AtomicsWaitAsyncResult {
+    fn result_object(
+        interp: &mut Interpreter,
+        modules: &BytecodeGraph<'_>,
+        is_async: bool,
+        status: &str,
+        waiter: Option<js_runtime::object::JsObject>,
+    ) -> Result<Value, InterpError> {
+        if is_async {
+            // The suspended-wait branch supplies a pending promise; the
+            // immediately-satisfiable branch (value never equals) uses a fresh
+            // fulfilled promise.
+            let promise = match waiter {
+                Some(p) => p,
+                None => {
+                    let p = new_promise(interp);
+                    p.borrow_mut().promise.as_mut().unwrap().state =
+                        PromiseState::Fulfilled(Value::string(status));
+                    p
+                }
+            };
+            let obj = js_runtime::object::ObjectData::new_handle();
+            {
+                let mut object = obj.borrow_mut();
+                object.properties.insert(
+                    "async".to_string(),
+                    PropertyDescriptor::data(Value::boolean(true)),
+                );
+                object.properties.insert(
+                    "value".to_string(),
+                    PropertyDescriptor::data(Value::object(promise.clone())),
+                );
+            }
+            let _ = modules;
+            return Ok(Value::object(obj));
+        }
+        let obj = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut object = obj.borrow_mut();
+            object.properties.insert(
+                "async".to_string(),
+                PropertyDescriptor::data(Value::boolean(false)),
+            );
+            object.properties.insert(
+                "value".to_string(),
+                PropertyDescriptor::data(Value::string(status)),
+            );
+        }
+        Ok(Value::object(obj))
+    }
+}
+
+// ---- AsyncDisposableStack async disposal -----------------------------------
+
+/// AsyncDisposableStack.prototype.disposeAsync. Requires the async-stack
+/// internal slot (TypeError, rejected — not a synchronous throw — when absent),
+/// returns a resolved promise when already disposed, otherwise transitions to
+/// Disposed synchronously and runs the LIFO disposal loop, settling the
+/// returned promise with `undefined` on clean disposal or with the aggregated
+/// `%SuppressedError%` (or single error) on failure.
+fn async_disposable_stack_dispose_async(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    this: &Value,
+    _args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    // Receivers without the slot (including non-objects) reject the promise.
+    let data = match crate::interp::obj_as_object(this)
+        .map(|o| o.borrow().async_disposable_stack.clone())
+    {
+        Some(Some(data)) => data,
+        _ => {
+            return Ok(NativeResult::Value(promise_rejected(
+                interp,
+                type_error_value(
+                    "AsyncDisposableStack.prototype.disposeAsync receiver is not a valid AsyncDisposableStack",
+                ),
+            )))
+        }
+    };
+    if data.state == js_runtime::object::DisposableState::Disposed {
+        return Ok(NativeResult::Value(promise_resolved(interp, modules, Value::undefined())?));
+    }
+    // Mark disposed synchronously (per spec) so re-entrant calls resolve.
+    crate::interp::obj_as_object(this)
+        .expect("valid async stack receiver")
+        .borrow_mut()
+        .async_disposable_stack = Some(js_runtime::object::DisposableStackData {
+        state: js_runtime::object::DisposableState::Disposed,
+        resources: Vec::new(),
+    });
+    let resources = data.resources;
+    // Run the LIFO loop. Each async disposer's result is awaited: a rejected
+    // promise (or synchronous throw) aggregates into the `%SuppressedError%`
+    // chain while later records still dispose.
+    let mut accumulated: Option<Value> = None;
+    // DisposeResources needsAwait/hasAwaited (spec §DisposeResources): an async
+    // record with an empty method (nullish `await using` value) sets needsAwait;
+    // a real Await sets hasAwaited. When only empty records were seen, a single
+    // trailing `Await(undefined)` forces a microtask before the result promise
+    // settles.
+    let mut needs_await = false;
+    let mut has_awaited = false;
+    for record in resources.into_iter().rev() {
+        let this = if record.resource.is_nullish() {
+            Value::undefined()
+        } else {
+            record.resource.clone()
+        };
+        // Dispose the record. An async record whose method is missing (an
+        // `await using x = null`) still awaits `undefined` — handled below.
+        let result = match &record.method {
+            Some(method) => {
+                if matches!(record.kind, js_runtime::value::DisposeKind::Async) {
+                    has_awaited = true;
+                }
+                match interp.call_value(modules, method.clone(), Vec::new(), this) {
+                    Ok(value) => value,
+                    Err(InterpError::Throw(v)) => {
+                        accumulated = Some(match accumulated.take() {
+                            Some(prev) => make_suppressed_error(v, prev),
+                            None => v,
+                        });
+                        continue;
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            None => {
+                if matches!(record.kind, js_runtime::value::DisposeKind::Async) {
+                    needs_await = true;
+                }
+                Value::undefined()
+            }
+        };
+        // Await the disposer result: an already-rejected promise seeds the
+        // aggregation chain (its reason is used as-is; spec Dispose step 3a
+        // Await propagates the rejection).
+        if matches!(record.kind, js_runtime::value::DisposeKind::Async) {
+            if let Some(AwaitedPromise::Rejected(reason)) = promise_result(&result) {
+                accumulated = Some(match accumulated.take() {
+                    Some(prev) => make_suppressed_error(reason, prev),
+                    None => reason,
+                });
+            }
+        }
+    }
+    // spec DisposeResources step 4: needsAwait && !hasAwaited → Await(undefined).
+    // Settle a pending capability promise one microtask later so `.then`
+    // callbacks observe the awaited turn.
+    if needs_await && !has_awaited {
+        let ctor = interp
+            .promise_constructor()
+            .ok_or_else(|| InterpError::Internal("missing Promise constructor".into()))?;
+        let (promise, _resolve, _reject) = new_promise_capability(interp, modules, &ctor)?;
+        let result = crate::interp::obj_as_object(&promise)
+            .expect("capability promise is an object")
+            .clone();
+        let reaction = PromiseReaction {
+            on_fulfilled: None,
+            on_rejected: None,
+            result,
+            await_id: None,
+            promise_all: None,
+            promise_all_settled: None,
+            promise_any: None,
+        };
+        let (argument, rejected) = match accumulated {
+            None => (Value::undefined(), false),
+            Some(error) => (error, true),
+        };
+        interp.enqueue_promise_job(crate::interp::PromiseJob::Reaction {
+            reaction,
+            argument,
+            rejected,
+        });
+        return Ok(NativeResult::Value(promise));
+    }
+    match accumulated {
+        None => Ok(NativeResult::Value(promise_resolved(interp, modules, Value::undefined())?)),
+        Some(error) => Ok(NativeResult::Value(promise_rejected(interp, error))),
+    }
+}
+
 pub(crate) fn promise_result(value: &Value) -> Option<AwaitedPromise> {
     let promise = promise_object(value)?;
     let state = promise.borrow().promise.as_ref().unwrap().state.clone();
@@ -6379,6 +8821,8 @@ pub(crate) fn resolve_promise(
             result: promise,
             await_id: None,
             promise_all: None,
+            promise_all_settled: None,
+            promise_any: None,
         };
         let state = {
             let mut source = source.borrow_mut();
@@ -6488,6 +8932,8 @@ pub(crate) fn register_await_reaction(
         result: new_promise(interp),
         await_id: Some(await_id),
         promise_all: None,
+        promise_all_settled: None,
+        promise_any: None,
     };
     let state = {
         let mut object = promise.borrow_mut();
@@ -6518,13 +8964,37 @@ pub(crate) fn register_await_reaction(
 fn promise_resolve(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,
+    this: &Value,
     args: Vec<Value>,
 ) -> Result<Value, InterpError> {
     let value = args.into_iter().next().unwrap_or_else(Value::undefined);
-    // `Promise.resolve(x)` IS `PromiseResolve(%Promise%, x)` — share the
-    // species-aware path so the observable `constructor` lookup and abrupt
-    // propagation match `await` and the Async-from-Sync continuation exactly.
-    promise_resolved(interp, modules, value)
+    // `Promise.resolve(x)` is `PromiseResolve(this, x)` (ES 27.2.4.5). With a
+    // plain `%Promise%` receiver this reduces to `promise_resolved`; a custom
+    // receiver (Promise.resolve.call(C, x), or a combinator calling C.resolve)
+    // must construct through C so subclass side effects are observable — e.g.
+    // test262 capability-resolve-throws-reject where P's executor runs twice.
+    let ctor = interp.promise_constructor().clone();
+    if ctor
+        .as_ref()
+        .is_some_and(|base| same_value(base, this))
+    {
+        return promise_resolved(interp, modules, value);
+    }
+    if promise_object(&value).is_some() {
+        // IsPromise(value) → observable constructor lookup.
+        let value_ctor = interp.get_property_value(
+            modules,
+            &value,
+            &Value::string("constructor"),
+            &value,
+        )?;
+        if same_value(&value_ctor, this) {
+            return Ok(value);
+        }
+    }
+    let (promise, resolve, _reject) = new_promise_capability(interp, modules, this)?;
+    interp.call_value(modules, resolve, vec![value], Value::undefined())?;
+    Ok(promise)
 }
 
 fn create_proxy(target: Value, handler: Value) -> Result<Value, InterpError> {
@@ -6661,6 +9131,8 @@ fn promise_then(
         result: new_promise(interp),
         await_id: None,
         promise_all: None,
+        promise_all_settled: None,
+        promise_any: None,
     };
     let state = {
         let mut object = promise.borrow_mut();
@@ -6781,6 +9253,169 @@ fn promise_all_resolve_element(
     Ok(NativeResult::Value(Value::undefined()))
 }
 
+/// Build the `{status, value|reason}` record a Promise.allSettled element writes
+/// into the shared values list (spec: Promise.allSettled Resolve/Reject Element
+/// Functions steps 9-12). `status` is "fulfilled" (value) or "rejected"
+/// (reason); each property is a CreateDataProperty (writable/enumerable/
+/// configurable all true), matching the ordinary data property.
+fn make_settled_record(interp: &Interpreter, status: &str, value: Value) -> Value {
+    let object = js_runtime::object::ObjectData::new_handle();
+    object.borrow_mut().proto = interp.object_prototype();
+    object.borrow_mut().insert_string_property(
+        "status".into(),
+        js_runtime::object::PropertyDescriptor::data(Value::string(status)),
+    );
+    object.borrow_mut().insert_string_property(
+        if status == "fulfilled" { "value" } else { "reason" }.into(),
+        js_runtime::object::PropertyDescriptor::data(value),
+    );
+    Value::object(object)
+}
+
+/// The `Promise.allSettled` RESOLVE element function. Writes
+/// `{status:"fulfilled", value:x}` into `values[index]` and settles the result
+/// array once all elements are settled. Guarded by [[AlreadyCalled]].
+fn promise_all_settled_resolve_element(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let element = function.promise_all_settled.clone().ok_or_else(|| {
+        InterpError::Internal("Promise.allSettled resolve element lost its state".into())
+    })?;
+    let completed = {
+        let mut state = element.state.borrow_mut();
+        if state.already_called[element.index] {
+            None
+        } else {
+            state.already_called[element.index] = true;
+            let value = args.into_iter().next().unwrap_or_else(Value::undefined);
+            state.values[element.index] = make_settled_record(interp, "fulfilled", value);
+            state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                InterpError::Internal("Promise.allSettled remaining count underflowed".into())
+            })?;
+            (state.remaining == 0).then(|| (state.resolve.clone(), state.values.clone()))
+        }
+    };
+    if let Some((resolve, values)) = completed {
+        let array = make_array(values, interp.array_prototype());
+        interp.call_value(modules, resolve, vec![array], Value::undefined())?;
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+/// The `Promise.allSettled` REJECT element function. Writes
+/// `{status:"rejected", reason:x}` into `values[index]` and settles the result
+/// array once all elements are settled. allSettled NEVER rejects early.
+fn promise_all_settled_reject_element(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let element = function.promise_all_settled.clone().ok_or_else(|| {
+        InterpError::Internal("Promise.allSettled reject element lost its state".into())
+    })?;
+    let completed = {
+        let mut state = element.state.borrow_mut();
+        if state.already_called[element.index] {
+            None
+        } else {
+            state.already_called[element.index] = true;
+            let reason = args.into_iter().next().unwrap_or_else(Value::undefined);
+            state.values[element.index] = make_settled_record(interp, "rejected", reason);
+            state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                InterpError::Internal("Promise.allSettled remaining count underflowed".into())
+            })?;
+            (state.remaining == 0).then(|| (state.resolve.clone(), state.values.clone()))
+        }
+    };
+    if let Some((resolve, values)) = completed {
+        let array = make_array(values, interp.array_prototype());
+        interp.call_value(modules, resolve, vec![array], Value::undefined())?;
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+/// The `Promise.any` RESOLVE element function (spec
+/// CreatePromiseAnyResolveElementFunction). The first fulfillment invokes the
+/// capability resolve with the fulfilled value; because the result promise is
+/// not yet settled this wins. If the (possibly user-supplied) capability resolve
+/// throws, the abrupt completion is forwarded to the capability reject — so a
+/// throwing custom resolve still rejects the result promise (test262
+/// capability-resolve-throws-reject). Guarded by [[AlreadyCalled]]; a
+/// rejection never routes here (its handler is the reject element).
+fn promise_any_resolve_element(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let element = function.promise_any.clone().ok_or_else(|| {
+        InterpError::Internal("Promise.any resolve element lost its state".into())
+    })?;
+    let (resolve, reject) = {
+        let mut state = element.state.borrow_mut();
+        if state.already_called[element.index] {
+            (None, None)
+        } else {
+            state.already_called[element.index] = true;
+            (Some(state.resolve.clone()), Some(state.reject.clone()))
+        }
+    };
+    if let (Some(resolve), Some(reject)) = (resolve, reject) {
+        let value = args.into_iter().next().unwrap_or_else(Value::undefined);
+        if let Err(InterpError::Throw(reason)) =
+            interp.call_value(modules, resolve, vec![value], Value::undefined())
+        {
+            let _ = interp.call_value(modules, reject, vec![reason], Value::undefined());
+        }
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+/// The `Promise.any` REJECT element function. Accumulates the rejection reason
+/// into `errors[index]`; when all elements have rejected (remaining == 0),
+/// rejects the result promise with a fresh AggregateError. Guarded by
+/// [[AlreadyCalled]]. A fulfillment never routes here (its handler is the
+/// resolve element).
+fn promise_any_reject_element(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let element = function.promise_any.clone().ok_or_else(|| {
+        InterpError::Internal("Promise.any reject element lost its state".into())
+    })?;
+    let completed = {
+        let mut state = element.state.borrow_mut();
+        if state.already_called[element.index] {
+            None
+        } else {
+            state.already_called[element.index] = true;
+            let reason = args.into_iter().next().unwrap_or_else(Value::undefined);
+            state.errors[element.index] = reason;
+            state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                InterpError::Internal("Promise.any remaining count underflowed".into())
+            })?;
+            (state.remaining == 0).then(|| (state.reject.clone(), state.errors.clone()))
+        }
+    };
+    if let Some((reject, errors)) = completed {
+        let array = make_array(errors, interp.array_prototype());
+        let aggregate_error = aggregate_error_create(
+            interp,
+            modules,
+            &[array],
+            active_error_prototype("AggregateError"),
+        )?;
+        interp.call_value(modules, reject, vec![aggregate_error], Value::undefined())?;
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
 fn promise_capability_executor(
     function: &JsFunction,
     args: Vec<Value>,
@@ -6789,8 +9424,17 @@ fn promise_capability_executor(
         InterpError::Internal("Promise capability executor lost its record".into())
     })?;
     let mut capability = capability.borrow_mut();
-    if capability.properties.contains_key("resolve") || capability.properties.contains_key("reject")
-    {
+    // GetCapabilitiesExecutor steps 3–4: only a NON-undefined stored resolve or
+    // reject triggers the "already called" TypeError. `executor()` and
+    // `executor(undefined, undefined)` are legal and simply overwrite the
+    // capability slots (test262 capability-executor-called-twice).
+    let read = |name: &str| match capability.properties.get(name) {
+        Some(PropertyDescriptor::Data { value, .. }) => Some(value.clone()),
+        _ => None,
+    };
+    let already_called = matches!(read("resolve"), Some(value) if !value.is_undefined())
+        || matches!(read("reject"), Some(value) if !value.is_undefined());
+    if already_called {
         return Err(InterpError::Throw(type_error_value(
             "Promise capability executor was called more than once",
         )));
@@ -6885,7 +9529,7 @@ pub(crate) fn resolving_functions(promise: &JsObject) -> (Value, Value) {
     )
 }
 
-fn type_error_value(message: &str) -> Value {
+pub(crate) fn type_error_value(message: &str) -> Value {
     error_ctor(&Value::undefined(), &[Value::string(message)], "TypeError")
 }
 
@@ -11225,6 +13869,31 @@ fn nonshared_array_buffer_storage(
     Ok(storage)
 }
 
+/// `$262.detachArrayBuffer(arrayBuffer)` — the Test262 host hook for
+/// DetachArrayBuffer (§25.1.6.3). Detaches a non-shared ArrayBuffer: clears the
+/// backing store, marks it detached, and clears any resizability so every view
+/// reports length 0 and subsequent element access throws. Shared buffers are
+/// rejected (a SAB cannot be detached).
+fn test262_detach_array_buffer(
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let arg = args.first().cloned().unwrap_or_else(Value::undefined);
+    let storage = nonshared_array_buffer_storage(&arg)?;
+    {
+        let mut data = storage.borrow_mut();
+        if data.detached {
+            // Detaching an already-detached buffer is a no-op.
+            return Ok(NativeResult::Value(Value::undefined()));
+        }
+        data.bytes.clear();
+        data.detached = true;
+        data.max_byte_length = None;
+    }
+    let _ = this;
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
 fn validate_transfer_source(
     storage: &js_runtime::object::ArrayBufferStore,
 ) -> Result<(), InterpError> {
@@ -12822,41 +15491,109 @@ fn object_to_string_tag_value(
     module: &BytecodeGraph<'_>,
     this: &Value,
 ) -> Result<String, InterpError> {
-    Ok(match this.data() {
-        ValueData::Undefined => "Undefined".to_string(),
-        ValueData::Null => "Null".to_string(),
-        ValueData::Integer(_) | ValueData::Number(_) => "Number".to_string(),
-        ValueData::String(_) => "String".to_string(),
-        ValueData::Boolean(_) => "Boolean".to_string(),
-        ValueData::Symbol(_) => "Symbol".to_string(),
-        ValueData::BigInt(_) => "BigInt".to_string(),
-        ValueData::Function(_) => "Function".to_string(),
-        ValueData::Generator(generator, _) => {
-            if generator.borrow().is_async {
-                "AsyncGenerator".to_string()
-            } else {
-                "Generator".to_string()
+    // ECMA-262 §20.1.3.6 steps 1-2: undefined and null return their names
+    // directly (ToObject would throw, and there is nothing to walk for
+    // @@toStringTag — even `%ObjectPrototype%` has no such own tag).
+    if this.is_undefined() {
+        return Ok("Undefined".to_string());
+    }
+    if this.is_null() {
+        return Ok("Null".to_string());
+    }
+    // Step 3-14 compute the builtin tag from INTERNAL SLOTS ONLY — never from
+    // the VM's `class` name. A `class` carries virtual tags that are not slots
+    // (Math, JSON, Map/Set, the iterators, Promise, the Temporal types, ...);
+    // those classify via the observable `@@toStringTag` Get below, exactly like
+    // user objects, so nulling or deleting their tag must fall back to
+    // "Object". Only genuine spec internal slots (or their faithful engine
+    // equivalents) map to a builtin tag:
+    //   - Array exotic objects   -> "Array"     (IsArray unwraps proxies)
+    //   - Callable objects       -> "Function"  (IsCallable unwraps proxies)
+    //   - Arguments exotic       -> "Arguments" ([[ParameterMap]])
+    //   - Error instances        -> their error class ([[ErrorData]])
+    //   - primitive wrappers     -> "Number"/"String"/"Boolean"
+    //                             ([[NumberData]]/[[StringData]]/[[BooleanData]])
+    //   - Date                   -> "Date"      ([[DateValue]])
+    //   - RegExp                 -> "RegExp"    ([[RegExpMatcher]] etc.)
+    //   - everything else        -> "Object"
+    // IsArray / IsCallable recurse through Proxy exotic objects to their
+    // [[ProxyTarget]], but a Proxy has NO other internal slots (§10.5.1), so a
+    // non-array/non-callable proxy reports "Object" no matter what its target
+    // carries — matching node: `new Proxy(new Error(), {})` is "[object Object]".
+    let builtin_tag = if interp.is_array_value(this)? {
+        "Array".to_string()
+    } else if interp.is_callable_value(this)? {
+        "Function".to_string()
+    } else {
+        // A primitive receiver has no internal slots of its own; box it to the
+        // family wrapper so the [[XxxData]] slot is readable. (Number/String/
+        // Boolean wrappers carry the slot; Symbol/BigInt do not — their tag is
+        // a data property observed through the Get below.)
+        let object = match this.data() {
+            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(..) => {
+                this.clone()
             }
-        }
-        ValueData::Object(o) => {
-            let tag = interp.get_property_value(
-                module,
-                this,
-                &Value::symbol(js_runtime::value::JsSymbol::to_string_tag()),
-                this,
-            )?;
-            if let ValueData::String(s) = tag.data() {
-                s.as_str().to_string()
-            } else {
-                let class = o.borrow().class;
-                if class.is_empty() {
-                    "Object".to_string()
-                } else {
-                    class.to_string()
-                }
+            _ => match interp.to_object(this) {
+                Ok(wrapper) => wrapper,
+                Err(_) => return Ok("Object".to_string()),
+            },
+        };
+        let Some(data) = crate::interp::obj_as_object(&object).map(|o| o.borrow()) else {
+            return Ok("Object".to_string());
+        };
+        // Primitive wrappers: the boxed [[XxxData]] slot, not the class.
+        if let Some(slot) = &data.primitive_slot {
+            match slot.brand {
+                js_runtime::object::PrimitiveBrand::Number => "Number".to_string(),
+                js_runtime::object::PrimitiveBrand::String => "String".to_string(),
+                js_runtime::object::PrimitiveBrand::Boolean => "Boolean".to_string(),
+                // Symbol / BigInt wrappers have NO internal slot (§6.1.6.x):
+                // their tags are data properties on %SymbolPrototype% /
+                // %BigIntPrototype%, observed through the Get below. If a user
+                // nulls/deletes them, the builtin tag is "Object".
+                js_runtime::object::PrimitiveBrand::Symbol
+                | js_runtime::object::PrimitiveBrand::BigInt => "Object".to_string(),
             }
+        } else if data.arguments.is_some() {
+            "Arguments".to_string()
+        } else if data.class.ends_with("Error") {
+            // §20.1.3.6 step 8: `if O has an [[ErrorData]] internal slot, set
+            // builtinTag to "Error"`. EVERY Error subtype (TypeError, RangeError,
+            // AggregateError, ...) shares the [[ErrorData]] slot, so they all
+            // classify as "Error" — NOT as their specific class name (matching
+            // V8: `toString.call(new TypeError())` is "[object Error]").
+            // `error_ctor` tags the instance class as the specific subtype
+            // ("TypeError", "RangeError", ...) which all carry the [[ErrorData]]
+            // slot; the builtin tag is "Error" regardless of the subtype.
+            "Error".to_string()
+        } else if data.date_value.is_some() {
+            "Date".to_string()
+        } else if data.regexp.is_some() {
+            "RegExp".to_string()
+        } else {
+            "Object".to_string()
         }
-    })
+    };
+    // Step 15-17: an observable Get of @@toStringTag wins, and is evaluated on
+    // EVERY receiver — including primitives, which box to their wrapper and
+    // walk the CURRENT realm's family prototype (so a user write to
+    // `Number.prototype[Symbol.toStringTag]` changes `toString.call(0)`). A
+    // generator function's %GeneratorFunctionPrototype% carries
+    // @@toStringTag = "GeneratorFunction", so `toString.call(function*(){})`
+    // is "[object GeneratorFunction]" even though IsCallable is true. On a
+    // Proxy the Get goes through the get trap / forwards to the target's
+    // chain. Only if the tag is not a String is the builtin tag used.
+    let tag = interp.get_property_value(
+        module,
+        this,
+        &Value::symbol(js_runtime::value::JsSymbol::to_string_tag()),
+        this,
+    )?;
+    if let ValueData::String(s) = tag.data() {
+        Ok(s.as_str().to_string())
+    } else {
+        Ok(builtin_tag)
+    }
 }
 
 /// `Array.prototype.toString` (ECMA-262 §23.1.3.30): ToObject(this), then
@@ -13430,6 +16167,9 @@ pub(crate) fn construct_builtin(
         FUNCTION_CTOR => return dynamic_function(interp, modules, args.to_vec()).map(Some),
         GENERATOR_FUNCTION_CTOR => {
             return dynamic_generator_function(interp, modules, args.to_vec()).map(Some)
+        }
+        ASYNC_FUNCTION_CTOR => {
+            return dynamic_async_function(interp, modules, args.to_vec()).map(Some)
         }
         ASYNC_GENERATOR_FUNCTION_CTOR => {
             return dynamic_async_generator_function(interp, modules, args.to_vec()).map(Some)
@@ -17157,6 +19897,7 @@ fn native_has_construct(id: u16) -> bool {
             | OBJECT_CTOR
             | FUNCTION_CTOR
             | GENERATOR_FUNCTION_CTOR
+            | ASYNC_FUNCTION_CTOR
             | ASYNC_GENERATOR_FUNCTION_CTOR
             | PROXY_CTOR
             | REGEXP_CTOR
@@ -17174,6 +19915,9 @@ fn native_has_construct(id: u16) -> bool {
             | TEMPORAL_PLAIN_TIME_CTOR
             | TEMPORAL_INSTANT_CTOR
             | TEMPORAL_ZONED_DATE_TIME_CTOR
+            | DISPOSABLE_STACK_CTOR
+            | ASYNC_DISPOSABLE_STACK_CTOR
+            | SHADOW_REALM_CTOR
     )
 }
 
@@ -17226,6 +19970,14 @@ fn dynamic_generator_function(
     dynamic_function_kind(interp, module, args, DynamicFunctionKind::Generator)
 }
 
+fn dynamic_async_function(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: Vec<Value>,
+) -> Result<Value, InterpError> {
+    dynamic_function_kind(interp, module, args, DynamicFunctionKind::Async)
+}
+
 fn dynamic_async_generator_function(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -17238,6 +19990,7 @@ fn dynamic_async_generator_function(
 enum DynamicFunctionKind {
     Normal,
     Generator,
+    Async,
     AsyncGenerator,
 }
 
@@ -17262,6 +20015,7 @@ fn dynamic_function_kind(
     let prefix = match kind {
         DynamicFunctionKind::Normal => "function",
         DynamicFunctionKind::Generator => "function*",
+        DynamicFunctionKind::Async => "async function",
         DynamicFunctionKind::AsyncGenerator => "async function*",
     };
     let source = format!("({prefix} anonymous({parameters}) {{\n{body}\n}})");
@@ -17433,6 +20187,41 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             js_runtime::value::JsSymbol::to_string_tag().id,
             PropertyDescriptor::Data {
                 value: Value::string("Math"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        drop(object);
+        value
+    });
+
+    globals.insert("Atomics".to_string(), {
+        let value = namespace(vec![
+            ("add", native_fn_with_length("add", ATOMICS_ADD, 3)),
+            ("and", native_fn_with_length("and", ATOMICS_AND, 3)),
+            ("compareExchange", native_fn_with_length("compareExchange", ATOMICS_COMPARE_EXCHANGE, 4)),
+            ("exchange", native_fn_with_length("exchange", ATOMICS_EXCHANGE, 3)),
+            ("isLockFree", native_fn_with_length("isLockFree", ATOMICS_IS_LOCK_FREE, 1)),
+            ("load", native_fn_with_length("load", ATOMICS_LOAD, 2)),
+            ("notify", native_fn_with_length("notify", ATOMICS_NOTIFY, 3)),
+            ("or", native_fn_with_length("or", ATOMICS_OR, 3)),
+            ("pause", native_fn_with_length("pause", ATOMICS_PAUSE, 0)),
+            ("store", native_fn_with_length("store", ATOMICS_STORE, 3)),
+            ("sub", native_fn_with_length("sub", ATOMICS_SUB, 3)),
+            ("wait", native_fn_with_length("wait", ATOMICS_WAIT, 4)),
+            ("waitAsync", native_fn_with_length("waitAsync", ATOMICS_WAIT_ASYNC, 4)),
+            ("xor", native_fn_with_length("xor", ATOMICS_XOR, 3)),
+        ]);
+        let object = obj_as_object(&value).expect("Atomics namespace must be an object");
+        let mut object = object.borrow_mut();
+        object.class = "Atomics";
+        object.symbol_properties.insert(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("Atomics"),
                 attr: Attribute {
                     writable: false,
                     enumerable: false,
@@ -17779,6 +20568,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("resolve", PROMISE_RESOLVE, 1),
             ("reject", PROMISE_REJECT, 1),
             ("all", PROMISE_ALL, 1),
+            ("allSettled", PROMISE_ALL_SETTLED, 1),
+            ("race", PROMISE_RACE, 1),
+            ("any", PROMISE_ANY, 1),
+            ("try", PROMISE_TRY, 1),
         ],
     );
     globals.insert("Promise".to_string(), promise_ctor);
@@ -18523,7 +21316,7 @@ fn define_non_enumerable_data(obj: &Value, key: &str, value: Value) {
     );
 }
 
-fn active_error_prototype(name: &str) -> Option<Value> {
+pub(crate) fn active_error_prototype(name: &str) -> Option<Value> {
     ERROR_PROTOTYPES.with(|cell| cell.borrow().get(name).cloned())
 }
 
@@ -19124,6 +21917,22 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     }
     let assert_value = Value::function(assert);
     let test262_error_value = native_fn("Test262Error", TEST262_ERROR_CTOR);
+    // `Test262Error.thrower` — a static function that throws a fresh
+    // Test262Error. Upstream `sta.js` defines it, and Promise combinator tests
+    // use it directly (`executor(resolve, Test262Error.thrower)`, `Promise.resolve
+    // = Test262Error.thrower`), so the native replacement must surface it too.
+    test262_error_value
+        .as_function()
+        .expect("Test262Error native fn")
+        .object
+        .borrow_mut()
+        .insert_string_property(
+            "thrower".into(),
+            js_runtime::object::PropertyDescriptor::data(native_fn(
+                "thrower",
+                TEST262_ERROR_THROWER,
+            )),
+        );
     // Mirror the per-error setup `install_globals` does for the native error
     // constructors: back-link `Test262Error.prototype.constructor = Test262Error`
     // and register the prototype in the name→prototype cache. The `new`
@@ -19193,6 +22002,14 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
             "createRealm",
             TEST262_CREATE_REALM,
             0,
+        )),
+    );
+    dollar_262.borrow_mut().properties.insert(
+        "detachArrayBuffer".into(),
+        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
+            "detachArrayBuffer",
+            TEST262_DETACH_ARRAY_BUFFER,
+            1,
         )),
     );
     let dollar_262_value = Value::object(dollar_262);
@@ -19764,7 +22581,10 @@ fn num_to_string(this: &Value, radix: i64) -> Result<NativeResult, InterpError> 
         ValueData::Number(x) => *x,
         _ => f64::NAN,
     };
-    if radix == 10 {
+    if radix == 10 || n.is_nan() || n.is_infinite() {
+        // §6.1.6.1 Number::toString: NaN, +∞ and -∞ are returned verbatim in
+        // every radix ("NaN" / "Infinity" / "-Infinity"), never run through
+        // the radix digit conversion.
         return Ok(NativeResult::Value(Value::string(format_number_simple(n))));
     }
     let int_part = n.trunc() as i64;
@@ -24654,6 +27474,25 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
             js_runtime::value::JsSymbol::to_primitive().id,
             PropertyDescriptor::Data {
                 value: Value::function(to_prim),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        // `%SymbolPrototype%.description` — an own accessor whose getter's
+        // `.name` is "get description" (prop-desc assertions check it).
+        let mut getter = JsFunction::new("get description", 0, 0);
+        getter.native = Some(SYMBOL_PROTO_DESCRIPTION);
+        if let Some(function_proto) = realm.function_proto.clone() {
+            getter.object.borrow_mut().proto = Some(function_proto);
+        }
+        symbol_proto.borrow_mut().insert_string_property(
+            "description".into(),
+            PropertyDescriptor::Accessor {
+                get: Some(Value::function(getter)),
+                set: None,
                 attr: Attribute {
                     writable: false,
                     enumerable: false,

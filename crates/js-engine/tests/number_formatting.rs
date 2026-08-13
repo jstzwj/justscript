@@ -106,3 +106,22 @@ assert.throws(TypeError, () => Math.log10(1n));
 "#,
     ));
 }
+
+#[test]
+fn to_string_radix_preserves_nan_and_infinities() {
+    assert!(pass(
+        r#"
+// §6.1.6.1 Number::toString: NaN and ±∞ are returned verbatim in every radix.
+assert.sameValue((new Number(NaN)).toString(2), "NaN");
+assert.sameValue(NaN.toString(16), "NaN");
+assert.sameValue((new Number(Infinity)).toString(3), "Infinity");
+assert.sameValue(Infinity.toString(36), "Infinity");
+assert.sameValue((new Number(-Infinity)).toString(2), "-Infinity");
+assert.sameValue((-Infinity).toString(8), "-Infinity");
+// Ordinary radix conversion still works.
+assert.sameValue((new Number(255)).toString(16), "ff");
+assert.sameValue((new Number(3.5)).toString(2), "11.1");
+assert.sameValue((new Number(0)).toString(2), "0");
+"#,
+    ));
+}

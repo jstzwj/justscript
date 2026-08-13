@@ -341,6 +341,8 @@ const SUPPORTED_INCLUDES: &[&str] = &[
     "propertyHelper.js",
     "isConstructor.js",
     "deepEqual.js",
+    "testAtomics.js",
+    "nans.js",
 ];
 
 /// Harness files that must be evaluated as independent Scripts before the test
@@ -355,6 +357,8 @@ const PREAMBLE_INCLUDES: &[&str] = &[
     "propertyHelper.js",
     "isConstructor.js",
     "deepEqual.js",
+    "testAtomics.js",
+    "nans.js",
 ];
 
 /// Features backed by proposals this engine has not implemented. Tests
@@ -693,12 +697,23 @@ pub fn classify_runtime(fm: &Option<FrontMatter>) -> (Option<RuntimeExpect>, Opt
         Some(NegativePhase::Resolution) => {}
         _ => {}
     }
-    // Flags we can't honour.
+    // Flags we can't honour. `CanBlock` is host capability: this engine runs
+    // single-threaded and cannot suspend an agent, so `[[CanBlock]]` is false.
+    // Tests that require a blockable agent (`CanBlockIsTrue`, e.g. waiting for a
+    // real timeout) are skipped up front; `CanBlockIsFalse` tests run and the
+    // engine throws the AgentCanSuspend TypeError.
     for flag in &f.flags {
         match flag.as_str() {
             "module" => {}
             "async" => {}
             "raw" | "onlyStrict" | "noStrict" => {}
+            "CanBlockIsTrue" => {
+                return (
+                    None,
+                    Some("requires a blockable agent (CanBlockIsTrue)".into()),
+                )
+            }
+            "CanBlockIsFalse" => {}
             _ => {}
         }
     }

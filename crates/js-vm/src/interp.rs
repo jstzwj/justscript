@@ -697,6 +697,7 @@ impl Interpreter {
                 // Mint `%AsyncFromSyncIteratorPrototype%` (next/return/throw)
                 // for `for await (x of syncIterable)` adaptation.
                 crate::builtins::install_async_from_sync_prototype(&mut realm);
+                crate::builtins::install_async_function_intrinsics(&mut realm);
                 crate::builtins::install_async_generator_intrinsics(&mut realm);
                 // `%Array.prototype.values%` doubles as the arguments object's
                 // stable `@@iterator` (§10.4.4.7/8). Cache it on the realm so
@@ -778,6 +779,11 @@ impl Interpreter {
                 // Number/Boolean/Symbol constructors.
                 crate::builtins::install_wrapper_prototype_methods(&mut realm);
                 crate::builtins::install_temporal_intrinsics(&mut realm);
+                // Explicit Resource Management + ShadowRealm globals. The realm
+                // guard below (`intrinsics_initialized`) means `$262.createRealm`
+                // / ShadowRealm child realms get these globals too.
+                crate::builtins::install_disposable_stack_intrinsics(&mut realm);
+                crate::builtins::install_shadow_realm_intrinsics(&mut realm);
                 // `%AbstractModuleSourcePrototype%`: a real prototype for every
                 // host-created ModuleSource object, so
                 // `moduleSource instanceof $262.AbstractModuleSource` resolves
@@ -855,6 +861,26 @@ impl Interpreter {
 
     pub fn set_max_steps(&mut self, max_steps: u64) {
         self.max_steps = max_steps;
+    }
+
+    /// The id of the currently active realm (for native builtins that must
+    /// resolve a target's realm without crossing the private-field boundary).
+    pub(crate) fn current_realm_id(&self) -> js_runtime::code::RealmId {
+        self.realm_id
+    }
+
+    /// Public variant of `activate_realm` for native builtins (ShadowRealm)
+    /// that must switch realms to mint a foreign-realm error and switch back.
+    pub(crate) fn activate_realm_public(
+        &mut self,
+        id: js_runtime::code::RealmId,
+    ) -> Result<(), InterpError> {
+        self.activate_realm(id)
+    }
+
+    /// Construct a fresh `TypeError` value from the CURRENT realm's intrinsic.
+    pub(crate) fn new_type_error_value(&self, message: &str) -> Value {
+        crate::builtins::type_error_value(message)
     }
 
     /// Make `id` the active Realm Record for operations performed outside the
@@ -955,6 +981,28 @@ impl Interpreter {
 
     pub(crate) fn is_registered_symbol(&self, id: u64) -> bool {
         self.persistent.borrow().is_registered_symbol(id)
+    }
+
+    /// Register an `Atomics.waitAsync` waiter under `(buffer_ptr, byte_index)`.
+    /// `Atomics.notify` later wakes it. The key uses the backing-store
+    /// allocation pointer so views over the same buffer wake one another.
+    pub(crate) fn atomics_register_waiter(&self, key: (usize, usize), promise: Value) {
+        self.persistent
+            .borrow_mut()
+            .atomics_waiters
+            .entry(key)
+            .or_default()
+            .push(promise);
+    }
+
+    /// Remove and return every `Atomics.waitAsync` waiter parked at `key` so
+    /// `Atomics.notify` can fulfill them to "ok".
+    pub(crate) fn atomics_take_waiters(&self, key: (usize, usize)) -> Vec<Value> {
+        self.persistent
+            .borrow_mut()
+            .atomics_waiters
+            .remove(&key)
+            .unwrap_or_default()
     }
 
     /// Allocate a fresh `ModuleInstanceId` for a newly-instantiated Module
@@ -1375,6 +1423,15 @@ impl Interpreter {
         self.ctx.realm.borrow().function_proto.clone()
     }
 
+    pub fn async_function_prototype(&self) -> Option<Value> {
+        self.ctx
+            .realm
+            .borrow()
+            .async_function_proto
+            .as_ref()
+            .map(|prototype| Value::object(prototype.clone()))
+    }
+
     pub fn generator_function_prototype(&self) -> Option<Value> {
         self.ctx
             .realm
@@ -1555,6 +1612,8 @@ impl Interpreter {
             } else {
                 self.generator_function_prototype()
             }
+        } else if function.is_async {
+            self.async_function_prototype()
         } else {
             self.function_prototype()
         };
@@ -5854,6 +5913,12 @@ impl Interpreter {
             let value = match self.iterator_value(modules, &next) {
                 Ok(value) => value,
                 Err(InterpError::Throw(reason)) => {
+                    // IteratorValue abrupt: mark [[Done]] so the enclosing
+                    // cleanup skips `return()` (spec Promise.any/all/allSettled/
+                    // race: "If nextValue is an abrupt completion, set
+                    // iteratorRecord.[[Done]] to true"). Matches the pinned
+                    // Test262 iter-*-err-no-close close-skip semantics.
+                    self.mark_iter_done(&iterator);
                     return reject_abrupt(self, reason);
                 }
                 Err(error) => return Err(error),
@@ -5882,10 +5947,8 @@ impl Interpreter {
             };
             let mut resolve_element = JsFunction::new("", 0, 1);
             resolve_element.native = Some(crate::builtins::id::PROMISE_ALL_RESOLVE_ELEMENT);
-            resolve_element
-                .object
-                .borrow_mut()
-                .remove_string_property("prototype");
+            resolve_element.object.borrow_mut().remove_string_property("prototype");
+            resolve_element.object.borrow_mut().proto = self.function_prototype();
             resolve_element.promise_all_resolve = Some(PromiseAllResolveElement {
                 state: aggregate.clone(),
                 index,
@@ -5913,6 +5976,508 @@ impl Interpreter {
                 }
             }
         }
+    }
+
+    pub(crate) fn perform_promise_all_settled(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        constructor: Value,
+        iterable: Value,
+    ) -> Result<Value, InterpError> {
+        use js_runtime::object::{PromiseAllSettledElement, PromiseAllSettledState};
+
+        let (result, capability_resolve, capability_reject) =
+            crate::builtins::new_promise_capability(self, modules, &constructor)?;
+        let promise_resolve = match self.get_property_value(
+            modules,
+            &constructor,
+            &Value::string("resolve"),
+            &constructor,
+        ) {
+            Ok(resolve) if self.is_callable_value(&resolve)? => resolve,
+            Ok(_) => {
+                let reason = type_error("Promise constructor resolve is not callable");
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(InterpError::Throw(reason)) => {
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
+        let iterator = match self.get_iterator_record(modules, iterable, false) {
+            Ok(iterator) => iterator_record_value(iterator),
+            Err(InterpError::Throw(reason)) => {
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
+        let aggregate = Rc::new(RefCell::new(PromiseAllSettledState {
+            values: Vec::new(),
+            already_called: Vec::new(),
+            remaining: 1,
+            resolve: capability_resolve,
+        }));
+
+        let reject_abrupt = |this: &mut Self, reason: Value| -> Result<Value, InterpError> {
+            this.iterator_close_on_abrupt(modules, &iterator);
+            this.call_value(
+                modules,
+                capability_reject.clone(),
+                vec![reason],
+                Value::undefined(),
+            )?;
+            Ok(result.clone())
+        };
+
+        loop {
+            let next = match self.iterator_step(modules, &iterator) {
+                Ok(next) => next,
+                Err(InterpError::Throw(reason)) => {
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(next) = next else {
+                let completed = {
+                    let mut state = aggregate.borrow_mut();
+                    state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                        InterpError::Internal("Promise.allSettled remaining underflowed".into())
+                    })?;
+                    (state.remaining == 0).then(|| state.values.clone())
+                };
+                if let Some(values) = completed {
+                    let array = make_array(values, self.array_prototype());
+                    if let Err(error) = self.call_value(
+                        modules,
+                        aggregate.borrow().resolve.clone(),
+                        vec![array],
+                        Value::undefined(),
+                    ) {
+                        match error {
+                            InterpError::Throw(reason) => {
+                                self.call_value(
+                                    modules,
+                                    capability_reject.clone(),
+                                    vec![reason],
+                                    Value::undefined(),
+                                )?;
+                            }
+                            error => return Err(error),
+                        }
+                    }
+                }
+                return Ok(result);
+            };
+            let value = match self.iterator_value(modules, &next) {
+                Ok(value) => value,
+                Err(InterpError::Throw(reason)) => {
+                    // IteratorValue abrupt: mark [[Done]] so the enclosing
+                    // cleanup skips `return()` (spec Promise.any/all/allSettled/
+                    // race: "If nextValue is an abrupt completion, set
+                    // iteratorRecord.[[Done]] to true"). Matches the pinned
+                    // Test262 iter-*-err-no-close close-skip semantics.
+                    self.mark_iter_done(&iterator);
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let next_promise = match self.call_value(
+                modules,
+                promise_resolve.clone(),
+                vec![value],
+                constructor.clone(),
+            ) {
+                Ok(promise) => promise,
+                Err(InterpError::Throw(reason)) => {
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let index = {
+                let mut state = aggregate.borrow_mut();
+                let index = state.values.len();
+                state.values.push(Value::undefined());
+                state.already_called.push(false);
+                state.remaining = state.remaining.checked_add(1).ok_or_else(|| {
+                    InterpError::Internal("Promise.allSettled remaining overflowed".into())
+                })?;
+                index
+            };
+            // Both the resolve AND reject elements settle the shared values list
+            // with a {status, value|reason} record; allSettled NEVER rejects early
+            // on an element rejection.
+            let mut all_settled_resolve = JsFunction::new("", 0, 1);
+            all_settled_resolve.native =
+                Some(crate::builtins::id::PROMISE_ALL_SETTLED_RESOLVE_ELEMENT);
+            all_settled_resolve.object.borrow_mut().remove_string_property("prototype");
+            all_settled_resolve.object.borrow_mut().proto = self.function_prototype();
+            all_settled_resolve.promise_all_settled = Some(PromiseAllSettledElement {
+                state: aggregate.clone(),
+                index,
+            });
+            let mut reject_element = JsFunction::new("", 0, 1);
+            reject_element.native =
+                Some(crate::builtins::id::PROMISE_ALL_SETTLED_REJECT_ELEMENT);
+            reject_element.object.borrow_mut().remove_string_property("prototype");
+            reject_element.object.borrow_mut().proto = self.function_prototype();
+            reject_element.promise_all_settled = Some(PromiseAllSettledElement {
+                state: aggregate.clone(),
+                index,
+            });
+            let then = match self.get_property_value(
+                modules,
+                &next_promise,
+                &Value::string("then"),
+                &next_promise,
+            ) {
+                Ok(then) if self.is_callable_value(&then)? => then,
+                Ok(_) => {
+                    return reject_abrupt(self, type_error("Promise then is not callable"))
+                }
+                Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = self.call_value(
+                modules,
+                then,
+                vec![
+                    Value::function(all_settled_resolve),
+                    Value::function(reject_element),
+                ],
+                next_promise,
+            ) {
+                match error {
+                    InterpError::Throw(reason) => return reject_abrupt(self, reason),
+                    error => return Err(error),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn perform_promise_race(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        constructor: Value,
+        iterable: Value,
+    ) -> Result<Value, InterpError> {
+        let (result, capability_resolve, capability_reject) =
+            crate::builtins::new_promise_capability(self, modules, &constructor)?;
+        let promise_resolve = match self.get_property_value(
+            modules,
+            &constructor,
+            &Value::string("resolve"),
+            &constructor,
+        ) {
+            Ok(resolve) if self.is_callable_value(&resolve)? => resolve,
+            Ok(_) => {
+                let reason = type_error("Promise constructor resolve is not callable");
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(InterpError::Throw(reason)) => {
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
+        let iterator = match self.get_iterator_record(modules, iterable, false) {
+            Ok(iterator) => iterator_record_value(iterator),
+            Err(InterpError::Throw(reason)) => {
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
+        let reject_abrupt = |this: &mut Self, reason: Value| -> Result<Value, InterpError> {
+            this.iterator_close_on_abrupt(modules, &iterator);
+            this.call_value(
+                modules,
+                capability_reject.clone(),
+                vec![reason],
+                Value::undefined(),
+            )?;
+            Ok(result.clone())
+        };
+        loop {
+            let next = match self.iterator_step(modules, &iterator) {
+                Ok(next) => next,
+                Err(InterpError::Throw(reason)) => {
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(next) = next else {
+                return Ok(result);
+            };
+            let value = match self.iterator_value(modules, &next) {
+                Ok(value) => value,
+                Err(InterpError::Throw(reason)) => {
+                    // IteratorValue abrupt: mark [[Done]] so the enclosing
+                    // cleanup skips `return()` (spec Promise.any/all/allSettled/
+                    // race: "If nextValue is an abrupt completion, set
+                    // iteratorRecord.[[Done]] to true"). Matches the pinned
+                    // Test262 iter-*-err-no-close close-skip semantics.
+                    self.mark_iter_done(&iterator);
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let next_promise = match self.call_value(
+                modules,
+                promise_resolve.clone(),
+                vec![value],
+                constructor.clone(),
+            ) {
+                Ok(promise) => promise,
+                Err(InterpError::Throw(reason)) => {
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let then = match self.get_property_value(
+                modules,
+                &next_promise,
+                &Value::string("then"),
+                &next_promise,
+            ) {
+                Ok(then) if self.is_callable_value(&then)? => then,
+                Ok(_) => {
+                    return reject_abrupt(self, type_error("Promise then is not callable"))
+                }
+                Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = self.call_value(
+                modules,
+                then,
+                vec![capability_resolve.clone(), capability_reject.clone()],
+                next_promise,
+            ) {
+                match error {
+                    InterpError::Throw(reason) => return reject_abrupt(self, reason),
+                    error => return Err(error),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn perform_promise_any(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        constructor: Value,
+        iterable: Value,
+    ) -> Result<Value, InterpError> {
+        use js_runtime::object::{PromiseAnyElement, PromiseAnyState};
+
+        let (result, capability_resolve, capability_reject) =
+            crate::builtins::new_promise_capability(self, modules, &constructor)?;
+        let promise_resolve = match self.get_property_value(
+            modules,
+            &constructor,
+            &Value::string("resolve"),
+            &constructor,
+        ) {
+            Ok(resolve) if self.is_callable_value(&resolve)? => resolve,
+            Ok(_) => {
+                let reason = type_error("Promise constructor resolve is not callable");
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(InterpError::Throw(reason)) => {
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
+        let iterator = match self.get_iterator_record(modules, iterable, false) {
+            Ok(iterator) => iterator_record_value(iterator),
+            Err(InterpError::Throw(reason)) => {
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
+        let aggregate = Rc::new(RefCell::new(PromiseAnyState {
+            errors: Vec::new(),
+            already_called: Vec::new(),
+            remaining: 1,
+            reject: capability_reject.clone(),
+            resolve: capability_resolve.clone(),
+            result: obj_as_object(&result)
+                .cloned()
+                .ok_or_else(|| InterpError::Internal("Promise.any result not an object".into()))?,
+        }));
+
+        let reject_abrupt = |this: &mut Self, reason: Value| -> Result<Value, InterpError> {
+            this.iterator_close_on_abrupt(modules, &iterator);
+            this.call_value(
+                modules,
+                capability_reject.clone(),
+                vec![reason],
+                Value::undefined(),
+            )?;
+            Ok(result.clone())
+        };
+
+        loop {
+            let next = match self.iterator_step(modules, &iterator) {
+                Ok(next) => next,
+                Err(InterpError::Throw(reason)) => {
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(next) = next else {
+                let completed = {
+                    let mut state = aggregate.borrow_mut();
+                    state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                        InterpError::Internal("Promise.any remaining underflowed".into())
+                    })?;
+                    (state.remaining == 0).then(|| state.errors.clone())
+                };
+                if let Some(errors) = completed {
+                    let aggregate_error = crate::builtins::aggregate_error_create(
+                        self,
+                        modules,
+                        &[make_array(errors, self.array_prototype())],
+                        crate::builtins::active_error_prototype("AggregateError"),
+                    )?;
+                    if let Err(error) = self.call_value(
+                        modules,
+                        aggregate.borrow().reject.clone(),
+                        vec![aggregate_error],
+                        Value::undefined(),
+                    ) {
+                        match error {
+                            InterpError::Throw(reason) => {
+                                // Already rejecting — ignore a second throw.
+                                let _ = reason;
+                            }
+                            error => return Err(error),
+                        }
+                    }
+                }
+                return Ok(result);
+            };
+            let value = match self.iterator_value(modules, &next) {
+                Ok(value) => value,
+                Err(InterpError::Throw(reason)) => {
+                    // IteratorValue abrupt: mark [[Done]] so the enclosing
+                    // cleanup skips `return()` (spec Promise.any/all/allSettled/
+                    // race: "If nextValue is an abrupt completion, set
+                    // iteratorRecord.[[Done]] to true"). Matches the pinned
+                    // Test262 iter-*-err-no-close close-skip semantics.
+                    self.mark_iter_done(&iterator);
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let next_promise = match self.call_value(
+                modules,
+                promise_resolve.clone(),
+                vec![value],
+                constructor.clone(),
+            ) {
+                Ok(promise) => promise,
+                Err(InterpError::Throw(reason)) => {
+                    return reject_abrupt(self, reason);
+                }
+                Err(error) => return Err(error),
+            };
+            let index = {
+                let mut state = aggregate.borrow_mut();
+                let index = state.errors.len();
+                state.errors.push(Value::undefined());
+                state.already_called.push(false);
+                state.remaining = state.remaining.checked_add(1).ok_or_else(|| {
+                    InterpError::Internal("Promise.any remaining overflowed".into())
+                })?;
+                index
+            };
+            // `any` resolve element: first fulfillment wins. Per spec
+            // PerformPromiseAny step q the onFulfilled handler IS the
+            // The resolve element (spec CreatePromiseAnyResolveElementFunction):
+            // the first fulfillment wins by calling the capability resolve, and
+            // an abrupt completion from it is forwarded to the capability
+            // reject. The reject element is a fresh [[AlreadyCalled]]-guarded
+            // accumulator.
+            let mut resolve_element = JsFunction::new("", 0, 1);
+            resolve_element.native = Some(crate::builtins::id::PROMISE_ANY_RESOLVE_ELEMENT);
+            resolve_element
+                .object
+                .borrow_mut()
+                .remove_string_property("prototype");
+            resolve_element.object.borrow_mut().proto = self.function_prototype();
+            resolve_element.promise_any = Some(PromiseAnyElement {
+                state: aggregate.clone(),
+                index,
+            });
+            let mut reject_element = JsFunction::new("", 0, 1);
+            reject_element.native = Some(crate::builtins::id::PROMISE_ANY_REJECT_ELEMENT);
+            reject_element.object.borrow_mut().remove_string_property("prototype");
+            reject_element.object.borrow_mut().proto = self.function_prototype();
+            reject_element.promise_any = Some(PromiseAnyElement {
+                state: aggregate.clone(),
+                index,
+            });
+            let then = match self.get_property_value(
+                modules,
+                &next_promise,
+                &Value::string("then"),
+                &next_promise,
+            ) {
+                Ok(then) if self.is_callable_value(&then)? => then,
+                Ok(_) => {
+                    return reject_abrupt(self, type_error("Promise then is not callable"))
+                }
+                Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = self.call_value(
+                modules,
+                then,
+                vec![
+                    Value::function(resolve_element),
+                    Value::function(reject_element),
+                ],
+                next_promise,
+            ) {
+                match error {
+                    InterpError::Throw(reason) => return reject_abrupt(self, reason),
+                    error => return Err(error),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn perform_promise_try(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        constructor: Value,
+        args: Vec<Value>,
+    ) -> Result<Value, InterpError> {
+        // Promise.try(callback, ...args): NewPromiseCapability(C), then
+        // Call(callback, undefined, « ...args »); a returned Promise is awaited,
+        // an abrupt completion is rejected, and the resolved value fulfills.
+        let mut args = args.into_iter();
+        let callback = args.next().unwrap_or_else(Value::undefined);
+        let extra: Vec<Value> = args.collect();
+        let (result, _resolve, _reject) =
+            crate::builtins::new_promise_capability(self, modules, &constructor)?;
+        let result_handle = obj_as_object(&result)
+            .cloned()
+            .ok_or_else(|| InterpError::Internal("Promise.try result not an object".into()))?;
+        match self.call_value(modules, callback, extra, Value::undefined()) {
+            Ok(value) => crate::builtins::resolve_promise(self, modules, result_handle, value)?,
+            Err(InterpError::Throw(reason)) => {
+                crate::builtins::reject_promise(self, result_handle, reason)
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(result)
     }
 
     /// Wrap a sync `IteratorRecord` (the `Symbol.iterator` fallback of a `for
@@ -6064,7 +6629,18 @@ impl Interpreter {
         let result = self.iterator_call_next(modules, record_value)?;
         // iterator_call_next may have synthesized a done result for a record
         // already marked done; treat it as exhausted.
-        let done_val = self.iterator_complete(modules, &result)?;
+        let done_val = match self.iterator_complete(modules, &result) {
+            Ok(done) => done,
+            // An abrupt completion from reading `next().done` marks the record
+            // [[Done]] (spec IteratorStep step b: "If next is an abrupt
+            // completion, set iteratorRecord.[[Done]] to true"). The enclosing
+            // cleanup then skips `return()` — matching the pinned Test262
+            // "close-skip" semantics (iter-step-err-no-close).
+            Err(error) => {
+                self.mark_iter_done(record_value);
+                return Err(error);
+            }
+        };
         if is_truthy(&done_val) {
             self.mark_iter_done(record_value);
             Ok(None)
@@ -8567,6 +9143,11 @@ impl Interpreter {
                 object.borrow_mut().proto =
                     self.function_realm_generator_function_prototype(new_target)?;
             }
+        } else if matches!(native, Some(crate::builtins::id::ASYNC_FUNCTION_CTOR)) {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto =
+                    self.function_realm_async_function_prototype(new_target)?;
+            }
         } else if matches!(
             native,
             Some(crate::builtins::id::ASYNC_GENERATOR_FUNCTION_CTOR)
@@ -9105,6 +9686,30 @@ impl Interpreter {
         Ok(prototype)
     }
 
+    fn function_realm_async_function_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context
+            .realm
+            .borrow()
+            .async_function_proto
+            .clone()
+            .map(Value::object);
+        Ok(prototype)
+    }
+
     fn function_realm_error_prototype(
         &self,
         constructor: &Value,
@@ -9168,6 +9773,56 @@ impl Interpreter {
             .realm
             .borrow()
             .finalization_registry_proto
+            .clone()
+            .map(Value::object);
+        Ok(prototype)
+    }
+
+    pub(crate) fn function_realm_disposable_stack_prototype(
+        &self,
+        constructor: &Value,
+        async_family: bool,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let realm = context.realm.borrow();
+        let prototype = if async_family {
+            realm.async_disposable_stack_proto.clone()
+        } else {
+            realm.disposable_stack_proto.clone()
+        }
+        .map(Value::object);
+        Ok(prototype)
+    }
+
+    pub(crate) fn function_realm_shadow_realm_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context
+            .realm
+            .borrow()
+            .shadow_realm_proto
             .clone()
             .map(Value::object);
         Ok(prototype)
@@ -10440,6 +11095,8 @@ impl Interpreter {
             } else {
                 self.generator_function_prototype()
             }
+        } else if func.is_async {
+            self.async_function_prototype()
         } else {
             self.function_prototype()
         };
@@ -11135,11 +11792,39 @@ impl Interpreter {
                 )))
             }
         };
+        self.eval_script_value_inner(enclosing_modules, source_text.to_string(), false)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Shared body of `eval_script_value`: parse, compile and run a classic
+    /// Script in the current realm, returning its completion value. Errors are
+    /// tagged with whether they arose during parsing/compilation
+    /// (`is_parse_error = true`, a SyntaxError that callers should propagate
+    /// unchanged — e.g. ShadowRealm `evaluate` does NOT wrap ParseText
+    /// failures) or at runtime (`false`, wrapped by ShadowRealm as TypeError).
+    ///
+    /// `eval_style` selects how top-level lexical bindings are compiled. Script
+    /// style (`false`, used by `$262.evalScript`) targets the realm's global
+    /// lexical record — bindings persist across executions and a later Script
+    /// re-declaring the same name trips the global redeclaration check. Eval
+    /// style (`true`, used by `ShadowRealm.prototype.evaluate`) keeps top-level
+    /// `let`/`const` in a temporary environment: they do not persist (a later
+    /// evaluate may re-declare the same name) yet closures created by the
+    /// evaluated code still capture them.
+    fn eval_script_value_inner(
+        &mut self,
+        enclosing_modules: &BytecodeGraph<'_>,
+        source_text: String,
+        eval_style: bool,
+    ) -> Result<Value, (InterpError, bool)> {
         let source = std::sync::Arc::new(js_syntax::SourceFile::from_utf16(
             "<evalScript>",
-            &source_text,
+            &JsString::from(source_text),
         ));
         let sess = js_parser::ParseSess::from_shared(source.clone());
+        // The source is always parsed with the Script goal (an independent
+        // script, not a call-site eval): the parser applies Script early errors,
+        // not the EvalContext rules.
         let program = js_parser::Parser::new(&sess)
             .parse(js_syntax::ProgramKind::Script)
             .map_err(|errors| {
@@ -11148,24 +11833,49 @@ impl Interpreter {
                     .map(|diagnostic| diagnostic.message.clone())
                     .collect::<Vec<_>>()
                     .join("; ");
-                InterpError::Throw(type_error_named("SyntaxError", &message))
+                (
+                    InterpError::Throw(type_error_named("SyntaxError", &message)),
+                    true,
+                )
             })?;
-        let bytecode =
-            js_bytecode::compile_program_with_source(&program, source).map_err(|errors| {
-                let message = errors
-                    .iter()
-                    .map(|diagnostic| diagnostic.message.clone())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                InterpError::Throw(type_error_named("SyntaxError", &message))
-            })?;
+        let bytecode = if eval_style {
+            // Eval compilation (indirect-eval shape: no caller environment) so
+            // top-level `let`/`const` land in a temporary environment rather
+            // than the realm's persistent global lexical record.
+            js_bytecode::compile_eval_program_with_source(
+                &program,
+                source,
+                HashMap::new(),
+                Vec::new(),
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+        } else {
+            js_bytecode::compile_program_with_source(&program, source)
+        }
+        .map_err(|errors| {
+            let message = errors
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            (
+                InterpError::Throw(type_error_named("SyntaxError", &message)),
+                true,
+            )
+        })?;
         let bytecode = Rc::new(bytecode);
         let code_id = self
             .persistent
             .borrow_mut()
             .register_code(bytecode.clone())
-            .map_err(|_| InterpError::Internal("code store id space exhausted".into()))?;
-        self.global_declaration_instantiation(&bytecode, code_id, false)?;
+            .map_err(|_| InterpError::Internal("code store id space exhausted".into()))
+            .map_err(|error| (error, false))?;
+        self.global_declaration_instantiation(&bytecode, code_id, false)
+            .map_err(|error| (error, false))?;
         let global = Value::object(self.ctx.realm.borrow().global_object.clone());
         self.run_eval_bytecode(
             enclosing_modules,
@@ -11179,6 +11889,7 @@ impl Interpreter {
             Vec::new(),
             false,
         )
+        .map_err(|error| (error, false))
     }
 
     /// Test262 `$262.createRealm()`: allocate and bootstrap a distinct Realm
@@ -11186,6 +11897,55 @@ impl Interpreter {
     /// exposes the realm's actual global object and that realm's own
     /// `$262.evalScript` callable; both therefore route through ordinary
     /// function `[[Realm]]` switching rather than a special caller-side shim.
+    /// Create a fresh shadow realm (ES §29.8.2.1 `new ShadowRealm()`): allocate
+    /// and bootstrap a distinct Realm Record under the same persistent state.
+    /// Returns `(realm_context, ctor_realm_id)` so the caller can store them in
+    /// the instance's `[[ShadowRealm]]` slot.
+    pub(crate) fn create_shadow_realm(
+        &mut self,
+    ) -> Result<(js_runtime::context::RealmContext, js_runtime::code::RealmId), InterpError> {
+        let realm_id = self
+            .persistent
+            .borrow_mut()
+            .allocate_realm_id()
+            .map_err(|_| InterpError::Internal("realm id space exhausted".into()))?;
+        let context = RealmContext::fresh(realm_id);
+        drop(Interpreter::new(context.clone(), self.persistent.clone()));
+        crate::builtins::activate_error_prototypes(&self.ctx.realm);
+        Ok((context, self.realm_id))
+    }
+
+    /// Parse and execute a classic Script in the given realm, returning the
+    /// script's completion value. Used by `ShadowRealm.prototype.evaluate`
+    /// (ES §29.8.3.1.1 PerformRealmEval): the script runs in the shadow realm's
+    /// global environment with NO caller environment captured. Errors are
+    /// tagged so the caller can rebuild them in the correct realm:
+    /// `Err((InterpError::Throw(v), true))` is a PARSING failure whose message
+    /// the caller re-mints as its own realm's SyntaxError; a runtime abrupt
+    /// completion is `Err((Throw(v), false))`.
+    pub(crate) fn run_script_in_realm(
+        &mut self,
+        enclosing_modules: &BytecodeGraph<'_>,
+        realm_id: js_runtime::code::RealmId,
+        source_text: String,
+    ) -> Result<Value, (InterpError, bool)> {
+        let caller_realm = self.realm_id;
+        self.activate_realm(realm_id)
+            .map_err(|error| (error, false))?;
+        // ShadowRealm.evaluate runs each source as an independent Script: its
+        // top-level `let`/`const` must be NON-persistent (a later evaluate may
+        // re-declare the same name) while closures created by the script retain
+        // captured bindings. Script compilation targets the global lexical
+        // record (persistent), so compile with the eval path instead: eval
+        // compilation keeps top-level lexical bindings in a temporary
+        // environment that closures capture normally.
+        let result = self.eval_script_value_inner(enclosing_modules, source_text, true);
+        // Restore the caller realm before returning so errors and results are
+        // observed from the correct side.
+        let _ = self.activate_realm(caller_realm);
+        result
+    }
+
     pub(crate) fn create_test262_realm(&mut self) -> Result<Value, InterpError> {
         let realm_id = self
             .persistent

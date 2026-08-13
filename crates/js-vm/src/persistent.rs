@@ -166,6 +166,16 @@ pub struct PersistentVmState {
     /// It lives across executions and realms; registered symbols are also
     /// excluded by `CanBeHeldWeakly`.
     global_symbols: HashMap<String, JsSymbol>,
+    /// `Atomics.waitAsync` suspended waiters, keyed by
+    /// `(ArrayBufferData ptr as usize, byte index)` (the byte offset into the
+    /// buffer where the wait is parked). A single-agent engine registers a
+    /// waiter here and `Atomics.notify` fulfills its promise to "ok". The key
+    /// uses the `ArrayBufferData` allocation pointer because buffer identity is
+    /// what matters — two views over the same buffer share the storage `Rc`, so
+    /// they wake one another; a detached/reallocated buffer gets a fresh
+    /// allocation and its own key. `Value` is kept (not `JsObject`) so the
+    /// promise stays alive even if the result object is dropped.
+    pub atomics_waiters: HashMap<(usize, usize), Vec<Value>>,
 }
 
 impl PersistentVmState {

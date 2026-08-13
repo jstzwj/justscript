@@ -41,6 +41,33 @@ Pinned Test262 revision:
 | `language-front-end` | 23,711 / 44,475 | 44,475 | 0 | 0 | 0 |
 | `annexB` front-end | 1,086 / 1,377 | 1,162 | 215 | 0 | 0 |
 
+## Current Built-ins Runtime Snapshot
+
+The complete pinned `test/built-ins` runtime profile now has its first baseline.
+The report is kept at `target/test262-results/built-ins-runtime/runtime.json`.
+
+| Profile | Files / variants | Executed | Pass | Fail | Incomplete | Skip |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `built-ins-runtime` | 23,668 / 47,031 | 42,301 | 38,516 | 3,785 | 0 | 4,730 |
+
+The pass rate over executed variants is 91.1%. `INCOMPLETE` is 0. The 10B
+object/proxy/array/string/regexp/temporal work raised built-ins from ~6.6k to
+~35.8k pass; the Object.assign observable-internal-method refactor (`2aa9fb0`)
+added +1,970 fail→pass with zero regressions; the first built-ins workflow
+(`Object.prototype.toString` slot-driven builtin tag + `Promise` `@@toStringTag`
++ `%AsyncFunctionPrototype%`/`%AsyncFunction%` + the generator-family
+constructor `[[Prototype]]` fix → `%Function%`) added +192 fail→pass with zero
+regressions; the second built-ins workflow implemented the missing Promise
+statics (`Promise.allSettled` / `race` / `any` / `try`), rewrote `PromiseResolve`
+to honor its constructor, and added the harness `Test262Error.thrower`,
+adding +578 fail→pass with zero regressions (Promise dir pass 484→1052).
+The largest remaining clusters are missing globals (Atomics /
+DisposableStack / AsyncDisposableStack / ShadowRealm, ~952 variants, 0 pass),
+`Number.prototype.toString` NaN/Infinity handling (~136) and
+`Object.prototype.toString` proxy unwrap (fixed, now only async-from-sync
+iteration edge cases remain). Analysis and buckets are
+kept in `docs/built-ins-runtime-baseline.md`.
+
 ## Current Language Runtime Snapshot
 
 The complete pinned `test/language` runtime profile now has its first baseline.

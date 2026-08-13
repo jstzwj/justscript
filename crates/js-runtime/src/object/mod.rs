@@ -66,6 +66,10 @@ pub struct PromiseReaction {
     /// handler this updates the shared indexed values list directly; the
     /// reaction job still provides the required asynchronous turn.
     pub promise_all: Option<PromiseAllElement>,
+    /// Internal PerformPromiseAllSettled resolve/reject-element continuation.
+    pub promise_all_settled: Option<PromiseAllSettledElement>,
+    /// Internal PerformPromiseAny reject-element continuation.
+    pub promise_any: Option<PromiseAnyElement>,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +100,46 @@ pub struct PromiseAllResolveState {
     pub resolve: Value,
 }
 
+/// Shared state for `Promise.allSettled` (spec: PerformPromiseAllSettled). Each
+/// element writes a `{status, value|reason}` record; BOTH the resolve and the
+/// reject element settle the shared values list (allSettled never rejects early
+/// on an element rejection). `resolve` is the capability resolve that receives
+/// the completed array once `remaining` hits zero.
+#[derive(Clone, Debug)]
+pub struct PromiseAllSettledElement {
+    pub state: Rc<RefCell<PromiseAllSettledState>>,
+    pub index: usize,
+}
+
+#[derive(Debug)]
+pub struct PromiseAllSettledState {
+    pub values: Vec<Value>,
+    pub already_called: Vec<bool>,
+    pub remaining: usize,
+    pub resolve: Value,
+}
+
+/// Shared state for `Promise.any` (spec: PerformPromiseAny). Rejections
+/// accumulate into `errors`; the FIRST fulfillment settles the result promise.
+/// `reject` is the capability reject that receives the AggregateError once
+/// `remaining` hits zero. `result` is the result promise itself (used by the
+/// early-fulfillment fast path).
+#[derive(Clone, Debug)]
+pub struct PromiseAnyElement {
+    pub state: Rc<RefCell<PromiseAnyState>>,
+    pub index: usize,
+}
+
+#[derive(Debug)]
+pub struct PromiseAnyState {
+    pub errors: Vec<Value>,
+    pub already_called: Vec<bool>,
+    pub remaining: usize,
+    pub reject: Value,
+    pub resolve: Value,
+    pub result: JsObject,
+}
+
 #[derive(Clone, Debug)]
 pub struct PromiseData {
     pub state: PromiseState,
@@ -110,6 +154,44 @@ pub struct ProxyData {
     /// function retains the same object handle, so every internal method sees
     /// this transition without exposing mutable state as a JavaScript property.
     pub revoked: bool,
+}
+
+/// Disposal state of a DisposableStack / AsyncDisposableStack instance
+/// (ECMA-262 §27.3.1 `[[Disposed]]`, §27.4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DisposableState {
+    #[default]
+    Pending,
+    Disposed,
+}
+
+/// Non-reflectable internal slots shared by DisposableStack and
+/// AsyncDisposableStack instances: the LIFO `[[DisposableResourceStack]]` and
+/// the `[[Disposed]]` flag. Records use [`crate::value::DisposableResourceRecord`]
+/// (`kind: Sync` for DisposableStack, `Async` for AsyncDisposableStack).
+#[derive(Clone, Debug, Default)]
+pub struct DisposableStackData {
+    pub state: DisposableState,
+    pub resources: Vec<crate::value::DisposableResourceRecord>,
+}
+
+/// `[[ShadowRealm]]` internal slot of a ShadowRealm instance (§29.8.1): the
+/// captured child `RealmContext` in which `evaluate` / `importValue` run, plus
+/// the realm id of the CALLER that constructed this realm (used to pick the
+/// realm whose `%TypeError%` wraps a failed value / foreign newTarget).
+#[derive(Clone)]
+pub struct ShadowRealmData {
+    pub realm: crate::context::RealmContext,
+    pub ctor_realm_id: crate::code::RealmId,
+}
+
+impl std::fmt::Debug for ShadowRealmData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowRealmData")
+            .field("realm", &self.realm.realm.borrow().realm_id)
+            .field("ctor_realm_id", &self.ctor_realm_id)
+            .finish()
+    }
 }
 
 /// Which primitive family owns a wrapper object's `primitive_value` internal
@@ -703,6 +785,16 @@ pub struct ObjectData {
     /// `next`/`return`/`throw` read this slot off `this` to build the
     /// `AsyncFromSyncIteratorContinuation` promise.
     pub async_from_sync: Option<Box<crate::value::IteratorRecord>>,
+    /// `[[DisposableResourceStack]]` + `[[Disposed]]` for DisposableStack
+    /// instances (ECMA-262 §27.3.1). `None` on non-DisposableStack objects.
+    pub disposable_stack: Option<DisposableStackData>,
+    /// `[[DisposableResourceStack]]` + `[[Disposed]]` for AsyncDisposableStack
+    /// instances (§27.4.1). A SEPARATE field from `disposable_stack` so the two
+    /// families brand-check independently (`use.call(asyncStack)` throws).
+    pub async_disposable_stack: Option<DisposableStackData>,
+    /// `[[ShadowRealm]]` for ShadowRealm instances (§29.8.1): the captured
+    /// child `RealmContext`. `None` on non-ShadowRealm objects.
+    pub shadow_realm: Option<ShadowRealmData>,
     /// Constructor and inherited constructors used by `instanceof`.
     pub constructor_chain: Vec<ConstructorIdentity>,
 }

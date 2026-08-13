@@ -59,6 +59,14 @@ pub struct Realm {
     /// `%GeneratorPrototype%`, the intrinsic fallback prototype for generator
     /// instances and the parent of each generator function's `.prototype`.
     pub generator_proto: Option<JsObject>,
+    /// `%AsyncFunctionPrototype%`, the `[[Prototype]]` of async functions
+    /// (ordinary, non-generator). In the spec it is an ordinary object whose
+    /// `[[Prototype]]` is `%FunctionPrototype%` and which owns a non-writable,
+    /// non-enumerable, configurable `@@toStringTag = "AsyncFunction"` data
+    /// property. Without it async functions would classify as plain
+    /// `[object Function]` and `async function(){}.constructor` would not
+    /// expose an `AsyncFunction` global.
+    pub async_function_proto: Option<JsObject>,
     /// `%AsyncGeneratorFunctionPrototype%`, the `[[Prototype]]` of async
     /// generator functions in this realm.
     pub async_generator_function_proto: Option<JsObject>,
@@ -158,6 +166,14 @@ pub struct Realm {
     /// `constructor_chain` identity table). Bootstrapped in the interpreter
     /// intrinsics block alongside the other wrapper prototypes.
     pub abstract_module_source_proto: Option<JsObject>,
+    /// `%DisposableStackPrototype%` (Explicit Resource Management §27.3.3):
+    /// per-realm ordinary object whose `[[Prototype]]` is `%ObjectPrototype%`.
+    pub disposable_stack_proto: Option<JsObject>,
+    /// `%AsyncDisposableStackPrototype%` (§27.4.3): per-realm ordinary object.
+    pub async_disposable_stack_proto: Option<JsObject>,
+    /// `%ShadowRealmPrototype%` (§29.8.3): per-realm ordinary object whose
+    /// `[[Prototype]]` is `%ObjectPrototype%`.
+    pub shadow_realm_proto: Option<JsObject>,
     /// `%ThrowTypeError%`: the single shared intrinsic accessor function used
     /// as the getter AND setter of every unmapped arguments object's own
     /// `callee` accessor (ECMA-262 §10.4.4.6 / OrdinaryCallBindArguments). It
@@ -208,6 +224,7 @@ impl Realm {
             function_proto: None,
             generator_function_proto: None,
             generator_proto: None,
+            async_function_proto: None,
             async_generator_function_proto: None,
             async_generator_proto: None,
             array_proto: None,
@@ -246,6 +263,9 @@ impl Realm {
             symbol_proto: None,
             bigint_proto: None,
             abstract_module_source_proto: None,
+            disposable_stack_proto: None,
+            async_disposable_stack_proto: None,
+            shadow_realm_proto: None,
             promise_ctor: None,
             promise_proto: None,
             async_iterator_proto: None,
