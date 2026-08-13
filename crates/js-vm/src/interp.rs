@@ -8099,6 +8099,10 @@ impl Interpreter {
             if let Some(object) = obj_as_object(&value) {
                 object.borrow_mut().proto = self.function_realm_date_prototype(new_target)?;
             }
+        } else if matches!(native, Some(crate::builtins::id::REGEXP_CTOR)) {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto = self.function_realm_regexp_prototype(new_target)?;
+            }
         }
         if let Some(view) =
             obj_as_object(&value).and_then(|object| object.borrow().data_view.clone())
@@ -8524,6 +8528,30 @@ impl Interpreter {
                 InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
             })?;
         let prototype = context.realm.borrow().date_proto.clone().map(Value::object);
+        Ok(prototype)
+    }
+
+    fn function_realm_regexp_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = constructor
+            .as_function()
+            .and_then(|function| function.object.borrow().function_realm)
+            .unwrap_or(self.realm_id);
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context
+            .realm
+            .borrow()
+            .regexp_proto
+            .clone()
+            .map(Value::object);
         Ok(prototype)
     }
 

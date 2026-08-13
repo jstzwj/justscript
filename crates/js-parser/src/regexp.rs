@@ -18,7 +18,8 @@ enum ClassAtom {
 
 pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'static str> {
     let chars: Vec<char> = pattern.chars().collect();
-    let unicode = flags.contains('u');
+    let unicode_sets = flags.contains('v');
+    let unicode = flags.contains('u') || unicode_sets;
     let captures = capture_count(&chars);
     let mut groups = Vec::new();
     let mut pos = 0;
@@ -28,7 +29,8 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
     while pos < chars.len() {
         match chars[pos] {
             '\\' => {
-                let (end, assertion) = parse_escape(&chars, pos, unicode, false, captures)?;
+                let (end, assertion) =
+                    parse_escape(&chars, pos, unicode, unicode_sets, false, captures)?;
                 pos = end;
                 quantifiable = Some(if assertion {
                     GroupKind::Assertion
@@ -38,7 +40,7 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
                 just_quantified = false;
             }
             '[' => {
-                pos = parse_class(&chars, pos, unicode, captures)?;
+                pos = parse_class(&chars, pos, unicode, unicode_sets, captures)?;
                 quantifiable = Some(GroupKind::Atom);
                 just_quantified = false;
             }
@@ -225,8 +227,12 @@ fn parse_class(
     chars: &[char],
     start: usize,
     unicode: bool,
+    unicode_sets: bool,
     captures: usize,
 ) -> Result<usize, &'static str> {
+    if unicode_sets {
+        return parse_unicode_set_class(chars, start, captures).map(|(end, _)| end);
+    }
     let mut pos = start + 1;
     if chars.get(pos) == Some(&'^') {
         pos += 1;
@@ -254,6 +260,204 @@ fn parse_class(
     Err("unterminated regular expression character class")
 }
 
+fn parse_unicode_set_class(
+    chars: &[char],
+    start: usize,
+    captures: usize,
+) -> Result<(usize, bool), &'static str> {
+    let mut pos = start + 1;
+    let negated = chars.get(pos) == Some(&'^');
+    if negated {
+        pos += 1;
+    }
+    if chars.get(pos) == Some(&']') {
+        return Ok((pos + 1, false));
+    }
+
+    let (next, first_strings) = parse_unicode_set_operand(chars, pos, captures)?;
+    pos = next;
+    let mut may_contain_strings = first_strings;
+    let operator = match (chars.get(pos), chars.get(pos + 1)) {
+        (Some('&'), Some('&')) => Some('&'),
+        (Some('-'), Some('-')) => Some('-'),
+        _ => None,
+    };
+    if let Some(operator) = operator {
+        while chars.get(pos) == Some(&operator) && chars.get(pos + 1) == Some(&operator) {
+            let (next, strings) = parse_unicode_set_operand(chars, pos + 2, captures)?;
+            may_contain_strings |= strings;
+            pos = next;
+        }
+        if chars.get(pos) != Some(&']') {
+            return Err("cannot mix Unicode set operators");
+        }
+    } else {
+        while chars.get(pos) != Some(&']') {
+            if pos >= chars.len() {
+                return Err("unterminated Unicode set character class");
+            }
+            let (next, strings) = parse_unicode_set_operand(chars, pos, captures)?;
+            may_contain_strings |= strings;
+            pos = next;
+        }
+    }
+    if negated && may_contain_strings {
+        return Err("cannot negate a Unicode set containing strings");
+    }
+    Ok((pos + 1, may_contain_strings))
+}
+
+fn parse_unicode_set_operand(
+    chars: &[char],
+    pos: usize,
+    captures: usize,
+) -> Result<(usize, bool), &'static str> {
+    if chars.get(pos) == Some(&'[') {
+        return parse_unicode_set_class(chars, pos, captures);
+    }
+    let (mut end, left, strings) = parse_unicode_set_atom(chars, pos, captures)?;
+    if matches!(left, ClassAtom::Singleton(_))
+        && chars.get(end) == Some(&'-')
+        && chars.get(end + 1) != Some(&'-')
+        && chars.get(end + 1) != Some(&']')
+    {
+        let (next, right, right_strings) = parse_unicode_set_atom(chars, end + 1, captures)?;
+        match (left, right) {
+            (ClassAtom::Singleton(a), ClassAtom::Singleton(b)) if a <= b => {}
+            (ClassAtom::Singleton(_), ClassAtom::Singleton(_)) => {
+                return Err("regular expression character class range is out of order");
+            }
+            _ => return Err("Unicode set range endpoint must be a character"),
+        }
+        end = next;
+        return Ok((end, strings || right_strings));
+    }
+    Ok((end, strings))
+}
+
+fn parse_unicode_set_atom(
+    chars: &[char],
+    pos: usize,
+    captures: usize,
+) -> Result<(usize, ClassAtom, bool), &'static str> {
+    if chars.get(pos) != Some(&'\\') {
+        let Some(&character) = chars.get(pos) else {
+            return Err("unterminated Unicode set character class");
+        };
+        if matches!(character, ']' | '(' | ')' | '{' | '}' | '/' | '-' | '|')
+            || (is_reserved_double_punctuator(character) && chars.get(pos + 1) == Some(&character))
+        {
+            return Err("unescaped character is not allowed in a Unicode set");
+        }
+        return Ok((pos + 1, ClassAtom::Singleton(character), false));
+    }
+
+    if chars.get(pos + 1) == Some(&'q') {
+        let end = parse_class_string_disjunction(chars, pos + 2)?;
+        return Ok((end, ClassAtom::Set, true));
+    }
+    if matches!(chars.get(pos + 1), Some('p' | 'P')) {
+        let (end, property) = parse_property_name(chars, pos + 2)?;
+        if is_string_property(property) {
+            if chars[pos + 1] == 'P' {
+                return Err("a Unicode property of strings cannot be negated");
+            }
+            return Ok((end, ClassAtom::Set, true));
+        }
+    }
+    let (end, atom) = parse_escape_kind(chars, pos, true, true, captures)?;
+    Ok((end, atom, false))
+}
+
+fn parse_class_string_disjunction(chars: &[char], mut pos: usize) -> Result<usize, &'static str> {
+    if chars.get(pos) != Some(&'{') {
+        return Err("invalid class string disjunction");
+    }
+    pos += 1;
+    loop {
+        match chars.get(pos) {
+            None => return Err("unterminated class string disjunction"),
+            Some('}') => return Ok(pos + 1),
+            Some('\\') => {
+                let escaped = chars
+                    .get(pos + 1)
+                    .copied()
+                    .ok_or("bad class string escape")?;
+                pos = match escaped {
+                    'b' | 'f' | 'n' | 'r' | 't' | 'v' => pos + 2,
+                    'x' => fixed_hex_escape(chars, pos + 2, 2)?,
+                    'u' => unicode_escape(chars, pos + 2)?,
+                    character if is_unicode_set_syntax_character(character) => pos + 2,
+                    _ => return Err("invalid class string escape"),
+                };
+            }
+            Some(_) => pos += 1,
+        }
+    }
+}
+
+fn parse_property_name(chars: &[char], mut pos: usize) -> Result<(usize, &str), &'static str> {
+    if chars.get(pos) != Some(&'{') {
+        return Err("invalid Unicode property escape");
+    }
+    pos += 1;
+    let start = pos;
+    while chars.get(pos).is_some_and(|character| *character != '}') {
+        pos += 1;
+    }
+    if pos == start || chars.get(pos) != Some(&'}') {
+        return Err("invalid Unicode property escape");
+    }
+    // Every property-of-strings name is ASCII, so this allocation-free lookup
+    // can use a small sentinel below instead of reconstructing the source str.
+    let property = match chars[start..pos].iter().collect::<String>().as_str() {
+        "Basic_Emoji" => "Basic_Emoji",
+        "Emoji_Keycap_Sequence" => "Emoji_Keycap_Sequence",
+        "RGI_Emoji" => "RGI_Emoji",
+        "RGI_Emoji_Flag_Sequence" => "RGI_Emoji_Flag_Sequence",
+        "RGI_Emoji_Modifier_Sequence" => "RGI_Emoji_Modifier_Sequence",
+        "RGI_Emoji_Tag_Sequence" => "RGI_Emoji_Tag_Sequence",
+        "RGI_Emoji_ZWJ_Sequence" => "RGI_Emoji_ZWJ_Sequence",
+        _ => "",
+    };
+    Ok((pos + 1, property))
+}
+
+fn is_string_property(property: &str) -> bool {
+    !property.is_empty()
+}
+
+fn is_reserved_double_punctuator(character: char) -> bool {
+    matches!(
+        character,
+        '&' | '!'
+            | '#'
+            | '$'
+            | '%'
+            | '*'
+            | '+'
+            | ','
+            | '.'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '^'
+            | '`'
+            | '~'
+    )
+}
+
+fn is_unicode_set_syntax_character(character: char) -> bool {
+    matches!(
+        character,
+        '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '\\' | '|'
+    ) || is_reserved_double_punctuator(character)
+}
+
 fn parse_class_atom(
     chars: &[char],
     pos: usize,
@@ -276,9 +480,22 @@ fn parse_escape(
     chars: &[char],
     pos: usize,
     unicode: bool,
+    unicode_sets: bool,
     in_class: bool,
     captures: usize,
 ) -> Result<(usize, bool), &'static str> {
+    if chars.get(pos + 1) == Some(&'P') && unicode_sets {
+        let (_, property) = parse_property_name(chars, pos + 2)?;
+        if is_string_property(property) {
+            return Err("a Unicode property of strings cannot be negated");
+        }
+    }
+    if chars.get(pos + 1) == Some(&'p') && unicode && !unicode_sets {
+        let (_, property) = parse_property_name(chars, pos + 2)?;
+        if is_string_property(property) {
+            return Err("properties of strings require the Unicode Sets flag");
+        }
+    }
     let (end, kind) = parse_escape_kind(chars, pos, unicode, in_class, captures)?;
     let assertion = !in_class
         && matches!(chars.get(pos + 1), Some('b' | 'B'))
@@ -487,5 +704,29 @@ mod tests {
         for pattern in ["(?-:a)", "(?ii:a)", "(?i-ii:a)", "(?i-i:a)", "(?g:a)"] {
             assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
         }
+    }
+
+    #[test]
+    fn validates_unicode_sets_grammar_and_string_properties() {
+        for pattern in [
+            r"[[0-9]&&[5-9]]",
+            r"[\d--[2468]]",
+            r"[[a-c]\q{xy|z}]",
+            r"\p{RGI_Emoji}",
+            r"[\p{Emoji_Keycap_Sequence}&&\q{1\uFE0F\u20E3}]",
+        ] {
+            assert!(validate_pattern(pattern, "v").is_ok(), "{pattern}");
+        }
+        for pattern in [
+            r"[a&&b--c]",
+            r"[^\q{ab}]",
+            r"[\P{Basic_Emoji}]",
+            r"[&&]",
+            r"[--]",
+        ] {
+            assert!(validate_pattern(pattern, "v").is_err(), "{pattern}");
+        }
+        assert!(validate_pattern(r"\p{RGI_Emoji}", "u").is_err());
+        assert!(validate_pattern(r"\P{RGI_Emoji}", "v").is_err());
     }
 }

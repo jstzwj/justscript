@@ -769,7 +769,8 @@ pub mod id {
     pub const REGEXP_PROTO_STICKY: u16 = 643;
     pub const STR_FROM_CODE_POINT: u16 = 644;
     pub const TEST262_REGEXP_BUILD_STRING: u16 = 645;
-    pub const COUNT: u16 = 646;
+    pub const REGEXP_ESCAPE: u16 = 646;
+    pub const COUNT: u16 = 647;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1194,14 +1195,16 @@ impl Builtin {
                 return array_constructor(&args, interp.array_prototype()).map(NativeResult::Value);
             }
             REGEXP_CTOR => {
-                if args.get(1).is_none_or(Value::is_undefined)
-                    && args.first().is_some_and(is_regexp_object)
-                {
-                    return Ok(NativeResult::Value(args[0].clone()));
-                }
-                return regexp_constructor(interp, module, &args, interp.regexp_prototype())
-                    .map(NativeResult::Value);
+                return regexp_constructor(
+                    interp,
+                    module,
+                    &args,
+                    interp.regexp_prototype(),
+                    Some(_f),
+                )
+                .map(NativeResult::Value);
             }
+            REGEXP_ESCAPE => return regexp_escape(&args).map(NativeResult::Value),
             MAP_CTOR
             | SET_CTOR
             | WEAK_MAP_CTOR
@@ -5571,6 +5574,25 @@ pub(crate) fn wire_regexp_constructor(realm: &mut js_runtime::Realm) {
     let Some(constructor) = realm.globals.get("RegExp").cloned() else {
         return;
     };
+    install_native_static_methods(&constructor, &[("escape", id::REGEXP_ESCAPE, 1)]);
+    if let Some(function) = constructor.as_function() {
+        function.object.borrow_mut().insert_symbol_property(
+            js_runtime::value::JsSymbol::species().id,
+            PropertyDescriptor::Accessor {
+                get: Some(native_fn_with_length(
+                    "get [Symbol.species]",
+                    id::ARRAY_BUFFER_SPECIES,
+                    0,
+                )),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
     let prototype = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = prototype.borrow_mut();
@@ -13278,7 +13300,8 @@ pub(crate) fn construct_builtin(
         ),
         ARRAY_CTOR => return array_constructor(args, array_proto).map(Some),
         REGEXP_CTOR => {
-            return regexp_constructor(interp, modules, args, interp.regexp_prototype()).map(Some)
+            return regexp_constructor(interp, modules, args, interp.regexp_prototype(), None)
+                .map(Some)
         }
         MAP_CTOR => return Ok(Some(collection_object("Map"))),
         SET_CTOR => return Ok(Some(collection_object("Set"))),
@@ -15915,6 +15938,137 @@ fn escape_regexp_pattern(pattern: &JsString) -> JsString {
     JsString::from_code_units(out)
 }
 
+/// `RegExp.escape` and `EncodeForRegExpEscape` (ECMA-262 22.2.5.1).
+/// Operates directly on UTF-16 so lone surrogates remain distinguishable from
+/// supplementary code points represented by valid surrogate pairs.
+fn regexp_escape(args: &[Value]) -> Result<Value, InterpError> {
+    let Some(ValueData::String(string)) = args.first().map(Value::data) else {
+        return Err(InterpError::Throw(type_error_value(
+            "RegExp.escape requires a string",
+        )));
+    };
+    let units = string.code_units();
+    let mut output = Vec::with_capacity(units.len());
+    let mut index = 0;
+    let mut first = true;
+    while index < units.len() {
+        let unit = units[index];
+        let pair = (0xd800..=0xdbff).contains(&unit)
+            && units
+                .get(index + 1)
+                .is_some_and(|trail| (0xdc00..=0xdfff).contains(trail));
+        if pair {
+            output.push(unit);
+            output.push(units[index + 1]);
+            index += 2;
+            first = false;
+            continue;
+        }
+
+        if first
+            && ((b'0' as u16..=b'9' as u16).contains(&unit)
+                || (b'a' as u16..=b'z' as u16).contains(&unit)
+                || (b'A' as u16..=b'Z' as u16).contains(&unit))
+        {
+            push_hex_escape(&mut output, unit);
+        } else if matches!(
+            unit,
+            0x005e // ^
+                | 0x0024 // $
+                | 0x005c // \
+                | 0x002e // .
+                | 0x002a // *
+                | 0x002b // +
+                | 0x003f // ?
+                | 0x0028 // (
+                | 0x0029 // )
+                | 0x005b // [
+                | 0x005d // ]
+                | 0x007b // {
+                | 0x007d // }
+                | 0x007c // |
+                | 0x002f // /
+        ) {
+            output.extend_from_slice(&[0x005c, unit]);
+        } else if let Some(control) = match unit {
+            0x0009 => Some(b't'),
+            0x000a => Some(b'n'),
+            0x000b => Some(b'v'),
+            0x000c => Some(b'f'),
+            0x000d => Some(b'r'),
+            _ => None,
+        } {
+            output.extend_from_slice(&[0x005c, u16::from(control)]);
+        } else if matches!(
+            unit,
+            0x002c
+                | 0x002d
+                | 0x003d
+                | 0x003c
+                | 0x003e
+                | 0x0023
+                | 0x0026
+                | 0x0021
+                | 0x0025
+                | 0x003a
+                | 0x003b
+                | 0x0040
+                | 0x007e
+                | 0x0027
+                | 0x0060
+                | 0x0022
+        ) || regexp_escape_whitespace(unit)
+            || (0xd800..=0xdfff).contains(&unit)
+        {
+            if unit <= 0x00ff {
+                push_hex_escape(&mut output, unit);
+            } else {
+                push_unicode_escape(&mut output, unit);
+            }
+        } else {
+            output.push(unit);
+        }
+        index += 1;
+        first = false;
+    }
+    Ok(Value::string(JsString::from_code_units(output)))
+}
+
+fn push_hex_escape(output: &mut Vec<u16>, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    output.extend_from_slice(&[
+        0x005c,
+        u16::from(b'x'),
+        u16::from(HEX[((unit >> 4) & 0x0f) as usize]),
+        u16::from(HEX[(unit & 0x0f) as usize]),
+    ]);
+}
+
+fn push_unicode_escape(output: &mut Vec<u16>, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    output.extend_from_slice(&[0x005c, u16::from(b'u')]);
+    for shift in [12, 8, 4, 0] {
+        output.push(u16::from(HEX[((unit >> shift) & 0x0f) as usize]));
+    }
+}
+
+fn regexp_escape_whitespace(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x0009..=0x000d
+            | 0x0020
+            | 0x00a0
+            | 0x1680
+            | 0x2000..=0x200a
+            | 0x2028
+            | 0x2029
+            | 0x202f
+            | 0x205f
+            | 0x3000
+            | 0xfeff
+    )
+}
+
 /// Brand-checked body of every `get %RegExpPrototype%.<name>` accessor except
 /// `flags` (ECMA-262 22.2.5): read the receiver's `[[OriginalSource]]` /
 /// `[[OriginalFlags]]` internal slot, throwing a TypeError for a non-RegExp
@@ -17110,7 +17264,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         );
     }
     globals.insert("Proxy".to_string(), proxy_ctor);
-    globals.insert("RegExp".to_string(), native_fn("RegExp", REGEXP_CTOR));
+    globals.insert(
+        "RegExp".to_string(),
+        native_fn_with_length("RegExp", REGEXP_CTOR, 2),
+    );
     let date_ctor = native_fn_with_length("Date", DATE_CTOR, 7);
     if let Some(function) = date_ctor.as_function() {
         let mut object = function.object.borrow_mut();
@@ -19620,6 +19777,7 @@ fn regexp_constructor(
     module: &BytecodeGraph<'_>,
     args: &[Value],
     prototype: Option<Value>,
+    called_function: Option<&JsFunction>,
 ) -> Result<Value, InterpError> {
     let pattern_arg = args.first().cloned().unwrap_or_else(Value::undefined);
     let flags_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
@@ -19627,8 +19785,23 @@ fn regexp_constructor(
     // and is observable even though the modern constructor keys the source/flags
     // decision off the internal [[RegExpMatcher]] slot below. The result is not
     // otherwise used, but the getter/proxy must run.
-    let _ = is_regexp(interp, module, &pattern_arg)?;
-    let (pattern, inherited_flags) = if is_regexp_object(&pattern_arg) {
+    let pattern_is_regexp = is_regexp(interp, module, &pattern_arg)?;
+    if pattern_is_regexp && flags_arg.is_undefined() {
+        if let Some(called_function) = called_function {
+            let constructor = interp.get_property_value(
+                module,
+                &pattern_arg,
+                &Value::string("constructor"),
+                &pattern_arg,
+            )?;
+            if constructor.as_function().is_some_and(|constructor| {
+                std::rc::Rc::ptr_eq(&constructor.object, &called_function.object)
+            }) {
+                return Ok(pattern_arg);
+            }
+        }
+    }
+    let (pattern, inherited_flags) = if pattern_is_regexp {
         // 21.2.3.1 step 4: when `pattern` has a [[RegExpMatcher]] slot and
         // `flags` is undefined, the new object copies `source`/`flags` via the
         // observable `Get` (an own accessor over `source`/`flags` must run).
@@ -19642,13 +19815,17 @@ fn regexp_constructor(
             ValueData::String(value) => value.clone(),
             _ => js_runtime::value::JsString::from(to_string(&source)),
         };
-        let flags = interp.get_property_value(
-            module,
-            &pattern_arg,
-            &Value::string("flags"),
-            &pattern_arg,
-        )?;
-        let flags = to_string(&flags);
+        let flags = if flags_arg.is_undefined() {
+            let flags = interp.get_property_value(
+                module,
+                &pattern_arg,
+                &Value::string("flags"),
+                &pattern_arg,
+            )?;
+            to_string(&flags)
+        } else {
+            String::new()
+        };
         (pattern, flags)
     } else if pattern_arg.is_undefined() {
         (js_runtime::value::JsString::default(), String::new())

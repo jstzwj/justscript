@@ -1,4 +1,4 @@
-use js_engine::{Engine, ExecutionOutcome};
+use js_engine::{Engine, ExecutionOutcome, MemoryModuleLoader};
 
 fn pass(source: &str) -> bool {
     let mut engine = Engine::default_interpreter();
@@ -32,6 +32,109 @@ fn regexp_call_reuses_but_construct_clones_regexp_argument() {
 }
 
 #[test]
+fn regexp_constructor_observes_is_regexp_and_constructor_protocol() {
+    assert!(pass(
+        r#"
+var like = { source: 'source text', flags: 'i', constructor: RegExp };
+like[Symbol.match] = true;
+assert.sameValue(RegExp(like), like);
+var constructed = new RegExp(like);
+assert.sameValue(constructed.source, 'source text');
+assert.sameValue(constructed.flags, 'i');
+
+like[Symbol.match] = false;
+assert.notSameValue(RegExp(like), like);
+
+var original = /x/g;
+original.constructor = null;
+assert.notSameValue(RegExp(original), original);
+
+var order = [];
+var observed = {
+  get constructor() { order.push('constructor'); throw 17; },
+  get source() { order.push('source'); return 'x'; },
+  get flags() { order.push('flags'); return 'i'; }
+};
+observed[Symbol.match] = true;
+try { RegExp(observed); } catch (error) { assert.sameValue(error, 17); }
+assert.compareArray(order, ['constructor']);
+
+order = [];
+var override = {
+  get source() { order.push('source'); return 'x'; },
+  get flags() { order.push('flags'); throw 18; }
+};
+override[Symbol.match] = true;
+var result = new RegExp(override, 'g');
+assert.sameValue(result.source, 'x');
+assert.sameValue(result.flags, 'g');
+assert.compareArray(order, ['source']);
+
+var other = $262.createRealm().global;
+var C = new other.Function();
+C.prototype = null;
+var crossRealm = Reflect.construct(RegExp, [], C);
+assert.sameValue(Object.getPrototypeOf(crossRealm), other.RegExp.prototype);
+"#,
+    ));
+}
+
+#[test]
+fn regexp_constructor_rejects_reversed_ranges_and_quantifiers() {
+    assert!(pass(
+        r#"
+for (const pattern of [
+  '[z-a]', '[b-ac-e]', '[\\db-G]', '[b-G\\d]', '0{2,1}',
+  'a**', 'a***', 'a++', 'a+++', 'a???', 'a????',
+  '*a', '**a', '+a', '++a', '?a', '??a',
+  'x{1}{1,}', 'x{1,2}{1}', 'x{1,}{1}', 'x{0,1}{1,}'
+]) {
+  assert.throws(SyntaxError, function () { new RegExp(pattern); }, pattern);
+  try {
+    new RegExp(pattern);
+  } catch (error) {
+    assert.sameValue(error instanceof SyntaxError, true, pattern);
+  }
+}
+assert.sameValue(new SyntaxError('control') instanceof SyntaxError, true);
+new RegExp('[\\d-a]');
+new RegExp('[a-\\d]');
+assert.throws(SyntaxError, function () { new RegExp('[\\d-a]', 'u'); });
+"#,
+    ));
+}
+
+#[test]
+fn regexp_escape_preserves_utf16_and_encodes_each_character_class() {
+    let source = r#"
+assert.sameValue(RegExp.escape('foo'), '\\x66oo');
+assert.sameValue(RegExp.escape('1+1'), '\\x31\\+1');
+assert.sameValue(RegExp.escape('/[]{}(),-=<>#&!%:;@~\'`"'),
+  '\\/\\[\\]\\{\\}\\(\\)\\x2c\\x2d\\x3d\\x3c\\x3e\\x23\\x26\\x21\\x25\\x3a\\x3b\\x40\\x7e\\x27\\x60\\x22');
+assert.sameValue(RegExp.escape('\t\n\v\f\r \u2028\u2029'),
+  '\\t\\n\\v\\f\\r\\x20\\u2028\\u2029');
+assert.sameValue(RegExp.escape('\ud800😀\udfff'), '\\ud800😀\\udfff');
+assert.throws(TypeError, function () { RegExp.escape(1); });
+assert.sameValue(RegExp.escape.length, 1);
+assert.sameValue(RegExp.escape.name, 'escape');
+assert.sameValue(Object.prototype.hasOwnProperty.call(RegExp.escape, 'prototype'), false);
+assert.sameValue(Object.getOwnPropertyDescriptor(RegExp, 'escape').enumerable, false);
+const other = $262.createRealm().global;
+assert.sameValue(other.RegExp.escape.call(null, 'a'), '\\x61');
+"#;
+    assert!(pass(source));
+
+    let mut engine = Engine::default_interpreter();
+    engine.install_test262_harness();
+    let outcome =
+        engine.execute_script_with_loader("regexp-escape.js", source, &MemoryModuleLoader::new());
+    assert!(
+        matches!(outcome, ExecutionOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn regexp_constructor_is_subclassable() {
     assert!(pass(
         "class R extends RegExp {}\n\
@@ -46,6 +149,13 @@ fn regexp_constructor_is_subclassable() {
 fn regexp_intrinsic_and_math_exp_have_function_type() {
     assert!(pass(
         "assert.sameValue(typeof RegExp, 'function');\n\
+         assert.sameValue(RegExp.length, 2);\n\
+         var species = Object.getOwnPropertyDescriptor(RegExp, Symbol.species);\n\
+         var receiver = {};\n\
+         assert.sameValue(species.get.call(receiver), receiver);\n\
+         assert.sameValue(species.set, undefined);\n\
+         assert.sameValue(species.enumerable, false);\n\
+         assert.sameValue(species.configurable, true);\n\
          assert.sameValue(typeof Math.exp, 'function');\n\
          assert.sameValue(Math.exp(0), 1);"
     ));

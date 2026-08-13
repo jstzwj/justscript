@@ -29,7 +29,8 @@ enum Ast {
     End(bool),                          // $, multiline
     WordBoundary(bool),                 // \b, ignore-case
     NotWordBoundary(bool),              // \B, ignore-case
-    UnicodeProperty(Vec<(u32, u32)>, bool, bool), // ranges, negated, ignore-case
+    UnicodeProperty(Vec<(u32, u32)>, bool, bool, bool), // ranges, negated, ignore-case, v-mode
+    UnicodeSet(UnicodeSet, bool),       // set, ignore-case
     Concat(Vec<Ast>),
     Alt(Vec<Ast>),
     Star(Box<Ast>, bool), // greedy?
@@ -47,6 +48,170 @@ enum Ast {
     Backref(Vec<usize>, bool),
     /// Temporary parse node resolved after all named captures are known.
     NamedBackref(String, bool),
+}
+
+/// A Unicode Sets (`v`) character class can contain both code points and
+/// finite strings. Single-code-point strings are canonicalized into `ranges`
+/// so union, intersection, and subtraction operate over one value domain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UnicodeSet {
+    ranges: Vec<(u32, u32)>,
+    strings: Vec<Vec<u32>>,
+}
+
+impl UnicodeSet {
+    fn code_point(value: u32) -> Self {
+        Self {
+            ranges: vec![(value, value)],
+            strings: Vec::new(),
+        }
+    }
+
+    fn from_ranges(ranges: Vec<(u32, u32)>) -> Self {
+        let mut set = Self {
+            ranges,
+            strings: Vec::new(),
+        };
+        set.normalize();
+        set
+    }
+
+    fn from_strings(strings: Vec<Vec<u32>>) -> Self {
+        let mut set = Self {
+            ranges: Vec::new(),
+            strings,
+        };
+        set.normalize();
+        set
+    }
+
+    fn normalize(&mut self) {
+        let mut ranges = std::mem::take(&mut self.ranges);
+        let mut strings = Vec::new();
+        for string in std::mem::take(&mut self.strings) {
+            if string.len() == 1 {
+                ranges.push((string[0], string[0]));
+            } else {
+                strings.push(string);
+            }
+        }
+        ranges.sort_unstable();
+        self.ranges = ranges
+            .into_iter()
+            .fold(Vec::new(), |mut out, (start, end)| {
+                if let Some((_, previous_end)) = out.last_mut() {
+                    if start <= previous_end.saturating_add(1) {
+                        *previous_end = (*previous_end).max(end);
+                        return out;
+                    }
+                }
+                out.push((start, end));
+                out
+            });
+        strings.sort_unstable_by(|left, right| {
+            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+        });
+        strings.dedup();
+        self.strings = strings;
+    }
+
+    fn union(mut self, other: Self) -> Self {
+        self.ranges.extend(other.ranges);
+        self.strings.extend(other.strings);
+        self.normalize();
+        self
+    }
+
+    fn intersection(self, other: Self) -> Self {
+        let mut ranges = Vec::new();
+        let mut left = 0;
+        let mut right = 0;
+        while left < self.ranges.len() && right < other.ranges.len() {
+            let (a_start, a_end) = self.ranges[left];
+            let (b_start, b_end) = other.ranges[right];
+            let start = a_start.max(b_start);
+            let end = a_end.min(b_end);
+            if start <= end {
+                ranges.push((start, end));
+            }
+            if a_end < b_end {
+                left += 1;
+            } else {
+                right += 1;
+            }
+        }
+        let strings = self
+            .strings
+            .into_iter()
+            .filter(|value| {
+                other
+                    .strings
+                    .binary_search_by(|candidate| {
+                        candidate
+                            .len()
+                            .cmp(&value.len())
+                            .reverse()
+                            .then_with(|| candidate.cmp(value))
+                    })
+                    .is_ok()
+            })
+            .collect();
+        let mut set = Self { ranges, strings };
+        set.normalize();
+        set
+    }
+
+    fn difference(self, other: Self) -> Self {
+        let mut ranges = Vec::new();
+        for (start, end) in self.ranges {
+            let mut cursor = start;
+            for &(other_start, other_end) in &other.ranges {
+                if other_end < cursor {
+                    continue;
+                }
+                if other_start > end {
+                    break;
+                }
+                if cursor < other_start {
+                    ranges.push((cursor, other_start - 1));
+                }
+                cursor = cursor.max(other_end.saturating_add(1));
+                if cursor > end {
+                    break;
+                }
+            }
+            if cursor <= end {
+                ranges.push((cursor, end));
+            }
+        }
+        let strings = self
+            .strings
+            .into_iter()
+            .filter(|value| !other.strings.contains(value))
+            .collect();
+        let mut set = Self { ranges, strings };
+        set.normalize();
+        set
+    }
+
+    fn complement(self) -> Result<Self, String> {
+        if !self.strings.is_empty() {
+            return Err("cannot negate a Unicode set containing strings".into());
+        }
+        Ok(Self::from_ranges(complement_code_point_ranges(
+            &self.ranges,
+        )))
+    }
+
+    fn min_width(&self) -> usize {
+        let range_width = (!self.ranges.is_empty()).then_some(1);
+        self.strings
+            .iter()
+            .map(Vec::len)
+            .chain(range_width)
+            .min()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,7 +251,7 @@ pub enum Insn {
     End(bool),      // $ (checks position)
     WordB(bool),    // \b, ignore-case
     NotWordB(bool), // \B, ignore-case
-    UnicodeProperty(Vec<(u32, u32)>, bool, bool),
+    UnicodeProperty(Vec<(u32, u32)>, bool, bool, bool),
     Jmp(usize),
     Split(usize, usize),
     Save(usize),
@@ -205,6 +370,9 @@ impl<'a> Parser<'a> {
         }
         validate_duplicate_named_groups(&ast, &p.names)?;
         resolve_named_backrefs(&mut ast, &p.names)?;
+        if unicode {
+            validate_unicode_backrefs(&ast, p.group_count)?;
+        }
         Ok((ast, p.group_count, p.names))
     }
 
@@ -255,14 +423,17 @@ impl<'a> Parser<'a> {
     /// quantified: atom ('*' | '+' | '?' | '{n,m}') ('?')?
     fn parse_quant(&mut self) -> Result<Ast, String> {
         let atom = self.parse_atom()?;
-        match self.peek() {
+        if self.unicode && matches!(atom, Ast::Look(..)) && self.quantifier_starts_here() {
+            return Err("lookahead assertions cannot be quantified in Unicode mode".into());
+        }
+        let quantified = match self.peek() {
             Some('*') => {
                 self.bump();
                 let lazy = self.peek() == Some('?');
                 if lazy {
                     self.bump();
                 }
-                Ok(Ast::Star(Box::new(reset_quantified_captures(atom)), !lazy))
+                Ast::Star(Box::new(reset_quantified_captures(atom)), !lazy)
             }
             Some('+') => {
                 self.bump();
@@ -270,7 +441,7 @@ impl<'a> Parser<'a> {
                 if lazy {
                     self.bump();
                 }
-                Ok(Ast::Plus(Box::new(reset_quantified_captures(atom)), !lazy))
+                Ast::Plus(Box::new(reset_quantified_captures(atom)), !lazy)
             }
             Some('?') => {
                 self.bump();
@@ -278,45 +449,68 @@ impl<'a> Parser<'a> {
                 if lazy {
                     self.bump();
                 }
-                Ok(Ast::Quest(Box::new(reset_quantified_captures(atom)), !lazy))
+                Ast::Quest(Box::new(reset_quantified_captures(atom)), !lazy)
             }
             Some('{') => {
                 let save = self.pos;
                 self.bump(); // {
-                if let Some((min, max)) = self.try_braces() {
+                if let Some((min, max)) = self.try_braces()? {
                     let greedy = self.peek() != Some('?');
                     if !greedy {
                         self.bump();
                     }
-                    Ok(make_repeat(
-                        reset_quantified_captures(atom),
-                        min,
-                        max,
-                        greedy,
-                    ))
+                    make_repeat(reset_quantified_captures(atom), min, max, greedy)
                 } else {
                     // Not a valid `{n,m}` — treat '{' as a literal.
                     self.pos = save;
-                    Ok(atom)
+                    atom
                 }
             }
-            _ => Ok(atom),
+            _ => atom,
+        };
+        if self.quantifier_starts_here() {
+            return Err("nothing to repeat".into());
+        }
+        Ok(quantified)
+    }
+
+    fn quantifier_starts_here(&self) -> bool {
+        match self.peek() {
+            Some('*' | '+' | '?') => true,
+            Some('{') => {
+                let mut pos = self.pos + 1;
+                let digit_start = pos;
+                while self.chars.get(pos).is_some_and(char::is_ascii_digit) {
+                    pos += 1;
+                }
+                if pos == digit_start {
+                    return false;
+                }
+                if self.chars.get(pos) == Some(&',') {
+                    pos += 1;
+                    while self.chars.get(pos).is_some_and(char::is_ascii_digit) {
+                        pos += 1;
+                    }
+                }
+                self.chars.get(pos) == Some(&'}')
+            }
+            _ => false,
         }
     }
 
-    fn try_braces(&mut self) -> Option<(usize, Option<usize>)> {
+    fn try_braces(&mut self) -> Result<Option<(usize, Option<usize>)>, String> {
         let start = self.pos;
         while self.peek().map_or(false, |c| c.is_ascii_digit()) {
             self.bump();
         }
         if self.pos == start {
-            return None;
+            return Ok(None);
         }
         let min: usize = self.chars[start..self.pos]
             .iter()
             .collect::<String>()
             .parse()
-            .ok()?;
+            .map_err(|_| "regular expression quantifier is too large")?;
         let max = if self.peek() == Some(',') {
             self.bump();
             let s = self.pos;
@@ -331,7 +525,7 @@ impl<'a> Parser<'a> {
                         .iter()
                         .collect::<String>()
                         .parse()
-                        .ok()?,
+                        .map_err(|_| "regular expression quantifier is too large")?,
                 )
             }
         } else {
@@ -339,14 +533,21 @@ impl<'a> Parser<'a> {
         };
         if self.peek() == Some('}') {
             self.bump();
-            Some((min, max))
+            if max.is_some_and(|max| max < min) {
+                Err("regular expression quantifier range is out of order".into())
+            } else {
+                Ok(Some((min, max)))
+            }
         } else {
-            None
+            Ok(None)
         }
     }
 
     /// atom: literal | '.' | '[' ... ']' | '(' ... ')' | '\' escape | '^' | '$'
     fn parse_atom(&mut self) -> Result<Ast, String> {
+        if self.quantifier_starts_here() {
+            return Err("nothing to repeat".into());
+        }
         match self.bump() {
             Some('.') => Ok(Ast::Dot(self.modifiers.dotall)),
             Some('^') => Ok(Ast::Start(self.modifiers.multiline)),
@@ -354,6 +555,9 @@ impl<'a> Parser<'a> {
             Some('(') => self.parse_group(),
             Some('[') => self.parse_class(),
             Some('\\') => self.parse_escape(),
+            Some(']' | '{' | '}') if self.unicode => {
+                Err("unescaped syntax character in Unicode pattern".into())
+            }
             Some(c) => Ok(Ast::Char(c, self.modifiers.ignore_case)),
             None => Err("unexpected end".into()),
         }
@@ -568,6 +772,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_class(&mut self) -> Result<Ast, String> {
+        if self.unicode_sets {
+            return self.parse_unicode_set_class();
+        }
         let negated = self.peek() == Some('^');
         if negated {
             self.bump();
@@ -580,47 +787,257 @@ impl<'a> Parser<'a> {
                     self.bump();
                     break;
                 }
-                Some('\\') => {
-                    self.bump();
-                    let escaped = self.class_escape_ranges()?;
-                    if escaped.len() == 1
-                        && escaped[0].0 == escaped[0].1
-                        && self.peek() == Some('-')
-                        && self.chars.get(self.pos + 1) != Some(&']')
-                    {
-                        let c = escaped[0].0;
+                _ => {
+                    let left = if self.peek() == Some('\\') {
                         self.bump();
-                        let end = if self.peek() == Some('\\') {
-                            self.bump();
-                            let end = self.class_escape_ranges()?;
-                            if end.len() != 1 || end[0].0 != end[0].1 {
-                                return Err(
-                                    "character class escape cannot be a range endpoint".into()
-                                );
-                            }
-                            end[0].0
-                        } else {
-                            pattern_code_point(self.bump().unwrap_or('\0'))
-                        };
-                        ranges.push((c, end));
+                        self.class_escape_ranges()?
                     } else {
-                        ranges.extend(escaped);
+                        let value = pattern_code_point(self.bump().unwrap());
+                        vec![(value, value)]
+                    };
+                    if self.peek() != Some('-') || self.chars.get(self.pos + 1) == Some(&']') {
+                        ranges.extend(left);
+                        continue;
                     }
-                }
-                Some(c) => {
+
                     self.bump();
-                    if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+                    let right = if self.peek() == Some('\\') {
                         self.bump();
-                        let end = self.bump().unwrap_or(c);
-                        ranges.push((pattern_code_point(c), pattern_code_point(end)));
+                        self.class_escape_ranges()?
                     } else {
-                        let c = pattern_code_point(c);
-                        ranges.push((c, c));
+                        let value = pattern_code_point(self.bump().unwrap_or('\0'));
+                        vec![(value, value)]
+                    };
+
+                    let left_singleton = left.len() == 1 && left[0].0 == left[0].1;
+                    let right_singleton = right.len() == 1 && right[0].0 == right[0].1;
+                    if left_singleton && right_singleton {
+                        if left[0].0 > right[0].0 {
+                            return Err("character class range is out of order".into());
+                        }
+                        ranges.push((left[0].0, right[0].0));
+                    } else if self.unicode {
+                        return Err("character class escape cannot be a range endpoint".into());
+                    } else {
+                        ranges.extend(left);
+                        ranges.push((u32::from('-'), u32::from('-')));
+                        ranges.extend(right);
                     }
                 }
             }
         }
         Ok(Ast::Class(ranges, negated, self.modifiers.ignore_case))
+    }
+
+    fn parse_unicode_set_class(&mut self) -> Result<Ast, String> {
+        let negated = self.peek() == Some('^');
+        if negated {
+            self.bump();
+        }
+        if self.peek() == Some(']') {
+            self.bump();
+            let set = if negated {
+                UnicodeSet::default().complement()?
+            } else {
+                UnicodeSet::default()
+            };
+            return Ok(Ast::UnicodeSet(set, self.modifiers.ignore_case));
+        }
+
+        let first = self.parse_unicode_set_operand()?;
+        let mut set = first;
+        let operator = if self.peek() == Some('&') && self.peek2() == Some('&') {
+            Some("&&")
+        } else if self.peek() == Some('-') && self.peek2() == Some('-') {
+            Some("--")
+        } else {
+            None
+        };
+
+        if let Some(operator) = operator {
+            while self.peek() == operator.chars().next() && self.peek2() == operator.chars().nth(1)
+            {
+                self.pos += 2;
+                let right = self.parse_unicode_set_operand()?;
+                set = if operator == "&&" {
+                    set.intersection(right)
+                } else {
+                    set.difference(right)
+                };
+            }
+            if self.peek() != Some(']') {
+                return Err("cannot mix Unicode set operators".into());
+            }
+        } else {
+            while self.peek() != Some(']') {
+                if self.peek().is_none() {
+                    return Err("unterminated Unicode set character class".into());
+                }
+                set = set.union(self.parse_unicode_set_operand()?);
+            }
+        }
+        self.bump();
+        if negated {
+            set = set.complement()?;
+        }
+        Ok(Ast::UnicodeSet(set, self.modifiers.ignore_case))
+    }
+
+    fn parse_unicode_set_operand(&mut self) -> Result<UnicodeSet, String> {
+        if self.peek() == Some('[') {
+            self.bump();
+            let Ast::UnicodeSet(set, _) = self.parse_unicode_set_class()? else {
+                unreachable!("Unicode Sets parser must produce a set")
+            };
+            return Ok(set);
+        }
+
+        let mut left = self.parse_unicode_set_atom()?;
+        if left.ranges.len() == 1
+            && left.ranges[0].0 == left.ranges[0].1
+            && left.strings.is_empty()
+            && self.peek() == Some('-')
+            && self.peek2() != Some('-')
+            && self.chars.get(self.pos + 1) != Some(&']')
+        {
+            self.bump();
+            let right = self.parse_unicode_set_atom()?;
+            if right.ranges.len() != 1
+                || right.ranges[0].0 != right.ranges[0].1
+                || !right.strings.is_empty()
+            {
+                return Err("Unicode set range endpoint must be a character".into());
+            }
+            if left.ranges[0].0 > right.ranges[0].0 {
+                return Err("character class range is out of order".into());
+            }
+            left.ranges[0].1 = right.ranges[0].0;
+        }
+        Ok(left)
+    }
+
+    fn parse_unicode_set_atom(&mut self) -> Result<UnicodeSet, String> {
+        let Some(character) = self.bump() else {
+            return Err("unterminated Unicode set character class".into());
+        };
+        if character != '\\' {
+            if matches!(character, ']' | '(' | ')' | '{' | '}' | '/' | '-' | '|')
+                || (is_reserved_double_punctuator(character) && self.peek() == Some(character))
+            {
+                return Err("unescaped character is not allowed in a Unicode set".into());
+            }
+            return Ok(UnicodeSet::code_point(pattern_code_point(character)));
+        }
+
+        let escaped = self.bump().ok_or("bad Unicode set escape")?;
+        match escaped {
+            'q' => self.parse_class_string_disjunction(),
+            'p' | 'P' => {
+                let property = self.read_unicode_property_name()?;
+                if let Some(strings) = unicode_string_property(&property) {
+                    if escaped == 'P' {
+                        return Err("a Unicode property of strings cannot be negated".into());
+                    }
+                    Ok(UnicodeSet::from_strings(strings))
+                } else {
+                    let ranges = unicode_property_ranges(&property)
+                        .ok_or_else(|| format!("invalid Unicode property escape: {property}"))?;
+                    let set = UnicodeSet::from_ranges(ranges);
+                    if escaped == 'P' {
+                        set.complement()
+                    } else {
+                        Ok(set)
+                    }
+                }
+            }
+            'd' => Ok(UnicodeSet::from_ranges(vec![(
+                u32::from('0'),
+                u32::from('9'),
+            )])),
+            'D' => UnicodeSet::from_ranges(vec![(u32::from('0'), u32::from('9'))]).complement(),
+            'w' => Ok(UnicodeSet::from_ranges(vec![
+                (u32::from('0'), u32::from('9')),
+                (u32::from('A'), u32::from('Z')),
+                (u32::from('_'), u32::from('_')),
+                (u32::from('a'), u32::from('z')),
+            ])),
+            'W' => UnicodeSet::from_ranges(vec![
+                (u32::from('0'), u32::from('9')),
+                (u32::from('A'), u32::from('Z')),
+                (u32::from('_'), u32::from('_')),
+                (u32::from('a'), u32::from('z')),
+            ])
+            .complement(),
+            's' => Ok(UnicodeSet::from_ranges(regexp_whitespace_ranges())),
+            'S' => UnicodeSet::from_ranges(regexp_whitespace_ranges()).complement(),
+            'b' => Ok(UnicodeSet::code_point(0x08)),
+            'f' => Ok(UnicodeSet::code_point(0x0c)),
+            'n' => Ok(UnicodeSet::code_point(0x0a)),
+            'r' => Ok(UnicodeSet::code_point(0x0d)),
+            't' => Ok(UnicodeSet::code_point(0x09)),
+            'v' => Ok(UnicodeSet::code_point(0x0b)),
+            'x' => Ok(UnicodeSet::code_point(pattern_code_point(
+                self.read_fixed_hex_escape(2)?,
+            ))),
+            'u' => Ok(UnicodeSet::code_point(pattern_code_point(
+                self.read_unicode_escape()?,
+            ))),
+            character if is_unicode_set_syntax_character(character) => {
+                Ok(UnicodeSet::code_point(pattern_code_point(character)))
+            }
+            _ => Err("invalid escape in Unicode set character class".into()),
+        }
+    }
+
+    fn read_unicode_property_name(&mut self) -> Result<String, String> {
+        if self.bump() != Some('{') {
+            return Err("invalid Unicode property escape".into());
+        }
+        let start = self.pos;
+        while self.peek().is_some_and(|character| character != '}') {
+            self.bump();
+        }
+        if start == self.pos || self.bump() != Some('}') {
+            return Err("invalid Unicode property escape".into());
+        }
+        Ok(self.chars[start..self.pos - 1].iter().collect())
+    }
+
+    fn parse_class_string_disjunction(&mut self) -> Result<UnicodeSet, String> {
+        if self.bump() != Some('{') {
+            return Err("invalid class string disjunction".into());
+        }
+        let mut alternatives = vec![Vec::new()];
+        loop {
+            match self.bump() {
+                None => return Err("unterminated class string disjunction".into()),
+                Some('}') => break,
+                Some('|') => alternatives.push(Vec::new()),
+                Some('\\') => {
+                    let escaped = self.bump().ok_or("bad class string escape")?;
+                    let value = match escaped {
+                        'b' => 0x08,
+                        'f' => 0x0c,
+                        'n' => 0x0a,
+                        'r' => 0x0d,
+                        't' => 0x09,
+                        'v' => 0x0b,
+                        'x' => pattern_code_point(self.read_fixed_hex_escape(2)?),
+                        'u' => pattern_code_point(self.read_unicode_escape()?),
+                        character if is_unicode_set_syntax_character(character) => {
+                            pattern_code_point(character)
+                        }
+                        _ => return Err("invalid class string escape".into()),
+                    };
+                    alternatives.last_mut().unwrap().push(value);
+                }
+                Some(character) => alternatives
+                    .last_mut()
+                    .unwrap()
+                    .push(pattern_code_point(character)),
+            }
+        }
+        Ok(UnicodeSet::from_strings(alternatives))
     }
 
     fn class_escape_ranges(&mut self) -> Result<Vec<(u32, u32)>, String> {
@@ -644,6 +1061,9 @@ impl<'a> Parser<'a> {
             'W' => complement_code_point_ranges(&word),
             's' => whitespace,
             'S' => complement_code_point_ranges(&whitespace),
+            '0' if self.unicode && self.peek().is_some_and(|next| next.is_ascii_digit()) => {
+                return Err("legacy octal escape is not allowed in Unicode mode".into());
+            }
             '0' => singleton('\0'),
             'b' => singleton('\u{0008}'),
             'f' => singleton('\u{000C}'),
@@ -653,6 +1073,11 @@ impl<'a> Parser<'a> {
             'v' => singleton('\u{000B}'),
             'x' => singleton(self.read_fixed_hex_escape(2)?),
             'u' => singleton(self.read_unicode_escape()?),
+            'c' if self.peek().is_some_and(|next| next.is_ascii_alphabetic()) => {
+                let letter = self.bump().unwrap() as u32;
+                let value = (letter % 32) as u8 as char;
+                singleton(value)
+            }
             'p' | 'P' if self.unicode && !self.unicode_sets => {
                 let negated = c == 'P';
                 if self.bump() != Some('{') {
@@ -673,6 +1098,9 @@ impl<'a> Parser<'a> {
                 } else {
                     ranges
                 }
+            }
+            character if self.unicode && !is_unicode_class_identity_escape(character) => {
+                return Err("invalid identity escape in Unicode character class".into());
             }
             _ => singleton(c),
         })
@@ -725,24 +1153,27 @@ impl<'a> Parser<'a> {
             'B' => Ok(Ast::NotWordBoundary(self.modifiers.ignore_case)),
             'p' | 'P' if self.unicode => {
                 let negated = c == 'P';
-                if self.bump() != Some('{') {
-                    return Err("invalid Unicode property escape".into());
+                let property = self.read_unicode_property_name()?;
+                if let Some(strings) = unicode_string_property(&property) {
+                    if !self.unicode_sets || negated {
+                        return Err("invalid Unicode property of strings escape".into());
+                    }
+                    return Ok(Ast::UnicodeSet(
+                        UnicodeSet::from_strings(strings),
+                        self.modifiers.ignore_case,
+                    ));
                 }
-                let start = self.pos;
-                while self.peek().is_some_and(|ch| ch != '}') {
-                    self.bump();
-                }
-                if start == self.pos || self.bump() != Some('}') {
-                    return Err("invalid Unicode property escape".into());
-                }
-                let property: String = self.chars[start..self.pos - 1].iter().collect();
                 let ranges = unicode_property_ranges(&property)
                     .ok_or_else(|| format!("invalid Unicode property escape: {property}"))?;
                 Ok(Ast::UnicodeProperty(
                     ranges,
                     negated,
                     self.modifiers.ignore_case,
+                    self.unicode_sets,
                 ))
+            }
+            '0' if self.unicode && self.peek().is_some_and(|next| next.is_ascii_digit()) => {
+                Err("legacy octal escape is not allowed in Unicode mode".into())
             }
             '0' => Ok(Ast::Char('\0', self.modifiers.ignore_case)),
             'f' => Ok(Ast::Char('\u{000C}', self.modifiers.ignore_case)),
@@ -758,6 +1189,13 @@ impl<'a> Parser<'a> {
                 self.read_unicode_escape()?,
                 self.modifiers.ignore_case,
             )),
+            'c' if self.peek().is_some_and(|next| next.is_ascii_alphabetic()) => {
+                let letter = self.bump().unwrap() as u32;
+                Ok(Ast::Char(
+                    char::from_u32(letter % 32).unwrap(),
+                    self.modifiers.ignore_case,
+                ))
+            }
             'k' => {
                 // named backreference: \k<name> or \k'name'
                 let name = self.read_backref_name()?;
@@ -777,7 +1215,10 @@ impl<'a> Parser<'a> {
                 let num: usize = digits.parse().unwrap();
                 Ok(Ast::Backref(vec![num], self.modifiers.ignore_case))
             }
-            _ => Ok(Ast::Char(c, self.modifiers.ignore_case)), // identity escape
+            character if self.unicode && !is_unicode_atom_identity_escape(character) => {
+                Err("invalid identity escape in Unicode pattern".into())
+            }
+            _ => Ok(Ast::Char(c, self.modifiers.ignore_case)), // Annex B identity escape
         }
     }
 
@@ -895,6 +1336,28 @@ fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<()
         _ => {}
     }
     Ok(())
+}
+
+fn validate_unicode_backrefs(ast: &Ast, group_count: usize) -> Result<(), String> {
+    match ast {
+        Ast::Backref(numbers, _) if numbers.iter().any(|number| *number > group_count) => {
+            Err("invalid decimal escape in Unicode pattern".into())
+        }
+        Ast::Concat(nodes) | Ast::Alt(nodes) => {
+            for node in nodes {
+                validate_unicode_backrefs(node, group_count)?;
+            }
+            Ok(())
+        }
+        Ast::Star(node, _)
+        | Ast::Plus(node, _)
+        | Ast::Quest(node, _)
+        | Ast::Repeat(node, ..)
+        | Ast::ResetCaptures(node, _)
+        | Ast::Group(node, _)
+        | Ast::Look(node, _, _) => validate_unicode_backrefs(node, group_count),
+        _ => Ok(()),
+    }
 }
 
 fn validate_duplicate_named_groups(ast: &Ast, names: &[(String, usize)]) -> Result<(), String> {
@@ -1029,6 +1492,7 @@ fn make_repeat(atom: Ast, min: usize, max: Option<usize>, greedy: bool) -> Ast {
 fn needs_backtrack(ast: &Ast) -> bool {
     match ast {
         Ast::Look(..) | Ast::Backref(..) | Ast::NamedBackref(..) => true,
+        Ast::UnicodeSet(set, _) => !set.strings.is_empty(),
         Ast::Empty
         | Ast::Char(..)
         | Ast::Dot(_)
@@ -1067,6 +1531,7 @@ fn min_match_width(ast: &Ast) -> usize {
         | Ast::Backref(..)
         | Ast::NamedBackref(..) => 0,
         Ast::UnicodeProperty(..) => 1,
+        Ast::UnicodeSet(set, _) => set.min_width(),
         Ast::Concat(parts) => parts.iter().fold(0usize, |width, part| {
             width.saturating_add(min_match_width(part))
         }),
@@ -1098,6 +1563,7 @@ fn is_always_zero_width(ast: &Ast) -> bool {
         | Ast::Dot(_)
         | Ast::Class(..)
         | Ast::UnicodeProperty(..)
+        | Ast::UnicodeSet(..)
         | Ast::Backref(..)
         | Ast::NamedBackref(..) => false,
     }
@@ -1147,12 +1613,17 @@ impl Compiler {
             Ast::NotWordBoundary(ignore_case) => {
                 self.emit(Insn::NotWordB(*ignore_case));
             }
-            Ast::UnicodeProperty(ranges, negated, ignore_case) => {
+            Ast::UnicodeProperty(ranges, negated, ignore_case, unicode_sets) => {
                 self.emit(Insn::UnicodeProperty(
                     ranges.clone(),
                     *negated,
                     *ignore_case,
+                    *unicode_sets,
                 ));
+            }
+            Ast::UnicodeSet(set, ignore_case) => {
+                debug_assert!(set.strings.is_empty());
+                self.emit(Insn::Class(set.ranges.clone(), false, *ignore_case));
             }
             Ast::Concat(parts) => {
                 for p in parts {
@@ -1430,8 +1901,14 @@ impl RegexProgram {
                             );
                         }
                     }
-                    Insn::UnicodeProperty(ranges, negated, ignore_case) => {
-                        if unicode_property_matches(c, ranges, *negated, *ignore_case) {
+                    Insn::UnicodeProperty(ranges, negated, ignore_case, unicode_sets) => {
+                        if unicode_property_matches(
+                            c,
+                            ranges,
+                            *negated,
+                            *ignore_case,
+                            *unicode_sets,
+                        ) {
                             vm.add(
                                 pc + 1,
                                 caps.clone(),
@@ -1552,14 +2029,41 @@ impl RegexProgram {
                     None
                 }
             }
-            Ast::UnicodeProperty(ranges, negated, ignore_case) => {
+            Ast::UnicodeProperty(ranges, negated, ignore_case, unicode_sets) => {
                 if pos < chars.len()
-                    && unicode_property_matches(chars[pos], ranges, *negated, *ignore_case)
+                    && unicode_property_matches(
+                        chars[pos],
+                        ranges,
+                        *negated,
+                        *ignore_case,
+                        *unicode_sets,
+                    )
                 {
                     cont(pos + 1, caps)
                 } else {
                     None
                 }
+            }
+            Ast::UnicodeSet(set, ignore_case) => {
+                for string in &set.strings {
+                    if pos + string.len() <= chars.len()
+                        && string.iter().enumerate().all(|(offset, expected)| {
+                            unicode_set_code_point_eq(chars[pos + offset], *expected, *ignore_case)
+                        })
+                    {
+                        if let Some(result) = cont(pos + string.len(), caps) {
+                            return Some(result);
+                        }
+                    }
+                }
+                if pos < chars.len()
+                    && class_matches(chars[pos], &set.ranges, false, *ignore_case, self.unicode)
+                {
+                    if let Some(result) = cont(pos + 1, caps) {
+                        return Some(result);
+                    }
+                }
+                None
             }
             Ast::Concat(parts) => self.m_concat(parts, 0, chars, pos, caps, cont),
             Ast::Alt(alts) => {
@@ -1585,7 +2089,7 @@ impl RegexProgram {
             }
             Ast::Quest(body, greedy) => {
                 let saved = caps.clone();
-                if *greedy {
+                if *greedy && !is_always_zero_width(body) {
                     if let Some(p) = self.match_at(body, chars, pos, caps, cont) {
                         return Some(p);
                     }
@@ -2248,6 +2752,7 @@ fn unicode_property_matches(
     ranges: &[(u32, u32)],
     negated: bool,
     ignore_case: bool,
+    unicode_sets: bool,
 ) -> bool {
     // Unicode property tables are sorted, disjoint ranges. Binary lookup is
     // essential for generated Test262 cases that match hundreds of thousands
@@ -2258,7 +2763,7 @@ fn unicode_property_matches(
             .get(index)
             .is_some_and(|(start, end)| *start <= candidate && candidate <= *end)
     };
-    let matched = if ignore_case {
+    let case_closed_match = if ignore_case {
         match c {
             RegexChar::Scalar(c) => {
                 base_matches(c as u32)
@@ -2272,7 +2777,22 @@ fn unicode_property_matches(
     } else {
         base_matches(c.code_point())
     };
-    matched != negated
+    if negated && ignore_case && !unicode_sets {
+        match c {
+            RegexChar::Scalar(character) => {
+                !base_matches(character as u32)
+                    || character
+                        .to_lowercase()
+                        .any(|candidate| !base_matches(candidate as u32))
+                    || character
+                        .to_uppercase()
+                        .any(|candidate| !base_matches(candidate as u32))
+            }
+            RegexChar::Surrogate(unit) => !base_matches(u32::from(unit)),
+        }
+    } else {
+        case_closed_match != negated
+    }
 }
 
 fn unicode_property_ranges(property: &str) -> Option<Vec<(u32, u32)>> {
@@ -2385,6 +2905,63 @@ fn pattern_code_point(character: char) -> u32 {
     tape_surrogate_unit(character).map_or(character as u32, u32::from)
 }
 
+fn is_reserved_double_punctuator(character: char) -> bool {
+    matches!(
+        character,
+        '&' | '!'
+            | '#'
+            | '$'
+            | '%'
+            | '*'
+            | '+'
+            | ','
+            | '.'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '^'
+            | '`'
+            | '~'
+    )
+}
+
+fn is_unicode_set_syntax_character(character: char) -> bool {
+    matches!(
+        character,
+        '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '\\' | '|'
+    ) || is_reserved_double_punctuator(character)
+}
+
+fn is_unicode_atom_identity_escape(character: char) -> bool {
+    matches!(
+        character,
+        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/'
+    )
+}
+
+fn is_unicode_class_identity_escape(character: char) -> bool {
+    is_unicode_atom_identity_escape(character) || character == '-'
+}
+
+fn unicode_set_code_point_eq(actual: RegexChar, expected: u32, ignore_case: bool) -> bool {
+    if actual.code_point() == expected {
+        return true;
+    }
+    let (RegexChar::Scalar(actual), Some(expected)) = (actual, char::from_u32(expected)) else {
+        return false;
+    };
+    ignore_case && unicode_case_equivalent(actual, expected)
+}
+
+fn unicode_string_property(_property: &str) -> Option<Vec<Vec<u32>>> {
+    crate::regex_string_properties::get(_property)
+        .map(|strings| strings.iter().map(|string| string.to_vec()).collect())
+}
+
 fn char_eq(a: RegexChar, b: char, ignore_case: bool, unicode: bool) -> bool {
     if a.code_point() == pattern_code_point(b) {
         return true;
@@ -2397,7 +2974,7 @@ fn char_eq(a: RegexChar, b: char, ignore_case: bool, unicode: bool) -> bool {
     }
     ignore_case
         && if unicode {
-            a.to_lowercase().eq(b.to_lowercase())
+            unicode_case_equivalent(a, b)
         } else {
             a.to_ascii_lowercase() == b.to_ascii_lowercase()
         }
@@ -2438,6 +3015,10 @@ fn class_matches(
                 };
                 if ((cl as u32) >= lo && (cl as u32) <= hi)
                     || ((cu as u32) >= lo && (cu as u32) <= hi)
+                    || (unicode
+                        && lo == hi
+                        && char::from_u32(lo)
+                            .is_some_and(|target| unicode_case_equivalent(c, target)))
                 {
                     found = true;
                     break;
@@ -2446,6 +3027,12 @@ fn class_matches(
         }
     }
     found != negated
+}
+
+fn unicode_case_equivalent(left: char, right: char) -> bool {
+    left == right
+        || left.to_lowercase().eq(right.to_lowercase())
+        || left.to_uppercase().eq(right.to_uppercase())
 }
 
 fn regexp_whitespace_ranges() -> Vec<(u32, u32)> {
@@ -2714,6 +3301,102 @@ mod tests {
                 .unwrap()
                 .run(&sample.to_string(), 0)
                 .is_some());
+        }
+    }
+
+    #[test]
+    fn unicode_sets_support_nested_algebra_and_string_disjunctions() {
+        let intersection = compile(r"^[[0-9]&&[5-9]]+$", "v").unwrap();
+        assert!(intersection.run("578", 0).is_some());
+        assert!(intersection.run("123", 0).is_none());
+
+        let difference = compile(r"^[\d--[2468]]+$", "v").unwrap();
+        assert!(difference.run("13579", 0).is_some());
+        assert!(difference.run("123", 0).is_none());
+
+        let union = compile(r"^[[a-c]\q{xy|z}]+$", "v").unwrap();
+        assert!(union.needs_backtrack);
+        assert!(union.run("abxyz", 0).is_some());
+        assert!(union.run("abd", 0).is_none());
+    }
+
+    #[test]
+    fn unicode_set_strings_match_longest_first() {
+        let program = compile(r"^([\q{a|ab}])b$", "v").unwrap();
+        let matched = program.run("abb", 0).unwrap();
+        assert_eq!(matched.full_match(), Some((0, 3)));
+        assert_eq!(matched.group("abb", 1), Some("ab"));
+    }
+
+    #[test]
+    fn unicode_sets_reject_invalid_operator_and_negated_string_forms() {
+        for pattern in [
+            r"[a&&b--c]",
+            r"[^\q{ab}]",
+            r"[\P{Basic_Emoji}]",
+            r"[&&]",
+            r"[--]",
+        ] {
+            assert!(compile(pattern, "v").is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn unicode_string_properties_match_variable_width_sequences() {
+        let keycaps = compile(r"^\p{Emoji_Keycap_Sequence}+$", "v").unwrap();
+        assert!(keycaps.needs_backtrack);
+        assert!(keycaps
+            .run("1\u{fe0f}\u{20e3}#\u{fe0f}\u{20e3}", 0)
+            .is_some());
+        assert!(keycaps.run("1\u{20e3}", 0).is_none());
+
+        let flags = compile(r"^[\p{RGI_Emoji_Flag_Sequence}]$", "v").unwrap();
+        assert!(flags.run("🇨🇳", 0).is_some());
+        assert!(flags.run("🇨", 0).is_none());
+
+        assert!(compile(r"\p{RGI_Emoji}", "u").is_err());
+        assert!(compile(r"\P{RGI_Emoji}", "v").is_err());
+    }
+
+    #[test]
+    fn compile_rejects_reversed_ranges_and_quantifiers() {
+        for pattern in [r"[z-a]", r"[b-ac-e]", r"[\db-G]", r"[b-G\d]", r"0{2,1}"] {
+            assert!(compile(pattern, "").is_err(), "{pattern}");
+        }
+        // Annex B keeps set escapes adjacent to `-` as separate class atoms.
+        assert!(compile(r"[\d-a]", "").is_ok());
+        assert!(compile(r"[a-\d]", "").is_ok());
+        assert!(compile(r"[\d-a]", "u").is_err());
+    }
+
+    #[test]
+    fn unicode_mode_rejects_annex_b_pattern_extensions() {
+        for pattern in [
+            r"\a", r"[\a]", r"\1", r"[\1]", r"\00", r"[\00]", r"a{1,", r"{1,2", r"(?=.)*",
+            r"(?!.)+?", r"]", r"}",
+        ] {
+            assert!(compile(pattern, "u").is_err(), "{pattern}");
+        }
+        for pattern in [r"\cA", r"[\cz]", r"(a)\1", r"\1(a)"] {
+            assert!(compile(pattern, "u").is_ok(), "{pattern}");
+        }
+        assert!(compile(r"(?=.)*", "").is_ok());
+    }
+
+    #[test]
+    fn negated_unicode_properties_apply_case_folding_in_flag_specific_order() {
+        let unicode = compile(r"^(?i:\P{Lu})$", "u").unwrap();
+        assert!(unicode.run("A", 0).is_some());
+        assert!(unicode.run("a", 0).is_some());
+
+        let unicode_sets = compile(r"^\P{Lu}$", "iv").unwrap();
+        assert!(unicode_sets.run("A", 0).is_none());
+        assert!(unicode_sets.run("a", 0).is_none());
+
+        for flags in ["iu", "iv"] {
+            let positive = compile(r"^\p{Lu}$", flags).unwrap();
+            assert!(positive.run("A", 0).is_some());
+            assert!(positive.run("a", 0).is_some());
         }
     }
 
