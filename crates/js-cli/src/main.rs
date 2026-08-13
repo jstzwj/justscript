@@ -18,6 +18,12 @@ struct Cli {
     /// Execution backend to use.
     #[arg(long, value_enum, global = true, default_value_t = ModeArg::Interpret)]
     mode: ModeArg,
+
+    /// Per-invocation instruction-step budget (infinite-loop guard).
+    /// `0` keeps the engine default; pass a large value to lift the guard
+    /// (e.g. for benchmark workloads such as the V8 benchmark suite).
+    #[arg(long, global = true, default_value_t = 0)]
+    max_steps: u64,
 }
 
 #[derive(Subcommand)]
@@ -51,10 +57,13 @@ impl ModeArg {
 
 fn main() {
     let cli = Cli::parse();
-    let config = EngineConfig {
+    let mut config = EngineConfig {
         mode: cli.mode.to_mode(),
         ..EngineConfig::default()
     };
+    if cli.max_steps > 0 {
+        config.max_steps = cli.max_steps;
+    }
 
     let result = match cli.cmd {
         Cmd::Run { path } => {
