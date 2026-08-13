@@ -6360,7 +6360,7 @@ impl Interpreter {
     /// Read a Proxy's shared internal slots. Revocation is checked at every
     /// exotic-object entry point so property access, calls and construction
     /// cannot diverge after the revoke function flips the slot.
-    fn active_proxy(
+    pub(crate) fn active_proxy(
         &self,
         value: &Value,
     ) -> Result<Option<js_runtime::object::ProxyData>, InterpError> {
@@ -6815,15 +6815,12 @@ impl Interpreter {
             let key_value = key.to_value();
             let descriptor_obj =
                 self.call_value(modules, trap, vec![proxy.target, key_value], proxy.handler)?;
-            if descriptor_obj.is_nullish() {
+            if descriptor_obj.is_undefined() {
                 return Ok(None);
             }
-            // Materialise a PropertyDescriptor from the trap's descriptor
-            // object, reading `value`/`get`/`set`/`writable`/`enumerable`/
-            // `configurable`. Only the enumerable flag is load-bearing for
-            // CopyDataProperties; we still populate the rest so a future caller
-            // can apply `validate_and_apply_property_descriptor` faithfully.
-            Ok(self.descriptor_from_object(modules, &descriptor_obj)?)
+            let record =
+                crate::builtins::to_property_descriptor_record(self, modules, &descriptor_obj)?;
+            Ok(Some(record.descriptor))
         } else {
             self.ensure_deferred_namespace_for_key(modules, source, &key.to_value())?;
             let handle = obj_as_object(source)
@@ -6847,78 +6844,50 @@ impl Interpreter {
                             })
                             .transpose()
                             .map_err(binding_error_value)?
+                    } else if let Some(view) = &borrowed.typed_array {
+                        match typed_array_index(view, name) {
+                            TypedArrayIndex::Valid(index) => {
+                                view.get(index).map(|value| PropertyDescriptor::Data {
+                                    value,
+                                    attr: js_runtime::object::Attribute {
+                                        writable: true,
+                                        enumerable: true,
+                                        configurable: true,
+                                    },
+                                })
+                            }
+                            TypedArrayIndex::Invalid => None,
+                            TypedArrayIndex::Ordinary => borrowed.properties.get(name).cloned(),
+                        }
                     } else {
-                        borrowed.properties.get(name).cloned()
+                        let descriptor = borrowed.properties.get(name).cloned();
+                        if let (Some(descriptor), Some(arguments), Some(index)) =
+                            (&descriptor, &borrowed.arguments, array_index(name))
+                        {
+                            if arguments.mapped
+                                && index < arguments.parameter_cells.len()
+                                && arguments.parameter_cells[index].is_some()
+                                && !arguments.deleted.get(index).copied().unwrap_or(true)
+                            {
+                                if let PropertyDescriptor::Data { attr, .. } = descriptor {
+                                    let value = arguments.parameter_cells[index]
+                                        .as_ref()
+                                        .and_then(|cell| cell.get().ok())
+                                        .unwrap_or_else(Value::undefined);
+                                    return Ok(Some(PropertyDescriptor::Data {
+                                        value,
+                                        attr: *attr,
+                                    }));
+                                }
+                            }
+                        }
+                        descriptor
                     }
                 }
                 js_runtime::object::PropertyKey::Symbol(symbol) => {
                     borrowed.symbol_properties.get(&symbol.id).cloned()
                 }
             })
-        }
-    }
-
-    /// Build a `PropertyDescriptor` from a descriptor object returned by a
-    /// Proxy `getOwnPropertyDescriptor` trap (or by `Object.getOwnPropertyDescriptor`).
-    /// Reads the enumerable/writable/configurable flags and either `value` or
-    /// `get`/`set`. Missing flags default to absent (no-attribute).
-    fn descriptor_from_object(
-        &mut self,
-        modules: &BytecodeGraph<'_>,
-        desc: &Value,
-    ) -> Result<Option<PropertyDescriptor>, InterpError> {
-        if desc.is_nullish() {
-            return Ok(None);
-        }
-        let has_flag = |self_: &mut Self, name: &str| -> Result<bool, InterpError> {
-            let present = self_.has_property_value(modules, desc, &Value::string(name))?;
-            if !present {
-                return Ok(false);
-            }
-            let v = self_.get_property_value(modules, desc, &Value::string(name), desc)?;
-            Ok(is_truthy(&v))
-        };
-        let enumerable = has_flag(self, "enumerable")?;
-        let writable = has_flag(self, "writable")?;
-        let configurable = has_flag(self, "configurable")?;
-        let has_get = self.has_property_value(modules, desc, &Value::string("get"))?;
-        let has_set = self.has_property_value(modules, desc, &Value::string("set"))?;
-        let attr = js_runtime::object::Attribute {
-            writable,
-            enumerable,
-            configurable,
-        };
-        if has_get || has_set {
-            let get = if has_get {
-                self.get_property_value(modules, desc, &Value::string("get"), desc)?
-            } else {
-                Value::undefined()
-            };
-            let set = if has_set {
-                self.get_property_value(modules, desc, &Value::string("set"), desc)?
-            } else {
-                Value::undefined()
-            };
-            Ok(Some(PropertyDescriptor::Accessor {
-                get: if get.is_function() {
-                    Some(get)
-                } else if get.is_nullish() {
-                    None
-                } else {
-                    Some(get)
-                },
-                set: if set.is_function() {
-                    Some(set)
-                } else if set.is_nullish() {
-                    None
-                } else {
-                    Some(set)
-                },
-                attr,
-            }))
-        } else {
-            let value = self.get_property_value(modules, desc, &Value::string("value"), desc)?;
-            Ok(Some(PropertyDescriptor::Data { value, attr }))
         }
     }
 

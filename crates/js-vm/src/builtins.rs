@@ -1535,20 +1535,24 @@ impl Builtin {
             OBJECT_IS_EXTENSIBLE => Value::boolean(object_is_extensible(&args)),
             OBJECT_PREVENT_EXTENSIONS => return object_prevent_extensions(&args, false),
             OBJECT_GET_OWN_DESC => {
+                let mut args = args;
+                let target = args.first().cloned().unwrap_or_else(Value::undefined);
+                let target = interp.to_object(&target)?;
+                if args.is_empty() {
+                    args.push(target);
+                } else {
+                    args[0] = target;
+                }
                 let args = to_property_key_arg(interp, module, args, 1)?;
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
                 let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
                 interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
-                return object_get_own_descriptor(&args);
+                return object_get_own_descriptor(interp, module, &args);
             }
             OBJECT_GET_OWN_DESCS => {
                 return object_get_own_descriptors(interp, module, &args);
             }
             OBJECT_DEFINE_PROP => {
-                let args = to_property_key_arg(interp, module, args, 1)?;
-                let target = args.first().cloned().unwrap_or_else(Value::undefined);
-                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
-                interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
                 return object_define_property_value(interp, module, &args, false);
             }
             OBJECT_DEFINE_PROPS => {
@@ -1571,10 +1575,6 @@ impl Builtin {
             OBJECT_SEAL => return object_seal(&args),
             OBJECT_IS_SEALED => Value::boolean(object_is_sealed(&args)),
             REFLECT_DEFINE_PROP => {
-                let args = to_property_key_arg(interp, module, args, 1)?;
-                let target = args.first().cloned().unwrap_or_else(Value::undefined);
-                let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
-                interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
                 return object_define_property_value(interp, module, &args, true);
             }
             REFLECT_DELETE_PROP => {
@@ -1601,7 +1601,7 @@ impl Builtin {
                 let args = to_property_key_arg(interp, module, args, 1)?;
                 let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
                 interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
-                return object_get_own_descriptor(&args);
+                return object_get_own_descriptor(interp, module, &args);
             }
             REFLECT_CONSTRUCT => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -13730,14 +13730,28 @@ fn object_prevent_extensions(args: &[Value], reflect: bool) -> Result<NativeResu
     }))
 }
 
-fn object_get_own_descriptor(args: &[Value]) -> Result<NativeResult, InterpError> {
+fn object_get_own_descriptor(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
     let target = args.first().cloned().unwrap_or_else(Value::undefined);
     let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    Ok(NativeResult::Value(
-        own_descriptor(&target, &key)?
-            .map(descriptor_value)
-            .unwrap_or_else(Value::undefined),
-    ))
+    let property_key = match key.data() {
+        ValueData::Symbol(symbol) => PropertyKey::Symbol(symbol.clone()),
+        _ => PropertyKey::String(crate::interp::prop_name(&key)),
+    };
+    let value = match interp.get_own_property(module, &target, &property_key)? {
+        Some(descriptor) => {
+            let value = descriptor_value(descriptor);
+            if let Some(object) = crate::interp::obj_as_object(&value) {
+                object.borrow_mut().proto = interp.object_prototype();
+            }
+            value
+        }
+        None => Value::undefined(),
+    };
+    Ok(NativeResult::Value(value))
 }
 
 fn object_get_own_descriptors(
@@ -13767,27 +13781,6 @@ fn object_get_own_descriptors(
     Ok(NativeResult::Value(result))
 }
 
-/// Read a field of a property-descriptor object (`value`, `writable`,
-/// `enumerable`, `configurable`, `get`, `set`) as a `Value`, returning `None`
-/// when the field is absent. Supports both data-property and accessor-property
-/// storage of the field on the descriptor object (ECMA-262 HasProperty +
-/// [[Get]]). Accessor descriptors on the *descriptor object's* fields are not
-/// part of the milestone subset; if present we surface their stored get value.
-fn requested_field(descriptor: &Value, name: &str) -> Option<Value> {
-    let ValueData::Object(object) = descriptor.data() else {
-        return None;
-    };
-    let borrowed = object.borrow();
-    let property = borrowed.properties.get(name)?;
-    Some(match property {
-        PropertyDescriptor::Data { value, .. } => value.clone(),
-        // A descriptor-object field that is itself an accessor is exotic; we
-        // surface its [[Get]] so callers (ToPropertyDescriptor) observe the
-        // stored function rather than silently substituting undefined.
-        PropertyDescriptor::Accessor { get, .. } => get.clone().unwrap_or_else(Value::undefined),
-    })
-}
-
 /// Which fields a property-descriptor object actually carries. ECMA-262
 /// ValidateAndApplyPropertyDescriptor treats an absent field as "inherit from
 /// the current property" (step 9-12), which requires knowing presence — the
@@ -13804,113 +13797,193 @@ pub struct Presence {
     pub configurable: bool,
 }
 
-/// Compute which descriptor fields are present on a descriptor object.
-fn present_fields(desc: &Value) -> Presence {
-    let has = |name: &str| -> bool { requested_field(desc, name).is_some() };
-    Presence {
-        value: has("value"),
-        writable: has("writable"),
-        get: has("get"),
-        set: has("set"),
-        enumerable: has("enumerable"),
-        configurable: has("configurable"),
-    }
+/// The engine representation of a specification Property Descriptor record.
+/// `PropertyDescriptor` carries materialized values while `presence` preserves
+/// which optional fields actually existed on the source object.
+#[derive(Clone, Debug)]
+pub(crate) struct DescriptorRecord {
+    pub(crate) descriptor: PropertyDescriptor,
+    pub(crate) presence: Presence,
 }
 
-/// ToPropertyDescriptor (ECMA-262 §7.1.6.1). Converts a descriptor object into
-/// the engine's `PropertyDescriptor`. Throws a TypeError if the descriptor is
-/// not an object or mixes data and accessor fields. Unspecified attributes
-/// default to `false`; an unspecified value defaults to `undefined`.
-fn to_property_descriptor(desc: &Value) -> Result<PropertyDescriptor, InterpError> {
+fn descriptor_field(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    desc: &Value,
+    name: &str,
+) -> Result<Option<Value>, InterpError> {
+    let key = Value::string(name);
+    if !interp.has_property_observable(module, desc, &key)? {
+        return Ok(None);
+    }
+    interp
+        .get_property_value(module, desc, &key, desc)
+        .map(Some)
+}
+
+/// ECMA-262 ToPropertyDescriptor. Every field performs observable HasProperty
+/// followed by Get, in specification order, exactly once.
+pub(crate) fn to_property_descriptor_record(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    desc: &Value,
+) -> Result<DescriptorRecord, InterpError> {
     if !desc.is_object() {
         return Err(InterpError::Throw(type_error_value(
             "Property description must be an object",
         )));
     }
-    let has = |name: &str| -> bool { requested_field(desc, name).is_some() };
-    let has_value = has("value");
-    let has_writable = has("writable");
-    let has_get = has("get");
-    let has_set = has("set");
-    if (has_value || has_writable) && (has_get || has_set) {
+
+    let enumerable = descriptor_field(interp, module, desc, "enumerable")?;
+    let configurable = descriptor_field(interp, module, desc, "configurable")?;
+    let value = descriptor_field(interp, module, desc, "value")?;
+    let writable = descriptor_field(interp, module, desc, "writable")?;
+    let get = descriptor_field(interp, module, desc, "get")?;
+    if let Some(getter) = &get {
+        if !getter.is_undefined() && !interp.is_callable_value(getter)? {
+            return Err(InterpError::Throw(type_error_value(
+                "Getter must be callable or undefined",
+            )));
+        }
+    }
+    let set = descriptor_field(interp, module, desc, "set")?;
+    if let Some(setter) = &set {
+        if !setter.is_undefined() && !interp.is_callable_value(setter)? {
+            return Err(InterpError::Throw(type_error_value(
+                "Setter must be callable or undefined",
+            )));
+        }
+    }
+
+    let presence = Presence {
+        value: value.is_some(),
+        writable: writable.is_some(),
+        get: get.is_some(),
+        set: set.is_some(),
+        enumerable: enumerable.is_some(),
+        configurable: configurable.is_some(),
+    };
+    if (presence.value || presence.writable) && (presence.get || presence.set) {
         return Err(InterpError::Throw(type_error_value(
             "Invalid property descriptor: cannot specify both value/writable and get/set",
         )));
     }
-    let enumerable = has("enumerable")
-        && is_truthy(&requested_field(desc, "enumerable").unwrap_or_else(Value::undefined));
-    let configurable = has("configurable")
-        && is_truthy(&requested_field(desc, "configurable").unwrap_or_else(Value::undefined));
-    // Attribute bits present in the descriptor; absent bits default to false
-    // (ECMA-262 ToPropertyDescriptor step 7/9/10).
+
     let attr = Attribute {
-        writable: has_writable
-            && is_truthy(&requested_field(desc, "writable").unwrap_or_else(Value::undefined)),
-        enumerable,
-        configurable,
+        writable: writable.as_ref().is_some_and(is_truthy),
+        enumerable: enumerable.as_ref().is_some_and(is_truthy),
+        configurable: configurable.as_ref().is_some_and(is_truthy),
     };
-    if has_get || has_set {
-        let get = requested_field(desc, "get");
-        let set = requested_field(desc, "set");
-        // Spec: if get/set is present it must be callable or undefined.
-        for v in get.iter().chain(set.iter()) {
-            if !v.is_undefined() && !v.is_function() {
-                return Err(InterpError::Throw(type_error_value(
-                    "Getter/setter must be callable",
-                )));
-            }
-        }
-        Ok(PropertyDescriptor::Accessor {
-            get: get.filter(|v| !v.is_undefined()),
-            set: set.filter(|v| !v.is_undefined()),
+    let descriptor = if presence.get || presence.set {
+        PropertyDescriptor::Accessor {
+            get: get.filter(|value| !value.is_undefined()),
+            set: set.filter(|value| !value.is_undefined()),
             attr,
-        })
+        }
     } else {
-        let value = requested_field(desc, "value").unwrap_or_else(Value::undefined);
-        Ok(PropertyDescriptor::Data { value, attr })
-    }
+        PropertyDescriptor::Data {
+            value: value.unwrap_or_else(Value::undefined),
+            attr,
+        }
+    };
+    Ok(DescriptorRecord {
+        descriptor,
+        presence,
+    })
 }
 
-fn object_define_property(args: &[Value], reflect: bool) -> Result<NativeResult, InterpError> {
-    let target = args.first().cloned().unwrap_or_else(Value::undefined);
-    let key_value = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let requested = args.get(2).cloned().unwrap_or_else(Value::undefined);
-
-    // 1. ToObject(target); ObjectDefineProperty throws on a non-object.
+fn object_define_property_record(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    target: Value,
+    key_value: Value,
+    record: DescriptorRecord,
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
     let Some(obj) = crate::interp::obj_as_object(&target) else {
         return Err(InterpError::Throw(type_error_value(
             "Object.defineProperty called on non-object",
         )));
     };
     let obj = obj.clone();
-    // 2. ToPropertyKey(key).
     let key = match key_value.data() {
         ValueData::Symbol(symbol) => PropertyKey::Symbol(symbol.clone()),
         _ => PropertyKey::String(crate::interp::prop_name(&key_value)),
     };
-    // Module namespace exotic [[DefineOwnProperty]]: route to a dedicated path
-    // that judges compatibility from the requested descriptor's *actual* fields
-    // (absent → no constraint). The ordinary ValidateAndApply path materializes
-    // absent fields as `false`, which would reject a no-change
-    // `defineProperty(ns, 'exported', {})` against the namespace's
-    // {writable:true, enumerable:true, configurable:false} export descriptor.
-    if obj.borrow().module_namespace.is_some() {
-        return define_property_namespace(&obj, target.clone(), &key, &requested, reflect);
+
+    if let Some(proxy) = interp.active_proxy(&target)? {
+        let trap = interp.get_property_value(
+            module,
+            &proxy.handler,
+            &Value::string("defineProperty"),
+            &proxy.handler,
+        )?;
+        if trap.is_undefined() {
+            return object_define_property_record(
+                interp,
+                module,
+                proxy.target,
+                key.to_value(),
+                record,
+                reflect,
+            );
+        }
+        if !interp.is_callable_value(&trap)? {
+            return Err(InterpError::Throw(type_error_value(
+                "Proxy defineProperty trap is not callable",
+            )));
+        }
+        let descriptor_object = descriptor_record_value(&record);
+        let accepted = interp
+            .call_value(
+                module,
+                trap,
+                vec![proxy.target, key.to_value(), descriptor_object],
+                proxy.handler,
+            )?
+            .to_boolean();
+        if accepted {
+            return Ok(NativeResult::Value(if reflect {
+                Value::boolean(true)
+            } else {
+                target
+            }));
+        }
+        if reflect {
+            return Ok(NativeResult::Value(Value::boolean(false)));
+        }
+        return Err(InterpError::Throw(type_error_value(
+            "Proxy defineProperty trap returned false",
+        )));
     }
-    // 3. ToPropertyDescriptor (deferred into validate_and_apply_property_descriptor
-    //    so field *presence* survives for the arguments-exotic and ordinary
-    //    partial-descriptor merge paths).
-    // 4. extensible.
+
+    if obj.borrow().module_namespace.is_some() {
+        return define_property_namespace(&obj, target, &key, &record, reflect);
+    }
+
+    if let (Some(view), PropertyKey::String(name)) = (obj.borrow().typed_array.clone(), &key) {
+        let index = crate::interp::typed_array_index(&view, name);
+        if !matches!(index, crate::interp::TypedArrayIndex::Ordinary) {
+            return define_typed_array_property(
+                interp, module, target, view, name, index, record, reflect,
+            );
+        }
+    }
+
     let extensible = !obj.borrow().non_extensible;
-    // 5. ValidateAndApplyPropertyDescriptor. On failure, Object.defineProperty
-    //    throws TypeError; Reflect.defineProperty returns false.
     let array_index = match &key {
         PropertyKey::String(name) if obj.borrow().is_exotic_array => {
             crate::interp::array_index(name)
         }
         _ => None,
     };
-    match validate_and_apply_property_descriptor_requested(&obj, key, &requested, extensible) {
+    match validate_and_apply_property_descriptor(
+        &obj,
+        key,
+        record.descriptor,
+        record.presence,
+        extensible,
+    ) {
         Ok(()) => {
             if let Some(index) = array_index {
                 let mut data = obj.borrow_mut();
@@ -13945,9 +14018,58 @@ fn object_define_property(args: &[Value], reflect: bool) -> Result<NativeResult,
     }
 }
 
-/// Integer-Indexed exotic [[DefineOwnProperty]]. The descriptor conversion is
-/// completed before the exotic validation, while element-value coercion only
-/// happens for an index that is valid at the start of the operation.
+fn descriptor_record_value(record: &DescriptorRecord) -> Value {
+    let object = Value::object(js_runtime::object::ObjectData::new_handle());
+    let descriptor = &record.descriptor;
+    if record.presence.value {
+        let value = match descriptor {
+            PropertyDescriptor::Data { value, .. } => value.clone(),
+            PropertyDescriptor::Accessor { .. } => Value::undefined(),
+        };
+        crate::interp::set_property(&object, &Value::string("value"), value);
+    }
+    if record.presence.writable {
+        crate::interp::set_property(
+            &object,
+            &Value::string("writable"),
+            Value::boolean(descriptor.writable()),
+        );
+    }
+    if record.presence.get {
+        let get = match descriptor {
+            PropertyDescriptor::Accessor { get, .. } => {
+                get.clone().unwrap_or_else(Value::undefined)
+            }
+            PropertyDescriptor::Data { .. } => Value::undefined(),
+        };
+        crate::interp::set_property(&object, &Value::string("get"), get);
+    }
+    if record.presence.set {
+        let set = match descriptor {
+            PropertyDescriptor::Accessor { set, .. } => {
+                set.clone().unwrap_or_else(Value::undefined)
+            }
+            PropertyDescriptor::Data { .. } => Value::undefined(),
+        };
+        crate::interp::set_property(&object, &Value::string("set"), set);
+    }
+    if record.presence.enumerable {
+        crate::interp::set_property(
+            &object,
+            &Value::string("enumerable"),
+            Value::boolean(descriptor.enumerable()),
+        );
+    }
+    if record.presence.configurable {
+        crate::interp::set_property(
+            &object,
+            &Value::string("configurable"),
+            Value::boolean(descriptor.configurable()),
+        );
+    }
+    object
+}
+
 fn object_define_property_value(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -13957,24 +14079,28 @@ fn object_define_property_value(
     let target = args.first().cloned().unwrap_or_else(Value::undefined);
     let key = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let requested = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let Some(object) = crate::interp::obj_as_object(&target).cloned() else {
-        return object_define_property(args, reflect);
-    };
-    let view = object.borrow().typed_array.clone();
-    let Some(view) = view else {
-        return object_define_property(args, reflect);
-    };
-    let ValueData::String(name) = key.data() else {
-        return object_define_property(args, reflect);
-    };
-    let index = crate::interp::typed_array_index(&view, name.as_str());
-    if matches!(index, crate::interp::TypedArrayIndex::Ordinary) {
-        return object_define_property(args, reflect);
+    if !target.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Object.defineProperty called on non-object",
+        )));
     }
+    let key = interp.to_property_key_value(module, key)?;
+    interp.ensure_deferred_namespace_for_key(module, &target, &key)?;
+    let record = to_property_descriptor_record(interp, module, &requested)?;
+    object_define_property_record(interp, module, target, key, record, reflect)
+}
 
-    // ToPropertyDescriptor precedes the target's [[DefineOwnProperty]].
-    let presence = present_fields(&requested);
-    let descriptor = to_property_descriptor(&requested)?;
+#[allow(clippy::too_many_arguments)]
+fn define_typed_array_property(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    target: Value,
+    view: TypedArrayData,
+    name: &str,
+    index: crate::interp::TypedArrayIndex,
+    record: DescriptorRecord,
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
     let reject = |message: &str| {
         if reflect {
             Ok(NativeResult::Value(Value::boolean(false)))
@@ -13988,16 +14114,16 @@ fn object_define_property_value(
     if view.storage.borrow().immutable {
         return reject("Cannot define an element on an immutable TypedArray");
     }
-    if presence.get
-        || presence.set
-        || (presence.configurable && !descriptor.configurable())
-        || (presence.enumerable && !descriptor.enumerable())
-        || (presence.writable && !descriptor.writable())
+    if record.presence.get
+        || record.presence.set
+        || (record.presence.configurable && !record.descriptor.configurable())
+        || (record.presence.enumerable && !record.descriptor.enumerable())
+        || (record.presence.writable && !record.descriptor.writable())
     {
         return reject("Invalid TypedArray element descriptor");
     }
-    if presence.value {
-        let value = match descriptor {
+    if record.presence.value {
+        let value = match record.descriptor {
             PropertyDescriptor::Data { value, .. } => value,
             PropertyDescriptor::Accessor { .. } => unreachable!("accessors rejected above"),
         };
@@ -14005,7 +14131,7 @@ fn object_define_property_value(
         // Value conversion may resize or detach the buffer. IntegerIndexedElementSet
         // silently performs no store if the index is no longer valid.
         if matches!(
-            crate::interp::typed_array_index(&view, name.as_str()),
+            crate::interp::typed_array_index(&view, name),
             crate::interp::TypedArrayIndex::Valid(current) if current == index
         ) {
             let _ = write_typed_array_element(&view, index, &numeric);
@@ -14029,33 +14155,26 @@ fn object_define_properties(
             "Object.defineProperties called on non-object",
         )));
     }
-    let descriptors = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let Some(descriptor_object) = crate::interp::obj_as_object(&descriptors).cloned() else {
-        return Err(InterpError::Throw(type_error_value(
-            "Property descriptors must be an object",
-        )));
-    };
-    let keys = descriptor_object.borrow_mut().own_property_keys_ordered();
+    let descriptors = interp.to_object(args.get(1).unwrap_or(&Value::undefined()))?;
+    let keys = interp.own_property_keys(module, &descriptors)?;
     // Collect and convert every enumerable descriptor before mutating the
     // target, as required by Object.defineProperties.
     let mut definitions = Vec::new();
     for key in keys {
-        let key_value = key.to_value();
-        let Some(own) = own_descriptor(&descriptors, &key_value)? else {
+        let Some(own) = interp.get_own_property(module, &descriptors, &key)? else {
             continue;
         };
         if !own.enumerable() {
             continue;
         }
-        let descriptor =
+        let key_value = key.to_value();
+        let descriptor_obj =
             interp.get_property_value(module, &descriptors, &key_value, &descriptors)?;
-        // Validate now so an invalid later descriptor cannot leave an earlier
-        // property partially applied.
-        let _ = to_property_descriptor(&descriptor)?;
-        definitions.push((key_value, descriptor));
+        let record = to_property_descriptor_record(interp, module, &descriptor_obj)?;
+        definitions.push((key_value, record));
     }
-    for (key, descriptor) in definitions {
-        object_define_property_value(interp, module, &[target.clone(), key, descriptor], false)?;
+    for (key, record) in definitions {
+        object_define_property_record(interp, module, target.clone(), key, record, false)?;
     }
     Ok(NativeResult::Value(target))
 }
@@ -14073,7 +14192,7 @@ fn define_property_namespace(
     obj: &JsObject,
     target: Value,
     key: &PropertyKey,
-    requested: &Value,
+    record: &DescriptorRecord,
     reflect: bool,
 ) -> Result<NativeResult, InterpError> {
     let reject = |reflect: bool| -> Result<NativeResult, InterpError> {
@@ -14093,15 +14212,13 @@ fn define_property_namespace(
         // This engine never installs an accessor on a namespace; reject.
         return reject(reflect);
     };
-    let compatible = requested_field(requested, "get").is_none()
-        && requested_field(requested, "set").is_none()
-        && requested_field(requested, "value").is_none_or(|new| same_value(&new, value))
-        && requested_field(requested, "writable")
-            .is_none_or(|new| is_truthy(&new) == attr.writable)
-        && requested_field(requested, "enumerable")
-            .is_none_or(|new| is_truthy(&new) == attr.enumerable)
-        && requested_field(requested, "configurable")
-            .is_none_or(|new| is_truthy(&new) == attr.configurable);
+    let compatible = !record.presence.get
+        && !record.presence.set
+        && (!record.presence.value
+            || matches!(&record.descriptor, PropertyDescriptor::Data { value: new, .. } if same_value(new, value)))
+        && (!record.presence.writable || record.descriptor.writable() == attr.writable)
+        && (!record.presence.enumerable || record.descriptor.enumerable() == attr.enumerable)
+        && (!record.presence.configurable || record.descriptor.configurable() == attr.configurable);
     if compatible {
         Ok(NativeResult::Value(if reflect {
             Value::boolean(true)
@@ -24266,19 +24383,6 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
 ///   `Object.defineProperty({}, 'x', {value:1})`).
 /// - accessor ↔ data transitions and the non-configurable invariants are
 ///   honoured.
-/// Object.defineProperty / Reflect.defineProperty entry: presence-aware
-/// ValidateAndApplyPropertyDescriptor over the raw descriptor object.
-pub fn validate_and_apply_property_descriptor_requested(
-    obj: &JsObject,
-    key: PropertyKey,
-    requested: &Value,
-    extensible: bool,
-) -> Result<(), InterpError> {
-    let presence = present_fields(requested);
-    let descriptor = to_property_descriptor(requested)?;
-    validate_and_apply_property_descriptor(obj, key, descriptor, presence, extensible)
-}
-
 /// ECMA-262 7.3.4 ValidateAndApplyPropertyDescriptor, presence-aware: a
 /// descriptor object's absent fields must inherit from the current property
 /// (step 9-12). `presence` records which fields the caller's descriptor
@@ -24748,7 +24852,14 @@ mod validate_and_apply_tests {
             &obj,
             PropertyKey::from_str("x"),
             desc,
-            all_present(),
+            Presence {
+                value: true,
+                writable: true,
+                get: false,
+                set: false,
+                enumerable: true,
+                configurable: true,
+            },
             true,
         )
         .unwrap();
@@ -24766,7 +24877,14 @@ mod validate_and_apply_tests {
             &obj,
             PropertyKey::from_str("x"),
             desc,
-            all_present(),
+            Presence {
+                value: true,
+                writable: true,
+                get: false,
+                set: false,
+                enumerable: true,
+                configurable: true,
+            },
             false,
         );
         assert!(matches!(res, Err(InterpError::Throw(_))));
@@ -24883,44 +25001,55 @@ mod define_property_tests {
     use super::*;
     use js_runtime::object::ObjectData;
 
-    fn descriptor_object(build: impl FnOnce(&Value)) -> Value {
-        let o = Value::object(ObjectData::new_handle());
-        build(&o);
-        o
+    fn fully_specified_data() -> Presence {
+        Presence {
+            value: true,
+            writable: true,
+            get: false,
+            set: false,
+            enumerable: true,
+            configurable: true,
+        }
     }
 
     #[test]
     fn object_define_property_defines_new_property() {
-        let target = Value::object(ObjectData::new_handle());
-        let desc = descriptor_object(|o| {
-            crate::interp::set_property(o, &Value::string("value"), Value::integer(7));
-            crate::interp::set_property(o, &Value::string("writable"), Value::boolean(true));
-            crate::interp::set_property(o, &Value::string("enumerable"), Value::boolean(true));
-            crate::interp::set_property(o, &Value::string("configurable"), Value::boolean(true));
-        });
-        let res =
-            object_define_property(&[target.clone(), Value::string("x"), desc], false).unwrap();
-        // Object.defineProperty returns the target.
-        assert!(matches!(res, NativeResult::Value(_)));
-        // And the property is installed.
-        let handle = match target.data() {
-            ValueData::Object(o) => o.clone(),
-            _ => panic!("target must be an object"),
-        };
+        let handle = ObjectData::new_handle();
+        validate_and_apply_property_descriptor(
+            &handle,
+            PropertyKey::String("x".into()),
+            PropertyDescriptor::Data {
+                value: Value::integer(7),
+                attr: Attribute::writable(),
+            },
+            fully_specified_data(),
+            true,
+        )
+        .unwrap();
         assert!(handle.borrow().properties.contains_key("x"));
     }
 
     #[test]
-    fn reflect_define_property_returns_bool_on_success() {
-        let target = Value::object(ObjectData::new_handle());
-        let desc = descriptor_object(|o| {
-            crate::interp::set_property(o, &Value::string("value"), Value::integer(1));
-        });
-        let res = object_define_property(&[target, Value::string("y"), desc], true).unwrap();
-        match res {
-            NativeResult::Value(v) => assert!(matches!(v.data(), ValueData::Boolean(true))),
-            _ => panic!("expected a value"),
-        }
+    fn new_property_rejects_non_extensible_target() {
+        let target = ObjectData::new_handle();
+        let result = validate_and_apply_property_descriptor(
+            &target,
+            PropertyKey::String("y".into()),
+            PropertyDescriptor::Data {
+                value: Value::integer(1),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+            Presence {
+                value: true,
+                ..Presence::default()
+            },
+            false,
+        );
+        assert!(matches!(result, Err(InterpError::Throw(_))));
     }
 
     #[test]
@@ -24939,18 +25068,21 @@ mod define_property_tests {
                 },
             },
         );
-        let requested = Value::object(js_runtime::object::ObjectData::new_handle());
-        obj_as_object(&requested)
-            .unwrap()
-            .borrow_mut()
-            .insert_string_property(
-                "enumerable".into(),
-                PropertyDescriptor::data(Value::boolean(true)),
-            );
-        validate_and_apply_property_descriptor_requested(
+        validate_and_apply_property_descriptor(
             &target,
             PropertyKey::String("x".into()),
-            &requested,
+            PropertyDescriptor::Data {
+                value: Value::undefined(),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                },
+            },
+            Presence {
+                enumerable: true,
+                ..Presence::default()
+            },
             true,
         )
         .unwrap();

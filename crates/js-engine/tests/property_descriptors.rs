@@ -1,0 +1,155 @@
+use js_engine::{Engine, ExecutionOutcome};
+
+fn pass(source: &str) -> bool {
+    let mut engine = Engine::default_interpreter();
+    engine.install_test262_harness();
+    matches!(engine.execute(source), ExecutionOutcome::Completed(_))
+}
+
+#[test]
+fn inherited_descriptor_fields_and_accessors_are_observed() {
+    assert!(pass(
+        r#"
+var target = {};
+var log = [];
+var proto = {};
+Object.defineProperty(proto, 'enumerable', {
+  get: function () { log.push('enumerable'); return true; }
+});
+Object.defineProperty(proto, 'value', {
+  get: function () { log.push('value'); return 42; }
+});
+var descriptor = Object.create(proto);
+Object.defineProperty(target, 'x', descriptor);
+assert.sameValue(target.x, 42);
+assert.sameValue(Object.prototype.propertyIsEnumerable.call(target, 'x'), true);
+assert.compareArray(log, ['enumerable', 'value']);
+"#,
+    ));
+}
+
+#[test]
+fn to_property_descriptor_reads_fields_once_in_spec_order() {
+    assert!(pass(
+        r#"
+var log = [];
+var descriptor = {};
+for (const key of ['enumerable', 'configurable', 'value', 'writable', 'get', 'set']) {
+  Object.defineProperty(descriptor, key, {
+    get: function () {
+      log.push(key);
+      return key === 'get' || key === 'set' ? undefined : key === 'value' ? 1 : true;
+    }
+  });
+}
+assert.throws(TypeError, function () {
+  Object.defineProperty({}, 'x', descriptor);
+});
+assert.compareArray(log, ['enumerable', 'configurable', 'value', 'writable', 'get', 'set']);
+"#,
+    ));
+}
+
+#[test]
+fn proxy_has_and_get_traps_drive_descriptor_conversion() {
+    assert!(pass(
+        r#"
+var log = [];
+var descriptor = new Proxy({}, {
+  has: function (_, key) {
+    log.push('has:' + key);
+    return key === 'value';
+  },
+  get: function (_, key) {
+    log.push('get:' + key);
+    return 9;
+  }
+});
+var target = {};
+Object.defineProperty(target, 'x', descriptor);
+assert.sameValue(target.x, 9);
+assert.compareArray(log, [
+  'has:enumerable', 'has:configurable', 'has:value', 'get:value',
+  'has:writable', 'has:get', 'has:set'
+]);
+"#,
+    ));
+}
+
+#[test]
+fn accessor_fields_require_callable_or_undefined() {
+    assert!(pass(
+        r#"
+for (const field of ['get', 'set']) {
+  for (const invalid of [null, false, 0, '', {}]) {
+    var descriptor = {};
+    descriptor[field] = invalid;
+    assert.throws(TypeError, function () {
+      Object.defineProperty({}, 'x', descriptor);
+    });
+  }
+}
+"#,
+    ));
+}
+
+#[test]
+fn define_properties_converts_every_descriptor_before_writing() {
+    assert!(pass(
+        r#"
+var target = {};
+var descriptors = {
+  first: { value: 1 },
+  second: { get: 1 }
+};
+assert.throws(TypeError, function () {
+  Object.defineProperties(target, descriptors);
+});
+assert.sameValue(Object.prototype.hasOwnProperty.call(target, 'first'), false);
+"#,
+    ));
+}
+
+#[test]
+fn proxy_define_property_receives_only_present_descriptor_fields() {
+    assert!(pass(
+        r#"
+var seen;
+var target = new Proxy({}, {
+  defineProperty: function (_, key, descriptor) {
+    seen = descriptor;
+    return true;
+  }
+});
+assert.sameValue(Reflect.defineProperty(target, 'x', { value: 3 }), true);
+assert.sameValue(seen.value, 3);
+assert.compareArray(Object.keys(seen), ['value']);
+"#,
+    ));
+}
+
+#[test]
+fn define_property_validates_target_then_key_then_descriptor() {
+    assert!(pass(
+        r#"
+var log = [];
+var key = { toString: function () { log.push('key'); return 'x'; } };
+var descriptor = {};
+Object.defineProperty(descriptor, 'value', {
+  get: function () { log.push('descriptor'); return 1; }
+});
+assert.throws(TypeError, function () {
+  Object.defineProperty(null, key, descriptor);
+});
+assert.compareArray(log, []);
+Object.defineProperty({}, key, descriptor);
+assert.compareArray(log, ['key', 'descriptor']);
+
+log = [];
+assert.throws(TypeError, function () {
+  Reflect.defineProperty(1, key, descriptor);
+});
+assert.compareArray(log, []);
+"#,
+    ));
+}
