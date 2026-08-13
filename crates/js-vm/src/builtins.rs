@@ -773,7 +773,9 @@ pub mod id {
     pub const OBJECT_PROTO_TO_LOCALE_STRING: u16 = 647;
     pub const FUNCTION_PROTO_TO_STRING: u16 = 648;
     pub const STR_LOCALE_COMPARE: u16 = 649;
-    pub const COUNT: u16 = 650;
+    pub const REFLECT_GET_PROTO: u16 = 650;
+    pub const REFLECT_IS_EXTENSIBLE: u16 = 651;
+    pub const COUNT: u16 = 652;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1589,14 +1591,16 @@ impl Builtin {
                 o.borrow_mut().proto = interp.object_prototype();
                 Value::object(o)
             }
-            OBJECT_GET_PROTO => object_get_prototype(&args),
+            OBJECT_GET_PROTO => return object_get_prototype(interp, module, &args, false),
             OBJECT_IS => Value::boolean(same_value(
                 args.first().unwrap_or(&Value::undefined()),
                 args.get(1).unwrap_or(&Value::undefined()),
             )),
-            OBJECT_SET_PROTO => return object_set_prototype(&args, false),
-            OBJECT_IS_EXTENSIBLE => Value::boolean(object_is_extensible(&args)),
-            OBJECT_PREVENT_EXTENSIONS => return object_prevent_extensions(&args, false),
+            OBJECT_SET_PROTO => return object_set_prototype(interp, module, &args, false),
+            OBJECT_IS_EXTENSIBLE => return object_is_extensible(interp, module, &args, false),
+            OBJECT_PREVENT_EXTENSIONS => {
+                return object_prevent_extensions(interp, module, &args, false)
+            }
             OBJECT_GET_OWN_DESC => {
                 let mut args = args;
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -1709,7 +1713,11 @@ impl Builtin {
                     .has_property_observable(module, &target, &key)
                     .map(|value| NativeResult::Value(Value::boolean(value)));
             }
-            REFLECT_PREVENT_EXTENSIONS => return object_prevent_extensions(&args, true),
+            REFLECT_GET_PROTO => return object_get_prototype(interp, module, &args, true),
+            REFLECT_IS_EXTENSIBLE => return object_is_extensible(interp, module, &args, true),
+            REFLECT_PREVENT_EXTENSIONS => {
+                return object_prevent_extensions(interp, module, &args, true)
+            }
             REFLECT_SET => {
                 let target = args.first().cloned().unwrap_or_else(Value::undefined);
                 reflect_require_object(&target)?;
@@ -1724,7 +1732,7 @@ impl Builtin {
             REFLECT_OWN_KEYS => {
                 return object_own_keys(interp, module, &args, OwnKeyKind::All, true);
             }
-            REFLECT_SET_PROTO => return object_set_prototype(&args, true),
+            REFLECT_SET_PROTO => return object_set_prototype(interp, module, &args, true),
             ARRAY_IS_ARRAY => Value::boolean(
                 matches!(args.get(0).map(|v| v.data().clone()), Some(ValueData::Object(o)) if o.borrow().is_exotic_array),
             ),
@@ -5633,18 +5641,29 @@ pub(crate) fn wire_finalization_registry_constructor(realm: &mut js_runtime::Rea
     realm.finalization_registry_proto = Some(prototype);
 }
 
-/// `%AggregateError%.[[Prototype]]` is `%Error%`, not
-/// `%FunctionPrototype%`. Run after `wire_function_constructor`, whose graph
-/// walk first assigns the common function prototype to every native callable.
-pub(crate) fn wire_aggregate_error_constructor_inheritance(realm: &mut js_runtime::Realm) {
+/// Every native Error subclass constructor has `%Error%` as its
+/// `[[Prototype]]`. Run after `wire_function_constructor`, whose graph walk
+/// first assigns `%FunctionPrototype%` to all native callables.
+pub(crate) fn wire_error_constructor_inheritance(realm: &mut js_runtime::Realm) {
     let Some(error) = realm.globals.get("Error").cloned() else {
         return;
     };
-    let Some(aggregate) = realm.globals.get("AggregateError") else {
-        return;
-    };
-    if let Some(function) = aggregate.as_function() {
-        function.object.borrow_mut().proto = Some(error);
+    for name in [
+        "EvalError",
+        "RangeError",
+        "ReferenceError",
+        "SyntaxError",
+        "TypeError",
+        "URIError",
+        "AggregateError",
+        "SuppressedError",
+    ] {
+        let Some(constructor) = realm.globals.get(name) else {
+            continue;
+        };
+        if let Some(function) = constructor.as_function() {
+            function.object.borrow_mut().proto = Some(error.clone());
+        }
     }
 }
 
@@ -13698,11 +13717,22 @@ fn object_lookup_accessor(this: &Value, args: &[Value], getter: bool) -> Value {
     Value::undefined()
 }
 
-fn object_get_prototype(args: &[Value]) -> Value {
-    args.first()
-        .and_then(crate::interp::obj_as_object)
-        .and_then(|object| object.borrow().proto.clone())
-        .unwrap_or_else(Value::null)
+fn object_get_prototype(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
+    let argument = args.first().cloned().unwrap_or_else(Value::undefined);
+    let target = if reflect {
+        reflect_require_object(&argument)?;
+        argument
+    } else {
+        interp.to_object(&argument)?
+    };
+    interp
+        .get_prototype_of_value(module, &target)
+        .map(NativeResult::Value)
 }
 
 fn object_create(
@@ -13732,71 +13762,85 @@ fn object_create(
     Ok(NativeResult::Value(result))
 }
 
-fn object_set_prototype(args: &[Value], reflect: bool) -> Result<NativeResult, InterpError> {
+fn object_set_prototype(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
     let target = args.first().cloned().unwrap_or_else(Value::undefined);
     let prototype = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    let Some(object) = crate::interp::obj_as_object(&target) else {
+    if target.is_nullish() || (reflect && crate::interp::obj_as_object(&target).is_none()) {
         return Err(InterpError::Throw(type_error_value(
             "target is not an object",
         )));
-    };
-    let same = match (&object.borrow().proto, prototype.data()) {
-        (None, ValueData::Null) => true,
-        (Some(current), _) => value_eq_strict(current, &prototype),
-        _ => false,
-    };
-    if same {
-        return Ok(NativeResult::Value(if reflect {
-            Value::boolean(true)
-        } else {
-            target
-        }));
     }
-    if object.borrow().module_namespace.is_some() || object.borrow().non_extensible {
-        return if reflect {
-            Ok(NativeResult::Value(Value::boolean(false)))
-        } else {
-            Err(InterpError::Throw(type_error_value(
-                "object prototype cannot be changed",
-            )))
-        };
-    }
-    if !prototype.is_null() && !prototype.is_object() {
+    if !prototype.is_null() && crate::interp::obj_as_object(&prototype).is_none() {
         return Err(InterpError::Throw(type_error_value(
             "prototype must be an object or null",
         )));
     }
-    object.borrow_mut().proto = (!prototype.is_null()).then_some(prototype);
-    Ok(NativeResult::Value(if reflect {
-        Value::boolean(true)
+    if crate::interp::obj_as_object(&target).is_none() {
+        return Ok(NativeResult::Value(target));
+    }
+    let changed = interp.set_prototype_of_value(module, &target, prototype)?;
+    if reflect {
+        Ok(NativeResult::Value(Value::boolean(changed)))
+    } else if changed {
+        Ok(NativeResult::Value(target))
     } else {
-        target
-    }))
+        Err(InterpError::Throw(type_error_value(
+            "object prototype cannot be changed",
+        )))
+    }
 }
 
-fn object_is_extensible(args: &[Value]) -> bool {
-    args.first()
-        .and_then(crate::interp::obj_as_object)
-        .is_some_and(|object| !object.borrow().non_extensible)
-}
-
-fn object_prevent_extensions(args: &[Value], reflect: bool) -> Result<NativeResult, InterpError> {
+fn object_is_extensible(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
     let target = args.first().cloned().unwrap_or_else(Value::undefined);
-    let Some(object) = crate::interp::obj_as_object(&target) else {
+    if crate::interp::obj_as_object(&target).is_none() {
+        if reflect {
+            return Err(InterpError::Throw(type_error_value(
+                "Reflect.isExtensible target is not an object",
+            )));
+        }
+        return Ok(NativeResult::Value(Value::boolean(false)));
+    }
+    interp
+        .is_extensible_value(module, &target)
+        .map(|value| NativeResult::Value(Value::boolean(value)))
+}
+
+fn object_prevent_extensions(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    reflect: bool,
+) -> Result<NativeResult, InterpError> {
+    let target = args.first().cloned().unwrap_or_else(Value::undefined);
+    if crate::interp::obj_as_object(&target).is_none() {
         return if reflect {
-            Ok(NativeResult::Value(Value::boolean(false)))
+            Err(InterpError::Throw(type_error_value(
+                "Reflect.preventExtensions target is not an object",
+            )))
         } else {
-            // Object.preventExtensions(nonObject) returns its argument;
-            // Reflect.preventExtensions(nonObject) returns false.
             Ok(NativeResult::Value(target))
         };
-    };
-    object.borrow_mut().non_extensible = true;
-    Ok(NativeResult::Value(if reflect {
-        Value::boolean(true)
+    }
+    let prevented = interp.prevent_extensions_value(module, &target)?;
+    if reflect {
+        Ok(NativeResult::Value(Value::boolean(prevented)))
+    } else if prevented {
+        Ok(NativeResult::Value(target))
     } else {
-        target
-    }))
+        Err(InterpError::Throw(type_error_value(
+            "Object.preventExtensions could not prevent extensions",
+        )))
+    }
 }
 
 fn object_get_own_descriptor(
@@ -17383,19 +17427,19 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("prototype", object_prototype.clone()),
             (
                 "getPrototypeOf",
-                native_fn("getPrototypeOf", OBJECT_GET_PROTO),
+                native_fn_with_length("getPrototypeOf", OBJECT_GET_PROTO, 1),
             ),
             (
                 "setPrototypeOf",
-                native_fn("setPrototypeOf", OBJECT_SET_PROTO),
+                native_fn_with_length("setPrototypeOf", OBJECT_SET_PROTO, 2),
             ),
             (
                 "isExtensible",
-                native_fn("isExtensible", OBJECT_IS_EXTENSIBLE),
+                native_fn_with_length("isExtensible", OBJECT_IS_EXTENSIBLE, 1),
             ),
             (
                 "preventExtensions",
-                native_fn("preventExtensions", OBJECT_PREVENT_EXTENSIONS),
+                native_fn_with_length("preventExtensions", OBJECT_PREVENT_EXTENSIONS, 1),
             ),
             (
                 "getOwnPropertyDescriptor",
@@ -17520,15 +17564,23 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 "getOwnPropertyDescriptor",
                 native_fn("getOwnPropertyDescriptor", REFLECT_GET_OWN_DESC),
             ),
+            (
+                "getPrototypeOf",
+                native_fn_with_length("getPrototypeOf", REFLECT_GET_PROTO, 1),
+            ),
             ("has", native_fn("has", REFLECT_HAS)),
             (
+                "isExtensible",
+                native_fn_with_length("isExtensible", REFLECT_IS_EXTENSIBLE, 1),
+            ),
+            (
                 "preventExtensions",
-                native_fn("preventExtensions", REFLECT_PREVENT_EXTENSIONS),
+                native_fn_with_length("preventExtensions", REFLECT_PREVENT_EXTENSIONS, 1),
             ),
             ("set", native_fn("set", REFLECT_SET)),
             (
                 "setPrototypeOf",
-                native_fn("setPrototypeOf", REFLECT_SET_PROTO),
+                native_fn_with_length("setPrototypeOf", REFLECT_SET_PROTO, 2),
             ),
             ("ownKeys", native_fn("ownKeys", REFLECT_OWN_KEYS)),
         ]),
@@ -17705,6 +17757,11 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     ];
     for (name, ctor_id, length) in error_ctors {
         let ctor = native_fn_with_length(name, ctor_id, length);
+        if name != "Error" {
+            if let (Some(function), Some(error_ctor)) = (ctor.as_function(), globals.get("Error")) {
+                function.object.borrow_mut().proto = Some(error_ctor.clone());
+            }
+        }
         if let Some(proto_value) = ctor
             .as_function()
             .and_then(|f| f.object.borrow().properties.get("prototype").cloned())

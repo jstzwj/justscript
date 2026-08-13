@@ -284,6 +284,76 @@ assert.compareArray(Object.keys(nested), ['0', 'a']);
 }
 
 #[test]
+fn prototype_and_extensibility_internal_methods_observe_proxy_invariants() {
+    assert!(pass(
+        r#"
+var proto = {};
+var target = Object.create(proto);
+var calls = [];
+var proxy = new Proxy(target, {
+  getPrototypeOf: function (object) { calls.push('getProto'); return proto; },
+  setPrototypeOf: function (object, value) {
+    calls.push(value === proto ? 'setProto' : 'setOther');
+    return true;
+  },
+  isExtensible: function (object) {
+    calls.push('isExtensible');
+    return Reflect.isExtensible(object);
+  },
+  preventExtensions: function (object) {
+    calls.push('preventExtensions');
+    return Reflect.preventExtensions(object);
+  }
+});
+assert.sameValue(Reflect.getPrototypeOf(proxy), proto);
+assert.sameValue(Reflect.setPrototypeOf(proxy, proto), true);
+assert.sameValue(Reflect.isExtensible(proxy), true);
+assert.sameValue(Reflect.preventExtensions(proxy), true);
+assert.sameValue(Reflect.isExtensible(proxy), false);
+assert.compareArray(calls, [
+  'getProto', 'setProto', 'isExtensible', 'preventExtensions', 'isExtensible'
+]);
+
+assert.throws(TypeError, function () {
+  Object.getPrototypeOf(new Proxy(target, {getPrototypeOf: function () { return {}; }}));
+});
+assert.throws(TypeError, function () {
+  Reflect.setPrototypeOf(new Proxy(target, {setPrototypeOf: function () { return true; }}), {});
+});
+assert.throws(TypeError, function () {
+  Object.isExtensible(new Proxy({}, {isExtensible: function () { return false; }}));
+});
+assert.throws(TypeError, function () {
+  Object.preventExtensions(new Proxy({}, {preventExtensions: function () { return true; }}));
+});
+"#,
+    ));
+}
+
+#[test]
+fn ordinary_set_prototype_rejects_cycles_and_object_reflect_differ_on_primitives() {
+    assert!(pass(
+        r#"
+var a = {};
+var b = Object.create(a);
+assert.sameValue(Reflect.setPrototypeOf(a, b), false);
+assert.throws(TypeError, function () { Object.setPrototypeOf(a, b); });
+
+assert.sameValue(Object.setPrototypeOf(1, null), 1);
+assert.sameValue(Object.isExtensible(1), false);
+assert.sameValue(Object.preventExtensions(1), 1);
+assert.sameValue(Object.getPrototypeOf(1), Number.prototype);
+for (const method of [
+  Reflect.getPrototypeOf, Reflect.setPrototypeOf,
+  Reflect.isExtensible, Reflect.preventExtensions
+]) {
+  assert.throws(TypeError, function () { method(1, null); });
+}
+"#,
+    ));
+}
+
+#[test]
 fn define_property_validates_target_then_key_then_descriptor() {
     assert!(pass(
         r#"

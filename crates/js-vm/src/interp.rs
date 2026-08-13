@@ -645,7 +645,7 @@ impl Interpreter {
                 // far: its graph walk assigns `%FunctionPrototype%` to every
                 // native method installed by those family-specific steps.
                 crate::builtins::wire_function_constructor(&mut realm);
-                crate::builtins::wire_aggregate_error_constructor_inheritance(&mut realm);
+                crate::builtins::wire_error_constructor_inheritance(&mut realm);
                 // `%ArrayPrototype%` is a fresh ordinary object whose
                 // `[[Prototype]]` is `%ObjectPrototype%`
                 // (sec-properties-of-the-array-prototype-object), so
@@ -6450,6 +6450,163 @@ impl Interpreter {
         Ok(!object.borrow().non_extensible)
     }
 
+    /// ECMAScript object `[[GetPrototypeOf]]`, including the Proxy invariant
+    /// for non-extensible targets.
+    pub(crate) fn get_prototype_of_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: &Value,
+    ) -> Result<Value, InterpError> {
+        if let Some(proxy) = self.active_proxy(value)? {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("getPrototypeOf"),
+                &proxy.handler,
+            )?;
+            if trap.is_nullish() {
+                return self.get_prototype_of_value(modules, &proxy.target);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy getPrototypeOf trap is not callable",
+                )));
+            }
+            let result =
+                self.call_value(modules, trap, vec![proxy.target.clone()], proxy.handler)?;
+            if !result.is_null() && obj_as_object(&result).is_none() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy getPrototypeOf trap must return an object or null",
+                )));
+            }
+            if self.is_extensible_value(modules, &proxy.target)? {
+                return Ok(result);
+            }
+            let target_proto = self.get_prototype_of_value(modules, &proxy.target)?;
+            if !same_value_runtime(&result, &target_proto) {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy getPrototypeOf trap returned an inconsistent prototype",
+                )));
+            }
+            return Ok(result);
+        }
+        let object = obj_as_object(value)
+            .ok_or_else(|| InterpError::Throw(type_error("GetPrototypeOf on a non-object")))?;
+        Ok(object.borrow().proto.clone().unwrap_or_else(Value::null))
+    }
+
+    /// ECMAScript object `[[SetPrototypeOf]]`. Ordinary objects reject cycles;
+    /// proxies call their trap and enforce the non-extensible-target invariant.
+    pub(crate) fn set_prototype_of_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: &Value,
+        prototype: Value,
+    ) -> Result<bool, InterpError> {
+        if let Some(proxy) = self.active_proxy(value)? {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("setPrototypeOf"),
+                &proxy.handler,
+            )?;
+            if trap.is_nullish() {
+                return self.set_prototype_of_value(modules, &proxy.target, prototype);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy setPrototypeOf trap is not callable",
+                )));
+            }
+            let accepted = self
+                .call_value(
+                    modules,
+                    trap,
+                    vec![proxy.target.clone(), prototype.clone()],
+                    proxy.handler,
+                )?
+                .to_boolean();
+            if !accepted {
+                return Ok(false);
+            }
+            if self.is_extensible_value(modules, &proxy.target)? {
+                return Ok(true);
+            }
+            let target_proto = self.get_prototype_of_value(modules, &proxy.target)?;
+            if !same_value_runtime(&prototype, &target_proto) {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy setPrototypeOf trap violated the target invariant",
+                )));
+            }
+            return Ok(true);
+        }
+
+        let object = obj_as_object(value)
+            .ok_or_else(|| InterpError::Throw(type_error("SetPrototypeOf on a non-object")))?
+            .clone();
+        let current = object.borrow().proto.clone().unwrap_or_else(Value::null);
+        if same_value_runtime(&current, &prototype) {
+            return Ok(true);
+        }
+        if object.borrow().module_namespace.is_some() || object.borrow().non_extensible {
+            return Ok(false);
+        }
+
+        // OrdinarySetPrototypeOf cycle check. Stop at a Proxy because its
+        // [[GetPrototypeOf]] may be arbitrary and the ordinary algorithm does
+        // not traverse through non-ordinary prototype objects.
+        let mut candidate = prototype.clone();
+        while !candidate.is_null() {
+            if same_value_runtime(&candidate, value) {
+                return Ok(false);
+            }
+            if self.active_proxy(&candidate)?.is_some() {
+                break;
+            }
+            candidate = self.get_prototype_of_value(modules, &candidate)?;
+        }
+        object.borrow_mut().proto = (!prototype.is_null()).then_some(prototype);
+        Ok(true)
+    }
+
+    /// ECMAScript object `[[PreventExtensions]]`, including the Proxy
+    /// post-trap invariant that a successful report requires a closed target.
+    pub(crate) fn prevent_extensions_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: &Value,
+    ) -> Result<bool, InterpError> {
+        if let Some(proxy) = self.active_proxy(value)? {
+            let trap = self.get_property_value(
+                modules,
+                &proxy.handler,
+                &Value::string("preventExtensions"),
+                &proxy.handler,
+            )?;
+            if trap.is_nullish() {
+                return self.prevent_extensions_value(modules, &proxy.target);
+            }
+            if !trap.is_function() {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy preventExtensions trap is not callable",
+                )));
+            }
+            let accepted = self
+                .call_value(modules, trap, vec![proxy.target.clone()], proxy.handler)?
+                .to_boolean();
+            if accepted && self.is_extensible_value(modules, &proxy.target)? {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy preventExtensions trap reported success for an extensible target",
+                )));
+            }
+            return Ok(accepted);
+        }
+        let object = obj_as_object(value)
+            .ok_or_else(|| InterpError::Throw(type_error("PreventExtensions on a non-object")))?;
+        object.borrow_mut().non_extensible = true;
+        Ok(true)
+    }
+
     pub(crate) fn get_property_value(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -10633,26 +10790,21 @@ impl Interpreter {
                 "Function has non-object prototype in instanceof check",
             )));
         };
-        let mut current = obj_as_object(object).and_then(|value| {
-            value
-                .borrow()
-                .proto
-                .as_ref()
-                .and_then(obj_as_object)
-                .cloned()
-        });
-        while let Some(candidate) = current {
-            if Rc::ptr_eq(&candidate, &target) {
+        let mut current = object.clone();
+        loop {
+            current = self.get_prototype_of_value(modules, &current)?;
+            if current.is_null() {
+                return Ok(false);
+            }
+            let Some(candidate) = obj_as_object(&current) else {
+                return Err(InterpError::Internal(
+                    "GetPrototypeOf returned a non-object, non-null value".into(),
+                ));
+            };
+            if Rc::ptr_eq(candidate, &target) {
                 return Ok(true);
             }
-            current = candidate
-                .borrow()
-                .proto
-                .as_ref()
-                .and_then(obj_as_object)
-                .cloned();
         }
-        Ok(false)
     }
 
     /// `==` — §7.2.14 Abstract Equality Comparison. Object-vs-primitive uses the
