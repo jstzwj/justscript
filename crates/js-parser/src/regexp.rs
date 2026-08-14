@@ -25,10 +25,35 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
     let mut pos = 0;
     let mut quantifiable = None;
     let mut just_quantified = false;
+    // Named capture groups `(?<name>…)`. A `\k<name>` backreference must
+    // resolve to a defined group (backwards or forwards). Duplicate names are
+    // only an error when both groups can appear in one alternative.
+    let mut named_groups: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut backrefs: Vec<String> = Vec::new();
+    let mut saw_bare_k = false;
+    // Alternative counters, one per disjunction level (level 0 is the pattern
+    // top). A `|` at depth d increments alt_stack[d]. A group's signature is
+    // the stack snapshot when it opens — two groups share an alternative iff
+    // one signature is a prefix of the other.
+    let mut alt_stack: Vec<u32> = vec![0];
 
     while pos < chars.len() {
         match chars[pos] {
             '\\' => {
+                // Named backreference `\k<name>`.
+                if chars.get(pos + 1) == Some(&'k') {
+                    if chars.get(pos + 2) == Some(&'<') {
+                        let Some((_, name)) = read_group_name(&chars, pos + 3) else {
+                            return Err("invalid named backreference");
+                        };
+                        backrefs.push(name);
+                    } else {
+                        // Bare `\k` (not `\k<`): a literal only if the pattern
+                        // has no named groups; once named groups are in play it
+                        // is a SyntaxError.
+                        saw_bare_k = true;
+                    }
+                }
                 let (end, assertion) =
                     parse_escape(&chars, pos, unicode, unicode_sets, false, captures)?;
                 pos = end;
@@ -47,6 +72,17 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
             '(' => {
                 let (kind, prefix_len) = group_prefix(&chars, pos)?;
                 groups.push(kind);
+                if kind == GroupKind::Atom {
+                    alt_stack.push(0);
+                }
+                // Named capture group `(?<name>`.
+                if chars.get(pos + 2) == Some(&'<')
+                    && !matches!(chars.get(pos + 3), Some('=' | '!'))
+                {
+                    if let Some((_, name)) = read_group_name(&chars, pos + 3) {
+                        named_groups.push((name, alt_stack.clone()));
+                    }
+                }
                 pos += prefix_len;
                 quantifiable = None;
                 just_quantified = false;
@@ -55,6 +91,9 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
                 let Some(kind) = groups.pop() else {
                     return Err("unmatched `)` in regular expression");
                 };
+                if kind == GroupKind::Atom {
+                    alt_stack.pop();
+                }
                 pos += 1;
                 quantifiable = Some(kind);
                 just_quantified = false;
@@ -68,6 +107,9 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
                 pos += 1;
                 quantifiable = None;
                 just_quantified = false;
+                if let Some(last) = alt_stack.last_mut() {
+                    *last += 1;
+                }
             }
             '*' | '+' | '?' => {
                 if chars[pos] == '?' && just_quantified {
@@ -113,6 +155,36 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
         }
     }
 
+    // Duplicate group names are a SyntaxError only when both groups can appear
+    // in one alternative (ECMA-262 22.2.2.1, NamedCapturingGroups): two groups
+    // share an alternative iff one signature is a prefix of the other. This
+    // permits `(?<x>a)|(?<x>b)` (disjoint alternatives, ES2025).
+    for i in 0..named_groups.len() {
+        let (name, sig) = &named_groups[i];
+        for (other, other_sig) in &named_groups[i + 1..] {
+            if name != other {
+                continue;
+            }
+            let prefix = sig.len() <= other_sig.len() && sig[..] == other_sig[..sig.len()];
+            let other_prefix =
+                other_sig.len() <= sig.len() && other_sig[..] == sig[..other_sig.len()];
+            if prefix || other_prefix {
+                return Err("duplicate named capture group");
+            }
+        }
+    }
+    // A `\k<name>` backreference must resolve to a defined group (ECMA-262
+    // 22.2.2.1/22.2.2.2, named-group early errors). Check after the walk so a
+    // forward reference `/\k<a>(?<a>x)/` is caught too. A bare `\k` is a
+    // literal only when the pattern has no named groups at all.
+    let defined: Vec<&str> = named_groups.iter().map(|(n, _)| n.as_str()).collect();
+    if (saw_bare_k) && (!named_groups.is_empty() || !backrefs.is_empty()) {
+        return Err("bare `\\k` with named groups in play");
+    }
+    if let Some(name) = backrefs.iter().find(|n| !defined.contains(&n.as_str())) {
+        return Err("dangling named backreference");
+    }
+
     if groups.is_empty() {
         Ok(())
     } else {
@@ -129,6 +201,30 @@ fn require_quantifiable(kind: Option<GroupKind>, unicode: bool) -> Result<(), &'
     }
 }
 
+/// Read a `RegExpIdentifierName` starting at `chars[start]` (the first name
+/// char). The name is an ECMAScript identifier: first char ID_Start, the rest
+/// ID_Continue, terminated by `>`. Returns `(end_after_gt, name)`.
+fn read_group_name(chars: &[char], start: usize) -> Option<(usize, String)> {
+    let first = *chars.get(start)?;
+    // The lexer's identifier classifier (not the bare Unicode tables) treats
+    // `_` and `$` as identifier start/continue, matching ECMAScript
+    // RegExpIdentifierName.
+    if !js_lexer::lexer::is_id_start(first) {
+        return None;
+    }
+    let mut end = start + 1;
+    while let Some(&c) = chars.get(end) {
+        if c == '>' {
+            return Some((end + 1, chars[start..end].iter().collect()));
+        }
+        if !js_lexer::lexer::is_id_continue(c) {
+            return None;
+        }
+        end += 1;
+    }
+    None
+}
+
 fn group_prefix(chars: &[char], pos: usize) -> Result<(GroupKind, usize), &'static str> {
     if chars.get(pos + 1) != Some(&'?') {
         return Ok((GroupKind::Atom, 1));
@@ -137,17 +233,10 @@ fn group_prefix(chars: &[char], pos: usize) -> Result<(GroupKind, usize), &'stat
         (Some(':'), _) => Ok((GroupKind::Atom, 3)),
         (Some('=' | '!'), _) => Ok((GroupKind::LookAhead, 3)),
         (Some('<'), Some('=' | '!')) => Ok((GroupKind::Assertion, 4)),
-        (Some('<'), _) => {
-            let mut end = pos + 3;
-            while end < chars.len() && chars[end] != '>' {
-                end += 1;
-            }
-            if end == pos + 3 || end == chars.len() {
-                Err("invalid named capture group")
-            } else {
-                Ok((GroupKind::Atom, end - pos + 1))
-            }
-        }
+        (Some('<'), _) => match read_group_name(chars, pos + 3) {
+            Some((end, _)) => Ok((GroupKind::Atom, end - pos)),
+            None => Err("invalid named capture group"),
+        },
         _ => modifier_group_prefix(chars, pos)
             .map(|length| (GroupKind::Atom, length))
             .ok_or("invalid regular expression group prefix"),
@@ -702,6 +791,59 @@ mod tests {
             assert!(validate_pattern(pattern, "").is_ok(), "{pattern}");
         }
         for pattern in ["(?-:a)", "(?ii:a)", "(?i-ii:a)", "(?i-i:a)", "(?g:a)"] {
+            assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn validates_named_group_names_and_backreferences() {
+        // Valid names and backreferences.
+        for pattern in [
+            "(?<a>a)\\k<a>",
+            "(?<a>.)",
+            "(?<a>a)(?<b>b)",
+            "(?<_>a)",
+            "(?<$>a)",
+            "(?<__proto__>.)",
+            "(?<a42>a)",
+            "(?<the2>the)",
+        ] {
+            assert!(validate_pattern(pattern, "").is_ok(), "{pattern}");
+            assert!(validate_pattern(pattern, "u").is_ok(), "{pattern}");
+        }
+        // Disjoint-alternative duplicate names are legal (ES2025).
+        for pattern in ["(?<x>a)|(?<x>b)", "(?:(?<x>a)|(?<x>b)){2}"] {
+            assert!(validate_pattern(pattern, "").is_ok(), "{pattern}");
+        }
+        // Duplicate names sharing one alternative.
+        for pattern in ["(?<a>a)(?<a>a)", "(?<a>a)(?<b>b)(?<a>a)"] {
+            assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
+        }
+        // Dangling backreference (backwards and forwards).
+        for pattern in [
+            "(?<a>a)\\k<ab>",
+            "(?<ab>a)\\k<a>",
+            "\\k<a>(?<ab>a)",
+            "(?<a>.)\\k<b>",
+        ] {
+            assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
+            assert!(validate_pattern(pattern, "u").is_err(), "{pattern}");
+        }
+        // Name character validity.
+        for pattern in [
+            "(?<42a>a)",
+            "(?<:a>a)",
+            "(?<a:>a)",
+            "(?<❤>a)",
+            "(?<a\\uD83D\\uDF12>.)",
+        ] {
+            assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
+        }
+        // Bare `\k` is a literal only without named groups; with them it is an
+        // early error.
+        assert!(validate_pattern("\\k", "").is_ok());
+        assert!(validate_pattern("a\\k", "").is_ok());
+        for pattern in ["(?<a>.)\\k", "\\k(?<a>.)"] {
             assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
         }
     }
