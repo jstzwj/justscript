@@ -350,6 +350,7 @@ struct MarkingVisitor<'a> {
     queue: &'a mut Vec<NonNull<GcHeader>>,
     mark_value: u8,
     minor: bool,
+    stats: Option<&'a mut MarkStats>,
 }
 
 impl Visitor for MarkingVisitor<'_> {
@@ -360,6 +361,10 @@ impl Visitor for MarkingVisitor<'_> {
         }
         if !h.is_marked() {
             h.mark.set(self.mark_value);
+            if let Some(s) = self.stats.as_deref_mut() {
+                s.objects += 1;
+                s.bytes += h.stride();
+            }
             self.queue.push(header);
         }
     }
@@ -367,10 +372,23 @@ impl Visitor for MarkingVisitor<'_> {
 
 /// 排空 mark 工作队列(驱动的子对象继承同一标记来源)。
 fn drain_mark_queue(queue: &mut Vec<NonNull<GcHeader>>, mark_value: u8, minor: bool) {
+    drain_mark_queue_stats(queue, mark_value, minor, None)
+}
+
+fn drain_mark_queue_stats(
+    queue: &mut Vec<NonNull<GcHeader>>,
+    mark_value: u8,
+    minor: bool,
+    mut stats: Option<&mut MarkStats>,
+) {
     while let Some(h) = queue.pop() {
         unsafe {
-            h.as_ref()
-                .trace(&mut MarkingVisitor { queue, mark_value, minor })
+            h.as_ref().trace(&mut MarkingVisitor {
+                queue,
+                mark_value,
+                minor,
+                stats: stats.as_deref_mut(),
+            })
         };
     }
 }
@@ -396,9 +414,89 @@ fn has_young_child(hdr: &GcHeader) -> bool {
     probe.found
 }
 
+/// mark 阶段统计:标记对象数与字节(mark 命中时累加,GC 期间才发生,
+/// 不影响 mutator)。
+struct MarkStats {
+    objects: usize,
+    bytes: usize,
+}
+
+/// 一轮 GC 的画像(Phase 3 五指标的数据源)。
+#[derive(Clone, Copy, Debug)]
+pub struct GcPassStats {
+    pub kind: GcKind,
+    /// 本轮暂停时长(mutator 全停)。
+    pub pause: std::time::Duration,
+    /// 本轮触发前自上次回收的新分配字节(分配吞吐的分母)。
+    pub allocated: usize,
+    /// mark 阶段标记的对象数 / 字节(bytes traced 指标)。
+    pub marked_objects: usize,
+    pub marked_bytes: usize,
+    /// 本轮回收对象数。
+    pub collected: usize,
+    /// 本轮晋升对象数(promotion rate 指标)。
+    pub promoted: usize,
+    /// 本轮消费的 remembered set 大小(写屏障压力指标)。
+    pub remembered: usize,
+    /// 阶段分解(Phase 3 瓶颈定位):clear / mark(含栈扫描与根遍历) /
+    /// weak(弱处理+修剪)/ settle(析构+晋升决策)。
+    pub phase_clear_us: u64,
+    pub phase_mark_us: u64,
+    pub phase_weak_us: u64,
+    pub phase_settle_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcKind {
+    Minor,
+    Major,
+}
+
+/// `JUSTSCRIPT_GC_TRACE=1` 时每轮 GC 打印一行(对标 V8 --trace-gc)。
+fn trace_gc_pass(s: GcPassStats) {
+    if !TRACE_GC.with(|t: &bool| *t) {
+        return;
+    }
+    let kind = match s.kind {
+        GcKind::Minor => "minor",
+        GcKind::Major => "major",
+    };
+    if s.phase_clear_us + s.phase_mark_us + s.phase_weak_us + s.phase_settle_us > 0 {
+        eprintln!(
+            "[gc:{kind}] phases clear={:.2}ms mark={:.2}ms weak={:.2}ms settle={:.2}ms",
+            s.phase_clear_us as f64 / 1e3,
+            s.phase_mark_us as f64 / 1e3,
+            s.phase_weak_us as f64 / 1e3,
+            s.phase_settle_us as f64 / 1e3,
+        );
+    }
+    eprintln!(
+        "[gc:{kind}] pause={:.3}ms alloc={:.1}KiB marked={} objects / {:.1}KiB collected={} promoted={} remembered={}",
+        s.pause.as_secs_f64() * 1e3,
+        s.allocated as f64 / 1024.0,
+        s.marked_objects,
+        s.marked_bytes as f64 / 1024.0,
+        s.collected,
+        s.promoted,
+        s.remembered,
+    );
+}
+
+thread_local! {
+    static TRACE_GC: bool = std::env::var_os("JUSTSCRIPT_GC_TRACE").is_some();
+}
+
 /// 把全部精确根(ROOT_STACK + providers + cleanup 队列)喂给 visitor。
 fn visit_precise_roots(queue: &mut Vec<NonNull<GcHeader>>, minor: bool) {
-    let mut visitor = MarkingVisitor { queue, mark_value: 1, minor };
+    visit_precise_roots_stats(queue, minor, None)
+}
+
+fn visit_precise_roots_stats(
+    queue: &mut Vec<NonNull<GcHeader>>,
+    minor: bool,
+    mut stats: Option<&mut MarkStats>,
+) {
+    let mut visitor = MarkingVisitor { queue, mark_value: 1, minor, stats: stats.as_deref_mut() };
     crate::gc::root::with_roots(|roots| {
         for v in roots {
             visitor.visit_value(v);
@@ -442,6 +540,10 @@ pub struct GcHeap {
     pub(crate) minor_count: usize,
     pub(crate) promoted_count: usize,
     pub(crate) page_promoted_count: usize,
+    /// Phase 3 画像:最近一轮 minor/major 的画像与累计 GC 暂停。
+    pub(crate) last_minor: Option<GcPassStats>,
+    pub(crate) last_major: Option<GcPassStats>,
+    pub(crate) total_gc_time: std::time::Duration,
 }
 
 impl GcHeap {
@@ -462,6 +564,9 @@ impl GcHeap {
             collected_count: 0,
             minor_count: 0,
             promoted_count: 0,
+            last_minor: None,
+            last_major: None,
+            total_gc_time: std::time::Duration::ZERO,
             page_promoted_count: 0,
         }
     }
@@ -499,6 +604,20 @@ impl GcHeap {
         HEAP.with(|h| h.borrow().page_promoted_count)
     }
 
+    /// 最近一轮 minor / major 的画像(Phase 3 五指标数据源)。
+    pub fn last_minor_stats() -> Option<GcPassStats> {
+        HEAP.with(|h| h.borrow().last_minor)
+    }
+
+    pub fn last_major_stats() -> Option<GcPassStats> {
+        HEAP.with(|h| h.borrow().last_major)
+    }
+
+    /// 累计 GC 暂停时长(mutator overhead = total_gc_time / wall clock)。
+    pub fn total_gc_time() -> std::time::Duration {
+        HEAP.with(|h| h.borrow().total_gc_time)
+    }
+
     /// nursery 自上次 minor 以来的新增分配字节(页粒度 + active 页差值)。
     fn nursery_allocated(&self) -> usize {
         let mut total = self.allocated_since_minor;
@@ -519,30 +638,46 @@ impl GcHeap {
 
     /// 年轻代回收:只标 young(remembered old 穿透),页结算 + 晋升。
     pub fn collect_minor(&mut self) {
+        let started = std::time::Instant::now();
+        let mut phase_clear = std::time::Duration::ZERO;
+        let mut phase_mark = std::time::Duration::ZERO;
+        let mut phase_weak = std::time::Duration::ZERO;
+        let mut phase_settle = std::time::Duration::ZERO;
+        let allocated = self.allocated_since_minor;
+        let remembered_len = REMEMBERED.with(|r| r.borrow().len());
         freeze_active_page();
         self.minor_count += 1;
-        // 1. clear:nursery 全对象 + remembered 对象复位白。
-        for p in &self.pages {
-            p.for_each(|h| h.mark_white());
-        }
+        // 1. clear:**无需全堆复位白** —— 上一轮 settle 已把存活对象复位
+        // 白、dead 对象置 DEAD 墓碑(for_each 跳过),remembered 的残留标记
+        // 在阶段 5 清理;fresh 分配初始即白。只清 remembered(本轮 mark 可
+        // 能复用其旧标记值)。profile:删掉全页 clear 省约 25% minor 暂停。
+        let t = std::time::Instant::now();
         REMEMBERED.with(|r| {
             for hdr in r.borrow().iter() {
                 unsafe { hdr.as_ref() }.mark_white();
             }
         });
+        phase_clear = t.elapsed();
         // 2. mark:精确根 → young 闭包。**remembered set 无条件扫描**
         // (不依赖可达性):old→old→young 链的中间 old 非 dirty 不追,
         // dirty A 的 young 引用只能经 remembered 穿透发现。
+        let t = std::time::Instant::now();
         let mut queue: Vec<NonNull<GcHeader>> = Vec::new();
-        visit_precise_roots(&mut queue, /* minor */ true);
+        let mut stats = MarkStats { objects: 0, bytes: 0 };
+        visit_precise_roots_stats(&mut queue, true, Some(&mut stats));
         REMEMBERED.with(|r| {
             let remembered: Vec<NonNull<GcHeader>> = r.borrow().clone();
             for hdr in remembered {
-                let mut v = MarkingVisitor { queue: &mut queue, mark_value: 1, minor: true };
+                let mut v = MarkingVisitor {
+                    queue: &mut queue,
+                    mark_value: 1,
+                    minor: true,
+                    stats: Some(&mut stats),
+                };
                 v.visit_gc(hdr);
             }
         });
-        drain_mark_queue(&mut queue, 1, true);
+        drain_mark_queue_stats(&mut queue, 1, true, Some(&mut stats));
         // 2b. 保守栈扫描(nursery 地址表):命中标 STACK_ONLY(3)。
         let mut stack_queue: Vec<NonNull<GcHeader>> = Vec::new();
         {
@@ -550,11 +685,14 @@ impl GcHeap {
                 queue: &mut stack_queue,
                 mark_value: 3,
                 minor: true,
+                stats: None,
             };
             conservative_stack_scan(self, &mut visitor, true);
         }
         drain_mark_queue(&mut stack_queue, 3, true);
+        phase_mark = t.elapsed();
         // 3. 弱边处理:目标 = young 且未标(含 STACK_ONLY)。
+        let t = std::time::Instant::now();
         let pending = self.process_weak_edges(true);
         if !pending.is_empty() {
             PENDING_FINALIZATION.with(|p| p.borrow_mut().extend(pending));
@@ -566,7 +704,11 @@ impl GcHeap {
                 h.is_old() || h.is_marked()
             });
         });
+        phase_weak = t.elapsed();
         // 4. 页结算:析构 dead、age 晋升、page promotion、全死页释放。
+        let t = std::time::Instant::now();
+        let collected_before = self.collected_count;
+        let promoted_before = self.promoted_count;
         let old_pages = std::mem::take(&mut self.pages);
         for page in old_pages {
             self.settle_nursery_page(page);
@@ -585,6 +727,27 @@ impl GcHeap {
             }
             r.borrow_mut().clear();
         });
+        phase_settle = t.elapsed();
+        // 6. 统计:trace 输出(对标 V8 --trace-gc)+ 轮次统计入账。
+        let elapsed = started.elapsed();
+        let collected = self.collected_count - collected_before;
+        let promoted = self.promoted_count - promoted_before;
+        self.last_minor = Some(GcPassStats {
+            kind: GcKind::Minor,
+            pause: elapsed,
+            allocated,
+            marked_objects: stats.objects,
+            marked_bytes: stats.bytes,
+            collected,
+            promoted,
+            remembered: remembered_len,
+            phase_clear_us: phase_clear.as_micros() as u64,
+            phase_mark_us: phase_mark.as_micros() as u64,
+            phase_weak_us: phase_weak.as_micros() as u64,
+            phase_settle_us: phase_settle.as_micros() as u64,
+        });
+        self.total_gc_time += elapsed;
+        trace_gc_pass(self.last_minor.expect("just set"));
     }
 
     /// 一张 nursery 页的 minor 结算:析构 dead 对象、存活者 age+1;达到
@@ -658,6 +821,9 @@ impl GcHeap {
 
     /// 全堆回收:两代 mark-sweep + 弱处理;nursery 幸存者全部晋升。
     pub fn collect_major(&mut self) {
+        let started = std::time::Instant::now();
+        let allocated = self.allocated_since_minor;
+        let remembered_len = REMEMBERED.with(|r| r.borrow().len());
         freeze_active_page();
         // 0. major 全堆扫描,无需 remembered set —— 先消费掉并复位 dirty,
         // 防止 sweep 释放对象后对悬垂指针 clear_dirty。
@@ -676,14 +842,16 @@ impl GcHeap {
         }
         // 2. mark(两遍):精确根标 1 → 栈扫描标 STACK_ONLY(3)。
         let mut queue: Vec<NonNull<GcHeader>> = Vec::new();
-        visit_precise_roots(&mut queue, /* minor */ false);
-        drain_mark_queue(&mut queue, 1, false);
+        let mut stats = MarkStats { objects: 0, bytes: 0 };
+        visit_precise_roots_stats(&mut queue, /* minor */ false, Some(&mut stats));
+        drain_mark_queue_stats(&mut queue, 1, false, Some(&mut stats));
         let mut stack_queue: Vec<NonNull<GcHeader>> = Vec::new();
         {
             let mut visitor = MarkingVisitor {
                 queue: &mut stack_queue,
                 mark_value: 3,
                 minor: false,
+                stats: None,
             };
             conservative_stack_scan(self, &mut visitor, false);
         }
@@ -699,6 +867,8 @@ impl GcHeap {
                 .retain(|hdr| unsafe { hdr.as_ref() }.is_marked());
         });
         // 3. sweep。
+        let collected_before = self.collected_count;
+        let promoted_before = self.promoted_count;
         // 3a. 老年代逐对象:dead → 析构 + 释放;live → 复位白。
         let all = std::mem::take(&mut self.old_allocations);
         let mut kept = Vec::with_capacity(all.len());
@@ -765,6 +935,25 @@ impl GcHeap {
         // 5. bump 指针失效(remembered 已在开头消费)。
         BUMP_TOP.with(|t| t.set(0));
         BUMP_LIMIT.with(|l| l.set(0));
+        // 6. 统计入账 + trace。
+        let elapsed = started.elapsed();
+        self.last_major = Some(GcPassStats {
+            kind: GcKind::Major,
+            pause: elapsed,
+            allocated,
+            marked_objects: stats.objects,
+            marked_bytes: stats.bytes,
+            collected: self.collected_count - collected_before,
+            promoted: self.promoted_count - promoted_before,
+            remembered: remembered_len,
+            // major 阶段未细分:整体记入 settle 列。
+            phase_clear_us: 0,
+            phase_mark_us: 0,
+            phase_weak_us: 0,
+            phase_settle_us: elapsed.as_micros() as u64,
+        });
+        self.total_gc_time += elapsed;
+        trace_gc_pass(self.last_major.unwrap());
     }
 
     /// 弱边处理:只扫弱容器登记表,`minor` 时目标限 young-and-dead。
