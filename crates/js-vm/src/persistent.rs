@@ -183,6 +183,24 @@ impl PersistentVmState {
         PersistentVmState::default()
     }
 
+    /// GC root 遍历:跨执行存活的 `Value` 与全部 realm(引擎级持久根)。
+    /// 被 Interpreter 的 root provider 调用(GC 安全点,无活跃 borrow_mut)。
+    pub fn trace_roots(&self, v: &mut dyn js_runtime::gc::Visitor) {
+        use js_runtime::gc::Trace;
+        for value in self.import_meta_objects.values() {
+            v.visit_value(value);
+        }
+        for ctx in self.realms.values() {
+            ctx.realm.borrow().trace(v);
+        }
+        for value in self.templates.values() {
+            v.visit_value(value);
+        }
+        for waiters in self.atomics_waiters.values() {
+            v.visit_value_slice(waiters);
+        }
+    }
+
     /// Register bytecode and return its stable id. See [`CodeStore::register`].
     pub fn register_code(&mut self, module: Rc<BytecodeModule>) -> Result<CodeId, CodeStoreError> {
         self.code.register(module)

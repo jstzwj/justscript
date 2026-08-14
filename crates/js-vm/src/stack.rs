@@ -44,4 +44,9 @@ impl OperandStack {
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
+
+    /// 栈内值的只读视图(GC root 遍历用)。
+    pub fn values(&self) -> &[Value] {
+        &self.slots
+    }
 }

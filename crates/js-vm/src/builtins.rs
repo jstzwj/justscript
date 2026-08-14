@@ -9,6 +9,7 @@ use crate::interp::{
     array_get, array_len, make_array, obj_as_object, to_string, BytecodeGraph, InterpError,
     Interpreter, NativeFn, NativeResult,
 };
+use js_runtime::gc::Gc;
 use js_runtime::object::{
     ArrayBufferData, Attribute, CollectionData, CollectionIteratorKind, IteratorData,
     IteratorHelperData, IteratorHelperKind, IteratorHelperState, IteratorSource, IteratorZipMode,
@@ -863,7 +864,10 @@ pub mod id {
     /// Test262 host hook: detach the given ArrayBuffer's backing store
     /// (DetachArrayBuffer), making subsequent accesses throw TypeError.
     pub const TEST262_DETACH_ARRAY_BUFFER: u16 = 698;
-    pub const COUNT: u16 = 699;
+    /// Test262 host hook: run a full GC pass now (V8 `--expose-gc` analog,
+    /// surfaced as `$262.gc()` like V8's own test262 harness).
+    pub const TEST262_GC: u16 = 699;
+    pub const COUNT: u16 = 700;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -925,7 +929,7 @@ pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
 pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
     use id::*;
     match this.data() {
-        ValueData::Function(_) => Some(match name {
+        ValueData::Function(..) => Some(match name {
             "call" => FUNCTION_CALL,
             "apply" => FUNCTION_APPLY,
             "bind" => FUNCTION_BIND,
@@ -1593,8 +1597,8 @@ impl Builtin {
                 }
                 let name = this
                     .as_function()
-                    .map(|function| function.name.as_str())
-                    .unwrap_or("");
+                    .map(|function| function.name.clone())
+                    .unwrap_or_default();
                 Value::string(format!("function {name}() {{ [native code] }}"))
             }
             STR_LOCALE_COMPARE => {
@@ -1629,6 +1633,13 @@ impl Builtin {
             }
             TEST262_CREATE_REALM => return interp.create_test262_realm().map(NativeResult::Value),
             TEST262_DETACH_ARRAY_BUFFER => return test262_detach_array_buffer(&this, &args),
+            TEST262_GC => {
+                // Full pass now; FinalizationRegistry cleanup callbacks queued
+                // by the weak-processing phase run at the next opcode boundary
+                // (see `Interpreter::run_finalization_cleanups`).
+                js_runtime::gc::heap::gc();
+                return Ok(NativeResult::Value(Value::undefined()));
+            }
             OBJECT_HAS_OWN | OBJECT_PROP_ENUM => {
                 return object_prototype_query(
                     interp,
@@ -1665,7 +1676,7 @@ impl Builtin {
                     && new_target
                         .as_ref()
                         .and_then(crate::interp::obj_as_object)
-                        .is_some_and(|target| std::rc::Rc::ptr_eq(target, &_f.object));
+                        .is_some_and(|target| Gc::ptr_eq(target, &_f.object));
                 if is_construct && !direct_object_construction {
                     return Ok(NativeResult::Value(this));
                 }
@@ -2029,7 +2040,9 @@ impl Builtin {
             DONE => return done(interp, &args),
             PROMISE_CTOR => return promise_constructor(interp, module, &this, args),
             PROMISE_RESOLVE => {
-                return Ok(NativeResult::Value(promise_resolve(interp, module, &this, args)?))
+                return Ok(NativeResult::Value(promise_resolve(
+                    interp, module, &this, args,
+                )?))
             }
             PROMISE_REJECT => {
                 return Ok(NativeResult::Value(promise_rejected(
@@ -2062,11 +2075,9 @@ impl Builtin {
                 ));
             }
             PROMISE_TRY => {
-                return Ok(NativeResult::Value(interp.perform_promise_try(
-                    module,
-                    this,
-                    args,
-                )?));
+                return Ok(NativeResult::Value(
+                    interp.perform_promise_try(module, this, args)?,
+                ));
             }
             PROXY_CTOR => return proxy_constructor(&args, is_construct),
             PROXY_REVOCABLE => return proxy_revocable(interp, &args),
@@ -2161,9 +2172,7 @@ impl Builtin {
             SHADOW_REALM_CTOR => {
                 return shadow_realm_ctor(interp, module, &this, args, is_construct, new_target)
             }
-            SHADOW_REALM_EVALUATE => {
-                return shadow_realm_evaluate(interp, module, &this, args)
-            }
+            SHADOW_REALM_EVALUATE => return shadow_realm_evaluate(interp, module, &this, args),
             SHADOW_REALM_IMPORT_VALUE => {
                 return shadow_realm_import_value(interp, module, &this, args)
             }
@@ -4615,7 +4624,7 @@ pub(crate) fn wire_intrinsic_namespace_prototypes(realm: &mut js_runtime::Realm)
         let Some(object) = crate::interp::obj_as_object(value) else {
             continue;
         };
-        if object.borrow().proto.is_none() && !Rc::ptr_eq(object, &object_proto) {
+        if object.borrow().proto.is_none() && !Gc::ptr_eq(object, &object_proto) {
             object.borrow_mut().proto = Some(Value::object(object_proto.clone()));
         }
     }
@@ -6128,7 +6137,7 @@ fn wire_function_objects(value: &Value, function_prototype: &Value, visited: &mu
     let Some(object) = crate::interp::obj_as_object(value).cloned() else {
         return;
     };
-    let identity = Rc::as_ptr(&object) as usize;
+    let identity = object.addr();
     if !visited.insert(identity) {
         return;
     }
@@ -6655,7 +6664,11 @@ fn require_pending_stack(
 }
 
 fn reference_error_value(message: &str) -> Value {
-    error_ctor(&Value::undefined(), &[Value::string(message)], "ReferenceError")
+    error_ctor(
+        &Value::undefined(),
+        &[Value::string(message)],
+        "ReferenceError",
+    )
 }
 
 /// GetDisposeMethod (§27.2.3.1): return the `key` property of `value` if
@@ -6692,14 +6705,12 @@ fn disposable_stack_prototype_from_new_target(
     let new_target = if new_target.is_nullish() {
         // Called without `new` (shouldn't happen — checked by the ctor) or a
         // direct constructor call where newTarget is the ctor itself.
-        return interp.function_realm_disposable_stack_prototype(
-            &Value::undefined(),
-            async_family,
-        );
+        return interp.function_realm_disposable_stack_prototype(&Value::undefined(), async_family);
     } else {
         new_target
     };
-    let proto = interp.get_property_value(modules, new_target, &Value::string("prototype"), new_target)?;
+    let proto =
+        interp.get_property_value(modules, new_target, &Value::string("prototype"), new_target)?;
     if proto.is_object() {
         Ok(Some(proto))
     } else {
@@ -6784,42 +6795,45 @@ fn disposable_stack_use(
         // back to @@dispose wrapped in SYNC_DISPOSE_FALLBACK (so the async
         // loop calls it WITHOUT awaiting).
         let async_dispose = Value::symbol(js_runtime::value::JsSymbol::async_dispose());
-        Some(match interp.get_property_value(modules, &value, &async_dispose, &value) {
-            Ok(m) if !m.is_nullish() => {
-                if !interp.is_callable_value(&m)? {
-                    return Err(InterpError::Throw(type_error_value(
-                        "value's @@asyncDispose is not callable",
-                    )));
+        Some(
+            match interp.get_property_value(modules, &value, &async_dispose, &value) {
+                Ok(m) if !m.is_nullish() => {
+                    if !interp.is_callable_value(&m)? {
+                        return Err(InterpError::Throw(type_error_value(
+                            "value's @@asyncDispose is not callable",
+                        )));
+                    }
+                    m
                 }
-                m
-            }
-            _ => {
-                let dispose = Value::symbol(js_runtime::value::JsSymbol::dispose());
-                let method = get_dispose_method(interp, modules, &value, &dispose)?;
-                let mut wrapper = JsFunction::new("", 0, 0);
-                wrapper.native = Some(id::SYNC_DISPOSE_FALLBACK);
-                wrapper.bound_args = vec![method];
-                let function_proto = interp.function_prototype();
-                {
-                    let mut object = wrapper.object.borrow_mut();
-                    object.proto = function_proto.or(object.proto.clone());
+                _ => {
+                    let dispose = Value::symbol(js_runtime::value::JsSymbol::dispose());
+                    let method = get_dispose_method(interp, modules, &value, &dispose)?;
+                    let mut wrapper = JsFunction::new("", 0, 0);
+                    wrapper.native = Some(id::SYNC_DISPOSE_FALLBACK);
+                    wrapper.bound_args = vec![method];
+                    let function_proto = interp.function_prototype();
+                    {
+                        let mut object = wrapper.object.borrow_mut();
+                        object.proto = function_proto.or(object.proto.clone());
+                    }
+                    Value::function(wrapper)
                 }
-                Value::function(wrapper)
-            }
-        })
+            },
+        )
     } else {
         let dispose = Value::symbol(js_runtime::value::JsSymbol::dispose());
         Some(get_dispose_method(interp, modules, &value, &dispose)?)
     };
-    data.resources.push(js_runtime::value::DisposableResourceRecord {
-        resource: value.clone(),
-        method,
-        kind: if async_family {
-            js_runtime::value::DisposeKind::Async
-        } else {
-            js_runtime::value::DisposeKind::Sync
-        },
-    });
+    data.resources
+        .push(js_runtime::value::DisposableResourceRecord {
+            resource: value.clone(),
+            method,
+            kind: if async_family {
+                js_runtime::value::DisposeKind::Async
+            } else {
+                js_runtime::value::DisposeKind::Sync
+            },
+        });
     let obj = crate::interp::obj_as_object(this).expect("use receiver");
     let mut obj = obj.borrow_mut();
     if async_family {
@@ -6852,15 +6866,16 @@ fn disposable_stack_adopt(
     if let Some(proto) = interp.function_prototype() {
         closure.object.borrow_mut().proto = Some(proto);
     }
-    data.resources.push(js_runtime::value::DisposableResourceRecord {
-        resource: value.clone(),
-        method: Some(Value::function(closure)),
-        kind: if async_family {
-            js_runtime::value::DisposeKind::Async
-        } else {
-            js_runtime::value::DisposeKind::Sync
-        },
-    });
+    data.resources
+        .push(js_runtime::value::DisposableResourceRecord {
+            resource: value.clone(),
+            method: Some(Value::function(closure)),
+            kind: if async_family {
+                js_runtime::value::DisposeKind::Async
+            } else {
+                js_runtime::value::DisposeKind::Sync
+            },
+        });
     let obj = crate::interp::obj_as_object(this).expect("adopt receiver");
     let mut obj = obj.borrow_mut();
     if async_family {
@@ -6887,15 +6902,16 @@ fn disposable_stack_defer(
     }
     // `defer` records the callback as the METHOD on a `resource: undefined`
     // record; the dispose loop calls it with `this = undefined`.
-    data.resources.push(js_runtime::value::DisposableResourceRecord {
-        resource: Value::undefined(),
-        method: Some(on_dispose),
-        kind: if async_family {
-            js_runtime::value::DisposeKind::Async
-        } else {
-            js_runtime::value::DisposeKind::Sync
-        },
-    });
+    data.resources
+        .push(js_runtime::value::DisposableResourceRecord {
+            resource: Value::undefined(),
+            method: Some(on_dispose),
+            kind: if async_family {
+                js_runtime::value::DisposeKind::Async
+            } else {
+                js_runtime::value::DisposeKind::Sync
+            },
+        });
     let obj = crate::interp::obj_as_object(this).expect("defer receiver");
     let mut obj = obj.borrow_mut();
     if async_family {
@@ -6916,10 +6932,7 @@ fn disposable_stack_move(
     let data = require_pending_stack(this, async_family)?;
     // A fresh plain %DisposableStack% (never subclassed) receives the source's
     // resources; the source transitions to Disposed.
-    let prototype = interp.function_realm_disposable_stack_prototype(
-        this,
-        async_family,
-    )?;
+    let prototype = interp.function_realm_disposable_stack_prototype(this, async_family)?;
     let instance = js_runtime::object::ObjectData::new_handle();
     {
         let mut obj = instance.borrow_mut();
@@ -7202,11 +7215,8 @@ pub(crate) fn install_disposable_stack_intrinsics(realm: &mut js_runtime::realm:
         }
         // `disposeAsync` and `[Symbol.asyncDispose]` are the SAME function
         // object (mirrors the DisposableStack rule).
-        let dispose_async = native_fn_with_length(
-            "disposeAsync",
-            ASYNC_DISPOSABLE_STACK_DISPOSE_ASYNC,
-            0,
-        );
+        let dispose_async =
+            native_fn_with_length("disposeAsync", ASYNC_DISPOSABLE_STACK_DISPOSE_ASYNC, 0);
         if let Some(function) = dispose_async.as_function() {
             function.object.borrow_mut().proto = realm.function_proto.clone();
         }
@@ -7278,7 +7288,9 @@ pub(crate) fn install_disposable_stack_intrinsics(realm: &mut js_runtime::realm:
             },
         },
     );
-    realm.globals.insert("AsyncDisposableStack".into(), async_ctor);
+    realm
+        .globals
+        .insert("AsyncDisposableStack".into(), async_ctor);
     realm.async_disposable_stack_proto = Some(async_proto);
 }
 
@@ -7677,8 +7689,8 @@ fn shadow_realm_evaluate(
         // A parsing failure: re-mint the shadow realm's SyntaxError message as
         // the ctor realm's SyntaxError.
         Err((InterpError::Throw(v), true)) => {
-            let message = error_message_of(interp, modules, &v)
-                .unwrap_or_else(|| "syntax error".to_string());
+            let message =
+                error_message_of(interp, modules, &v).unwrap_or_else(|| "syntax error".to_string());
             return Err(ctor_realm_error(
                 interp,
                 modules,
@@ -7757,7 +7769,11 @@ fn ctor_realm_error(
             return InterpError::Throw(error);
         }
     }
-    InterpError::Throw(error_ctor(&Value::undefined(), &[Value::string(message)], name))
+    InterpError::Throw(error_ctor(
+        &Value::undefined(),
+        &[Value::string(message)],
+        name,
+    ))
 }
 
 fn shadow_realm_import_value(
@@ -8019,8 +8035,9 @@ fn atomics_element_bits(number: f64, kind: js_runtime::object::TypedArrayKind) -
                 number.trunc() as u64
             }
         }
-        js_runtime::object::TypedArrayKind::Int16
-        | js_runtime::object::TypedArrayKind::Uint16 => as_i128.rem_euclid(1 << 16) as u64,
+        js_runtime::object::TypedArrayKind::Int16 | js_runtime::object::TypedArrayKind::Uint16 => {
+            as_i128.rem_euclid(1 << 16) as u64
+        }
         js_runtime::object::TypedArrayKind::Int32 | js_runtime::object::TypedArrayKind::Uint32 => {
             as_i128.rem_euclid(1i128 << 32) as u64
         }
@@ -8040,9 +8057,9 @@ fn atomics_read_modify_write(
     argument: Value,
     op: AtomicsOp,
 ) -> Result<Value, InterpError> {
-    let old = data.get(index).ok_or_else(|| {
-        InterpError::Throw(type_error_value("atomic access failed"))
-    })?;
+    let old = data
+        .get(index)
+        .ok_or_else(|| InterpError::Throw(type_error_value("atomic access failed")))?;
     if data.kind.is_bigint() {
         let arg = atomics_to_bigint_u64(interp, modules, argument)?;
         let old_bits = bigint_value_u64(&old);
@@ -8123,14 +8140,7 @@ fn atomics_binary(
         AtomicValidate::Integer,
     )?;
     let argument = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let old = atomics_read_modify_write(
-        interp,
-        modules,
-        &access.data,
-        access.index,
-        argument,
-        op,
-    )?;
+    let old = atomics_read_modify_write(interp, modules, &access.data, access.index, argument, op)?;
     Ok(NativeResult::Value(old))
 }
 
@@ -8193,9 +8203,10 @@ fn atomics_load(
         AtomicAccessMode::Read,
         AtomicValidate::Integer,
     )?;
-    let value = access.data.get(access.index).ok_or_else(|| {
-        InterpError::Throw(type_error_value("atomic load failed"))
-    })?;
+    let value = access
+        .data
+        .get(access.index)
+        .ok_or_else(|| InterpError::Throw(type_error_value("atomic load failed")))?;
     Ok(NativeResult::Value(value))
 }
 
@@ -8258,9 +8269,9 @@ fn atomics_exchange(
     let data = &access.data;
     let index = access.index;
     let argument = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let old = data.get(index).ok_or_else(|| {
-        InterpError::Throw(type_error_value("atomic exchange failed"))
-    })?;
+    let old = data
+        .get(index)
+        .ok_or_else(|| InterpError::Throw(type_error_value("atomic exchange failed")))?;
     let written = if data.kind.is_bigint() {
         let value = atomics_to_bigint_u64(interp, modules, argument)?;
         data.set_bigint(index, &js_runtime::value::JsBigInt::from_i64(value as i64))
@@ -8294,9 +8305,9 @@ fn atomics_compare_exchange(
     let index = access.index;
     let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
     let replacement = args.get(3).cloned().unwrap_or_else(Value::undefined);
-    let old = data.get(index).ok_or_else(|| {
-        InterpError::Throw(type_error_value("atomic compare-exchange failed"))
-    })?;
+    let old = data
+        .get(index)
+        .ok_or_else(|| InterpError::Throw(type_error_value("atomic compare-exchange failed")))?;
     // Compare in the element's own representation: exact bit equality after
     // reducing both sides to the element's width (NumberToRawBytes). The stored
     // value is already wrapped by set_number; wrap the expected value the same
@@ -8342,16 +8353,13 @@ fn atomics_is_lock_free(
     // through valueOf/toString (corner-cases.js hides values behind a recursive
     // addition that yields the raw number). NaN / -1 / 3.14 all reduce to
     // values outside {1, 2, 4, 8}.
-    let number = atomics_to_number(
-        interp,
-        modules,
-        args.first().cloned().unwrap_or_default(),
-    )?;
+    let number = atomics_to_number(interp, modules, args.first().cloned().unwrap_or_default())?;
     // ToInt32: truncate then wrap mod 2^32.
     let size = number.trunc().rem_euclid(4_294_967_296.0) as i32;
-    Ok(NativeResult::Value(Value::boolean(
-        matches!(size, 1 | 2 | 4 | 8),
-    )))
+    Ok(NativeResult::Value(Value::boolean(matches!(
+        size,
+        1 | 2 | 4 | 8
+    ))))
 }
 
 fn atomics_pause(
@@ -8434,9 +8442,9 @@ fn atomics_wait(
     )?;
     let data = &access.data;
     let index = access.index;
-    let old = data.get(index).ok_or_else(|| {
-        InterpError::Throw(type_error_value("atomic wait failed"))
-    })?;
+    let old = data
+        .get(index)
+        .ok_or_else(|| InterpError::Throw(type_error_value("atomic wait failed")))?;
     let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
     let equal = if data.kind.is_bigint() {
         bigint_value_u64(&old) == atomics_to_bigint_u64(interp, modules, expected)?
@@ -8480,9 +8488,9 @@ fn atomics_wait_async(
     )?;
     let data = &access.data;
     let index = access.index;
-    let old = data.get(index).ok_or_else(|| {
-        InterpError::Throw(type_error_value("atomic waitAsync failed"))
-    })?;
+    let old = data
+        .get(index)
+        .ok_or_else(|| InterpError::Throw(type_error_value("atomic waitAsync failed")))?;
     let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
     let equal = if data.kind.is_bigint() {
         bigint_value_u64(&old) == atomics_to_bigint_u64(interp, modules, expected)?
@@ -8534,10 +8542,7 @@ fn atomics_wait_async(
     let promise = new_promise(interp);
     let storage_ptr = std::rc::Rc::as_ptr(&data.storage) as usize;
     let byte_index = data.byte_offset + index * data.kind.bytes_per_element();
-    interp.atomics_register_waiter(
-        (storage_ptr, byte_index),
-        Value::object(promise.clone()),
-    );
+    interp.atomics_register_waiter((storage_ptr, byte_index), Value::object(promise.clone()));
     Ok(NativeResult::Value(AtomicsWaitAsyncResult::result_object(
         interp,
         modules,
@@ -8634,7 +8639,11 @@ fn async_disposable_stack_dispose_async(
         }
     };
     if data.state == js_runtime::object::DisposableState::Disposed {
-        return Ok(NativeResult::Value(promise_resolved(interp, modules, Value::undefined())?));
+        return Ok(NativeResult::Value(promise_resolved(
+            interp,
+            modules,
+            Value::undefined(),
+        )?));
     }
     // Mark disposed synchronously (per spec) so re-entrant calls resolve.
     crate::interp::obj_as_object(this)
@@ -8732,7 +8741,11 @@ fn async_disposable_stack_dispose_async(
         return Ok(NativeResult::Value(promise));
     }
     match accumulated {
-        None => Ok(NativeResult::Value(promise_resolved(interp, modules, Value::undefined())?)),
+        None => Ok(NativeResult::Value(promise_resolved(
+            interp,
+            modules,
+            Value::undefined(),
+        )?)),
         Some(error) => Ok(NativeResult::Value(promise_rejected(interp, error))),
     }
 }
@@ -8784,7 +8797,7 @@ pub(crate) fn resolve_promise(
     promise: JsObject,
     value: Value,
 ) -> Result<(), InterpError> {
-    if matches!(value.data(), ValueData::Object(object) if std::rc::Rc::ptr_eq(object, &promise)) {
+    if matches!(value.data(), ValueData::Object(object) if Gc::ptr_eq(object, &promise)) {
         reject_promise(
             interp,
             promise,
@@ -8953,20 +8966,13 @@ fn promise_resolve(
     // must construct through C so subclass side effects are observable — e.g.
     // test262 capability-resolve-throws-reject where P's executor runs twice.
     let ctor = interp.promise_constructor().clone();
-    if ctor
-        .as_ref()
-        .is_some_and(|base| same_value(base, this))
-    {
+    if ctor.as_ref().is_some_and(|base| same_value(base, this)) {
         return promise_resolved(interp, modules, value);
     }
     if promise_object(&value).is_some() {
         // IsPromise(value) → observable constructor lookup.
-        let value_ctor = interp.get_property_value(
-            modules,
-            &value,
-            &Value::string("constructor"),
-            &value,
-        )?;
+        let value_ctor =
+            interp.get_property_value(modules, &value, &Value::string("constructor"), &value)?;
         if same_value(&value_ctor, this) {
             return Ok(value);
         }
@@ -9245,7 +9251,12 @@ fn make_settled_record(interp: &Interpreter, status: &str, value: Value) -> Valu
         js_runtime::object::PropertyDescriptor::data(Value::string(status)),
     );
     object.borrow_mut().insert_string_property(
-        if status == "fulfilled" { "value" } else { "reason" }.into(),
+        if status == "fulfilled" {
+            "value"
+        } else {
+            "reason"
+        }
+        .into(),
         js_runtime::object::PropertyDescriptor::data(value),
     );
     Value::object(object)
@@ -9365,9 +9376,10 @@ fn promise_any_reject_element(
     function: &JsFunction,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let element = function.promise_any.clone().ok_or_else(|| {
-        InterpError::Internal("Promise.any reject element lost its state".into())
-    })?;
+    let element = function
+        .promise_any
+        .clone()
+        .ok_or_else(|| InterpError::Internal("Promise.any reject element lost its state".into()))?;
     let completed = {
         let mut state = element.state.borrow_mut();
         if state.already_called[element.index] {
@@ -13853,10 +13865,7 @@ fn nonshared_array_buffer_storage(
 /// backing store, marks it detached, and clears any resizability so every view
 /// reports length 0 and subsequent element access throws. Shared buffers are
 /// rejected (a SAB cannot be detached).
-fn test262_detach_array_buffer(
-    this: &Value,
-    args: &[Value],
-) -> Result<NativeResult, InterpError> {
+fn test262_detach_array_buffer(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
     let arg = args.first().cloned().unwrap_or_else(Value::undefined);
     let storage = nonshared_array_buffer_storage(&arg)?;
     {
@@ -14214,7 +14223,7 @@ fn shared_array_buffer_slice(
         crate::interp::obj_as_object(this),
         crate::interp::obj_as_object(&target),
     ) {
-        (Some(source), Some(target)) => Rc::ptr_eq(source, target),
+        (Some(source), Some(target)) => Gc::ptr_eq(source, target),
         _ => false,
     };
     if same_buffer || target_storage.borrow().bytes.len() < new_length {
@@ -15429,7 +15438,7 @@ fn error_proto_to_string(
 ) -> Result<Value, InterpError> {
     if !matches!(
         this.data(),
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
     ) {
         return Err(InterpError::Throw(type_error_value(
             "Error.prototype.toString requires an object receiver",
@@ -15509,7 +15518,7 @@ fn object_to_string_tag_value(
         // Boolean wrappers carry the slot; Symbol/BigInt do not — their tag is
         // a data property observed through the Get below.)
         let object = match this.data() {
-            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(..) => {
+            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..) => {
                 this.clone()
             }
             _ => match interp.to_object(this) {
@@ -16352,10 +16361,10 @@ fn object_proto_is_prototype_of(
         else {
             return Ok(false);
         };
-        if Rc::ptr_eq(&parent, &prototype) {
+        if Gc::ptr_eq(&parent, &prototype) {
             return Ok(true);
         }
-        let address = Rc::as_ptr(&parent) as usize;
+        let address = parent.addr();
         if !seen.insert(address) {
             return Ok(false);
         }
@@ -17431,11 +17440,11 @@ fn value_eq_strict(a: &Value, b: &Value) -> bool {
         (ValueData::Boolean(x), ValueData::Boolean(y)) => x == y,
         (ValueData::BigInt(x), ValueData::BigInt(y)) => x == y,
         (ValueData::Symbol(x), ValueData::Symbol(y)) => x.id == y.id,
-        (ValueData::Object(x), ValueData::Object(y)) => std::rc::Rc::ptr_eq(x, y),
-        (ValueData::Function(x), ValueData::Function(y)) => {
-            std::rc::Rc::ptr_eq(&x.object, &y.object)
+        (ValueData::Object(x), ValueData::Object(y)) => Gc::ptr_eq(x, y),
+        (ValueData::Function(x, _), ValueData::Function(y, _)) => {
+            Gc::ptr_eq(&x.borrow().object, &y.borrow().object)
         }
-        (ValueData::Generator(_, x), ValueData::Generator(_, y)) => std::rc::Rc::ptr_eq(x, y),
+        (ValueData::Generator(_, x), ValueData::Generator(_, y)) => Gc::ptr_eq(x, y),
         (ValueData::Undefined, ValueData::Undefined) | (ValueData::Null, ValueData::Null) => true,
         _ => false,
     }
@@ -19356,7 +19365,7 @@ fn regexp_flags_getter(
 /// sentinel branch). Two objects are identical iff they share an allocation.
 fn same_object(left: &Value, right: &Value) -> bool {
     match (left.data(), right.data()) {
-        (ValueData::Object(a), ValueData::Object(b)) => std::rc::Rc::ptr_eq(a, b),
+        (ValueData::Object(a), ValueData::Object(b)) => Gc::ptr_eq(a, b),
         _ => false,
     }
 }
@@ -20064,10 +20073,13 @@ fn namespace_with_read_only_constants(props: Vec<(&str, Value)>, read_only: &[&s
 
 fn native_function_namespace(name: &str, native: u16, props: Vec<(&str, Value)>) -> Value {
     let mut value = native_fn(name, native);
-    let object = &value
+    // 克隆 object 句柄(Gc 指针拷贝,廉价)而非持有 RefMut guard 跨循环,
+    // 这样函数末尾可以 move `value` 返回。
+    let object = value
         .as_function_mut()
         .expect("native function namespace must be callable")
-        .object;
+        .object
+        .clone();
     for (key, property) in props {
         let descriptor = if key == "prototype" {
             PropertyDescriptor::data_with(property, Attribute::read_only())
@@ -20181,9 +20193,18 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         let value = namespace(vec![
             ("add", native_fn_with_length("add", ATOMICS_ADD, 3)),
             ("and", native_fn_with_length("and", ATOMICS_AND, 3)),
-            ("compareExchange", native_fn_with_length("compareExchange", ATOMICS_COMPARE_EXCHANGE, 4)),
-            ("exchange", native_fn_with_length("exchange", ATOMICS_EXCHANGE, 3)),
-            ("isLockFree", native_fn_with_length("isLockFree", ATOMICS_IS_LOCK_FREE, 1)),
+            (
+                "compareExchange",
+                native_fn_with_length("compareExchange", ATOMICS_COMPARE_EXCHANGE, 4),
+            ),
+            (
+                "exchange",
+                native_fn_with_length("exchange", ATOMICS_EXCHANGE, 3),
+            ),
+            (
+                "isLockFree",
+                native_fn_with_length("isLockFree", ATOMICS_IS_LOCK_FREE, 1),
+            ),
             ("load", native_fn_with_length("load", ATOMICS_LOAD, 2)),
             ("notify", native_fn_with_length("notify", ATOMICS_NOTIFY, 3)),
             ("or", native_fn_with_length("or", ATOMICS_OR, 3)),
@@ -20191,7 +20212,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("store", native_fn_with_length("store", ATOMICS_STORE, 3)),
             ("sub", native_fn_with_length("sub", ATOMICS_SUB, 3)),
             ("wait", native_fn_with_length("wait", ATOMICS_WAIT, 4)),
-            ("waitAsync", native_fn_with_length("waitAsync", ATOMICS_WAIT_ASYNC, 4)),
+            (
+                "waitAsync",
+                native_fn_with_length("waitAsync", ATOMICS_WAIT_ASYNC, 4),
+            ),
             ("xor", native_fn_with_length("xor", ATOMICS_XOR, 3)),
         ]);
         let object = obj_as_object(&value).expect("Atomics namespace must be an object");
@@ -20403,45 +20427,48 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("Object".to_string(), object_constructor);
     globals.insert(
         "Reflect".to_string(),
-        tagged_namespace("Reflect", vec![
-            ("apply", native_fn_with_length("apply", REFLECT_APPLY, 3)),
-            (
-                "construct",
-                native_fn_with_length("construct", REFLECT_CONSTRUCT, 2),
-            ),
-            (
-                "defineProperty",
-                native_fn("defineProperty", REFLECT_DEFINE_PROP),
-            ),
-            (
-                "deleteProperty",
-                native_fn("deleteProperty", REFLECT_DELETE_PROP),
-            ),
-            ("get", native_fn("get", REFLECT_GET)),
-            (
-                "getOwnPropertyDescriptor",
-                native_fn("getOwnPropertyDescriptor", REFLECT_GET_OWN_DESC),
-            ),
-            (
-                "getPrototypeOf",
-                native_fn_with_length("getPrototypeOf", REFLECT_GET_PROTO, 1),
-            ),
-            ("has", native_fn("has", REFLECT_HAS)),
-            (
-                "isExtensible",
-                native_fn_with_length("isExtensible", REFLECT_IS_EXTENSIBLE, 1),
-            ),
-            (
-                "preventExtensions",
-                native_fn_with_length("preventExtensions", REFLECT_PREVENT_EXTENSIONS, 1),
-            ),
-            ("set", native_fn("set", REFLECT_SET)),
-            (
-                "setPrototypeOf",
-                native_fn_with_length("setPrototypeOf", REFLECT_SET_PROTO, 2),
-            ),
-            ("ownKeys", native_fn("ownKeys", REFLECT_OWN_KEYS)),
-        ]),
+        tagged_namespace(
+            "Reflect",
+            vec![
+                ("apply", native_fn_with_length("apply", REFLECT_APPLY, 3)),
+                (
+                    "construct",
+                    native_fn_with_length("construct", REFLECT_CONSTRUCT, 2),
+                ),
+                (
+                    "defineProperty",
+                    native_fn("defineProperty", REFLECT_DEFINE_PROP),
+                ),
+                (
+                    "deleteProperty",
+                    native_fn("deleteProperty", REFLECT_DELETE_PROP),
+                ),
+                ("get", native_fn("get", REFLECT_GET)),
+                (
+                    "getOwnPropertyDescriptor",
+                    native_fn("getOwnPropertyDescriptor", REFLECT_GET_OWN_DESC),
+                ),
+                (
+                    "getPrototypeOf",
+                    native_fn_with_length("getPrototypeOf", REFLECT_GET_PROTO, 1),
+                ),
+                ("has", native_fn("has", REFLECT_HAS)),
+                (
+                    "isExtensible",
+                    native_fn_with_length("isExtensible", REFLECT_IS_EXTENSIBLE, 1),
+                ),
+                (
+                    "preventExtensions",
+                    native_fn_with_length("preventExtensions", REFLECT_PREVENT_EXTENSIONS, 1),
+                ),
+                ("set", native_fn("set", REFLECT_SET)),
+                (
+                    "setPrototypeOf",
+                    native_fn_with_length("setPrototypeOf", REFLECT_SET_PROTO, 2),
+                ),
+                ("ownKeys", native_fn("ownKeys", REFLECT_OWN_KEYS)),
+            ],
+        ),
     );
 
     globals.insert(
@@ -21084,7 +21111,8 @@ impl JsonStringifyContext<'_, '_> {
                     value,
                 )?;
                 if to_json.is_function() {
-                    self.interp.call_value(self.module, to_json, Vec::new(), value.clone())?
+                    self.interp
+                        .call_value(self.module, to_json, Vec::new(), value.clone())?
                 } else {
                     value.clone()
                 }
@@ -21092,7 +21120,7 @@ impl JsonStringifyContext<'_, '_> {
             _ => value.clone(),
         };
         Ok(match value.data() {
-            ValueData::Undefined | ValueData::Function(_) | ValueData::Symbol(_) => None,
+            ValueData::Undefined | ValueData::Function(..) | ValueData::Symbol(_) => None,
             ValueData::Null => Some("null".to_string()),
             ValueData::Boolean(value) => Some(value.to_string()),
             ValueData::Integer(value) => Some(value.to_string()),
@@ -21103,11 +21131,13 @@ impl JsonStringifyContext<'_, '_> {
             }),
             ValueData::String(value) => Some(json_quote(value.as_str())),
             ValueData::BigInt(_) | ValueData::Generator(_, _) => None,
-            ValueData::Object(_) => Some(self.serialize_object(
-                crate::interp::obj_as_object(&value)
-                    .expect("Object branch holds an object")
-                    .clone(),
-            )?),
+            ValueData::Object(_) => Some(
+                self.serialize_object(
+                    crate::interp::obj_as_object(&value)
+                        .expect("Object branch holds an object")
+                        .clone(),
+                )?,
+            ),
         })
     }
 
@@ -21118,7 +21148,7 @@ impl JsonStringifyContext<'_, '_> {
         if self
             .stack
             .iter()
-            .any(|ancestor| std::rc::Rc::ptr_eq(ancestor, &object))
+            .any(|ancestor| Gc::ptr_eq(ancestor, &object))
         {
             return Err(InterpError::Throw(error_ctor(
                 &Value::undefined(),
@@ -21263,7 +21293,7 @@ pub fn error_ctor(this: &Value, args: &[Value], name: &str) -> Value {
     // a `super()` call inside `class E extends Error {}` passes the subclass
     // instance as `this`, whose `[[Prototype]]` must stay `Subclass.prototype`.
     let is_fresh = matches!(this.data(), ValueData::Undefined)
-        || !matches!(this.data(), ValueData::Object(_) | ValueData::Function(_));
+        || !matches!(this.data(), ValueData::Object(_) | ValueData::Function(..));
     if let Some(handle) = obj_as_object_value(&obj) {
         handle.borrow_mut().class = match name {
             "TypeError" => "TypeError",
@@ -21382,20 +21412,25 @@ pub(crate) fn weak_ref_create(target: Value, prototype: Option<Value>) -> Value 
         let mut data = object.borrow_mut();
         data.class = "WeakRef";
         data.proto = prototype;
+        data.weak_ref_brand = true;
         data.weak_ref_target = Some(target);
     }
     Value::object(object)
 }
 
 fn weak_ref_deref(this: &Value) -> Result<Value, InterpError> {
-    let target = obj_as_object_value(this)
-        .and_then(|object| object.borrow().weak_ref_target.clone())
+    // Brand 检查靠独立 brand 位(`class` 不行 —— %WeakRefPrototype% 自身
+    // 也带 class "WeakRef")。
+    let object = obj_as_object_value(this)
+        .filter(|o| o.borrow().weak_ref_brand)
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "WeakRef.prototype.deref receiver has no [[WeakRefTarget]]",
             ))
         })?;
-    Ok(target)
+    // [[Target]] 被回收(GC 清空)后 deref 返回 undefined(ECMA-262 20.27.3.3)。
+    let target = object.borrow().weak_ref_target.clone();
+    Ok(target.unwrap_or_else(Value::undefined))
 }
 
 pub(crate) fn finalization_registry_create(
@@ -21520,7 +21555,7 @@ fn suppressed_error_ctor(this: &Value, args: &[Value]) -> Value {
     // SuppressedError {}` passes the subclass instance as `this`, whose
     // `[[Prototype]]` must stay `E.prototype`.
     let is_fresh = matches!(this.data(), ValueData::Undefined)
-        || !matches!(this.data(), ValueData::Object(_) | ValueData::Function(_));
+        || !matches!(this.data(), ValueData::Object(_) | ValueData::Function(..));
     if is_fresh {
         ERROR_PROTOTYPES.with(|cell| {
             if let Some(proto) = cell.borrow().get("SuppressedError").cloned() {
@@ -21554,7 +21589,7 @@ pub fn make_suppressed_error(error: Value, suppressed: Value) -> Value {
 fn obj_as_object_value(v: &Value) -> Option<&js_runtime::object::JsObject> {
     match v.data() {
         ValueData::Object(o) => Some(o),
-        ValueData::Function(function) => Some(&function.object),
+        ValueData::Function(_, object) => Some(object),
         ValueData::Generator(_, object) => Some(object),
         _ => None,
     }
@@ -21722,7 +21757,7 @@ fn done(interp: &mut Interpreter, args: &[Value]) -> Result<NativeResult, Interp
 fn is_primitive(value: &Value) -> bool {
     !matches!(
         value.data(),
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
     )
 }
 
@@ -22017,6 +22052,10 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
             1,
         )),
     );
+    dollar_262.borrow_mut().properties.insert(
+        "gc".into(),
+        js_runtime::object::PropertyDescriptor::data(native_fn_with_length("gc", TEST262_GC, 0)),
+    );
     let dollar_262_value = Value::object(dollar_262);
 
     globals.insert("assert".to_string(), assert_value.clone());
@@ -22137,8 +22176,7 @@ pub fn instanceof_check(a: &Value, b: &Value) -> bool {
     let mut target = b.clone();
     while let Some(bound_target) = target
         .as_function()
-        .and_then(|function| function.bound_target.as_deref())
-        .cloned()
+        .and_then(|function| function.bound_target.clone().map(|b| *b))
     {
         target = bound_target;
     }
@@ -22150,7 +22188,7 @@ pub fn instanceof_check(a: &Value, b: &Value) -> bool {
     // Walk O.[[Prototype]] by identity.
     let mut current = crate::interp::obj_as_object(a).cloned();
     while let Some(object) = current {
-        if Rc::ptr_eq(&object, &target_handle) {
+        if Gc::ptr_eq(&object, &target_handle) {
             return true;
         }
         let next = object
@@ -23031,7 +23069,7 @@ fn regexp_constructor(
                 &pattern_arg,
             )?;
             if constructor.as_function().is_some_and(|constructor| {
-                std::rc::Rc::ptr_eq(&constructor.object, &called_function.object)
+                Gc::ptr_eq(&constructor.object, &called_function.object)
             }) {
                 return Ok(pattern_arg);
             }
@@ -24011,7 +24049,7 @@ pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Valu
         ValueData::Null | ValueData::Undefined => Err(InterpError::Throw(type_error_value(
             "Cannot convert undefined or null to object",
         ))),
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _) => {
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _) => {
             Ok(value.clone())
         }
         ValueData::Integer(i) => Ok(box_primitive(
@@ -24352,7 +24390,7 @@ fn iterator_prototype_setter(
     let home = interp
         .iterator_prototype_handle()
         .ok_or_else(|| InterpError::Internal("Iterator prototype is not initialized".into()))?;
-    if Rc::ptr_eq(&receiver, &home) {
+    if Gc::ptr_eq(&receiver, &home) {
         return Err(InterpError::Throw(type_error_value(
             "Iterator prototype intrinsic property is read-only",
         )));
@@ -24738,11 +24776,11 @@ fn object_inherits_from(value: &Value, prototype: &JsObject) -> bool {
     let mut current = obj_as_object(value).cloned();
     let mut seen = HashSet::new();
     while let Some(object) = current {
-        let identity = Rc::as_ptr(&object) as usize;
+        let identity = object.addr();
         if !seen.insert(identity) {
             return false;
         }
-        if Rc::ptr_eq(&object, prototype) {
+        if Gc::ptr_eq(&object, prototype) {
             return true;
         }
         current = object
@@ -26920,19 +26958,17 @@ pub fn install_iterator_builtins(
     // is what Object.prototype.toString observes (§20.1.3.6 step 9 Get), so a
     // broken prototype chain must fall back to "Object" (matching V8/Node):
     // `Object.setPrototypeOf(new ArrayBuffer(4), null)` is "[object Object]".
-    array_buffer_proto
-        .borrow_mut()
-        .insert_symbol_property(
-            js_runtime::value::JsSymbol::to_string_tag().id,
-            PropertyDescriptor::Data {
-                value: Value::string("ArrayBuffer"),
-                attr: Attribute {
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                },
+    array_buffer_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::to_string_tag().id,
+        PropertyDescriptor::Data {
+            value: Value::string("ArrayBuffer"),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
             },
-        );
+        },
+    );
     if let Some(constructor) = realm.globals.get("ArrayBuffer").cloned() {
         if let Some(function) = constructor.as_function() {
             let mut object = function.object.borrow_mut();
@@ -27107,19 +27143,17 @@ pub fn install_iterator_builtins(
     // property (writable:false, enumerable:false, configurable:true), observed
     // by Object.prototype.toString step 9 Get. A broken prototype chain falls
     // back to "Object".
-    data_view_proto
-        .borrow_mut()
-        .insert_symbol_property(
-            js_runtime::value::JsSymbol::to_string_tag().id,
-            PropertyDescriptor::Data {
-                value: Value::string("DataView"),
-                attr: Attribute {
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                },
+    data_view_proto.borrow_mut().insert_symbol_property(
+        js_runtime::value::JsSymbol::to_string_tag().id,
+        PropertyDescriptor::Data {
+            value: Value::string("DataView"),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
             },
-        );
+        },
+    );
     if let Some(constructor) = realm.globals.get("DataView").cloned() {
         if let Some(function) = constructor.as_function() {
             function.object.borrow_mut().insert_string_property(
@@ -27450,7 +27484,7 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                             },
                             _ => None,
                         })
-                        .map(|current| std::rc::Rc::ptr_eq(&current, &proto))
+                        .map(|current| Gc::ptr_eq(&current, &proto))
                         .unwrap_or(false);
                     if !already_wired {
                         ctor_obj.borrow_mut().properties.insert(

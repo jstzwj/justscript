@@ -1,72 +1,293 @@
-//! Garbage collection rooting primitives.
+//! 分代式追踪 GC(non-moving mark-sweep)。
 //!
-//! **Skeleton state:** there is no real GC yet. [`Gc<T>`] is a thin wrapper
-//! over `Rc<RefCell<T>>` so the rest of the runtime can be written against a
-//! rooting-aware API today. When a tracing GC (or `gc`-crate integration)
-//! lands, only this module changes.
+//! ## Phase 1(当前):单代 mark-sweep,对象不可移动
 //!
-//! The [`Trace`] trait is defined now so that `Object`/`ObjectData` and any
-//! GC-heap type can declare its child pointers up front.
+//! `GcBox<T>` 布局为 `(GcHeader, RefCell<T>)`(`#[repr(C)]` 保证 header 在
+//! offset 0),`Gc<T>` 持有一个稳定 `NonNull<GcBox<T>>`。`borrow()` /
+//! `borrow_mut()` 直接转发到内部 `RefCell`,与旧的 `Rc<RefCell<T>>` 公共 API
+//! 完全一致 —— 解释器里约 950 处借用调用因此**无需改动**。
+//!
+//! `Clone` 复制指针(无引用计数)、`Drop` 不释放:对象存活性完全由 GC 可达性
+//! 决定,这正是追踪式 GC 相对 `Rc` 能回收循环引用的根因。
+//!
+//! 刻意不对外暴露"对象永不移动"这一内部细节:`GcRef` / `GcRefMut` 是独立的
+//! 公开类型名(Phase 1a 暂为 `Ref` / `RefMut` 的类型别名以保证零摩擦;Phase 2
+//! 升级为 newtype,挂载 write/move barrier 钩子,为演进到 moving scavenger
+//! 保留空间)。解释器一律通过 `Gc<T>` / `GcRef` / `GcRefMut` 访问堆对象,不
+//! 持有裸 `*mut T`。
 
+pub mod heap;
 pub mod root;
-
-pub use root::{Handle, RootScope};
-
-use std::cell::RefCell;
-use std::rc::Rc;
-
-/// A tracing hook: types that can hold GC-managed pointers describe how to
-/// visit them.
-///
-/// Implementations call `visitor.visit(child)` for every `Gc<T>` they own.
-pub trait Trace {
-    fn trace(&self, visitor: &mut dyn Visitor);
-}
-
-/// A GC visitor — the tracer drives this during a collection.
-pub trait Visitor {
-    fn visit_value(&mut self, v: &crate::value::Value);
-    fn visit_object(&mut self, o: &crate::object::JsObject);
-}
-
-/// A GC-managed pointer.
-///
-/// TODO(real GC): replace `Rc<RefCell<T>>` with a real GC handle. The public
-/// surface (`new`, `borrow`, `clone`, pointer identity) should stay stable.
-pub struct Gc<T: ?Sized>(Rc<RefCell<T>>);
-
-impl<T> Gc<T> {
-    pub fn new(value: T) -> Gc<T> {
-        Gc(Rc::new(RefCell::new(value)))
-    }
-    pub fn borrow(&self) -> std::cell::Ref<'_, T> {
-        self.0.borrow()
-    }
-    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
-        self.0.borrow_mut()
-    }
-    pub fn ptr_eq(a: &Gc<T>, b: &Gc<T>) -> bool {
-        Rc::ptr_eq(&a.0, &b.0)
-    }
-}
-
-impl<T> Clone for Gc<T> {
-    fn clone(&self) -> Gc<T> {
-        Gc(Rc::clone(&self.0))
-    }
-}
+pub mod trace_impl;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn gc_basic() {
-        let a = Gc::new(7i32);
-        let b = a.clone();
-        assert!(Gc::ptr_eq(&a, &b));
-        assert_eq!(*a.borrow(), 7);
-        *a.borrow_mut() = 8;
-        assert_eq!(*b.borrow(), 8);
+use std::alloc::Layout;
+use std::cell::{Cell as StdCell, RefCell};
+use std::marker::PhantomData;
+use std::ptr::NonNull;
+
+// ===== 追踪 trait =====
+
+/// 声明一个类型持有的 GC 子指针。GC 标记阶段会驱动 [`Visitor`] 遍历。
+///
+/// 实现者必须为每一个可达的 `Gc<T>` / `Value`(对象变体)/ `Cell` /
+/// `DynamicEnvironment` 调用 visitor 的对应方法,否则对象会被误回收。
+///
+/// 弱边(WeakRef target / WeakMap key / WeakSet element /
+/// FinalizationRegistration 的 target 与 unregister token)**不参与
+/// trace** —— 它们不保活目标;mark 完成后由 [`Trace::process_weak`]
+/// 统一清理。
+pub trait Trace {
+    fn trace(&self, visitor: &mut dyn Visitor);
+
+    /// 弱边清理:mark 完成、sweep 之前,对每个**已标记**对象调用。清空指向
+    /// 已死目标(`is_dead` 为真)的弱边,返回需要入 FinalizationRegistry
+    /// cleanup 队列的 `(cleanup_callback, held_value)` 对。默认无弱边。
+    ///
+    /// 只处理活对象:registry 本身不可达时其 cells 随之消亡,不触发回调
+    /// (spec 语义 —— 失联的 registry 不再观察目标)。
+    fn process_weak(
+        &mut self,
+        _is_dead: &dyn Fn(&crate::value::Value) -> bool,
+    ) -> Vec<PendingCleanup> {
+        Vec::new()
     }
 }
+
+/// 弱清理产生的一个 FinalizationRegistry cleanup 项:
+/// `(cleanup_callback, held_value)`。
+pub type PendingCleanup = (crate::value::Value, crate::value::Value);
+
+/// GC 堆对象标记:可被 GC 分配(`Gc::new`)且自身可被追踪的类型。
+///
+/// 仅由 `trace_impl.rs` 为核心堆类型(`ObjectData` / `JsFunction` /
+/// `GeneratorState` / `BindingCell` / `DynamicEnvironment`)实现。
+pub trait GcObject: Trace {}
+
+/// GC 标记遍历器。核心是 [`Visitor::visit_gc`]:标记一个 GC 对象 header,
+/// 若其此前未标记则入队,稍后驱动该对象的 [`Trace::trace`]。
+///
+/// 辅助方法(`visit_value` / `visit_object` / `visit_cell` / ...)解包常见
+/// 容器后委托给 `visit_gc` —— mark 阶段由收集器用显式工作队列驱动,故
+/// `Trace::trace` 的递归深度恒为 1(只走一层字段),深 proto 链 / 长数组
+/// 不会爆 Rust 栈。
+pub trait Visitor {
+    /// 标记一个 GC 对象(以 header 指针表示)。幂等:已标记对象不重复入队。
+    fn visit_gc(&mut self, header: NonNull<GcHeader>);
+
+    fn visit_value(&mut self, v: &crate::value::Value) {
+        use crate::value::ValueData;
+        match v.data() {
+            ValueData::Object(o) => self.visit_gc(o.header_ptr()),
+            ValueData::Function(f, _) => self.visit_gc(f.header_ptr()),
+            ValueData::Generator(g, o) => {
+                self.visit_gc(g.header_ptr());
+                // Generator 的身份对象不被 GeneratorState 持有,需单独标记。
+                self.visit_gc(o.header_ptr());
+            }
+            _ => {}
+        }
+    }
+    fn visit_opt_value(&mut self, v: &Option<crate::value::Value>) {
+        if let Some(v) = v {
+            self.visit_value(v);
+        }
+    }
+    fn visit_value_slice(&mut self, vs: &[crate::value::Value]) {
+        for v in vs {
+            self.visit_value(v);
+        }
+    }
+    fn visit_object(&mut self, o: &crate::object::JsObject) {
+        self.visit_gc(o.header_ptr());
+    }
+    fn visit_opt_object(&mut self, o: &Option<crate::object::JsObject>) {
+        if let Some(o) = o {
+            self.visit_object(o);
+        }
+    }
+    fn visit_cell(&mut self, c: &crate::value::Cell) {
+        self.visit_gc(c.header_ptr());
+    }
+    fn visit_dynamic_env(&mut self, e: &crate::value::DynamicEnvironment) {
+        self.visit_gc(e.header_ptr());
+    }
+}
+
+// ===== 堆对象布局 =====
+
+/// GC 回收元数据,位于每个 [`GcBox`] 起始(offset 0,靠 `#[repr(C)]`)。
+///
+/// 通过 `trace_fn` / `drop_fn` 做类型擦除,使 [`heap::GcHeap`] 无需知道具体
+/// `T` 即可追踪与释放。
+#[repr(C)]
+pub struct GcHeader {
+    trace_fn: unsafe fn(NonNull<GcHeader>, &mut dyn Visitor),
+    drop_fn: unsafe fn(NonNull<GcHeader>),
+    weaken_fn: unsafe fn(NonNull<GcHeader>, &dyn Fn(&crate::value::Value) -> bool) -> Vec<PendingCleanup>,
+    layout: Layout,
+    /// 三色标记(0 = 白/未标记,1 = 灰/已入队,2 = 黑/已完成)+ 预留代/弱位。
+    mark: StdCell<u8>,
+}
+
+impl GcHeader {
+    pub(crate) fn mark_white(&self) {
+        self.mark.set(0);
+    }
+    pub(crate) fn is_marked(&self) -> bool {
+        self.mark.get() != 0
+    }
+    pub(crate) fn mark(&self) {
+        self.mark.set(1);
+    }
+    /// 保守栈扫描保留(标记值 3):sweep 不回收(指针可能真实活跃),但
+    /// **不构成强可达** —— 弱引用语义只认精确根(栈上的 stale 指针不得
+    /// 延长 WeakRef/WeakMap/FinalizationRegistry 目标的寿命,V8 精确
+    /// 栈根下的同等行为)。
+    pub(crate) fn mark_stack_only(&self) {
+        self.mark.set(3);
+    }
+    /// 精确可达(经根或 trace 闭包标记,标记值 1/2)。
+    pub(crate) fn is_strongly_marked(&self) -> bool {
+        matches!(self.mark.get(), 1 | 2)
+    }
+    /// 驱动该对象的 `Trace::trace`(类型擦除入口)。
+    pub(crate) unsafe fn trace(&self, v: &mut dyn Visitor) {
+        let hdr = NonNull::from(self);
+        (self.trace_fn)(hdr, v);
+    }
+    /// 驱动该对象的 `Trace::process_weak`(类型擦除入口,弱边清理)。
+    pub(crate) unsafe fn weaken(
+        &self,
+        is_dead: &dyn Fn(&crate::value::Value) -> bool,
+    ) -> Vec<PendingCleanup> {
+        (self.weaken_fn)(NonNull::from(self), is_dead)
+    }
+    /// 析构并释放该对象(类型擦除入口)。
+    pub(crate) unsafe fn drop_in_place(hdr: NonNull<GcHeader>) {
+        let f = (hdr.as_ref()).drop_fn;
+        f(hdr);
+    }
+}
+
+/// 一个 GC 分配:`header` + `RefCell<T>`。
+#[repr(C)]
+pub(crate) struct GcBox<T: GcObject + 'static> {
+    pub(crate) header: GcHeader,
+    pub(crate) cell: RefCell<T>,
+}
+
+/// 类型擦除的 trace 入口:从 header 重建 `GcBox<T>` 并驱动 `T::trace`。
+///
+/// GC 在安全点触发:此时无活跃 `borrow_mut`,故 `cell.borrow()` 不会冲突。
+unsafe fn trace_gcbox<T: GcObject + 'static>(hdr: NonNull<GcHeader>, v: &mut dyn Visitor) {
+    let b = hdr.as_ptr().cast::<GcBox<T>>();
+    let guard = (*b).cell.borrow();
+    guard.trace(v);
+}
+
+/// 类型擦除的弱边清理入口。GC 在安全点触发,无活跃借用;手动 `gc()`
+/// 可能落在不完美时点,借用冲突时本轮跳过该对象(弱清理推迟到下一轮,
+/// 无害 —— 弱语义的时点本就不确定)。
+unsafe fn weaken_gcbox<T: GcObject + 'static>(
+    hdr: NonNull<GcHeader>,
+    is_dead: &dyn Fn(&crate::value::Value) -> bool,
+) -> Vec<PendingCleanup> {
+    let b = hdr.as_ptr().cast::<GcBox<T>>();
+    match (*b).cell.try_borrow_mut() {
+        Ok(mut guard) => guard.process_weak(is_dead),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 类型擦除的析构:先 drop `T`,再释放 `GcBox<T>` 内存。
+unsafe fn drop_gcbox<T: GcObject + 'static>(hdr: NonNull<GcHeader>) {
+    let layout = Layout::new::<GcBox<T>>();
+    let b = hdr.as_ptr().cast::<GcBox<T>>();
+    std::ptr::drop_in_place(&mut (*b).cell);
+    std::alloc::dealloc(b.cast::<u8>(), layout);
+}
+
+// ===== Gc<T> 智能指针 =====
+
+/// 一个指向 GC 堆对象 `T` 的稳定句柄。non-moving:对象地址在其整个生命周期
+/// 不变,故 `Gc<T>` 可被自由复制(指针拷贝),Drop 不做引用计数 —— 存活性
+/// 完全由 GC 可达性决定。
+pub struct Gc<T: GcObject + 'static> {
+    ptr: NonNull<GcBox<T>>,
+    _marker: PhantomData<*mut GcBox<T>>,
+}
+
+impl<T: GcObject + 'static> Gc<T> {
+    /// 在 GC 堆上分配 `value`,返回其句柄。可能触发一次回收(Phase 1a 关闭)。
+    pub fn new(value: T) -> Gc<T> {
+        heap::alloc(value)
+    }
+
+    /// 不可变借用(转发到内部 `RefCell`)。
+    pub fn borrow(&self) -> GcRef<'_, T> {
+        unsafe { self.ptr.as_ref() }.cell.borrow()
+    }
+
+    /// 可变借用(转发到内部 `RefCell`)。
+    pub fn borrow_mut(&self) -> GcRefMut<'_, T> {
+        unsafe { self.ptr.as_ref() }.cell.borrow_mut()
+    }
+
+    /// 指针同一性(等价于旧 `Rc::ptr_eq`)。
+    pub fn ptr_eq(a: &Gc<T>, b: &Gc<T>) -> bool {
+        a.ptr == b.ptr
+    }
+
+    /// 尝试不可变借用(转发 `RefCell::try_borrow`,返回 `Result`)。
+    pub fn try_borrow(&self) -> Result<GcRef<'_, T>, std::cell::BorrowError> {
+        unsafe { self.ptr.as_ref() }.cell.try_borrow()
+    }
+
+    /// 该对象的稳定地址(non-moving:地址即 identity,可作 HashMap key)。
+    pub fn addr(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+
+    /// 该句柄对应的 header 指针(GC 标记用)。header 位于 box 起始。
+    /// 只读指针投影,无状态变更。
+    pub fn header_ptr(&self) -> NonNull<GcHeader> {
+        self.ptr.cast()
+    }
+
+    /// 由原始 box 指针重建句柄(仅 [`heap::alloc`] 内部使用)。
+    pub(crate) fn from_raw(nn: NonNull<GcBox<T>>) -> Gc<T> {
+        Gc { ptr: nn, _marker: PhantomData }
+    }
+}
+
+impl<T: GcObject + 'static> Clone for Gc<T> {
+    fn clone(&self) -> Gc<T> {
+        Gc { ptr: self.ptr, _marker: PhantomData }
+    }
+}
+
+// Gc 不实现 Drop:对象释放由 GC sweep 负责。Gc 仅为稳定指针的观察者。
+
+// `_marker: PhantomData<*mut _>` 使 `Gc<T>` 非 `Send`/`Sync`(裸指针参与的
+// thread-local 堆不是线程安全的)。JustScript 单线程执行,这正是我们想要的。
+
+impl<T: GcObject + 'static> std::fmt::Debug for Gc<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 只打印指针地址,不 deref:Debug 不应引发 RefCell 借用冲突,且对
+        // 未实现 Debug 的堆类型同样可用。
+        write!(f, "Gc({:p})", self.ptr.as_ptr())
+    }
+}
+
+// ===== 借用 guard(Phase 1a:RefCell 别名;Phase 2: newtype + barrier)=====
+
+/// GC 对象不可变借用 guard。Phase 1a 为 `RefCell::borrow` 的直接别名,保证
+/// 现有 ~950 处 `.borrow().field` 用法零摩擦;Phase 2 改为 newtype 以挂载
+/// write barrier。
+pub type GcRef<'a, T> = std::cell::Ref<'a, T>;
+
+/// GC 对象可变借用 guard(同上)。
+pub type GcRefMut<'a, T> = std::cell::RefMut<'a, T>;

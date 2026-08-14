@@ -7,6 +7,7 @@
 //! swap can happen behind the scenes: callers go through [`Value::data`] /
 //! the constructors and never match on the raw enum.
 
+use crate::gc::Gc;
 use crate::object::{Attribute, JsObject, ObjectData, PropertyDescriptor};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,8 +19,12 @@ use std::rc::Rc;
 ///
 /// An indirect cell is a read-only view of another binding. This models module
 /// import bindings without making the exporting binding itself immutable.
+///
+/// GC-managed (`Gc<BindingCell>`): cells are the mechanism by which closure
+/// cycles form — a cell's value may reference a function whose upvalues
+/// include the very same cell — so they must live on the tracing heap.
 #[derive(Clone)]
-pub struct Cell(Rc<BindingCell>);
+pub struct Cell(Gc<BindingCell>);
 
 /// A declarative Environment Record whose bindings may be introduced at
 /// runtime by sloppy direct eval. The record is shared by frames and closures
@@ -30,10 +35,12 @@ pub struct DynamicBinding {
     pub deletable: bool,
 }
 
-pub type DynamicEnvironment = Rc<RefCell<HashMap<String, DynamicBinding>>>;
+/// GC-managed: a dynamic environment is shared by frames and closures, and
+/// its bindings participate in closure reference cycles.
+pub type DynamicEnvironment = Gc<HashMap<String, DynamicBinding>>;
 
 pub fn new_dynamic_environment() -> DynamicEnvironment {
-    Rc::new(RefCell::new(HashMap::new()))
+    Gc::new(HashMap::new())
 }
 
 /// An ECMAScript identifier Reference retained across evaluation of its RHS.
@@ -64,6 +71,25 @@ enum BindingCell {
     Indirect(Cell),
 }
 
+// GC 堆对象:Phase 1a 为空 trace(GC 关闭);Phase 1b 覆盖
+// Direct(BindingState.value) 与 Indirect(target)。
+impl crate::gc::Trace for BindingCell {
+    fn trace(&self, visitor: &mut dyn crate::gc::Visitor) {
+        // 完备性契约:Direct 遍历 BindingState.value,Indirect 穿透目标
+        // cell —— 遗漏这里等于切断所有局部变量/闭包捕获的可达性(实锤
+        // 过的 UAF:存在 local 里的对象被整片误回收)。
+        match self {
+            BindingCell::Direct(state) => {
+                if let Some(value) = &state.borrow().value {
+                    visitor.visit_value(value);
+                }
+            }
+            BindingCell::Indirect(target) => visitor.visit_cell(target),
+        }
+    }
+}
+impl crate::gc::GcObject for BindingCell {}
+
 struct BindingState {
     value: Option<Value>,
     mutable: bool,
@@ -85,7 +111,7 @@ pub enum BindingError {
 
 impl Cell {
     pub fn initialized(value: Value, mutable: bool) -> Self {
-        Self(Rc::new(BindingCell::Direct(RefCell::new(BindingState {
+        Self(Gc::new(BindingCell::Direct(RefCell::new(BindingState {
             value: Some(value),
             mutable,
             strict: !mutable,
@@ -96,7 +122,7 @@ impl Cell {
     /// bit. Named function-expression bindings use `strict = false`; ordinary
     /// lexical constants and imports use the default strict immutable helper.
     pub fn initialized_immutable(value: Value, strict: bool) -> Self {
-        Self(Rc::new(BindingCell::Direct(RefCell::new(BindingState {
+        Self(Gc::new(BindingCell::Direct(RefCell::new(BindingState {
             value: Some(value),
             mutable: false,
             strict,
@@ -108,7 +134,7 @@ impl Cell {
     }
 
     pub fn uninitialized(mutable: bool) -> Self {
-        Self(Rc::new(BindingCell::Direct(RefCell::new(BindingState {
+        Self(Gc::new(BindingCell::Direct(RefCell::new(BindingState {
             value: None,
             mutable,
             strict: !mutable,
@@ -116,7 +142,7 @@ impl Cell {
     }
 
     pub fn uninitialized_immutable(strict: bool) -> Self {
-        Self(Rc::new(BindingCell::Direct(RefCell::new(BindingState {
+        Self(Gc::new(BindingCell::Direct(RefCell::new(BindingState {
             value: None,
             mutable: false,
             strict,
@@ -124,11 +150,17 @@ impl Cell {
     }
 
     pub fn immutable_import(target: Cell) -> Self {
-        Self(Rc::new(BindingCell::Indirect(target)))
+        Self(Gc::new(BindingCell::Indirect(target)))
+    }
+
+    /// 该 cell 的 GC header 指针(标记用)。
+    pub(crate) fn header_ptr(&self) -> std::ptr::NonNull<crate::gc::GcHeader> {
+        self.0.header_ptr()
     }
 
     pub fn get(&self) -> Result<Value, BindingError> {
-        match self.0.as_ref() {
+        let guard = self.0.borrow();
+        match &*guard {
             BindingCell::Direct(state) => state
                 .borrow()
                 .value
@@ -153,7 +185,8 @@ impl Cell {
     /// rejecting assignment writes to an immutable cell. Indirect import
     /// bindings are always immutable.
     pub fn initialize(&self, value: Value) -> Result<(), BindingError> {
-        match self.0.as_ref() {
+        let guard = self.0.borrow();
+        match &*guard {
             BindingCell::Direct(state) => {
                 let mut state = state.borrow_mut();
                 if state.value.is_some() {
@@ -183,7 +216,8 @@ impl Cell {
         value: Value,
         reference_strict: bool,
     ) -> Result<(), BindingError> {
-        match self.0.as_ref() {
+        let guard = self.0.borrow();
+        match &*guard {
             BindingCell::Direct(state) => {
                 let mut state = state.borrow_mut();
                 if state.value.is_none() {
@@ -214,17 +248,20 @@ impl Cell {
     }
 
     pub fn is_initialized(&self) -> bool {
-        match self.0.as_ref() {
+        let guard = self.0.borrow();
+        match &*guard {
             BindingCell::Direct(state) => state.borrow().value.is_some(),
             BindingCell::Indirect(target) => target.is_initialized(),
         }
     }
 
     pub fn ptr_eq(left: &Cell, right: &Cell) -> bool {
-        match (left.0.as_ref(), right.0.as_ref()) {
+        let lg = left.0.borrow();
+        let rg = right.0.borrow();
+        match (&*lg, &*rg) {
             (BindingCell::Indirect(left), _) => Cell::ptr_eq(left, right),
             (_, BindingCell::Indirect(right)) => Cell::ptr_eq(left, right),
-            _ => Rc::ptr_eq(&left.0, &right.0),
+            _ => Gc::ptr_eq(&left.0, &right.0),
         }
     }
 }
@@ -288,12 +325,15 @@ impl Value {
         Value::new(ValueData::Object(o))
     }
     pub fn function(f: JsFunction) -> Value {
-        Value::new(ValueData::Function(Rc::new(f)))
+        // 冗余 object 句柄:在包装前从 JsFunction 取出最终值(proxy/bind 已
+        // 先于此处完成对 object 的改写)。
+        let object = f.object.clone();
+        Value::new(ValueData::Function(Gc::new(f), object))
     }
-    pub fn generator(g: Rc<RefCell<GeneratorState>>) -> Value {
+    pub fn generator(g: Gc<GeneratorState>) -> Value {
         Value::generator_with_object(g, ObjectData::new_handle())
     }
-    pub fn generator_with_object(g: Rc<RefCell<GeneratorState>>, object: JsObject) -> Value {
+    pub fn generator_with_object(g: Gc<GeneratorState>, object: JsObject) -> Value {
         Value::new(ValueData::Generator(g, object))
     }
 
@@ -310,7 +350,7 @@ impl Value {
     pub fn is_object(&self) -> bool {
         matches!(
             self.data,
-            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
+            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
         )
     }
     /// ECMAScript `ToBoolean`. This conversion never invokes user code.
@@ -324,22 +364,25 @@ impl Value {
             ValueData::BigInt(value) => value.0 != "0",
             ValueData::Symbol(_)
             | ValueData::Object(_)
-            | ValueData::Function(_)
+            | ValueData::Function(..)
             | ValueData::Generator(_, _) => true,
         }
     }
     pub fn is_function(&self) -> bool {
-        matches!(self.data, ValueData::Function(_))
+        matches!(self.data, ValueData::Function(..))
     }
-    pub fn as_function(&self) -> Option<&JsFunction> {
+    pub fn as_function(&self) -> Option<crate::gc::GcRef<'_, JsFunction>> {
         match &self.data {
-            ValueData::Function(f) => Some(f.as_ref()),
+            ValueData::Function(f, _) => Some(f.borrow()),
             _ => None,
         }
     }
-    pub fn as_function_mut(&mut self) -> Option<&mut JsFunction> {
-        match &mut self.data {
-            ValueData::Function(f) => Some(Rc::make_mut(f)),
+    /// 借用可变的函数闭包。GC 模型下函数是共享对象,修改对所有引用可见
+    /// (旧 `Rc::make_mut` 的 COW 克隆语义已被移除;独占性由 RefCell 运行
+    /// 时检查兜底 —— 该方法只在函数创建/初始化路径使用)。
+    pub fn as_function_mut(&self) -> Option<crate::gc::GcRefMut<'_, JsFunction>> {
+        match &self.data {
+            ValueData::Function(f, _) => Some(f.borrow_mut()),
             _ => None,
         }
     }
@@ -348,7 +391,7 @@ impl Value {
         matches!(self.data, ValueData::Generator(_, _))
     }
 
-    pub fn as_generator(&self) -> Option<&Rc<RefCell<GeneratorState>>> {
+    pub fn as_generator(&self) -> Option<&Gc<GeneratorState>> {
         match &self.data {
             ValueData::Generator(g, _) => Some(g),
             _ => None,
@@ -393,9 +436,9 @@ impl std::fmt::Debug for Value {
                 .debug_struct("Object")
                 .field("class", &object.borrow().class)
                 .finish_non_exhaustive(),
-            ValueData::Function(function) => f
+            ValueData::Function(function, _) => f
                 .debug_struct("Function")
-                .field("name", &function.name)
+                .field("name", &function.borrow().name)
                 .finish_non_exhaustive(),
             ValueData::Generator(generator, _) => {
                 let generator = generator.borrow();
@@ -432,11 +475,16 @@ pub enum ValueData {
     Object(JsObject),
     /// A callable function. For bytecode functions, [`JsFunction::id`] is the
     /// index used by the VM's function table (0 = top-level `<main>`).
-    Function(Rc<JsFunction>),
+    /// 注意:object 句柄与 `JsFunction.object` **冗余镜像**。两者指向同一个
+    /// `GcBox<ObjectData>`,使 `obj_as_object` 能在无 Ref guard 的情况下返回
+    /// `&JsObject`(供 ~185 处调用点零摩擦)。安全前提:`JsFunction.object`
+    /// 仅在 `Value::function` 包装**之前**可能被改写(proxy / bind 路径),
+    /// 之后冻结 —— 见 value.rs `Value::function`。
+    Function(Gc<JsFunction>, JsObject),
     /// A generator object. The first field is its suspended execution state;
     /// the second is its ordinary object identity, which owns properties and
     /// `[[Prototype]]` independently of the resumable frame.
-    Generator(Rc<RefCell<GeneratorState>>, JsObject),
+    Generator(Gc<GeneratorState>, JsObject),
 }
 
 /// The suspended state of a generator: the pieces of a call frame that persist
@@ -762,7 +810,7 @@ pub struct JsFunction {
     pub native: Option<u16>,
     /// For native generator methods: the generator this `.next`/`.return`/
     /// `.throw` was extracted from. `None` for ordinary calls.
-    pub bound_generator: Option<Rc<RefCell<GeneratorState>>>,
+    pub bound_generator: Option<Gc<GeneratorState>>,
     /// Host/native functions may retain one object as internal bound state
     /// (currently Promise resolving functions).
     pub bound_object: Option<JsObject>,
@@ -1859,12 +1907,12 @@ mod tests {
         assert!(std::mem::size_of::<Value>() <= 64);
         let function = Value::function(JsFunction::new("f", 1, 0));
         let clone = function.clone();
-        let (ValueData::Function(left), ValueData::Function(right)) =
+        let (ValueData::Function(left, _), ValueData::Function(right, _)) =
             (function.data(), clone.data())
         else {
             panic!("function values must retain their function payload");
         };
-        assert!(Rc::ptr_eq(left, right));
+        assert!(Gc::ptr_eq(left, right));
     }
 
     #[test]

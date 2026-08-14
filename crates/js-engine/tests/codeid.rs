@@ -957,7 +957,7 @@ fn gate33_two_realms_same_codeid_template_objects_differ() {
     // assertion would fail. That is exactly the regression this gate catches.
     match (template_a.data(), template_b.data()) {
         (ValueData::Object(a), ValueData::Object(b)) => assert!(
-            !Rc::ptr_eq(a, b),
+            !js_runtime::gc::Gc::ptr_eq(a, b),
             "template objects for the same CodeId+site in two realms must be distinct"
         ),
         other => panic!("expected two template Objects, got {other:?}"),

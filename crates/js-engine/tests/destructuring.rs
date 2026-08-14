@@ -58,7 +58,7 @@ fn assert_throw(src: &str, predicate: impl Fn(&Value) -> bool, label: &str) {
 /// True when the value is an Error object whose name contains "TypeError".
 fn is_type_error(value: &Value) -> bool {
     let ValueData::Object(object) = value.data() else {
-        return matches!(value.data(), ValueData::Function(_));
+        return matches!(value.data(), ValueData::Function(..));
     };
     let borrowed = object.borrow();
     let name_ok = borrowed

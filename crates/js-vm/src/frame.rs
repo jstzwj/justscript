@@ -9,6 +9,7 @@
 use crate::stack::OperandStack;
 use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId, RealmId};
+use js_runtime::gc::Gc;
 use js_runtime::value::{
     new_dynamic_environment, BindingReference, Cell, Completion, DisposableScope,
     DisposeContinuation, DynamicEnvironment, GeneratorResumeKind, PendingControl, Value,
@@ -127,7 +128,7 @@ pub struct CallFrame {
     pub new_target: Option<Value>,
     /// If this frame runs a generator body, the owning generator object — used
     /// by `Yield` to save the frame back and by `Return` to mark it done.
-    pub generator: Option<Rc<RefCell<js_runtime::value::GeneratorState>>>,
+    pub generator: Option<Gc<js_runtime::value::GeneratorState>>,
     /// Promise for the active AsyncGenerator request, if this is an async
     /// generator frame checked out by `.next()`.
     pub async_generator_promise: Option<js_runtime::object::JsObject>,

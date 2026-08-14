@@ -100,3 +100,79 @@ fn weak_constructors_enforce_call_and_callback_contracts() {
          assert.throws(TypeError, function () { new FinalizationRegistry({}); });"
     ));
 }
+
+// ===== Phase 1c:GC 弱语义(经 $262.gc() 触发)=====
+
+#[test]
+fn weak_ref_alive_target_survives_gc() {
+    assert!(pass(
+        "var target = { tag: 1 };\n\
+         var ref = new WeakRef(target);\n\
+         $262.gc();\n\
+         assert.sameValue(ref.deref(), target);\n\
+         assert.sameValue(ref.deref().tag, 1);"
+    ));
+}
+
+#[test]
+fn weak_ref_dead_target_derefs_undefined() {
+    assert!(pass(
+        "var ref;\n\
+         (function () { var target = { tag: 1 }; ref = new WeakRef(target); })();\n\
+         $262.gc();\n\
+         assert.sameValue(ref.deref(), undefined);"
+    ));
+}
+
+#[test]
+fn weak_collections_do_not_keep_keys_alive() {
+    // 死键条目被 GC 移除:新对象不命中,Live 键仍命中;操作不崩溃。
+    assert!(pass(
+        "var map = new WeakMap(); var set = new WeakSet();\n\
+         var live = {};\n\
+         map.set(live, 'live'); set.add(live);\n\
+         (function () { var dead = {}; map.set(dead, 'dead'); set.add(dead); })();\n\
+         $262.gc();\n\
+         assert.sameValue(map.get(live), 'live');\n\
+         assert.sameValue(set.has(live), true);\n\
+         assert.sameValue(map.has({}), false);\n\
+         assert.sameValue(set.has({}), false);"
+    ));
+}
+
+#[test]
+fn finalization_registry_cleanup_callback_fires_after_collection() {
+    assert!(pass(
+        "var got = null;\n\
+         var registry = new FinalizationRegistry(function (helds) { got = helds[0]; });\n\
+         (function () { registry.register({ tag: 1 }, 'payload'); })();\n\
+         $262.gc();\n\
+         assert.sameValue(got, 'payload');"
+    ));
+}
+
+#[test]
+fn finalization_registry_held_values_batched_into_one_call() {
+    // 同一 registry 的多个 cell 收敛为一次回调调用,收到整批数组。
+    assert!(pass(
+        "var calls = 0; var batch = null;\n\
+         var registry = new FinalizationRegistry(function (helds) { calls++; batch = helds; });\n\
+         (function () { registry.register({}, 'a'); registry.register({}, 'b'); })();\n\
+         $262.gc();\n\
+         assert.sameValue(calls, 1);\n\
+         assert.compareArray(batch, ['a', 'b']);"
+    ));
+}
+
+#[test]
+fn finalization_registry_live_target_never_fires() {
+    // 活目标(global var 持久可达)不触发回调。
+    assert!(pass(
+        "var fired = false;\n\
+         var target = {};\n\
+         var registry = new FinalizationRegistry(function () { fired = true; });\n\
+         registry.register(target, 'held');\n\
+         $262.gc();\n\
+         assert.sameValue(fired, false);"
+    ));
+}

@@ -12,6 +12,7 @@ use crate::{EngineFault, JsException, RuntimeError, RuntimeFrame};
 use js_bytecode::local::BindingKind;
 use js_bytecode::{BytecodeFunction, BytecodeModule, Opcode};
 use js_diagnostics::DiagResult;
+use js_runtime::gc::Gc;
 use js_runtime::context::RealmContext;
 use js_runtime::object::PropertyDescriptor;
 use js_runtime::value::{
@@ -38,9 +39,9 @@ pub(crate) mod native_id {
 /// paused generator with a normal, throw, or return completion.
 pub enum NativeResult {
     Value(Value),
-    ResumeGenerator(Rc<RefCell<GeneratorState>>, GeneratorResumeKind, Value),
+    ResumeGenerator(Gc<GeneratorState>, GeneratorResumeKind, Value),
     ResumeAsyncGenerator(
-        Rc<RefCell<GeneratorState>>,
+        Gc<GeneratorState>,
         GeneratorResumeKind,
         Value,
         js_runtime::object::JsObject,
@@ -167,7 +168,7 @@ enum AsyncAwaitSite {
 /// `GeneratorState::async_state.await_site` and the request promise is owned by
 /// `async_state.active_request`, so the continuation needs nothing else.
 struct AsyncGeneratorAwaitContinuation {
-    generator: Rc<RefCell<GeneratorState>>,
+    generator: Gc<GeneratorState>,
 }
 
 /// What a `yield`/`yield*` suspension must do with the yielded value.
@@ -199,7 +200,7 @@ pub(crate) enum PromiseJob {
         then: Value,
     },
     AsyncGeneratorRequest {
-        generator: Rc<RefCell<GeneratorState>>,
+        generator: Gc<GeneratorState>,
         request: js_runtime::value::AsyncGeneratorRequest,
     },
 }
@@ -260,7 +261,7 @@ struct GenThrow;
 fn generator_receiver(
     this: &Value,
     function: &JsFunction,
-) -> Result<Rc<RefCell<GeneratorState>>, InterpError> {
+) -> Result<Gc<GeneratorState>, InterpError> {
     function
         .bound_generator
         .clone()
@@ -277,7 +278,7 @@ fn generator_receiver(
 /// request was queued behind the active one (the queue drains when the active
 /// request settles — AsyncGeneratorResumeNext).
 fn begin_async_generator_request(
-    generator: &Rc<RefCell<GeneratorState>>,
+    generator: &Gc<GeneratorState>,
     kind: GeneratorResumeKind,
     value: Value,
     promise: js_runtime::object::JsObject,
@@ -523,6 +524,8 @@ pub struct Interpreter {
     suspended_async: HashMap<u64, AsyncContinuation>,
     suspended_async_generators: HashMap<u64, AsyncGeneratorAwaitContinuation>,
     next_async_continuation: u64,
+    /// 嵌套 dispatch 深度:自动 GC 只在最外层(depth == 1)的 opcode 边界触发。
+    dispatch_depth: u32,
     /// Engine-owned, execution-spanning state (the code store, plus identity-
     /// bearing caches that migrate here in later steps). Shared via
     /// `Rc<RefCell<...>>` with the engine so bytecode registered in one
@@ -572,6 +575,7 @@ impl Interpreter {
             suspended_async: HashMap::new(),
             suspended_async_generators: HashMap::new(),
             next_async_continuation: 1,
+            dispatch_depth: 0,
             persistent,
             evaluation_status: None,
         };
@@ -2271,7 +2275,78 @@ impl Interpreter {
 
     /// Execute a module and retain source identity, throw location and the
     /// JavaScript call stack when execution does not complete normally.
+    /// GC root provider 入口:从裸地址重建 `&Interpreter` 并遍历其全部
+    /// GC 可达状态。GC 在安全点触发(mutator 暂停),重建的共享引用不会
+    /// 与任何访问并发 —— 这是 GC 实现的惯例(Boehm 等)。
+    fn gc_trace_roots_entry(addr: usize, v: &mut dyn js_runtime::gc::Visitor) {
+        let interp = unsafe { &*(addr as *const Interpreter) };
+        interp.trace_roots(v);
+    }
+
+    /// Interpreter 持有的全部 GC 根:活跃 frames(operand 栈/局部 cell/
+    /// 环境)、微任务队列、各类挂起状态(async/模块/生成器)、动态 import
+    /// 请求、realm 与引擎级持久状态。
+    pub fn trace_roots(&self, v: &mut dyn js_runtime::gc::Visitor) {
+        use js_runtime::gc::Trace;
+        self.ctx.realm.borrow().trace(v);
+        self.persistent.borrow().trace_roots(v);
+        for frame in &self.frames {
+            trace_frame_roots(frame, v);
+        }
+        for job in &self.jobs {
+            match job {
+                PromiseJob::Reaction { reaction, argument, .. } => {
+                    reaction.trace(v);
+                    v.visit_value(argument);
+                }
+                PromiseJob::ResolveThenable { promise, thenable, then } => {
+                    v.visit_object(promise);
+                    v.visit_value(thenable);
+                    v.visit_value(then);
+                }
+                PromiseJob::AsyncGeneratorRequest { generator, request } => {
+                    v.visit_gc(generator.header_ptr());
+                    request.trace(v);
+                }
+            }
+        }
+        for sm in self.suspended_modules.values() {
+            for frame in &sm.frames {
+                trace_frame_roots(frame, v);
+            }
+            v.visit_value(&sm.awaited);
+        }
+        for ac in self.suspended_async.values() {
+            trace_frame_roots(&ac.frame, v);
+            if let Some(d) = &ac.dispose {
+                trace_dispose_continuation(d, v);
+            }
+        }
+        for ag in self.suspended_async_generators.values() {
+            v.visit_gc(ag.generator.header_ptr());
+        }
+        for req in &self.dynamic_import_requests {
+            v.visit_object(&req.promise);
+        }
+        if let Some(dm) = &self.deferred_modules {
+            for cells in &dm.locals {
+                for c in cells {
+                    v.visit_cell(c);
+                }
+            }
+        }
+        if let Some(es) = &self.evaluation_status {
+            for s in es.borrow().iter() {
+                if let Some(e) = &s.error {
+                    v.visit_value(e);
+                }
+            }
+        }
+    }
+
     pub fn run_module_report(&mut self, module: Rc<BytecodeModule>) -> Result<Value, RuntimeError> {
+        // 注册 GC 持久根(栈式,嵌套 Interpreter 安全;guard drop 时恢复外层)。
+        let _gc_roots = GcRoots::install(self);
         let code_id = self
             .persistent
             .borrow_mut()
@@ -2336,15 +2411,55 @@ impl Interpreter {
     /// Exceptions surface as `Err` from [`Self::step`]; [`Self::handle_exception`]
     /// either installs a catch/finally (continue) or propagates (pop frame).
     fn dispatch(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
-        loop {
+        // 嵌套 dispatch(native 回调里的 call_value → 新 dispatch)深度 +1:
+        // 自动 GC 只允许在最外层(depth == 1)的 opcode 边界触发 —— 彼时任何
+        // native 持值链已返回,frames/persistent/realm 是完备精确根。
+        self.dispatch_depth += 1;
+        let result = loop {
             match self.step(modules) {
-                Ok(Step::More) => {}
-                Ok(done @ (Step::Done(_) | Step::Suspend(_))) => return Ok(done),
+                Ok(Step::More) => {
+                    if self.dispatch_depth == 1 {
+                        js_runtime::gc::heap::maybe_collect();
+                        // GC 弱处理可能产生 FinalizationRegistry cleanup 项:
+                        // 同样在最外层 opcode 边界触发(native 链都已返回,
+                        // 调用 cleanup 回调安全)。空队列检查是纯 TLS 读。
+                        self.run_finalization_cleanups(modules);
+                    }
+                }
+                Ok(done @ (Step::Done(_) | Step::Suspend(_))) => break Ok(done),
                 Err(e) => match self.handle_exception(modules, e, 0) {
                     Ok(()) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => break Err(e),
                 },
             }
+        };
+        self.dispatch_depth -= 1;
+        result
+    }
+
+    /// 触发 GC 弱处理阶段积压的 FinalizationRegistry cleanup 回调
+    /// (`CleanupFinalizationRegistry` job 的同步近似:在 opcode 边界执行,
+    /// 而非排入微任务队列 —— 时点差异不可被 JS 观察,cleanup 本身时点
+    /// 就是不确定的)。同一回调函数收敛为一次调用,收到整批 held values
+    /// 数组(spec:一次 job 处理一个 registry 的全部待收集 cell)。
+    /// 回调抛出的异常按 spec 是未捕获错误,这里静默丢弃保持宿主简单。
+    fn run_finalization_cleanups(&mut self, modules: &BytecodeGraph<'_>) {
+        let pending = js_runtime::gc::heap::take_pending_finalizations();
+        if pending.is_empty() {
+            return;
+        }
+        // 以回调函数对象地址分组(同一 registry 的 cleanup_callback 同一)。
+        let mut groups: Vec<(usize, Value, Vec<Value>)> = Vec::new();
+        for (callback, held) in pending {
+            let key = callback.as_function().map(|f| f.object.addr()).unwrap_or(0);
+            match groups.iter_mut().find(|(k, _, _)| *k == key) {
+                Some((_, _, helds)) => helds.push(held),
+                None => groups.push((key, callback, vec![held])),
+            }
+        }
+        for (_, callback, helds) in groups {
+            let args = vec![make_array(helds, self.array_prototype())];
+            let _ = self.call_value(modules, callback, args, Value::undefined());
         }
     }
 
@@ -2853,7 +2968,7 @@ impl Interpreter {
                     }
                 };
                 let mut value = self.top().stack.pop();
-                if let Some(function) = value.as_function_mut() {
+                if let Some(mut function) = value.as_function_mut() {
                     function.name = name.clone();
                     function.object.borrow_mut().insert_string_property(
                         "name".into(),
@@ -3048,11 +3163,13 @@ impl Interpreter {
                         }
                     }
                 }
-                let function = class.as_function_mut().unwrap();
-                function.superclass = Some(Box::new(superclass.clone()));
-                if let Some(initializer) = function.instance_initializer.as_deref_mut() {
-                    if let Some(initializer) = initializer.as_function_mut() {
-                        initializer.superclass = Some(Box::new(superclass));
+                {
+                    let mut function = class.as_function_mut().unwrap();
+                    function.superclass = Some(Box::new(superclass.clone()));
+                    if let Some(initializer) = function.instance_initializer.as_deref_mut() {
+                        if let Some(mut initializer) = initializer.as_function_mut() {
+                            initializer.superclass = Some(Box::new(superclass));
+                        }
                     }
                 }
                 refresh_function_prototype_constructor(&class);
@@ -3069,14 +3186,16 @@ impl Interpreter {
                             "class instance initializer target is not a function".into(),
                         )
                     })?;
-                let initializer_function = initializer.as_function_mut().ok_or_else(|| {
-                    InterpError::Internal("class instance initializer is not a function".into())
-                })?;
-                initializer_function.private_brands.extend(class_brands);
-                initializer_function.class_field_keys =
-                    class.as_function().unwrap().class_field_keys.clone();
-                initializer_function.home_object =
-                    Some(Box::new(get_property(&class, &Value::string("prototype"))));
+                {
+                    let mut initializer_function = initializer.as_function_mut().ok_or_else(|| {
+                        InterpError::Internal("class instance initializer is not a function".into())
+                    })?;
+                    initializer_function.private_brands.extend(class_brands);
+                    initializer_function.class_field_keys =
+                        class.as_function().unwrap().class_field_keys.clone();
+                    initializer_function.home_object =
+                        Some(Box::new(get_property(&class, &Value::string("prototype"))));
+                }
                 class.as_function_mut().unwrap().instance_initializer = Some(Box::new(initializer));
                 refresh_function_prototype_constructor(&class);
                 self.top().stack.push(class);
@@ -3085,10 +3204,12 @@ impl Interpreter {
                 let key = self.top().stack.pop();
                 let class = self.top().stack.pop();
                 let key = self.to_property_key_value(modules, key)?;
-                let function = class.as_function().ok_or_else(|| {
-                    InterpError::Internal("computed class key target is not a function".into())
-                })?;
-                function.class_field_keys.borrow_mut().push(key);
+                {
+                    let function = class.as_function().ok_or_else(|| {
+                        InterpError::Internal("computed class key target is not a function".into())
+                    })?;
+                    function.class_field_keys.borrow_mut().push(key);
+                }
                 self.top().stack.push(class);
             }
             Opcode::LoadClassFieldKey => {
@@ -3806,14 +3927,24 @@ impl Interpreter {
                     a.reverse();
                     let mut callee = frame.stack.pop();
                     let this = frame.stack.pop();
-                    if let (Some(receiver), Some(target)) =
-                        (this.as_function(), callee.as_function_mut())
+                    // 先在 Ref 存活期间把 receiver 的类上下文 clone 出来再
+                    // RefMut callee:`X.call.call(...)` 中 this 与 callee 可以
+                    // 是同一个函数,同时持有 Ref + RefMut 会 panic。
+                    let receiver_ctx = this.as_function().map(|receiver| {
+                        (
+                            receiver.private_brands.clone(),
+                            receiver.class_field_keys.clone(),
+                            receiver.superclass.clone(),
+                        )
+                    });
+                    if let (Some((brands, keys, superclass)), Some(mut target)) =
+                        (receiver_ctx, callee.as_function_mut())
                     {
-                        for (&class_id, &brand) in &receiver.private_brands {
+                        for (&class_id, &brand) in &brands {
                             target.private_brands.insert(class_id, brand);
                         }
-                        target.class_field_keys = receiver.class_field_keys.clone();
-                        target.superclass = receiver.superclass.clone();
+                        target.class_field_keys = keys;
+                        target.superclass = superclass;
                         if matches!(
                             target.name.as_str(),
                             "<class-static-initializer>" | "<class-static-block>"
@@ -4167,7 +4298,7 @@ impl Interpreter {
                     InterpError::Throw(type_error("class element base is not an object"))
                 })?;
                 if matches!(ins.op, Opcode::DefineMethod | Opcode::DefineObjectMethod) {
-                    if let Some(function) = value.as_function_mut() {
+                    if let Some(mut function) = value.as_function_mut() {
                         function.home_object = Some(Box::new(object.clone()));
                     }
                 }
@@ -4258,7 +4389,7 @@ impl Interpreter {
                 let key = self.to_property_key_value(modules, key)?;
                 let object = self.top().stack.pop();
                 let mut function = self.top().stack.pop();
-                if let Some(callable) = function.as_function_mut() {
+                if let Some(mut callable) = function.as_function_mut() {
                     callable.home_object = Some(Box::new(object.clone()));
                 }
                 let getter = matches!(ins.op, Opcode::DefineGetter | Opcode::DefineObjectGetter);
@@ -4364,7 +4495,7 @@ impl Interpreter {
                     } else {
                         object.clone()
                     };
-                    if let Some(function) = value.as_function_mut() {
+                    if let Some(mut function) = value.as_function_mut() {
                         function.home_object = Some(Box::new(home_object));
                     }
                 }
@@ -5062,7 +5193,7 @@ impl Interpreter {
     /// promise (the one that is being settled by the caller).
     fn take_active_request(
         &mut self,
-        generator: &Rc<RefCell<GeneratorState>>,
+        generator: &Gc<GeneratorState>,
     ) -> Option<js_runtime::object::JsObject> {
         let mut state = generator.borrow_mut();
         let async_state = state.async_state.as_mut().expect("async generator state");
@@ -5109,7 +5240,7 @@ impl Interpreter {
     /// pop the frame. Unlike [`Self::suspend_generator`] this does NOT await
     /// (there is no yield value) and leaves `started` false so the first
     /// `.next()` runs the body from `prologue_end`.
-    fn checkin_generator_start(&mut self, gen: Rc<RefCell<GeneratorState>>, prologue_end: usize) {
+    fn checkin_generator_start(&mut self, gen: Gc<GeneratorState>, prologue_end: usize) {
         let frame = self.frames.pop().expect("generator prologue frame");
         let mut state = gen.borrow_mut();
         state.pc = prologue_end;
@@ -5496,7 +5627,7 @@ impl Interpreter {
     /// opcode). Non-delegate sites are restored untouched.
     fn take_yield_star_site(
         &mut self,
-        generator: &Rc<RefCell<GeneratorState>>,
+        generator: &Gc<GeneratorState>,
     ) -> Option<js_runtime::value::AsyncGeneratorAwaitSite> {
         let mut state = generator.borrow_mut();
         let async_state = state.async_state.as_mut()?;
@@ -5538,7 +5669,7 @@ impl Interpreter {
     fn resume_yield_star_site(
         &mut self,
         modules: &BytecodeGraph<'_>,
-        generator: Rc<RefCell<GeneratorState>>,
+        generator: Gc<GeneratorState>,
         site: js_runtime::value::AsyncGeneratorAwaitSite,
     ) -> Result<Step, InterpError> {
         let kind = match &site {
@@ -5689,7 +5820,7 @@ impl Interpreter {
             return Err(InterpError::Throw(type_error("value is not iterable")));
         }
         let iterable = match iterable.data() {
-            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _) => iterable,
+            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _) => iterable,
             ValueData::String(_) => {
                 // `to_object` boxes the string and links it to
                 // `%StringPrototype%` (its wrapper `[[Prototype]]`).
@@ -5983,7 +6114,10 @@ impl Interpreter {
             };
             let mut resolve_element = JsFunction::new("", 0, 1);
             resolve_element.native = Some(crate::builtins::id::PROMISE_ALL_RESOLVE_ELEMENT);
-            resolve_element.object.borrow_mut().remove_string_property("prototype");
+            resolve_element
+                .object
+                .borrow_mut()
+                .remove_string_property("prototype");
             resolve_element.object.borrow_mut().proto = self.function_prototype();
             resolve_element.promise_all_resolve = Some(PromiseAllResolveElement {
                 state: aggregate.clone(),
@@ -6148,16 +6282,21 @@ impl Interpreter {
             let mut all_settled_resolve = JsFunction::new("", 0, 1);
             all_settled_resolve.native =
                 Some(crate::builtins::id::PROMISE_ALL_SETTLED_RESOLVE_ELEMENT);
-            all_settled_resolve.object.borrow_mut().remove_string_property("prototype");
+            all_settled_resolve
+                .object
+                .borrow_mut()
+                .remove_string_property("prototype");
             all_settled_resolve.object.borrow_mut().proto = self.function_prototype();
             all_settled_resolve.promise_all_settled = Some(PromiseAllSettledElement {
                 state: aggregate.clone(),
                 index,
             });
             let mut reject_element = JsFunction::new("", 0, 1);
-            reject_element.native =
-                Some(crate::builtins::id::PROMISE_ALL_SETTLED_REJECT_ELEMENT);
-            reject_element.object.borrow_mut().remove_string_property("prototype");
+            reject_element.native = Some(crate::builtins::id::PROMISE_ALL_SETTLED_REJECT_ELEMENT);
+            reject_element
+                .object
+                .borrow_mut()
+                .remove_string_property("prototype");
             reject_element.object.borrow_mut().proto = self.function_prototype();
             reject_element.promise_all_settled = Some(PromiseAllSettledElement {
                 state: aggregate.clone(),
@@ -6170,9 +6309,7 @@ impl Interpreter {
                 &next_promise,
             ) {
                 Ok(then) if self.is_callable_value(&then)? => then,
-                Ok(_) => {
-                    return reject_abrupt(self, type_error("Promise then is not callable"))
-                }
+                Ok(_) => return reject_abrupt(self, type_error("Promise then is not callable")),
                 Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
                 Err(error) => return Err(error),
             };
@@ -6280,9 +6417,7 @@ impl Interpreter {
                 &next_promise,
             ) {
                 Ok(then) if self.is_callable_value(&then)? => then,
-                Ok(_) => {
-                    return reject_abrupt(self, type_error("Promise then is not callable"))
-                }
+                Ok(_) => return reject_abrupt(self, type_error("Promise then is not callable")),
                 Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
                 Err(error) => return Err(error),
             };
@@ -6453,7 +6588,10 @@ impl Interpreter {
             });
             let mut reject_element = JsFunction::new("", 0, 1);
             reject_element.native = Some(crate::builtins::id::PROMISE_ANY_REJECT_ELEMENT);
-            reject_element.object.borrow_mut().remove_string_property("prototype");
+            reject_element
+                .object
+                .borrow_mut()
+                .remove_string_property("prototype");
             reject_element.object.borrow_mut().proto = self.function_prototype();
             reject_element.promise_any = Some(PromiseAnyElement {
                 state: aggregate.clone(),
@@ -6466,9 +6604,7 @@ impl Interpreter {
                 &next_promise,
             ) {
                 Ok(then) if self.is_callable_value(&then)? => then,
-                Ok(_) => {
-                    return reject_abrupt(self, type_error("Promise then is not callable"))
-                }
+                Ok(_) => return reject_abrupt(self, type_error("Promise then is not callable")),
                 Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
                 Err(error) => return Err(error),
             };
@@ -8090,7 +8226,7 @@ impl Interpreter {
             let object = obj_as_object(&current).ok_or_else(|| {
                 InterpError::Internal("EnumerateObjectProperties reached a non-object".into())
             })?;
-            if !seen_objects.insert(Rc::as_ptr(object) as usize) {
+            if !seen_objects.insert(object.addr()) {
                 break;
             }
             for key in self.own_property_keys(modules, &current)? {
@@ -8134,12 +8270,12 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         object: &Value,
         key: &Value,
-        seen: &mut Vec<*const std::cell::RefCell<js_runtime::object::ObjectData>>,
+        seen: &mut Vec<usize>,
     ) -> Result<bool, InterpError> {
         let Some(handle) = obj_as_object(object).cloned() else {
             return Ok(has_property(object, key));
         };
-        let identity = std::rc::Rc::as_ptr(&handle);
+        let identity = handle.addr();
         if seen.contains(&identity) {
             return Ok(false);
         }
@@ -9293,7 +9429,7 @@ impl Interpreter {
         self.activate_realm(target_realm)?;
         let target_function = target
             .as_function()
-            .cloned()
+            .map(|f| f.clone())
             .ok_or_else(|| InterpError::Throw(type_error("value is not a constructor")))?;
         if !target_function.is_constructor
             || !new_target
@@ -9345,7 +9481,7 @@ impl Interpreter {
             let mut combined = target_function.bound_args.clone();
             combined.extend(args);
             let same_new_target = match (obj_as_object(&target), obj_as_object(&new_target)) {
-                (Some(target), Some(new_target)) => Rc::ptr_eq(target, new_target),
+                (Some(target), Some(new_target)) => Gc::ptr_eq(target, new_target),
                 _ => false,
             };
             let effective_new_target = if same_new_target {
@@ -9366,7 +9502,7 @@ impl Interpreter {
             Some(crate::builtins::id::ITERATOR_CTOR)
         ) {
             let same_target = match (obj_as_object(&target), obj_as_object(&new_target)) {
-                (Some(target), Some(new_target)) => Rc::ptr_eq(target, new_target),
+                (Some(target), Some(new_target)) => Gc::ptr_eq(target, new_target),
                 _ => false,
             };
             if same_target {
@@ -10040,7 +10176,7 @@ impl Interpreter {
     /// drained from `active_request`. AsyncGeneratorResumeNext advances the
     /// queue before returning to unrelated Promise reactions, so the internal
     /// continuation is inserted at the front of the VM job queue.
-    fn finish_async_generator_request(&mut self, generator: Rc<RefCell<GeneratorState>>) {
+    fn finish_async_generator_request(&mut self, generator: Gc<GeneratorState>) {
         let next = {
             let mut state = generator.borrow_mut();
             let async_state = state.async_state.as_mut().expect("async generator state");
@@ -10388,7 +10524,7 @@ impl Interpreter {
     fn resume_async_generator_await(
         &mut self,
         modules: &BytecodeGraph<'_>,
-        generator: Rc<RefCell<GeneratorState>>,
+        generator: Gc<GeneratorState>,
         argument: Value,
         rejected: bool,
     ) -> Result<(), InterpError> {
@@ -10607,7 +10743,7 @@ impl Interpreter {
     /// await-site on re-entry, and a plain `yield` re-await-checks the value.
     fn checkout_generator_frame(
         &mut self,
-        gen: Rc<RefCell<GeneratorState>>,
+        gen: Gc<GeneratorState>,
     ) -> Result<CallFrame, InterpError> {
         let (
             realm_id,
@@ -10707,7 +10843,7 @@ impl Interpreter {
     /// request is NOT touched.
     fn reject_generator_promise(
         &mut self,
-        generator: Rc<RefCell<GeneratorState>>,
+        generator: Gc<GeneratorState>,
         error: InterpError,
     ) -> Result<(), InterpError> {
         let InterpError::Throw(reason) = error else {
@@ -11735,7 +11871,7 @@ impl Interpreter {
                     "GetPrototypeOf returned a non-object, non-null value".into(),
                 ));
             };
-            if Rc::ptr_eq(candidate, &target) {
+            if Gc::ptr_eq(candidate, &target) {
                 return Ok(true);
             }
         }
@@ -12476,7 +12612,7 @@ impl Interpreter {
             ValueData::Null | ValueData::Undefined => {
                 Ok(Value::object(self.ctx.realm.borrow().global_object.clone()))
             }
-            ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _) => Ok(this),
+            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _) => Ok(this),
             _ => self.to_object(&this),
         }
     }
@@ -12600,6 +12736,9 @@ impl Interpreter {
         new_target: Option<Value>,
         callee_realm: js_runtime::code::RealmId,
     ) -> Result<(), InterpError> {
+        // native 执行期间(含其 Rust 局部/Vec 持值跨 JS 回调)禁止自动 GC:
+        // 那些值不在精确根也不在栈上,见 heap::NATIVE_DEPTH 文档。
+        let _native_scope = js_runtime::gc::heap::NativeScope::enter();
         let caller_realm = self
             .frames
             .last()
@@ -12738,7 +12877,7 @@ impl Interpreter {
                 )?;
                 let object = self.generator_instance_object(&f, func.is_async);
                 self.top().stack.push(Value::generator_with_object(
-                    Rc::new(RefCell::new(state)),
+                    Gc::new(state),
                     object,
                 ));
                 return Ok(());
@@ -12757,7 +12896,7 @@ impl Interpreter {
                 args,
                 this,
             )?;
-            let gen = Rc::new(RefCell::new(state));
+            let gen = Gc::new(state);
             self.checkout_generator(gen.clone(), GeneratorResumeKind::Next, Value::undefined())?;
             let target = self.frames.len();
             let end = prologue_end as usize;
@@ -13151,7 +13290,7 @@ impl Interpreter {
     /// push the frame so the dispatch loop continues it.
     fn checkout_generator(
         &mut self,
-        gen: Rc<RefCell<GeneratorState>>,
+        gen: Gc<GeneratorState>,
         kind: GeneratorResumeKind,
         arg: Value,
     ) -> Result<(), InterpError> {
@@ -13325,17 +13464,116 @@ pub(crate) fn argument_list_values(arguments: &Value) -> Result<Vec<Value>, Inte
         .collect())
 }
 
+/// GC 持久根注册 guard:构造时把 Interpreter 压入 GC root provider 栈,
+/// drop 时弹出(嵌套 Interpreter 结束后恢复外层)。
+struct GcRoots;
+
+impl GcRoots {
+    fn install(interp: &Interpreter) -> GcRoots {
+        js_runtime::gc::heap::note_stack_base();
+        js_runtime::gc::heap::push_root_provider(
+            interp as *const Interpreter as usize,
+            Interpreter::gc_trace_roots_entry,
+        );
+        GcRoots
+    }
+}
+
+impl Drop for GcRoots {
+    fn drop(&mut self) {
+        js_runtime::gc::heap::pop_root_provider();
+    }
+}
+
+/// 遍历一个 CallFrame 持有的全部 GC 指针(活跃或挂起)。
+fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
+    use js_runtime::gc::Trace;
+    v.visit_value_slice(frame.stack.values());
+    for c in &frame.locals {
+        v.visit_cell(c);
+    }
+    v.visit_value_slice(&frame.arguments);
+    for c in &frame.upvalues {
+        v.visit_cell(c);
+    }
+    v.visit_dynamic_env(&frame.dynamic_environment);
+    for e in &frame.outer_dynamic_environments {
+        v.visit_dynamic_env(e);
+    }
+    v.visit_value_slice(&frame.with_environments);
+    for r in frame.binding_references.values() {
+        r.trace(v);
+    }
+    v.visit_opt_value(&frame.statement_completion);
+    v.visit_value(&frame.this);
+    v.visit_cell(&frame.this_binding);
+    if let Some(c) = &frame.captured_this {
+        v.visit_cell(c);
+    }
+    if let Some(g) = &frame.generator {
+        v.visit_gc(g.header_ptr());
+    }
+    v.visit_opt_value(&frame.constructor);
+    v.visit_opt_value(&frame.new_target);
+    v.visit_opt_object(&frame.async_generator_promise);
+    v.visit_opt_object(&frame.async_promise);
+    if let Some((_, val)) = &frame.generator_resume {
+        v.visit_value(val);
+    }
+    if let Some(c) = &frame.completion {
+        c.trace(v);
+    }
+    v.visit_opt_value(&frame.superclass);
+    v.visit_opt_value(&frame.home_object);
+    for val in frame.class_field_keys.borrow().iter() {
+        v.visit_value(val);
+    }
+    v.visit_opt_value(&frame.super_base);
+    for s in &frame.disposable_scopes {
+        s.trace(v);
+    }
+    if let Some(p) = &frame.pending_control {
+        p.trace(v);
+    }
+    if let Some(d) = &frame.dispose_continuation {
+        trace_dispose_continuation(d, v);
+    }
+}
+
+fn trace_dispose_continuation(d: &js_runtime::value::DisposeContinuation, v: &mut dyn js_runtime::gc::Visitor) {
+    use js_runtime::gc::Trace;
+    for r in &d.remaining {
+        r.trace(v);
+    }
+    v.visit_opt_value(&d.accumulated);
+    if let Some(p) = &d.pending {
+        p.trace(v);
+    }
+}
+
 fn inherit_method_context(receiver: &Value, callee: &mut Value) {
-    let (Some(receiver), Some(target)) = (receiver.as_function(), callee.as_function_mut()) else {
+    // `X.call.call(...)`:receiver 与 callee 可能是同一个函数 —— 先在 Ref
+    // 存活期间 clone 出类上下文,再 RefMut,避免 Ref + RefMut 冲突。
+    let Some((brands, keys, superclass, receiver_clone)) = receiver.as_function().map(|r| {
+        (
+            r.private_brands.clone(),
+            r.class_field_keys.clone(),
+            r.superclass.clone(),
+            r.clone(),
+        )
+    }) else {
         return;
     };
-    for (&class_id, &brand) in &receiver.private_brands {
+    let Some(mut target) = callee.as_function_mut() else {
+        return;
+    };
+    for (&class_id, &brand) in &brands {
         target.private_brands.insert(class_id, brand);
     }
-    target.class_field_keys = receiver.class_field_keys.clone();
-    target.superclass = receiver.superclass.clone();
+    target.class_field_keys = keys;
+    target.superclass = superclass;
     if target.name == "<class-static-initializer>" {
-        target.home_object = Some(Box::new(Value::function(receiver.clone())));
+        target.home_object = Some(Box::new(Value::function(receiver_clone)));
     }
 }
 
@@ -13361,8 +13599,8 @@ fn stamp_value_callables(
     seen: &mut std::collections::HashSet<usize>,
 ) {
     let object = match value.data() {
-        ValueData::Function(function) => {
-            let object = function.object.clone();
+        ValueData::Function(_, object) => {
+            let object = object.clone();
             let unstamped = object.borrow().function_realm.is_none();
             if unstamped {
                 object.borrow_mut().function_realm = Some(realm_id);
@@ -13372,7 +13610,7 @@ fn stamp_value_callables(
         ValueData::Object(object) | ValueData::Generator(_, object) => object.clone(),
         _ => return,
     };
-    let identity = Rc::as_ptr(&object) as usize;
+    let identity = object.addr();
     if !seen.insert(identity) {
         return;
     }
@@ -13477,8 +13715,7 @@ fn initialize_function_name_binding(
     let mut target = callee.clone();
     while let Some(bound_target) = target
         .as_function()
-        .and_then(|function| function.bound_target.as_deref())
-        .cloned()
+        .and_then(|function| function.bound_target.clone().map(|b| *b))
     {
         target = bound_target;
     }
@@ -13522,7 +13759,7 @@ impl ToPrimitiveHint {
 fn is_object_like(v: &ValueData) -> bool {
     matches!(
         v,
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
     )
 }
 
@@ -13814,7 +14051,7 @@ fn typeof_(a: Value) -> Value {
         ValueData::Boolean(_) => "boolean",
         ValueData::Number(_) | ValueData::Integer(_) => "number",
         ValueData::String(_) => "string",
-        ValueData::Function(_) => "function",
+        ValueData::Function(..) => "function",
         ValueData::Symbol(_) => "symbol",
         ValueData::BigInt(_) => "bigint",
         ValueData::Object(_) => "object",
@@ -13833,9 +14070,9 @@ pub(crate) fn eq_strict(a: Value, b: Value) -> bool {
         (String(x), String(y)) => x == y,
         (Boolean(x), Boolean(y)) => x == y,
         (Null, Null) | (Undefined, Undefined) => true,
-        (Object(x), Object(y)) => Rc::ptr_eq(x, y),
-        (Function(x), Function(y)) => Rc::ptr_eq(&x.object, &y.object),
-        (Generator(x, _), Generator(y, _)) => Rc::ptr_eq(x, y),
+        (Object(x), Object(y)) => Gc::ptr_eq(x, y),
+        (Function(_, xo), Function(_, yo)) => Gc::ptr_eq(xo, yo),
+        (Generator(x, _), Generator(y, _)) => Gc::ptr_eq(x, y),
         (Symbol(x), Symbol(y)) => x.id == y.id,
         (BigInt(x), BigInt(y)) => x == y,
         (Symbol(_), _) | (_, Symbol(_)) => false,
@@ -13877,7 +14114,7 @@ fn type_tag(v: &ValueData) -> TypeTag {
         String(_) => TypeTag::String,
         Symbol(_) => TypeTag::Symbol,
         BigInt(_) => TypeTag::BigInt,
-        Object(_) | Function(_) | Generator(_, _) => TypeTag::Object,
+        Object(_) | Function(..) | Generator(_, _) => TypeTag::Object,
     }
 }
 
@@ -14496,7 +14733,7 @@ fn get_property_string_checked(
 fn is_object_value(value: &Value) -> bool {
     matches!(
         value.data(),
-        ValueData::Object(_) | ValueData::Function(_) | ValueData::Generator(_, _)
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
     )
 }
 
@@ -14773,7 +15010,7 @@ pub(crate) fn set_property(obj: &Value, key: &Value, value: Value) {
 /// supplies static keys up front, so this only fills computed keys at
 /// runtime).
 fn set_function_name_from_key(function: &mut Value, key: &Value) {
-    let Some(callable) = function.as_function_mut() else {
+    let Some(mut callable) = function.as_function_mut() else {
         return;
     };
     let name = match key.data() {
@@ -14805,7 +15042,7 @@ fn set_function_name_from_key(function: &mut Value, key: &Value) {
 /// for accessors. Applies the prefix + key-derived name only when the function
 /// has no own `name` property.
 fn set_class_element_name(function: &mut Value, key: &Value, prefix: &str) {
-    let Some(callable) = function.as_function_mut() else {
+    let Some(mut callable) = function.as_function_mut() else {
         return;
     };
     // SetFunctionName resolves the key-derived base name first (§9.2.10
@@ -15478,7 +15715,7 @@ pub(crate) fn array_append(arr: &Value, v: Value) {
 pub(crate) fn obj_as_object(v: &Value) -> Option<&js_runtime::object::JsObject> {
     match v.data() {
         ValueData::Object(o) => Some(o),
-        ValueData::Function(function) => Some(&function.object),
+        ValueData::Function(_, object) => Some(object),
         ValueData::Generator(_, object) => Some(object),
         _ => None,
     }

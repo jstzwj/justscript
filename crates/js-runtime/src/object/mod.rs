@@ -16,13 +16,18 @@ pub mod shape;
 pub use property::{Attribute, PropertyDescriptor, PropertyKey};
 pub use shape::{Shape, ShapeProperty, ShapeTransition};
 
+use crate::gc::Gc;
 use crate::value::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-/// A shared, mutable handle to an object on the (future) GC heap.
-pub type JsObject = Rc<RefCell<ObjectData>>;
+/// A shared, mutable handle to an object on the GC heap.
+///
+/// `Gc<ObjectData>`: a stable, non-moving tracing-GC pointer. `borrow()` /
+/// `borrow_mut()` forward to the internal `RefCell`, matching the old
+/// `Rc<RefCell<ObjectData>>` API exactly.
+pub type JsObject = Gc<ObjectData>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConstructorIdentity {
@@ -749,12 +754,14 @@ pub struct ObjectData {
     /// `temporal_rs` algorithms, never by ordinary JS properties. Brand checks
     /// inspect this slot so reflection cannot forge or observe Temporal state.
     pub temporal: Option<TemporalValue>,
-    /// `[[WeakRefTarget]]`. `None` means the receiver is not a WeakRef object;
-    /// a constructed WeakRef stores its target here. The current runtime has no
-    /// tracing garbage collector, so the target remains strongly reachable for
-    /// the lifetime of the wrapper; the slot is still non-reflectable and keeps
-    /// the observable `WeakRef.prototype.deref` brand/identity semantics exact.
+    /// `[[WeakRefTarget]]`. `None` after the tracing GC clears the weak edge
+    /// (target died) — `deref()` then returns `undefined`. Non-reflectable.
     pub weak_ref_target: Option<Value>,
+    /// Real WeakRef brand, independent of `weak_ref_target`: stays `true`
+    /// after the GC clears the target, so `deref` distinguishes "not a
+    /// WeakRef → TypeError" from "target collected → undefined" (`class`
+    /// cannot serve: the prototype object also carries class "WeakRef").
+    pub weak_ref_brand: bool,
     /// `[[CleanupCallback]]` plus `[[Cells]]` for FinalizationRegistry.
     pub finalization_registry: Option<FinalizationRegistryData>,
     /// Map/Set ordered data. This is a true internal slot, never an ordinary
@@ -811,7 +818,7 @@ impl ObjectData {
 
     /// Construct a fresh `JsObject` handle.
     pub fn new_handle() -> JsObject {
-        Rc::new(RefCell::new(ObjectData::new()))
+        Gc::new(ObjectData::new())
     }
 
     pub fn module_namespace(exports: BTreeMap<String, crate::value::Cell>) -> JsObject {
@@ -838,7 +845,7 @@ impl ObjectData {
                 attr: Attribute::read_only(),
             },
         );
-        Rc::new(RefCell::new(object))
+        Gc::new(object)
     }
 
     pub fn promise() -> JsObject {
@@ -848,7 +855,7 @@ impl ObjectData {
             state: PromiseState::Pending,
             reactions: Vec::new(),
         });
-        Rc::new(RefCell::new(object))
+        Gc::new(object)
     }
 
     /// Insert (or replace) a string-keyed property while keeping
