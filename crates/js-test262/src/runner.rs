@@ -599,7 +599,16 @@ fn spawn_execute_one(exe: &Path, root: &Path, path: &Path, variant: Variant) -> 
         .arg(variant.as_str())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        // GC 诊断(JUSTSCRIPT_GC_AUDIT / JUSTSCRIPT_GC_TRACE / GC_DEBUG)时
+        // 透传子进程 stderr,否则静音保持输出紧凑。
+        .stderr(if std::env::var_os("JUSTSCRIPT_GC_AUDIT").is_some()
+            || std::env::var_os("JUSTSCRIPT_GC_TRACE").is_some()
+            || std::env::var_os("GC_DEBUG").is_some()
+        {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::null()
+        });
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return RuntimeOutcome::Incomplete(format!("could not spawn child: {e}")),

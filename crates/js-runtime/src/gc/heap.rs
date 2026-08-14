@@ -43,6 +43,15 @@
 //!
 //! GC 只在安全点触发(mutator 暂停、无活跃 `borrow_mut`),且自动触发
 //! 要求 root provider 已注册 —— 否则单测/非引擎场景会把活对象误回收。
+//!
+//! ## 根集与栈扫描退役(2026-08)
+//!
+//! 精确根(Interpreter frames/jobs/suspended_*/realm/persistent + 额外根
+//! 登记表)已证明完备:`JUSTSCRIPT_GC_AUDIT=strict`(栈命中不保活的
+//! 退役预演)下 test262 双 profile 与基线逐位一致。**保守栈扫描因此
+//! 默认退役** —— `JUSTSCRIPT_STACK_SCAN=1` opt-in(排查新缺口的兜底),
+//! `JUSTSCRIPT_GC_AUDIT=1|strict` 开启双通道审计(见
+//! `conservative_stack_scan`)。
 
 use crate::gc::{
     drop_gcbox, trace_gcbox, weaken_gcbox, Gc, GcBox, GcHeader, GcObject, Visitor, GC_ALIGN,
@@ -1099,20 +1108,30 @@ fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>, mino
     if base == 0 {
         return;
     }
-    // 诊断开关:禁用栈扫描,暴露精确根/Trace 的真实遗漏(ASAN 验证用;
-    // ASAN 的栈 redzone 也与本扫描不兼容)。
-    if std::env::var_os("JUSTSCRIPT_NO_STACK_SCAN").is_some() {
+    // **栈扫描默认退役**(2026-08):精确根已证明完备 —— strict 双门
+    // (`JUSTSCRIPT_GC_AUDIT=strict`,栈命中不保活)下 test262 双 profile
+    // 与基线逐位一致。退役收益:每轮 GC 免建地址表 + 数十 KB 栈扫描,
+    // 且 stale 栈指针不再能延长弱目标寿命(弱语义时序确定性)。
+    //
+    // 重新启用(opt-in):
+    // - `JUSTSCRIPT_STACK_SCAN=1`:恢复保守扫描(新缺口排查的兜底)。
+    // - `JUSTSCRIPT_GC_AUDIT=1|strict`:双通道审计 —— 栈命中但未被精确
+    //   根标记的对象逐个报告(精确根缺口候选;strict 时**不**保活)。
+    //   这是把"精确根完备性"从不可验证的信仰变成可跑的门:新增引擎
+    //   功能后建议 audit 跑一轮全量测试。
+    // - `JUSTSCRIPT_NO_STACK_SCAN=1`:兼容旧开关,no-op(默认已关)。
+    let audit_value = std::env::var("JUSTSCRIPT_GC_AUDIT").unwrap_or_default();
+    let audit = !audit_value.is_empty();
+    let strict = audit_value == "strict";
+    let stack_scan_on = std::env::var_os("JUSTSCRIPT_STACK_SCAN").is_some()
+        || std::env::var_os("JUSTSCRIPT_GC_AUDIT").is_some();
+    if base == 0 || !stack_scan_on {
         return;
     }
     clobber_callee_saved_registers();
-    // `JUSTSCRIPT_GC_AUDIT=1`:双通道审计 —— 栈扫描命中但未被精确根
-    // 标记的对象逐个报告(精确根缺口候选)。这是把"精确根完备性"从
-    // 不可验证的信仰变成可跑的门:全量测试清零 report 后,栈扫描即可
-    // 退役(见模块文档)。注意报告含 stale 栈指针的误报,定位时结合
-    // 用例是否真的解引用判断。
-    let audit = std::env::var_os("JUSTSCRIPT_GC_AUDIT").is_some();
     let mut audit_gaps: Vec<usize> = Vec::new();
     let mut audit_fns: Vec<usize> = Vec::new();
+    let mut audit_slots: Vec<usize> = Vec::new();
     // 排序地址表用于二分精确匹配。minor 只需 young(+dirty old,由
     // visit_gc 过滤,表里可不含 —— 见下)地址:major 需全堆。
     let mut addrs: Vec<usize> = Vec::new();
@@ -1138,19 +1157,29 @@ fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>, mino
         if word != 0 && word & (GC_ALIGN - 1) == 0 && addrs.binary_search(&word).is_ok() {
             hits += 1;
             let header = unsafe { NonNull::new_unchecked(word as *mut GcHeader) };
+            // 双通道审计(`JUSTSCRIPT_GC_AUDIT=1`):栈命中但未被精确根
+            // 标记(标记值非 1)的对象 —— 它此刻**只**被保守栈扫描保活。
+            // 其中可能有 stale 指针(无害多保留),但每一条都是潜在的精确
+            // 根缺口(P0-1 的 test262_done_error 即此类)。目标:清零后
+            // 栈扫描可退役。
+            //
+            // 严格模式(`JUSTSCRIPT_GC_AUDIT=strict`)= 退役预演:仅栈可达
+            // 的对象**不**保活(报告但不标记)。全量测试在此模式下通过 ⇒
+            // 精确根真正完备。
+            let mut stack_only = false;
             if audit {
-                // 双通道审计:栈命中但未被精确根标记(标记值非 1)的对象
-                // —— 它此刻**只**被保守栈扫描保活。其中可能有 stale
-                // 指针(无害多保留),但每一条都是潜在的精确根缺口
-                // (P0-1 的 test262_done_error 即此类)。目标:清零后
-                // 栈扫描可退役。
                 let h = unsafe { header.as_ref() };
                 if !h.is_strongly_marked() {
+                    stack_only = true;
                     audit_gaps.push(word);
                     audit_fns.push(h.trace_fn as usize);
+                    audit_slots.push(sp); // 槽地址:浅(接近 base)=引擎入口
+                                           // 活局部 → 真缺口;深 = stale 残留。
                 }
             }
-            visitor.visit_gc(header);
+            if !(strict && stack_only) {
+                visitor.visit_gc(header);
+            }
         }
         sp += 8;
     }
@@ -1160,8 +1189,14 @@ fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>, mino
             "[gc-audit:{kind}] {} stack-only survivor(s) — exact-root gap candidates:",
             audit_gaps.len()
         );
-        for (a, f) in audit_gaps.iter().zip(audit_fns.iter()).take(16) {
-            eprintln!("  [gc-audit:{kind}]   obj={a:#x} trace_fn={f:#x}");
+        // 最浅槽(最接近 base)持有者的栈回溯:定位"谁在 Rust 局部里持有
+        // 该对象"(需要 debuginfo;release 下符号可能不可用)。
+        if let Some((i, _)) = audit_slots.iter().enumerate().max_by_key(|(_, s)| **s) {
+            let bt = std::backtrace::Backtrace::force_capture();
+            eprintln!("  [gc-audit:{kind}] deepest slot {:#x} backtrace:\n{}", audit_slots[i], bt);
+        }
+        for ((a, f), slot) in audit_gaps.iter().zip(audit_fns.iter()).zip(audit_slots.iter()).take(16) {
+            eprintln!("  [gc-audit:{kind}]   obj={a:#x} trace_fn={f:#x} slot={slot:#x} (base={base:#x}, off={:#x})", base - slot);
         }
         if audit_gaps.len() > 16 {
             eprintln!("  [gc-audit:{kind}]   ... and {} more", audit_gaps.len() - 16);

@@ -97,15 +97,11 @@ assert(sink === (150000 * 149999) / 2);
 /// 持值(map 的结果缓冲等)不在任何根里,彼时回收 = 误回收。必须延迟到
 /// 最外层 opcode 边界(native 链已返回)代为执行。
 ///
-/// 注:ASAN 门跑在 `JUSTSCRIPT_NO_STACK_SCAN=1` 下(栈扫描与 ASAN
-/// redzone 互斥),彼时 map 的 Rust 堆缓冲暴露**既有**精确根缺口
-/// (干净 HEAD 同样复现;native 持值靠栈扫描兜底是既定架构)——本
-/// 测试只验证延迟语义,NO_STACK_SCAN 下跳过。
+/// 此测试同时充当 ASAN + NO_STACK_SCAN 门的安全网:remembered set 持久
+/// 化修复(old cell 的 old→young 边跨轮保活)之后,native 持值场景在
+/// 无栈扫描下同样安全。
 #[test]
 fn gc_inside_native_callback_is_deferred_to_safepoint() {
-    if std::env::var_os("JUSTSCRIPT_NO_STACK_SCAN").is_some() {
-        return;
-    }
     assert!(pass(
         r#"
 const xs = [];

@@ -79,8 +79,13 @@ fn closure_cell_cycle_is_collected() {
 }
 
 /// 记录栈底后,Rust 栈上的局部句柄被保守栈扫描保留。
+/// 栈扫描已默认退役(strict 双门验证精确根完备);此测试验证 opt-in
+/// 通道(`JUSTSCRIPT_STACK_SCAN=1 cargo test`)仍工作。
 #[test]
 fn stack_local_survives_with_stack_scan() {
+    if std::env::var_os("JUSTSCRIPT_STACK_SCAN").is_none() {
+        return;
+    }
     crate::gc::heap::note_stack_base();
     let a = ObjectData::new_handle();
     a.borrow_mut().class = "Keep";
@@ -108,6 +113,9 @@ fn rooted_value_survives() {
 /// —— 指针 payload 在 enum 中的偏移必须落在 8 字节边界。
 #[test]
 fn value_on_stack_survives_stack_scan() {
+    if std::env::var_os("JUSTSCRIPT_STACK_SCAN").is_none() {
+        return;
+    }
     crate::gc::heap::note_stack_base();
     let v = Value::object(ObjectData::new_handle());
     gc();
