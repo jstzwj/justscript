@@ -10219,6 +10219,10 @@ fn collection_object(class: &'static str) -> Value {
             _ => unreachable!("unknown collection class"),
         });
     }
+    // 弱集合进入 GC 弱容器登记表(弱处理阶段只扫这张表)。
+    if matches!(class, "WeakMap" | "WeakSet") {
+        js_runtime::gc::heap::register_weak_container(object.header_ptr());
+    }
     Value::object(object)
 }
 
@@ -20754,13 +20758,53 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
     static ACTIVE_ERROR_REALM: std::cell::RefCell<Option<std::rc::Weak<std::cell::RefCell<js_runtime::realm::Realm>>>> =
         const { std::cell::RefCell::new(None) };
+    /// 所有曾激活过 error-prototype 视图的 realm(Weak:引擎存续期保活)。
+    /// TLS 的单槽视图被后一个引擎覆盖时,前一个引擎的 prototypes 仍需
+    /// 作为 GC 根存活 —— 否则交替执行期间的 GC 会把挂起引擎的对象
+    /// 整体误回收(active 视图是唯一根来源)。
+    static ROOTED_ERROR_REALMS: std::cell::RefCell<Vec<std::rc::Weak<std::cell::RefCell<js_runtime::realm::Realm>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Snapshot the currently bootstrapped realm's native Error prototype map.
 /// Ownership is transferred to `Realm::error_prototypes`; the thread-local is
 /// retained only as the active view used by legacy free error constructors.
 pub(crate) fn snapshot_error_prototypes() -> std::collections::HashMap<String, Value> {
+    ensure_error_prototype_gc_roots();
     ERROR_PROTOTYPES.with(|cell| cell.borrow().clone())
+}
+
+/// 把 thread-local 的 `ERROR_PROTOTYPES` 注册为 GC 额外精确根。这是
+/// Interpreter root provider 覆盖不到的存活面:其 Value 指向的 prototype
+/// 对象若不登记,minor/major GC 会把"只被该 TLS 持有"的 prototype 误回收
+/// (跨 realm 引擎交替时 Realm 自身不可达,恰是这种情况)。
+pub(crate) fn ensure_error_prototype_gc_roots() {
+    // 每线程安装一次:GC 根表本身是 thread-local,进程级 Once(锁)会让
+    // 第二个测试线程误判"已安装"而漏掉本线程的根登记。
+    thread_local! {
+        static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if INSTALLED.with(|i| i.replace(true)) {
+        return;
+    }
+    js_runtime::gc::heap::add_extra_root_tracer(|v| {
+        // 当前视图 + 全部曾激活 realm(Weak 升级成功 = 引擎仍存活)。
+        ERROR_PROTOTYPES.with(|cell| {
+            for value in cell.borrow().values() {
+                v.visit_value(value);
+            }
+        });
+        ROOTED_ERROR_REALMS.with(|realms| {
+            for weak in realms.borrow().iter() {
+                if let Some(realm) = weak.upgrade() {
+                    // 完整 Realm trace(global_object/globals/全部 intrinsic
+                    // 原型):挂起引擎的整个 realm 都必须是活对象。
+                    let guard = realm.borrow();
+                    js_runtime::gc::Trace::trace(&*guard, v);
+                }
+            }
+        });
+    });
 }
 
 /// Select one realm's Error prototype registry as the active view. The weak
@@ -20769,6 +20813,7 @@ pub(crate) fn snapshot_error_prototypes() -> std::collections::HashMap<String, V
 pub(crate) fn activate_error_prototypes(
     realm: &std::rc::Rc<std::cell::RefCell<js_runtime::realm::Realm>>,
 ) {
+    ensure_error_prototype_gc_roots();
     let already_active = ACTIVE_ERROR_REALM.with(|active| {
         active
             .borrow()
@@ -20783,6 +20828,15 @@ pub(crate) fn activate_error_prototypes(
     ERROR_PROTOTYPES.with(|cell| *cell.borrow_mut() = prototypes);
     ACTIVE_ERROR_REALM.with(|active| {
         *active.borrow_mut() = Some(std::rc::Rc::downgrade(realm));
+    });
+    ROOTED_ERROR_REALMS.with(|realms| {
+        let mut realms = realms.borrow_mut();
+        if !realms.iter().any(|w| {
+            w.upgrade()
+                .is_some_and(|r| std::rc::Rc::ptr_eq(&r, realm))
+        }) {
+            realms.push(std::rc::Rc::downgrade(realm));
+        }
     });
 }
 
@@ -21415,6 +21469,7 @@ pub(crate) fn weak_ref_create(target: Value, prototype: Option<Value>) -> Value 
         data.weak_ref_brand = true;
         data.weak_ref_target = Some(target);
     }
+    js_runtime::gc::heap::register_weak_container(object.header_ptr());
     Value::object(object)
 }
 
@@ -21447,6 +21502,7 @@ pub(crate) fn finalization_registry_create(
             registrations: Vec::new(),
         });
     }
+    js_runtime::gc::heap::register_weak_container(object.header_ptr());
     Value::object(object)
 }
 

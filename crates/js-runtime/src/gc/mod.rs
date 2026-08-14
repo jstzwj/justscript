@@ -128,9 +128,22 @@ pub struct GcHeader {
     drop_fn: unsafe fn(NonNull<GcHeader>),
     weaken_fn: unsafe fn(NonNull<GcHeader>, &dyn Fn(&crate::value::Value) -> bool) -> Vec<PendingCleanup>,
     layout: Layout,
-    /// 三色标记(0 = 白/未标记,1 = 灰/已入队,2 = 黑/已完成)+ 预留代/弱位。
+    /// 三色标记(0 = 白/未标记,1 = 精确已入队,3 = 仅栈扫描保留)。
     mark: StdCell<u8>,
+    /// 代别:0 = young(nursery page 内 bump 分配),1 = old。
+    /// non-moving promotion:对象**不移动**,晋升只改此位 + 页归属。
+    gen: StdCell<u8>,
+    /// 写屏障:old 对象被 `borrow_mut` 过(可能写入了新的 young 引用),
+    /// 已进入 remembered set。minor GC 消费后复位。
+    dirty: StdCell<bool>,
+    /// young 对象已存活的 minor GC 轮数(达到晋升年龄即晋升 old)。
+    age: StdCell<u8>,
 }
+
+/// 一个 GC 分配的步进字节数:所有 GcBox 统一 16 字节对齐 —— header
+/// 落在 16 的倍数上,页内可由 `size 向上取整` 线性遍历,且指针低 4 位
+/// 恒 0(保守栈扫描的廉价预过滤)。
+pub(crate) const GC_ALIGN: usize = 16;
 
 impl GcHeader {
     pub(crate) fn mark_white(&self) {
@@ -153,6 +166,35 @@ impl GcHeader {
     pub(crate) fn is_strongly_marked(&self) -> bool {
         matches!(self.mark.get(), 1 | 2)
     }
+    /// 墓碑:payload 已析构、空间随页等待释放。页遍历跳过。
+    pub(crate) fn mark_dead(&self) {
+        self.mark.set(4);
+    }
+    pub(crate) fn is_dead_slot(&self) -> bool {
+        self.mark.get() == 4
+    }
+    pub(crate) fn is_old(&self) -> bool {
+        self.gen.get() != 0
+    }
+    /// 晋升为 old(non-moving:地址不变,仅改代别与页归属)。
+    pub(crate) fn make_old(&self) {
+        self.gen.set(1);
+    }
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.get()
+    }
+    pub(crate) fn set_dirty(&self) {
+        self.dirty.set(true);
+    }
+    pub(crate) fn clear_dirty(&self) {
+        self.dirty.set(false);
+    }
+    pub(crate) fn age(&self) -> u8 {
+        self.age.get()
+    }
+    pub(crate) fn bump_age(&self) {
+        self.age.set(self.age.get().saturating_add(1));
+    }
     /// 驱动该对象的 `Trace::trace`(类型擦除入口)。
     pub(crate) unsafe fn trace(&self, v: &mut dyn Visitor) {
         let hdr = NonNull::from(self);
@@ -165,10 +207,20 @@ impl GcHeader {
     ) -> Vec<PendingCleanup> {
         (self.weaken_fn)(NonNull::from(self), is_dead)
     }
-    /// 析构并释放该对象(类型擦除入口)。
+    /// 析构该对象的 payload(类型擦除入口,**不释放内存**)。释放由调用方
+    /// 按代别处理:老年代 sweep 后用 [`GcHeader::dealloc`],nursery 随页。
     pub(crate) unsafe fn drop_in_place(hdr: NonNull<GcHeader>) {
         let f = (hdr.as_ref()).drop_fn;
         f(hdr);
+    }
+    /// 释放该对象的内存(仅老年代逐对象管理;nursery 页整体释放)。
+    pub(crate) unsafe fn dealloc(hdr: NonNull<GcHeader>) {
+        let layout = hdr.as_ref().layout;
+        std::alloc::dealloc(hdr.as_ptr().cast(), layout);
+    }
+    /// 该 header 的步进字节数(16 对齐)。
+    pub(crate) fn stride(&self) -> usize {
+        (self.layout.size() + GC_ALIGN - 1) & !(GC_ALIGN - 1)
     }
 }
 
@@ -202,12 +254,12 @@ unsafe fn weaken_gcbox<T: GcObject + 'static>(
     }
 }
 
-/// 类型擦除的析构:先 drop `T`,再释放 `GcBox<T>` 内存。
+/// 类型擦除的析构:只 drop `T`(payload),**不释放内存** —— 内存释放由
+/// 调用方决定:老年代逐对象管理在 sweep 后用 header 里的 `layout`
+/// dealloc;nursery 对象随页统一释放(见 `heap`)。
 unsafe fn drop_gcbox<T: GcObject + 'static>(hdr: NonNull<GcHeader>) {
-    let layout = Layout::new::<GcBox<T>>();
     let b = hdr.as_ptr().cast::<GcBox<T>>();
     std::ptr::drop_in_place(&mut (*b).cell);
-    std::alloc::dealloc(b.cast::<u8>(), layout);
 }
 
 // ===== Gc<T> 智能指针 =====
@@ -231,8 +283,12 @@ impl<T: GcObject + 'static> Gc<T> {
         unsafe { self.ptr.as_ref() }.cell.borrow()
     }
 
-    /// 可变借用(转发到内部 `RefCell`)。
+    /// 可变借用(转发到内部 `RefCell`)。附**粗粒度写屏障**:old 对象的
+    /// 任何可变借用都视为"可能写入了新的 young 引用",进入 remembered
+    /// set 供 minor GC 穿透(无 exact-field barrier —— Rust 的 DerefMut
+    /// 无法拦截字段级写入,过度保守但完备:所有修改必经 borrow_mut)。
     pub fn borrow_mut(&self) -> GcRefMut<'_, T> {
+        heap::write_barrier(self.header_ptr());
         unsafe { self.ptr.as_ref() }.cell.borrow_mut()
     }
 

@@ -6,7 +6,7 @@
 //! (ROOT_STACK)—— 这正好让"不可达即回收"的断言不受保守栈扫描的
 //! 多保留影响。需要保留语义的测试显式调用 `note_stack_base()`。
 
-use crate::gc::heap::{gc, GcHeap};
+use crate::gc::heap::{gc, gc_minor, GcHeap};
 use crate::object::ObjectData;
 use crate::value::{Cell, JsFunction, Value};
 
@@ -132,6 +132,8 @@ fn weak_ref_target_cleared_when_target_dead() {
         w.class = "WeakRef";
         w.weak_ref_target = Some(Value::object(target));
     }
+    // 直接构造弱槽须同步登记(引擎侧由 weak_ref_create 完成)。
+    crate::gc::heap::register_weak_container(wrapper.header_ptr());
     push_root(Value::object(wrapper.clone()));
     gc();
     // wrapper 活着,但弱目标已被回收、弱边被清空。
@@ -147,6 +149,7 @@ fn weak_ref_target_kept_when_target_alive() {
     target.borrow_mut().class = "Alive";
     wrapper.borrow_mut().class = "WeakRef";
     wrapper.borrow_mut().weak_ref_target = Some(Value::object(target.clone()));
+    crate::gc::heap::register_weak_container(wrapper.header_ptr());
     push_root(Value::object(wrapper.clone()));
     push_root(Value::object(target));
     gc();
@@ -167,6 +170,7 @@ fn weak_map_entry_dropped_when_key_dead() {
             Value::object(key),
             Value::object(val),
         ))]));
+        crate::gc::heap::register_weak_container(map.header_ptr());
     }
     let before = GcHeap::allocation_count();
     push_root(Value::object(map.clone()));
@@ -193,6 +197,7 @@ fn weak_set_entry_dropped_when_element_dead() {
         set.borrow_mut().collection = Some(CollectionData::WeakSet(vec![Some(Value::object(
             element,
         ))]));
+        crate::gc::heap::register_weak_container(set.header_ptr());
     }
     push_root(Value::object(set.clone()));
     gc();
@@ -213,6 +218,7 @@ fn finalization_registry_cells_are_collected() {
         let dead_target = ObjectData::new_handle();
         let live_target = ObjectData::new_handle();
         let dead_token = ObjectData::new_handle();
+        crate::gc::heap::register_weak_container(registry.header_ptr());
         registry.borrow_mut().finalization_registry = Some(FinalizationRegistryData {
             cleanup_callback: callback.clone(),
             registrations: vec![
@@ -253,4 +259,124 @@ fn finalization_registry_cells_are_collected() {
     ));
     pop_root();
     pop_root();
+}
+
+// ===== Phase 2:分代专项 =====
+
+/// minor GC 即可回收无根 young 对象(不等 major)。
+#[test]
+fn minor_collects_young_garbage() {
+    let before = GcHeap::allocation_count();
+    {
+        let garbage = ObjectData::new_handle();
+        garbage.borrow_mut().class = "Garbage";
+    }
+    gc_minor();
+    assert_eq!(GcHeap::allocation_count(), before);
+}
+
+/// 存活 minor 轮数达到晋升年龄 → 对象就地晋升为 old(non-moving)。
+#[test]
+fn objects_promote_after_surviving_two_minors() {
+    let obj = ObjectData::new_handle();
+    obj.borrow_mut().class = "Survivor";
+    push_root(Value::object(obj.clone()));
+    gc_minor(); // age 1:仍 young。
+    assert!(!obj_is_old(&obj));
+    gc_minor(); // age 2 ≥ PROMO_AGE 且无 young 子引用 → 晋升。
+    assert!(obj_is_old(&obj));
+    assert!(GcHeap::promoted_total() >= 1);
+    // 晋升后地址不变(non-moving)。
+    assert_eq!(obj.borrow().class, "Survivor");
+    pop_root();
+}
+
+/// 高存活率页整页晋升(page promotion):live ratio 超阈值时第一轮即晋升。
+#[test]
+fn dense_page_promotes_wholesale() {
+    let mut keep = Vec::new();
+    for _ in 0..600 {
+        let obj = ObjectData::new_handle();
+        obj.borrow_mut().class = "Dense";
+        push_root(Value::object(obj.clone()));
+        keep.push(obj);
+    }
+    let before = GcHeap::page_promotion_total();
+    gc_minor(); // 全存活 → 满页 live ratio 100% ≥ 阈值 → 整页晋升。
+    assert!(GcHeap::page_promotion_total() > before);
+    // 尾部未满页(live ratio 不足)不整页晋升,但其对象第二轮达到晋升年龄。
+    gc_minor();
+    assert!(keep.iter().all(|o| obj_is_old(o)));
+    for _ in keep {
+        pop_root();
+    }
+}
+
+/// 写屏障完备性:old 对象经 borrow_mut 写入 young 引用后,minor GC 必须
+/// 经 remembered set 保住该 young 对象(young 无独立根)。
+#[test]
+fn write_barrier_keeps_young_referenced_by_old() {
+    let holder = ObjectData::new_handle();
+    push_root(Value::object(holder.clone()));
+    gc_minor();
+    gc_minor(); // holder 晋升 old。
+    assert!(obj_is_old(&holder));
+    {
+        let young = ObjectData::new_handle();
+        young.borrow_mut().class = "Kept";
+        // old → young 写入:粗粒度写屏障把 holder 记入 remembered set。
+        holder.borrow_mut().slots.push(Value::object(young));
+    }
+    gc_minor();
+    let slots = holder.borrow();
+    assert_eq!(slots.slots.len(), 1);
+    match slots.slots[0].data() {
+        crate::value::ValueData::Object(o) => {
+            assert_eq!(o.borrow().class, "Kept");
+        }
+        other => panic!("expected object, got {other:?}"),
+    }
+    drop(slots);
+    pop_root();
+}
+
+/// old 对象(含滞留 nursery 页的晋升对象)不参与 minor,多轮 minor 后仍可用。
+#[test]
+fn old_objects_survive_minors_without_remarking() {
+    let obj = ObjectData::new_handle();
+    obj.borrow_mut().class = "Ancient";
+    push_root(Value::object(obj.clone()));
+    gc_minor();
+    gc_minor(); // 晋升(old 且无 dirty → 之后 minor 不再标记它)。
+    for _ in 0..5 {
+        let _churn = ObjectData::new_handle(); // young 垃圾。
+        gc_minor();
+    }
+    assert_eq!(obj.borrow().class, "Ancient");
+    pop_root();
+}
+
+/// minor GC 同样清理指向 young 死目标的弱边(不能等 major,否则弱边悬垂)。
+#[test]
+fn minor_clears_weak_edges_to_young_targets() {
+    let wrapper = ObjectData::new_handle();
+    wrapper.borrow_mut().class = "WeakRef";
+    crate::gc::heap::register_weak_container(wrapper.header_ptr());
+    push_root(Value::object(wrapper.clone()));
+    gc_minor();
+    gc_minor(); // wrapper 晋升 old。
+    {
+        let target = ObjectData::new_handle();
+        let mut w = wrapper.borrow_mut(); // 写屏障:old 容器写 young 弱目标。
+        w.weak_ref_brand = true;
+        w.weak_ref_target = Some(Value::object(target));
+    }
+    gc_minor();
+    assert!(wrapper.borrow().weak_ref_target.is_none());
+    pop_root();
+}
+
+fn obj_is_old(obj: &crate::object::JsObject) -> bool {
+    let hdr = obj.header_ptr();
+    unsafe { hdr.as_ref().is_old() }
 }

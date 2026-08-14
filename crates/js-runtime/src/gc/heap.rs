@@ -1,32 +1,84 @@
-//! GC 堆:线程局部分配器 + mark-sweep 回收器。
+//! GC 堆:线程局部**分代**分配器 + non-moving mark-sweep 回收器。
 //!
 //! JustScript 单线程执行,整个引擎共享一个 thread-local [`GcHeap`]。
 //!
-//! ## 回收算法(non-moving mark-sweep)
+//! ## 堆布局(Phase 2:分代)
 //!
-//! 1. **clear**:全部已登记 header 复位为白;
-//! 2. **mark**(两遍):精确根(临时根 + root provider + cleanup 队列)先行
-//!    BFS,标记值 1(强可达);随后保守栈扫描,命中且未被精确标记的对象标
-//!    `STACK_ONLY`(3)—— sweep 保留(指针可能真实活跃)但**不构成强可达**,
-//!    弱引用语义只认精确根(栈上 stale 指针不得延长弱目标寿命);
-//! 2.5. **弱边处理**:遍历已标记对象驱动 `Trace::process_weak`,清除指向
-//!    已死目标(未被强标记)的弱边,FinalizationRegistry cell 进入 cleanup
-//!    队列(由解释器在 opcode 边界触发回调);
-//! 3. **sweep**:未标记的 `GcHeader::drop_in_place` 释放,标记的复位为白
-//!    留待下轮。
+//! ```text
+//! new object ──→ Nursery pages(256KiB,bump 分配,快路径无锁)
+//!                │  minor GC:只标 young(精确根 + remembered set 穿透)
+//!                │  存活 age ≥ PROMO_AGE,或页 live ratio ≥ 阈值 → 整页晋升
+//!                ▼
+//!               Old(逐对象 std::alloc + 已晋升整页)
+//!                │  major GC:全堆 mark-sweep + 弱边处理
+//!                ▼
+//! ```
+//!
+//! **non-moving promotion**:对象地址永不改变,晋升只是 `gen` 位翻转 +
+//! 页归属转移。年轻对象同样不可移动 —— 持有 young 指针的地方(Rust 栈、
+//! `Vec<Value>`、宿主字段)无法枚举更新,这是与 V8 scavenger 的核心差异
+//! (V8 MinorMS 路线)。
+//!
+//! ## 写屏障
+//!
+//! 粗粒度:`Gc::borrow_mut` 把 old 对象标 dirty 并压入 remembered set
+//! (Rust 的 `DerefMut` 无法拦截字段级写入;所有修改必经 `borrow_mut`,
+//! 过度保守但完备)。minor GC 穿透 remembered 对象找 young 引用;消费后
+//! 复位 dirty。
+//!
+//! ## 回收算法
+//!
+//! **minor**(cheap,频繁):
+//! 1. clear:nursery 页 + remembered 对象复位白;
+//! 2. mark:精确根 + 栈扫描(nursery 地址表)标 young;`visit_gc` 遇到
+//!    非 dirty 的 old 直接跳过(**绝大多数 GC 根本不扫老年代** —— 分代
+//!    假设的核心收益),dirty old 穿透 trace;
+//! 3. 弱边处理(仅 weak 容器登记表,目标限 young-and-dead);
+//! 4. 页结算:dead 对象析构(不释放,空间随页);全死页释放;存活对象
+//!    age+1,达到晋升年龄或页 live ratio 超阈值 → 整页晋升 old。
+//!
+//! **major**(罕见):全堆(两代)mark-sweep,Phase 1 的两遍 mark(精确
+//! 1 / STACK_ONLY 3)+ 弱边处理(弱语义只认精确根)+ 全量 sweep;nursery
+//! 幸存者全部晋升。
 //!
 //! GC 只在安全点触发(mutator 暂停、无活跃 `borrow_mut`),且自动触发
 //! 要求 root provider 已注册 —— 否则单测/非引擎场景会把活对象误回收。
-//!
-//! ## Phase 2(分代)
-//!
-//! 年轻代 arena + bump 分配,老年代 free-list;写屏障维护 card table /
-//! remembered set;promotion(含 page promotion);minor/major GC 分离。
 
-use crate::gc::{drop_gcbox, trace_gcbox, weaken_gcbox, Gc, GcBox, GcHeader, GcObject, Visitor};
+use crate::gc::{
+    drop_gcbox, trace_gcbox, weaken_gcbox, Gc, GcBox, GcHeader, GcObject, Visitor, GC_ALIGN,
+};
 use std::alloc::Layout;
 use std::cell::{Cell as StdCell, RefCell};
 use std::ptr::{self, NonNull};
+
+// ===== 分代参数 =====
+
+/// nursery 页大小。
+const PAGE_SIZE: usize = 256 << 10;
+/// 步进超过此值的对象不进 nursery(避免页碎片),直接老年代逐对象分配。
+const LARGE_STRIDE: usize = PAGE_SIZE / 8;
+/// nursery 自上次 minor GC 的分配字节数达到此值 → 触发 minor。
+const NURSERY_LIMIT: usize = 4 << 20;
+/// young 对象存活 minor GC 轮数达到此值 → 晋升。
+const PROMO_AGE: u8 = 2;
+/// 页 live 字节占比达到此比例(%)→ 整页晋升(page promotion)。
+const PAGE_PROMO_RATIO: usize = 50;
+/// 老年代字节数达到此值 → 触发 major。
+const DEFAULT_MAJOR_THRESHOLD: usize = 32 << 20;
+
+// ===== 分配:nursery bump + 老年代逐对象 =====
+
+thread_local! {
+    /// bump 快路径缓存(active nursery 页的 top;0 = 无 active 页)。
+    /// 无 `RefCell`、无 Vec push:快路径只是一次 TLS 读 + 指针加法。
+    static BUMP_TOP: StdCell<usize> = const { StdCell::new(0) };
+    /// active 页的分配上限(base + cap)。
+    static BUMP_LIMIT: StdCell<usize> = const { StdCell::new(0) };
+    /// active 页基址与 `page.used` Cell 的地址 —— 让 `freeze_active_page`
+    /// 不经 `HEAP`(GC 期间 HEAP 已被 `borrow_mut`,再 borrow 会死锁)。
+    static BUMP_BASE: StdCell<usize> = const { StdCell::new(0) };
+    static BUMP_USED_PTR: StdCell<usize> = const { StdCell::new(0) };
+}
 
 /// 分配并登记一个 `GcBox<T>`,返回其 `Gc<T>` 句柄。
 ///
@@ -37,6 +89,47 @@ use std::ptr::{self, NonNull};
 pub(crate) fn alloc<T: GcObject + 'static>(value: T) -> Gc<T> {
     let layout = Layout::new::<GcBox<T>>();
     debug_assert!(layout.size() > 0);
+    let stride = (layout.size() + GC_ALIGN - 1) & !(GC_ALIGN - 1);
+    // 对齐超限的对象走老年代逐对象路径(std::alloc 满足任意 align)。
+    if layout.align() > GC_ALIGN || stride > LARGE_STRIDE {
+        return alloc_old(layout, value);
+    }
+    let top = BUMP_TOP.with(|t| t.get());
+    let limit = BUMP_LIMIT.with(|l| l.get());
+    let raw = if top != 0 && top + stride <= limit {
+        BUMP_TOP.with(|t| t.set(top + stride));
+        top as *mut GcBox<T>
+    } else {
+        // 慢路径:开新页(冻结当前 active 页),再重试一次 bump。
+        let top = open_new_page(stride);
+        if top == 0 {
+            return alloc_old(layout, value);
+        }
+        BUMP_TOP.with(|t| t.set(top + stride));
+        top as *mut GcBox<T>
+    };
+    unsafe {
+        ptr::write(
+            &mut (*raw).header,
+            GcHeader {
+                trace_fn: trace_gcbox::<T>,
+                drop_fn: drop_gcbox::<T>,
+                weaken_fn: weaken_gcbox::<T>,
+                layout,
+                mark: StdCell::new(0),
+                gen: StdCell::new(0),
+                dirty: StdCell::new(false),
+                age: StdCell::new(0),
+            },
+        );
+        ptr::write(&mut (*raw).cell, RefCell::new(value));
+    }
+    let nn = unsafe { NonNull::new_unchecked(raw) };
+    Gc::from_raw(nn)
+}
+
+/// 老年代逐对象分配(大对象 / 超对齐对象)。
+fn alloc_old<T: GcObject + 'static>(layout: Layout, value: T) -> Gc<T> {
     let raw = unsafe { std::alloc::alloc(layout) as *mut GcBox<T> };
     if raw.is_null() {
         std::alloc::handle_alloc_error(layout);
@@ -50,34 +143,123 @@ pub(crate) fn alloc<T: GcObject + 'static>(value: T) -> Gc<T> {
                 weaken_fn: weaken_gcbox::<T>,
                 layout,
                 mark: StdCell::new(0),
+                // 逐对象路径直接归老年代:不进 nursery,无晋升过程。
+                gen: StdCell::new(1),
+                dirty: StdCell::new(false),
+                age: StdCell::new(0),
             },
         );
         ptr::write(&mut (*raw).cell, RefCell::new(value));
     }
     let nn = unsafe { NonNull::new_unchecked(raw) };
-    record(nn.cast(), layout.size());
+    let hdr = nn.cast();
+    HEAP.with(|h| {
+        let mut h = h.borrow_mut();
+        h.old_allocations.push(hdr);
+        h.old_bytes += (layout.size() + GC_ALIGN - 1) & !(GC_ALIGN - 1);
+    });
+    // 构造期的 value 可能引用既有 young 对象 —— old→young 边必须在
+    // remembered set 里(minor 的无条件扫描才能发现这些子引用)。
+    unsafe { hdr.as_ref() }.set_dirty();
+    REMEMBERED.with(|r| r.borrow_mut().push(hdr));
     Gc::from_raw(nn)
 }
 
-/// 安全点 GC 检查:仅在**最外层**字节码 dispatch 的 opcode 边界调用
-/// (上一个 opcode 已完成、下一个未开始 —— 任何 native 持值链都已返回,
-/// Interpreter 的 frames/persistent/realm 是完备的精确根)。
-pub fn maybe_collect() {
-    HEAP.with(|h| {
-        let mut h = h.borrow_mut();
-        if h.bytes_since_gc >= h.threshold && root_providers_active() && native_depth() == 0 {
-            h.collect();
-        }
-    });
+/// 冻结当前 active 页(把 TLS bump 指针固化回页记录)。GC 与开新页前
+/// 调用。经 TLS 里的 `used` Cell 地址直写,不经 `HEAP` —— GC 期间 HEAP
+/// 已被 `borrow_mut`。
+fn freeze_active_page() {
+    let top = BUMP_TOP.with(|t| t.get());
+    if top == 0 {
+        return; // 无 active 页。
+    }
+    let base = BUMP_BASE.with(|b| b.get());
+    let used_ptr = BUMP_USED_PTR.with(|p| p.get()) as *const StdCell<usize>;
+    debug_assert!(top >= base && top <= base + PAGE_SIZE);
+    unsafe { (*used_ptr).set(top - base) };
 }
 
-/// 登记一个已分配的 header 供将来 sweep。
-pub(crate) fn record(header: NonNull<GcHeader>, size: usize) {
+/// 开一个新的 nursery 页并设为 active,返回新 top(0 = 无法容纳,调用方
+/// 应回退老年代路径)。
+fn open_new_page(stride: usize) -> usize {
+    if stride > PAGE_SIZE {
+        return 0;
+    }
+    freeze_active_page();
+    let layout = Layout::from_size_align(PAGE_SIZE, GC_ALIGN).expect("page layout");
+    let base = unsafe { std::alloc::alloc(layout) };
+    if base.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    let base_addr = base as usize;
     HEAP.with(|h| {
         let mut h = h.borrow_mut();
-        h.allocations.push(header);
-        h.bytes_since_gc += size;
+        h.allocated_since_minor += PAGE_SIZE;
+        h.pages.push(Page {
+            base: unsafe { NonNull::new_unchecked(base) },
+            used: StdCell::new(0),
+            cap: PAGE_SIZE,
+        });
+        // push 之后取地址(Vec realloc 可能移动 Page;此指针在下一次
+        // open_new_page 的 freeze 后即失效重设)。
+        let page = h.pages.last().expect("just pushed");
+        BUMP_USED_PTR.with(|p| p.set(&page.used as *const StdCell<usize> as usize));
     });
+    BUMP_BASE.with(|b| b.set(base_addr));
+    BUMP_TOP.with(|t| t.set(base_addr));
+    BUMP_LIMIT.with(|l| l.set(base_addr + PAGE_SIZE));
+    base_addr
+}
+
+/// 一个 nursery/晋升页:bump 分配区域 `[base, base+used)` 可线性遍历
+/// (对象 16 对齐,header 自带 stride)。
+struct Page {
+    base: NonNull<u8>,
+    used: StdCell<usize>,
+    cap: usize,
+}
+
+impl Page {
+    /// 遍历页内全部**存活槽位**的对象 header(墓碑槽跳过,但 stride 仍读
+    /// 得到 —— header 不因析构消失)。
+    fn for_each<F: FnMut(&GcHeader)>(&self, mut f: F) {
+        let base = self.base.as_ptr() as usize;
+        let mut off = 0;
+        let used = self.used.get();
+        while off < used {
+            let hdr = unsafe { &*((base + off) as *const GcHeader) };
+            if !hdr.is_dead_slot() {
+                f(hdr);
+            }
+            off += hdr.stride();
+        }
+    }
+
+    fn dealloc(self) {
+        unsafe {
+            std::alloc::dealloc(
+                self.base.as_ptr(),
+                Layout::from_size_align(self.cap, GC_ALIGN).unwrap(),
+            );
+        }
+    }
+}
+
+/// 写屏障(粗粒度):old 对象的可变借用进入 remembered set。young 对象
+/// 不记录 —— minor 每轮全扫 nursery。O(1)(dirty 位去重,TLS 只在首次)。
+pub(crate) fn write_barrier(hdr: NonNull<GcHeader>) {
+    let h = unsafe { hdr.as_ref() };
+    if h.is_old() && !h.is_dirty() {
+        h.set_dirty();
+        REMEMBERED.with(|r| r.borrow_mut().push(hdr));
+    }
+}
+
+/// 弱容器登记:持弱边槽(WeakRef/WeakMap/WeakSet/FinalizationRegistry)
+/// 的对象在此登记,GC 弱处理阶段只扫这张表(而非全堆)。槽由少数内部
+/// 构造点设置,登记点与之同步。
+pub fn register_weak_container(hdr: NonNull<GcHeader>) {
+    WEAK_CONTAINERS.with(|w| w.borrow_mut().push(hdr));
 }
 
 // ===== root provider(Interpreter 注册持久根,栈式)=====
@@ -107,6 +289,21 @@ pub fn pop_root_provider() {
 
 fn root_providers_active() -> bool {
     ROOT_PROVIDERS.with(|p| !p.borrow().is_empty())
+}
+
+// ===== 额外精确根(thread-local 侧持有的 GC 值)=====
+
+thread_local! {
+    /// 额外根遍历器:供宿主(js-vm)登记**不在 Interpreter 里、而在
+    /// thread-local 容器中**的 GC 值 —— Interpreter 的 root provider 覆盖
+    /// 不到它们,漏登记 = 下一次 GC 误回收(活对象 UAF)。
+    static EXTRA_ROOT_TRACERS: RefCell<Vec<Box<dyn Fn(&mut dyn Visitor)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// 登记一个额外精确根遍历器(幂等场景由调用方保证;通常进程内一次)。
+pub fn add_extra_root_tracer(f: impl Fn(&mut dyn Visitor) + 'static) {
+    EXTRA_ROOT_TRACERS.with(|t| t.borrow_mut().push(Box::new(f)));
 }
 
 // ===== native 重入深度(native 持值保护)=====
@@ -145,16 +342,22 @@ pub(crate) fn native_depth() -> u32 {
 
 // ===== 收集器 =====
 
-/// mark 阶段的遍历器:标记入队,由 `collect` 的工作队列驱动 `Trace`。
+/// mark 阶段的遍历器:标记入队,由工作队列驱动 `Trace`。
 /// `mark_value` 区分标记来源:1 = 精确根(强可达),3 = 仅栈扫描保留。
+/// `minor` 模式下 old 对象仅当 dirty(remembered)时被穿透,其余跳过
+/// —— 老年代不参与 young 的可达性闭包。
 struct MarkingVisitor<'a> {
     queue: &'a mut Vec<NonNull<GcHeader>>,
     mark_value: u8,
+    minor: bool,
 }
 
 impl Visitor for MarkingVisitor<'_> {
     fn visit_gc(&mut self, header: NonNull<GcHeader>) {
         let h = unsafe { header.as_ref() };
+        if self.minor && h.is_old() && !h.is_dirty() {
+            return;
+        }
         if !h.is_marked() {
             h.mark.set(self.mark_value);
             self.queue.push(header);
@@ -163,42 +366,117 @@ impl Visitor for MarkingVisitor<'_> {
 }
 
 /// 排空 mark 工作队列(驱动的子对象继承同一标记来源)。
-fn drain_mark_queue(queue: &mut Vec<NonNull<GcHeader>>, mark_value: u8) {
+fn drain_mark_queue(queue: &mut Vec<NonNull<GcHeader>>, mark_value: u8, minor: bool) {
     while let Some(h) = queue.pop() {
-        unsafe { h.as_ref().trace(&mut MarkingVisitor { queue, mark_value }) };
+        unsafe {
+            h.as_ref()
+                .trace(&mut MarkingVisitor { queue, mark_value, minor })
+        };
     }
 }
 
-/// GC 堆。持有全部分配记录与回收配置。诊断方法(`allocation_count` /
-/// `collected_total`)供测试与引擎层观察堆状态。
+/// 晋升探针:对象是否持有 young 直接子引用。只看一层(间接子引用由
+/// 各自对象的同款检查覆盖)。non-moving 分代的正确性关键 —— 晋升持有
+/// young 引用的对象会丢失 old→young 边(young→young 写入无屏障)。
+struct HasYoungChild {
+    found: bool,
+}
+
+impl Visitor for HasYoungChild {
+    fn visit_gc(&mut self, header: NonNull<GcHeader>) {
+        if !unsafe { header.as_ref() }.is_old() {
+            self.found = true;
+        }
+    }
+}
+
+fn has_young_child(hdr: &GcHeader) -> bool {
+    let mut probe = HasYoungChild { found: false };
+    unsafe { hdr.trace(&mut probe) };
+    probe.found
+}
+
+/// 把全部精确根(ROOT_STACK + providers + cleanup 队列)喂给 visitor。
+fn visit_precise_roots(queue: &mut Vec<NonNull<GcHeader>>, minor: bool) {
+    let mut visitor = MarkingVisitor { queue, mark_value: 1, minor };
+    crate::gc::root::with_roots(|roots| {
+        for v in roots {
+            visitor.visit_value(v);
+        }
+    });
+    ROOT_PROVIDERS.with(|p| {
+        for (addr, f) in p.borrow().iter() {
+            f(*addr, &mut visitor);
+        }
+    });
+    PENDING_FINALIZATION.with(|p| {
+        for (callback, held) in p.borrow().iter() {
+            visitor.visit_value(callback);
+            visitor.visit_value(held);
+        }
+    });
+    EXTRA_ROOT_TRACERS.with(|t| {
+        for f in t.borrow().iter() {
+            f(&mut visitor);
+        }
+    });
+}
+
+/// GC 堆。持有分代分配记录与回收配置。
 pub struct GcHeap {
-    pub(crate) allocations: Vec<NonNull<GcHeader>>,
-    pub(crate) bytes_since_gc: usize,
-    /// 触发 GC 的字节数阈值。默认 16MiB;`usize::MAX` 表示永不自动触发。
-    pub(crate) threshold: usize,
-    /// 诊断:累计回收的对象数。
+    /// nursery 页(active 页在末尾;GC 后全部冻结)。
+    pub(crate) pages: Vec<Page>,
+    /// 已晋升的整页(对象 gen=old,页空间不再 bump)。
+    pub(crate) old_pages: Vec<Page>,
+    /// 老年代逐对象管理(大对象 / 超对齐)。
+    pub(crate) old_allocations: Vec<NonNull<GcHeader>>,
+    pub(crate) old_bytes: usize,
+    /// 自上次 minor 以来的**新增**分配字节(页粒度计数,open_new_page 时
+    /// += PAGE_SIZE)。不能用 pages.used 求和替代 —— 冻结保留页的 used
+    /// 不会随 minor 消失,求和会让触发条件永远为真(每 opcode 一轮 minor)。
+    pub(crate) allocated_since_minor: usize,
+    /// 触发 major 的老年代字节阈值;`usize::MAX` = 永不自动触发。
+    pub(crate) major_threshold: usize,
+    /// 诊断:累计回收对象数 / minor 轮数 / 晋升对象数 / 页晋升数。
     pub(crate) collected_count: usize,
+    pub(crate) minor_count: usize,
+    pub(crate) promoted_count: usize,
+    pub(crate) page_promoted_count: usize,
 }
 
 impl GcHeap {
     fn new() -> GcHeap {
         // 诊断开关:`JUSTSCRIPT_GC_OFF=1` 禁用自动回收(隔离 GC 引入的故障)。
-        let threshold = if std::env::var_os("JUSTSCRIPT_GC_OFF").is_some() {
+        let major_threshold = if std::env::var_os("JUSTSCRIPT_GC_OFF").is_some() {
             usize::MAX
         } else {
-            DEFAULT_THRESHOLD
+            DEFAULT_MAJOR_THRESHOLD
         };
         GcHeap {
-            allocations: Vec::new(),
-            bytes_since_gc: 0,
-            threshold,
+            pages: Vec::new(),
+            old_pages: Vec::new(),
+            old_allocations: Vec::new(),
+            old_bytes: 0,
+            allocated_since_minor: 0,
+            major_threshold,
             collected_count: 0,
+            minor_count: 0,
+            promoted_count: 0,
+            page_promoted_count: 0,
         }
     }
 
-    /// 当前登记的分配数(测试/诊断用)。
+    /// 当前存活的分配对象数(测试/诊断用;遍历页,低频调用)。
     pub fn allocation_count() -> usize {
-        HEAP.with(|h| h.borrow().allocations.len())
+        freeze_active_page(); // active 页的 bump 进度固化后方可遍历。
+        HEAP.with(|h| {
+            let h = h.borrow();
+            let mut n = h.old_allocations.len();
+            for p in h.pages.iter().chain(h.old_pages.iter()) {
+                p.for_each(|_| n += 1);
+            }
+            n
+        })
     }
 
     /// 累计回收的对象数(测试/诊断用)。
@@ -206,99 +484,318 @@ impl GcHeap {
         HEAP.with(|h| h.borrow().collected_count)
     }
 
-    /// 弱边处理:遍历所有**已标记**对象,驱动 `Trace::process_weak` 清除
-    /// 指向已死目标的弱边,汇总 FinalizationRegistry cleanup 项。
-    fn process_weak_edges(&self) -> Vec<crate::gc::PendingCleanup> {
-        let mut pending = Vec::new();
-        for h in &self.allocations {
-            let hdr = unsafe { h.as_ref() };
-            if !hdr.is_marked() {
-                continue;
-            }
-            let is_dead = |v: &crate::value::Value| -> bool {
-                weak_target_header(v)
-                    .map(|h| !unsafe { h.as_ref() }.is_strongly_marked())
-                    .unwrap_or(false)
-            };
-            pending.extend(unsafe { hdr.weaken(&is_dead) });
-        }
-        pending
+    /// 累计 minor GC 轮数(测试/诊断用)。
+    pub fn minor_gc_count() -> usize {
+        HEAP.with(|h| h.borrow().minor_count)
     }
 
-    /// mark-sweep 回收一轮。
-    pub fn collect(&mut self) {
-        if self.allocations.is_empty() {
-            return;
+    /// 累计晋升对象数(测试/诊断用)。
+    pub fn promoted_total() -> usize {
+        HEAP.with(|h| h.borrow().promoted_count)
+    }
+
+    /// 累计整页晋升次数(测试/诊断用)。
+    pub fn page_promotion_total() -> usize {
+        HEAP.with(|h| h.borrow().page_promoted_count)
+    }
+
+    /// nursery 自上次 minor 以来的新增分配字节(页粒度 + active 页差值)。
+    fn nursery_allocated(&self) -> usize {
+        let mut total = self.allocated_since_minor;
+        // active 页尚未计入的 bump 进度。
+        let top = BUMP_TOP.with(|t| t.get());
+        if top != 0 {
+            if let Some(page) = self.pages.last() {
+                let base = page.base.as_ptr() as usize;
+                if top > base && top - base > page.used.get() {
+                    total += top - base - page.used.get();
+                }
+            }
         }
-        // 1. clear:全部复位白。
-        for h in &self.allocations {
-            unsafe { h.as_ref() }.mark_white();
+        total
+    }
+
+    // ===== minor GC =====
+
+    /// 年轻代回收:只标 young(remembered old 穿透),页结算 + 晋升。
+    pub fn collect_minor(&mut self) {
+        freeze_active_page();
+        self.minor_count += 1;
+        // 1. clear:nursery 全对象 + remembered 对象复位白。
+        for p in &self.pages {
+            p.for_each(|h| h.mark_white());
         }
-        // 2. mark:分两遍 ——
-        // 2a. 精确根(ROOT_STACK + root providers + 未触发的 cleanup 队列)
-        //     先行,标记值 1(强可达)。cleanup 队列是 Rust 侧持有的 GC 值,
-        //     不入根的话跨轮 GC 会误回收。
+        REMEMBERED.with(|r| {
+            for hdr in r.borrow().iter() {
+                unsafe { hdr.as_ref() }.mark_white();
+            }
+        });
+        // 2. mark:精确根 → young 闭包。**remembered set 无条件扫描**
+        // (不依赖可达性):old→old→young 链的中间 old 非 dirty 不追,
+        // dirty A 的 young 引用只能经 remembered 穿透发现。
         let mut queue: Vec<NonNull<GcHeader>> = Vec::new();
-        {
-            let mut visitor = MarkingVisitor { queue: &mut queue, mark_value: 1 };
-            crate::gc::root::with_roots(|roots| {
-                for v in roots {
-                    visitor.visit_value(v);
-                }
-            });
-            ROOT_PROVIDERS.with(|p| {
-                for (addr, f) in p.borrow().iter() {
-                    f(*addr, &mut visitor);
-                }
-            });
-            PENDING_FINALIZATION.with(|p| {
-                for (callback, held) in p.borrow().iter() {
-                    visitor.visit_value(callback);
-                    visitor.visit_value(held);
-                }
-            });
-        }
-        drain_mark_queue(&mut queue, 1);
-        // 2b. 保守栈扫描:Rust native 栈上只被局部变量持有的 GC 指针
-        // (native 持值跨 JS 回调:sort 比较器、map 回调等)不在精确根里。
-        // non-moving 下 GC 指针 = 稳定地址,栈上对齐的 8 字节字与已
-        // 分配 header 地址精确匹配即为根;误判只会多保留,不会 UB。
-        // 命中且未被精确标记的对象标 STACK_ONLY(3):sweep 保留(指针可能
-        // 真实活跃)但不算强可达 —— 弱引用语义只认精确根,栈上的 stale
-        // 指针不得延长弱目标寿命。
+        visit_precise_roots(&mut queue, /* minor */ true);
+        REMEMBERED.with(|r| {
+            let remembered: Vec<NonNull<GcHeader>> = r.borrow().clone();
+            for hdr in remembered {
+                let mut v = MarkingVisitor { queue: &mut queue, mark_value: 1, minor: true };
+                v.visit_gc(hdr);
+            }
+        });
+        drain_mark_queue(&mut queue, 1, true);
+        // 2b. 保守栈扫描(nursery 地址表):命中标 STACK_ONLY(3)。
         let mut stack_queue: Vec<NonNull<GcHeader>> = Vec::new();
         {
             let mut visitor = MarkingVisitor {
                 queue: &mut stack_queue,
                 mark_value: 3,
+                minor: true,
             };
-            conservative_stack_scan(self, &mut visitor);
+            conservative_stack_scan(self, &mut visitor, true);
         }
-        drain_mark_queue(&mut stack_queue, 3);
-        // 2.5 弱边处理:清除指向已死目标的弱边(WeakRef target / WeakMap
-        // key / WeakSet element / FinalizationRegistration target 与
-        // unregister token),目标死亡的 registry cell 进入 cleanup 队列。
-        // 只处理**已标记**对象 —— registry 不可达时其 cells 随之消亡。
-        // cleanup_callback / held_value 是 registry 的强边,天然已标记,
-        // 无需再 mark。死 = 未被精确根标记(栈扫描保留不算活)。
-        let pending = self.process_weak_edges();
+        drain_mark_queue(&mut stack_queue, 3, true);
+        // 3. 弱边处理:目标 = young 且未标(含 STACK_ONLY)。
+        let pending = self.process_weak_edges(true);
         if !pending.is_empty() {
             PENDING_FINALIZATION.with(|p| p.borrow_mut().extend(pending));
         }
-        // 3. sweep:未标记的释放,标记的复位白保留。
-        let all = std::mem::take(&mut self.allocations);
+        // 3.5 弱容器表修剪:young 死容器出表(old 恒活;mark 未复位)。
+        WEAK_CONTAINERS.with(|w| {
+            w.borrow_mut().retain(|hdr| {
+                let h = unsafe { hdr.as_ref() };
+                h.is_old() || h.is_marked()
+            });
+        });
+        // 4. 页结算:析构 dead、age 晋升、page promotion、全死页释放。
+        let old_pages = std::mem::take(&mut self.pages);
+        for page in old_pages {
+            self.settle_nursery_page(page);
+        }
+        // active 页失效(TLS 复位;下次分配开新页),分配计数重置。
+        self.allocated_since_minor = 0;
+        BUMP_TOP.with(|t| t.set(0));
+        BUMP_LIMIT.with(|l| l.set(0));
+        // 5. remembered 消费完毕:复位标记与 dirty(remembered 对象在
+        // minor 中可能被标 1,不能留给下一轮)。
+        REMEMBERED.with(|r| {
+            for hdr in r.borrow().iter() {
+                let h = unsafe { hdr.as_ref() };
+                h.mark_white();
+                h.clear_dirty();
+            }
+            r.borrow_mut().clear();
+        });
+    }
+
+    /// 一张 nursery 页的 minor 结算:析构 dead 对象、存活者 age+1;达到
+    /// 晋升年龄或页 live ratio 超阈值(page promotion)的**无 young 直接
+    /// 子引用**对象就地晋升 —— young→young 写入无屏障,晋升持有 young
+    /// 引用的对象会丢失 old→young 边(见模块文档)。页内全部存活对象
+    /// 均为 old 时整页转老年代;全死页释放;否则冻结保留在 nursery。
+    fn settle_nursery_page(&mut self, page: Page) {
+        let base = page.base.as_ptr() as usize;
+        // 第一遍:析构 dead,收集存活(偏移),计算 live 字节。
+        let mut live: Vec<usize> = Vec::new();
+        let mut live_bytes = 0usize;
+        let mut off = 0;
+        let used = page.used.get();
+        while off < used {
+            let hdr = unsafe { &*((base + off) as *const GcHeader) };
+            if hdr.is_dead_slot() {
+                // 先前轮次析构的墓碑槽:跳过(其 mark=4 会被 is_marked 误判)。
+            } else if hdr.is_old() {
+                // 已晋升对象滞留在 nursery 页:其存活由 major 管理,minor
+                // **无条件保留**(old 非 dirty 不会被标记,误当 dead 析构
+                // 是活对象 UAF 的根源)。
+                live.push(off);
+                live_bytes += hdr.stride();
+            } else if hdr.is_marked() {
+                live.push(off);
+                live_bytes += hdr.stride();
+            } else {
+                self.collected_count += 1;
+                unsafe {
+                    GcHeader::drop_in_place(NonNull::new_unchecked((base + off) as *mut GcHeader))
+                };
+                hdr.mark_dead();
+            }
+            off += hdr.stride();
+        }
+        if live_bytes == 0 {
+            page.dealloc();
+            return;
+        }
+        // 第二遍:age+1、晋升决策。
+        let promo_by_ratio = live_bytes * 100 >= page.cap * PAGE_PROMO_RATIO;
+        let mut has_young_live = false;
+        for off in &live {
+            let hdr = unsafe { &*((base + off) as *const GcHeader) };
+            hdr.bump_age();
+            hdr.mark_white();
+            if !hdr.is_old() {
+                let can_promote = hdr.age() >= PROMO_AGE || promo_by_ratio;
+                if can_promote && !has_young_child(hdr) {
+                    hdr.make_old();
+                    self.promoted_count += 1;
+                } else {
+                    has_young_live = true;
+                }
+            }
+        }
+        if has_young_live {
+            // 冻结保留在 nursery(dead 空间不再复用,页在后续轮次晋升
+            // 或全死释放)。
+            self.pages.push(page);
+        } else {
+            // 页内全部存活对象已 old → 整页转老年代(page promotion)。
+            self.page_promoted_count += 1;
+            self.old_bytes += live_bytes;
+            self.old_pages.push(page);
+        }
+    }
+
+    // ===== major GC =====
+
+    /// 全堆回收:两代 mark-sweep + 弱处理;nursery 幸存者全部晋升。
+    pub fn collect_major(&mut self) {
+        freeze_active_page();
+        // 0. major 全堆扫描,无需 remembered set —— 先消费掉并复位 dirty,
+        // 防止 sweep 释放对象后对悬垂指针 clear_dirty。
+        REMEMBERED.with(|r| {
+            for hdr in r.borrow().iter() {
+                unsafe { hdr.as_ref() }.clear_dirty();
+            }
+            r.borrow_mut().clear();
+        });
+        // 1. clear:全堆复位白。
+        for p in self.pages.iter().chain(self.old_pages.iter()) {
+            p.for_each(|h| h.mark_white());
+        }
+        for h in &self.old_allocations {
+            unsafe { h.as_ref() }.mark_white();
+        }
+        // 2. mark(两遍):精确根标 1 → 栈扫描标 STACK_ONLY(3)。
+        let mut queue: Vec<NonNull<GcHeader>> = Vec::new();
+        visit_precise_roots(&mut queue, /* minor */ false);
+        drain_mark_queue(&mut queue, 1, false);
+        let mut stack_queue: Vec<NonNull<GcHeader>> = Vec::new();
+        {
+            let mut visitor = MarkingVisitor {
+                queue: &mut stack_queue,
+                mark_value: 3,
+                minor: false,
+            };
+            conservative_stack_scan(self, &mut visitor, false);
+        }
+        drain_mark_queue(&mut stack_queue, 3, false);
+        // 2.5 弱边处理(全堆语义:死 = 未被精确根标记)。
+        let pending = self.process_weak_edges(false);
+        if !pending.is_empty() {
+            PENDING_FINALIZATION.with(|p| p.borrow_mut().extend(pending));
+        }
+        // 2.6 弱容器表修剪:死容器出表(mark 尚未复位,死活已知)。
+        WEAK_CONTAINERS.with(|w| {
+            w.borrow_mut()
+                .retain(|hdr| unsafe { hdr.as_ref() }.is_marked());
+        });
+        // 3. sweep。
+        // 3a. 老年代逐对象:dead → 析构 + 释放;live → 复位白。
+        let all = std::mem::take(&mut self.old_allocations);
         let mut kept = Vec::with_capacity(all.len());
         for h in all {
-            if unsafe { h.as_ref() }.is_marked() {
-                unsafe { h.as_ref() }.mark_white();
+            let hdr = unsafe { h.as_ref() };
+            if hdr.is_marked() {
+                hdr.mark_white();
+                hdr.clear_dirty();
                 kept.push(h);
             } else {
                 self.collected_count += 1;
                 unsafe { GcHeader::drop_in_place(h) };
+                unsafe { GcHeader::dealloc(h) };
             }
         }
-        self.allocations = kept;
-        self.bytes_since_gc = 0;
+        self.old_allocations = kept;
+        // 3b. 已晋升页:dead 析构(空间不回收,除非整页全死)。
+        let old_pages = std::mem::take(&mut self.old_pages);
+        for page in old_pages {
+            let mut live_bytes = 0usize;
+            page.for_each(|h| {
+                if h.is_marked() {
+                    live_bytes += h.stride();
+                    h.mark_white();
+                } else {
+                    self.collected_count += 1;
+                    unsafe { GcHeader::drop_in_place(NonNull::from(h)) };
+                    h.mark_dead();
+                }
+            });
+            let cap = page.cap;
+            if live_bytes == 0 {
+                page.dealloc();
+            } else {
+                self.old_pages.push(page);
+                self.old_bytes = self.old_bytes.saturating_sub(cap - live_bytes);
+            }
+        }
+        // 3c. nursery 页:major 幸存者全部晋升,整页转 old 或释放。
+        let pages = std::mem::take(&mut self.pages);
+        for page in pages {
+            let mut live_bytes = 0usize;
+            page.for_each(|h| {
+                if h.is_marked() {
+                    live_bytes += h.stride();
+                    if !h.is_old() {
+                        h.make_old();
+                        self.promoted_count += 1;
+                    }
+                    h.mark_white();
+                } else {
+                    self.collected_count += 1;
+                    unsafe { GcHeader::drop_in_place(NonNull::from(h)) };
+                    h.mark_dead();
+                }
+            });
+            if live_bytes == 0 {
+                page.dealloc();
+            } else {
+                self.old_pages.push(page);
+                self.old_bytes += live_bytes;
+            }
+        }
+        // 5. bump 指针失效(remembered 已在开头消费)。
+        BUMP_TOP.with(|t| t.set(0));
+        BUMP_LIMIT.with(|l| l.set(0));
+    }
+
+    /// 弱边处理:只扫弱容器登记表,`minor` 时目标限 young-and-dead。
+    fn process_weak_edges(&mut self, minor: bool) -> Vec<crate::gc::PendingCleanup> {
+        let mut pending = Vec::new();
+        let is_dead = |v: &crate::value::Value| -> bool {
+            weak_target_header(v)
+                .map(|h| {
+                    let hdr = unsafe { h.as_ref() };
+                    if minor {
+                        // minor 只回收 young;old 恒活。
+                        !hdr.is_old() && !hdr.is_marked()
+                    } else {
+                        // 弱语义只认精确根(栈扫描保留不算活)。
+                        !hdr.is_strongly_marked()
+                    }
+                })
+                .unwrap_or(false)
+        };
+        WEAK_CONTAINERS.with(|w| {
+            for hdr in w.borrow().iter() {
+                let h = unsafe { hdr.as_ref() };
+                // 死容器(minor:young 且未标;major:未标)随其目标一起
+                // 消亡,无需处理。major 的 STACK_ONLY(3) 算活。
+                if !h.is_marked() {
+                    continue;
+                }
+                pending.extend(unsafe { h.weaken(&is_dead) });
+            }
+        });
+        pending
     }
 }
 
@@ -343,7 +840,7 @@ fn clobber_callee_saved_registers() {
 #[inline(never)]
 fn clobber_callee_saved_registers() {}
 
-fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>) {
+fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>, minor: bool) {
     let base = STACK_BASE.with(|b| b.get());
     if base == 0 {
         return;
@@ -354,8 +851,19 @@ fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>) {
         return;
     }
     clobber_callee_saved_registers();
-    // 排序地址表用于二分精确匹配。
-    let mut addrs: Vec<usize> = heap.allocations.iter().map(|h| h.as_ptr() as usize).collect();
+    // 排序地址表用于二分精确匹配。minor 只需 young(+dirty old,由
+    // visit_gc 过滤,表里可不含 —— 见下)地址:major 需全堆。
+    let mut addrs: Vec<usize> = Vec::new();
+    if minor {
+        for p in &heap.pages {
+            p.for_each(|h| addrs.push(h as *const GcHeader as usize));
+        }
+    } else {
+        for p in heap.pages.iter().chain(heap.old_pages.iter()) {
+            p.for_each(|h| addrs.push(h as *const GcHeader as usize));
+        }
+        addrs.extend(heap.old_allocations.iter().map(|h| h.as_ptr() as usize));
+    }
     addrs.sort_unstable();
     let anchor = 0u64;
     let mut sp = &anchor as *const u64 as usize;
@@ -364,7 +872,8 @@ fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>) {
     while sp + 8 <= base {
         let word = unsafe { *(sp as *const usize) };
         words += 1;
-        if word != 0 && addrs.binary_search(&word).is_ok() {
+        // 廉价预过滤:16 对齐下低 4 位恒 0。
+        if word != 0 && word & (GC_ALIGN - 1) == 0 && addrs.binary_search(&word).is_ok() {
             hits += 1;
             let header = unsafe { NonNull::new_unchecked(word as *mut GcHeader) };
             visitor.visit_gc(header);
@@ -373,22 +882,57 @@ fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>) {
     }
     if debug {
         eprintln!(
-            "[gc] stack scan [{sp:#x},{base:#x}) words={words} hits={hits} allocs={} depth={}",
+            "[gc{}] stack scan [{sp:#x},{base:#x}) words={words} hits={hits} addrs={} depth={}",
+            if minor { "-minor" } else { "" },
             addrs.len(),
             native_depth()
         );
     }
 }
 
-const DEFAULT_THRESHOLD: usize = 16 << 20;
-
 thread_local! {
     static HEAP: RefCell<GcHeap> = RefCell::new(GcHeap::new());
 }
 
+/// 安全点 GC 检查:仅在**最外层**字节码 dispatch 的 opcode 边界调用
+/// (上一个 opcode 已完成、下一个未开始 —— 任何 native 持值链都已返回,
+/// Interpreter 的 frames/persistent/realm 是完备的精确根)。
+pub fn maybe_collect() {
+    HEAP.with(|h| {
+        let mut h = h.borrow_mut();
+        if !root_providers_active() || native_depth() != 0 {
+            return;
+        }
+        if h.nursery_allocated() >= NURSERY_LIMIT {
+            h.collect_minor();
+        }
+        if h.old_bytes >= h.major_threshold {
+            h.collect_major();
+        }
+    });
+}
+
 /// 手动触发一次完整回收(对标 V8 `--expose-gc`)。
 pub fn gc() {
-    HEAP.with(|h| h.borrow_mut().collect());
+    HEAP.with(|h| h.borrow_mut().collect_major());
+}
+
+/// 手动触发一次 minor 回收(测试/benchmark 用;对标 V8
+/// `--minor-ms` 的显式触发口)。
+pub fn gc_minor() {
+    HEAP.with(|h| h.borrow_mut().collect_minor());
+}
+
+// ===== remembered set / 弱容器表 =====
+
+thread_local! {
+    /// 写屏障记录的 old 对象(dirty 去重)。minor GC 穿透后清空。
+    static REMEMBERED: RefCell<Vec<NonNull<GcHeader>>> =
+        const { RefCell::new(Vec::new()) };
+    /// 持弱边槽的对象(WeakRef/WeakMap/WeakSet/FinalizationRegistry)。
+    /// GC 弱处理阶段只扫这张表。
+    static WEAK_CONTAINERS: RefCell<Vec<NonNull<GcHeader>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 // ===== FinalizationRegistry cleanup 队列 =====
@@ -397,7 +941,8 @@ thread_local! {
     /// GC 弱处理阶段收集的 cleanup 项 `(callback, held)`。由解释器在
     /// opcode 边界(任何 native 链已返回)取出并触发回调。存放在 GC 之外
     /// 的显式队列 —— 这些 Value 在入队当轮 GC 中被强制 mark(见
-    /// [`GcHeap::collect`]),之后经此队列保持 Rust 侧可达。
+    /// [`GcHeap::collect_minor`] / [`GcHeap::collect_major`] 的根集),
+    /// 之后经此队列保持 Rust 侧可达。
     static PENDING_FINALIZATION: RefCell<Vec<crate::gc::PendingCleanup>> =
         const { RefCell::new(Vec::new()) };
 }
