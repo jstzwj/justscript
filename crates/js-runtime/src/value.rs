@@ -193,6 +193,11 @@ impl Cell {
                     return Err(BindingError::Immutable);
                 }
                 state.value = Some(value);
+                // 写屏障:内层 RefCell 的写入绕过 `Gc::borrow_mut` —— old
+                // cell 写入 young 值必须进 remembered set,否则下轮 minor
+                // 丢失 old→young 边(local 槽里的迭代器/对象被误回收,
+                // 2026-08 for-of 大数组实锤 SEGV 的根因)。
+                crate::gc::heap::write_barrier(self.0.header_ptr());
                 Ok(())
             }
             BindingCell::Indirect(_) => Err(BindingError::Immutable),
@@ -231,6 +236,9 @@ impl Cell {
                     };
                 }
                 state.value = Some(value);
+                // 写屏障:同 initialize —— 内层 RefCell 绕过 Gc::borrow_mut,
+                // old cell 的 old→young 边必须显式进 remembered set。
+                crate::gc::heap::write_barrier(self.0.header_ptr());
                 Ok(())
             }
             BindingCell::Indirect(_) => Err(BindingError::Immutable),

@@ -122,6 +122,44 @@ assert(out.length === 2000 && out[1999] === 1999 && out[0] === 0);
     ));
 }
 
+/// old local cell(BindingCell)持有 young 值跨多轮 minor:写屏障必须把
+/// old→young 边**持续**保活(remembered set 不得一次性消费 —— 边在无人
+/// 重新写它时跨轮有效,第 2 轮 minor 误回收即 SEGV,2026-08 for-of 大
+/// 数组实锤)。两条实锤根因的回归:内层 RefCell 绕过 Gc::borrow_mut 的
+/// 写屏障(修复:Cell::initialize/set_mutable 显式屏障)+ remembered
+/// 一次性清空(修复:仍持 young 子引用的对象保留)。
+#[test]
+fn old_local_cell_keeps_young_value_across_multiple_minors() {
+    assert!(pass(
+        r#"
+const xs = [];
+for (let i = 0; i < 2000; i++) xs.push({ v: i });
+const out = [];
+for (let i = 0; i < 2000; i++) out.push(xs[i].v);
+let sum = 0;
+for (const v of out) sum += v; // for-of 期间触发多轮 minor。
+assert(sum === (2000 * 1999) / 2);
+assert(out.length === 2000 && out[1999] === 1999);
+"#
+    ));
+}
+
+/// 同一根因的 map 形态:native(map)回调链内分配压力 + for-of 消费。
+#[test]
+fn map_churn_then_for_of_survives_minor_cycles() {
+    assert!(pass(
+        r#"
+const xs = [];
+for (let i = 0; i < 2000; i++) xs.push({ v: i });
+const out = xs.map(function (x) { return x.v; });
+let sum = 0;
+for (const v of out) sum += v;
+assert(sum === (2000 * 1999) / 2);
+assert(out[1999] === 1999 && out[0] === 0);
+"#
+    ));
+}
+
 /// 挂起 realm 的对象在 GC 后必须仍可用:js-vm 的 thread-local
 /// 错误原型表持跨 realm 的 GC 值,须经 ROOTED_ERROR_REALMS 额外根
 /// 保活(Phase 2 修过的 UAF 类别的回归测试)。

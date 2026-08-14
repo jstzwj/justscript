@@ -2420,8 +2420,12 @@ impl Interpreter {
                 Ok(Step::More) => {
                     if self.dispatch_depth == 1 {
                         js_runtime::gc::heap::maybe_collect();
-                        // `$262.gc()` 在非安全点(native 回调链内)发起的
-                        // 延迟请求:此刻 native 链已返回,代为执行。
+                        // 手动 gc(`$262.gc()`/宿主 API)在非安全点
+                        // (native 回调链内)发起的延迟请求:此刻 native
+                        // 链已返回,代为执行。
+                        if js_runtime::gc::heap::take_minor_request() {
+                            js_runtime::gc::heap::gc_minor();
+                        }
                         if js_runtime::gc::heap::take_gc_request() {
                             js_runtime::gc::heap::gc();
                         }

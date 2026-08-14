@@ -343,26 +343,33 @@ pub(crate) fn native_depth() -> u32 {
 // ===== 手动 GC 安全点化 =====
 
 thread_local! {
-    /// `$262.gc()` 在非安全点(native 回调链内,native_depth > 1)被调用时
-    /// 记此标志,由最外层 dispatch 的 opcode 边界代为执行 —— 外层 native
-    /// 的 Rust 堆缓冲(`Vec<Value>` 等)不在任何根里,彼时直接 major 会
-    /// 误回收(见 [`maybe_collect`] 的同类门槛)。
+    /// `$262.gc()` 等手动回收在非安全点(native 回调链内,
+    /// native_depth > 1)被调用时记此标志,由最外层 dispatch 的 opcode
+    /// 边界代为执行 —— 外层 native 的 Rust 堆缓冲(`Vec<Value>` 等)
+    /// 不在任何根里,彼时直接回收会误回收(见 [`maybe_collect`] 的
+    /// 同类门槛)。这是**所有**手动回收入口的统一安全通道。
     static GC_REQUESTED: StdCell<bool> = const { StdCell::new(false) };
+    static MINOR_REQUESTED: StdCell<bool> = const { StdCell::new(false) };
 }
 
 /// 请求一次完整回收:安全点(native_depth ≤ 1)时立即执行,否则延迟到
 /// 最外层 opcode 边界(由解释器消费 [`take_gc_request`])。
 pub fn request_gc() {
     if native_depth() <= 1 {
-        gc();
+        collect_major_now();
     } else {
         GC_REQUESTED.with(|g| g.set(true));
     }
 }
 
-/// 取走延迟 GC 请求(有则返回 true 并清标志)。
+/// 取走延迟 major 请求(有则返回 true 并清标志)。
 pub fn take_gc_request() -> bool {
     GC_REQUESTED.with(|g| g.replace(false))
+}
+
+/// 取走延迟 minor 请求。
+pub fn take_minor_request() -> bool {
+    MINOR_REQUESTED.with(|g| g.replace(false))
 }
 
 // ===== 收集器 =====
@@ -740,15 +747,25 @@ impl GcHeap {
         self.allocated_since_minor = 0;
         BUMP_TOP.with(|t| t.set(0));
         BUMP_LIMIT.with(|l| l.set(0));
-        // 5. remembered 消费完毕:复位标记与 dirty(remembered 对象在
-        // minor 中可能被标 1,不能留给下一轮)。
+        // 5. remembered 消费:**仍持 young 子引用的对象保留**(old→young
+        // 边跨轮有效 —— 一次性清空会把"无人再写的活跃边"漏掉:下轮
+        // minor 该对象不 dirty 不被扫描,其 young 目标无人标记被回收。
+        // for-of 大数组实锤:old local cell 持 young 数组,第 2 轮 minor
+        // 误回收 → SEGV。`has_young_child` 与晋升探针同款(一层;间接
+        // 子引用由各自对象的同款检查覆盖)。无 young 子引用的才复位
+        // dirty 并移出 —— 稳态下边随目标晋升自然消亡。
         REMEMBERED.with(|r| {
-            for hdr in r.borrow().iter() {
+            let mut keep: Vec<NonNull<GcHeader>> = Vec::new();
+            for hdr in std::mem::take(&mut *r.borrow_mut()) {
                 let h = unsafe { hdr.as_ref() };
                 h.mark_white();
-                h.clear_dirty();
+                if has_young_child(h) {
+                    keep.push(hdr); // 保持 dirty,下轮继续扫。
+                } else {
+                    h.clear_dirty();
+                }
             }
-            r.borrow_mut().clear();
+            *r.borrow_mut() = keep;
         });
         phase_settle = t.elapsed();
         // 6. 统计:trace 输出(对标 V8 --trace-gc)+ 轮次统计入账。
@@ -1088,6 +1105,14 @@ fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>, mino
         return;
     }
     clobber_callee_saved_registers();
+    // `JUSTSCRIPT_GC_AUDIT=1`:双通道审计 —— 栈扫描命中但未被精确根
+    // 标记的对象逐个报告(精确根缺口候选)。这是把"精确根完备性"从
+    // 不可验证的信仰变成可跑的门:全量测试清零 report 后,栈扫描即可
+    // 退役(见模块文档)。注意报告含 stale 栈指针的误报,定位时结合
+    // 用例是否真的解引用判断。
+    let audit = std::env::var_os("JUSTSCRIPT_GC_AUDIT").is_some();
+    let mut audit_gaps: Vec<usize> = Vec::new();
+    let mut audit_fns: Vec<usize> = Vec::new();
     // 排序地址表用于二分精确匹配。minor 只需 young(+dirty old,由
     // visit_gc 过滤,表里可不含 —— 见下)地址:major 需全堆。
     let mut addrs: Vec<usize> = Vec::new();
@@ -1113,9 +1138,34 @@ fn conservative_stack_scan(heap: &GcHeap, visitor: &mut MarkingVisitor<'_>, mino
         if word != 0 && word & (GC_ALIGN - 1) == 0 && addrs.binary_search(&word).is_ok() {
             hits += 1;
             let header = unsafe { NonNull::new_unchecked(word as *mut GcHeader) };
+            if audit {
+                // 双通道审计:栈命中但未被精确根标记(标记值非 1)的对象
+                // —— 它此刻**只**被保守栈扫描保活。其中可能有 stale
+                // 指针(无害多保留),但每一条都是潜在的精确根缺口
+                // (P0-1 的 test262_done_error 即此类)。目标:清零后
+                // 栈扫描可退役。
+                let h = unsafe { header.as_ref() };
+                if !h.is_strongly_marked() {
+                    audit_gaps.push(word);
+                    audit_fns.push(h.trace_fn as usize);
+                }
+            }
             visitor.visit_gc(header);
         }
         sp += 8;
+    }
+    if audit && !audit_gaps.is_empty() {
+        let kind = if minor { "minor" } else { "major" };
+        eprintln!(
+            "[gc-audit:{kind}] {} stack-only survivor(s) — exact-root gap candidates:",
+            audit_gaps.len()
+        );
+        for (a, f) in audit_gaps.iter().zip(audit_fns.iter()).take(16) {
+            eprintln!("  [gc-audit:{kind}]   obj={a:#x} trace_fn={f:#x}");
+        }
+        if audit_gaps.len() > 16 {
+            eprintln!("  [gc-audit:{kind}]   ... and {} more", audit_gaps.len() - 16);
+        }
     }
     if debug {
         eprintln!(
@@ -1149,15 +1199,25 @@ pub fn maybe_collect() {
     });
 }
 
-/// 手动触发一次完整回收(对标 V8 `--expose-gc`)。
+/// 手动触发一次完整回收(对标 V8 `--expose-gc`)。安全点(native_depth
+/// ≤ 1)立即执行;非安全点(native 回调链内)延迟到最外层 opcode 边界
+/// —— 手动回收入口与自动 GC 遵守同一安全点不变量。
 pub fn gc() {
+    request_gc();
+}
+
+fn collect_major_now() {
     HEAP.with(|h| h.borrow_mut().collect_major());
 }
 
 /// 手动触发一次 minor 回收(测试/benchmark 用;对标 V8
-/// `--minor-ms` 的显式触发口)。
+/// `--minor-ms` 的显式触发口)。同样安全点感知。
 pub fn gc_minor() {
-    HEAP.with(|h| h.borrow_mut().collect_minor());
+    if native_depth() <= 1 {
+        HEAP.with(|h| h.borrow_mut().collect_minor());
+    } else {
+        MINOR_REQUESTED.with(|g| g.set(true));
+    }
 }
 
 // ===== remembered set / 弱容器表 =====
