@@ -634,5 +634,9 @@ impl Trace for crate::realm::Realm {
         v.visit_opt_object(&self.shadow_realm_proto);
         v.visit_opt_value(&self.throw_type_error);
         v.visit_opt_value(&self.array_iterator_fn);
+        // `$DONE(err)` 记录的错误对象:仅由此字段持有时必须在根里,否则
+        // 同次 execute 后续 opcode 边界的 GC 会回收它,runner 在 execute
+        // 返回后读取即是 UAF(interp.rs `mark_test262_done` 写入)。
+        v.visit_opt_value(&self.test262_done_error);
     }
 }

@@ -1634,10 +1634,14 @@ impl Builtin {
             TEST262_CREATE_REALM => return interp.create_test262_realm().map(NativeResult::Value),
             TEST262_DETACH_ARRAY_BUFFER => return test262_detach_array_buffer(&this, &args),
             TEST262_GC => {
-                // Full pass now; FinalizationRegistry cleanup callbacks queued
+                // Full pass; FinalizationRegistry cleanup callbacks queued
                 // by the weak-processing phase run at the next opcode boundary
                 // (see `Interpreter::run_finalization_cleanups`).
-                js_runtime::gc::heap::gc();
+                //
+                // 非安全点(native 回调链内,native_depth > 1)不直接执行:
+                // 外层 native 的 Rust 堆持值不在任何根里,彼时 major 会误
+                // 回收 —— 记请求,由最外层 dispatch 边界代为执行。
+                js_runtime::gc::heap::request_gc();
                 return Ok(NativeResult::Value(Value::undefined()));
             }
             OBJECT_HAS_OWN | OBJECT_PROP_ENUM => {

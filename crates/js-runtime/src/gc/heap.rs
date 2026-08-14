@@ -340,6 +340,31 @@ pub(crate) fn native_depth() -> u32 {
     NATIVE_DEPTH.with(|d| d.get())
 }
 
+// ===== 手动 GC 安全点化 =====
+
+thread_local! {
+    /// `$262.gc()` 在非安全点(native 回调链内,native_depth > 1)被调用时
+    /// 记此标志,由最外层 dispatch 的 opcode 边界代为执行 —— 外层 native
+    /// 的 Rust 堆缓冲(`Vec<Value>` 等)不在任何根里,彼时直接 major 会
+    /// 误回收(见 [`maybe_collect`] 的同类门槛)。
+    static GC_REQUESTED: StdCell<bool> = const { StdCell::new(false) };
+}
+
+/// 请求一次完整回收:安全点(native_depth ≤ 1)时立即执行,否则延迟到
+/// 最外层 opcode 边界(由解释器消费 [`take_gc_request`])。
+pub fn request_gc() {
+    if native_depth() <= 1 {
+        gc();
+    } else {
+        GC_REQUESTED.with(|g| g.set(true));
+    }
+}
+
+/// 取走延迟 GC 请求(有则返回 true 并清标志)。
+pub fn take_gc_request() -> bool {
+    GC_REQUESTED.with(|g| g.replace(false))
+}
+
 // ===== 收集器 =====
 
 /// mark 阶段的遍历器:标记入队,由工作队列驱动 `Trace`。
@@ -604,6 +629,12 @@ impl GcHeap {
         HEAP.with(|h| h.borrow().page_promoted_count)
     }
 
+    /// 当前老年代记账字节(old_pages live + old_allocations stride;
+    /// 测试守恒性用)。
+    pub fn old_bytes() -> usize {
+        HEAP.with(|h| h.borrow().old_bytes)
+    }
+
     /// 最近一轮 minor / major 的画像(Phase 3 五指标数据源)。
     pub fn last_minor_stats() -> Option<GcPassStats> {
         HEAP.with(|h| h.borrow().last_minor)
@@ -618,20 +649,12 @@ impl GcHeap {
         HEAP.with(|h| h.borrow().total_gc_time)
     }
 
-    /// nursery 自上次 minor 以来的新增分配字节(页粒度 + active 页差值)。
+    /// nursery 自上次 minor 以来的新增分配字节。**页粒度计数**:
+    /// `open_new_page` 时按整页(含尚未 bump 的部分)预付 —— active 页的
+    /// bump 进度是预付额的子集,不能再加差值(否则最多重复计一页,
+    /// 触发条件虚高约 6%)。
     fn nursery_allocated(&self) -> usize {
-        let mut total = self.allocated_since_minor;
-        // active 页尚未计入的 bump 进度。
-        let top = BUMP_TOP.with(|t| t.get());
-        if top != 0 {
-            if let Some(page) = self.pages.last() {
-                let base = page.base.as_ptr() as usize;
-                if top > base && top - base > page.used.get() {
-                    total += top - base - page.used.get();
-                }
-            }
-        }
-        total
+        self.allocated_since_minor
     }
 
     // ===== minor GC =====
@@ -880,31 +903,37 @@ impl GcHeap {
                 kept.push(h);
             } else {
                 self.collected_count += 1;
+                // 记账:分配时按 rounded stride 入账,回收时等量减。
+                self.old_bytes = self.old_bytes.saturating_sub(hdr.stride());
                 unsafe { GcHeader::drop_in_place(h) };
                 unsafe { GcHeader::dealloc(h) };
             }
         }
         self.old_allocations = kept;
         // 3b. 已晋升页:dead 析构(空间不回收,除非整页全死)。
+        // 记账:页晋升时按 live_bytes 入账(3c 同),本轮 dead 字节等量减
+        // —— 逐轮累减后 old_bytes 恒等于各存活页 live 之和(守恒;旧的
+        // `cap - live_bytes` 口径会扣到从未入账的页碎片,虚低甚至恒错)。
         let old_pages = std::mem::take(&mut self.old_pages);
         for page in old_pages {
             let mut live_bytes = 0usize;
+            let mut dead_bytes = 0usize;
             page.for_each(|h| {
                 if h.is_marked() {
                     live_bytes += h.stride();
                     h.mark_white();
                 } else {
+                    dead_bytes += h.stride();
                     self.collected_count += 1;
                     unsafe { GcHeader::drop_in_place(NonNull::from(h)) };
                     h.mark_dead();
                 }
             });
-            let cap = page.cap;
+            self.old_bytes = self.old_bytes.saturating_sub(dead_bytes);
             if live_bytes == 0 {
                 page.dealloc();
             } else {
                 self.old_pages.push(page);
-                self.old_bytes = self.old_bytes.saturating_sub(cap - live_bytes);
             }
         }
         // 3c. nursery 页:major 幸存者全部晋升,整页转 old 或释放。
@@ -932,9 +961,11 @@ impl GcHeap {
                 self.old_bytes += live_bytes;
             }
         }
-        // 5. bump 指针失效(remembered 已在开头消费)。
+        // 5. bump 指针失效(remembered 已在开头消费);nursery 页已全部
+        // 转正/释放,分配计数一并清零(minor 触发条件不残留 major 前的量)。
         BUMP_TOP.with(|t| t.set(0));
         BUMP_LIMIT.with(|l| l.set(0));
+        self.allocated_since_minor = 0;
         // 6. 统计入账 + trace。
         let elapsed = started.elapsed();
         self.last_major = Some(GcPassStats {
@@ -978,7 +1009,19 @@ impl GcHeap {
                 let h = unsafe { hdr.as_ref() };
                 // 死容器(minor:young 且未标;major:未标)随其目标一起
                 // 消亡,无需处理。major 的 STACK_ONLY(3) 算活。
-                if !h.is_marked() {
+                //
+                // minor 时 **old 弱容器无条件处理**:它本轮未被 `borrow_mut`
+                // 就不 dirty,`visit_gc` 直接跳过 → `is_marked()` 为假;若
+                // 据此跳过,其 young 目标死亡后弱边永不清理 —— 容器里残留
+                // 指向已析构(页可能已 dealloc)对象的悬垂 Value,后续
+                // WeakRef.deref / major 的 weak_target_header 即 UAF。与
+                // 阶段 3.5 的表修剪条件保持一致(`is_old() || is_marked()`)。
+                let live = if minor {
+                    h.is_old() || h.is_marked()
+                } else {
+                    h.is_marked()
+                };
+                if !live {
                     continue;
                 }
                 pending.extend(unsafe { h.weaken(&is_dead) });
@@ -1015,6 +1058,11 @@ pub fn note_stack_base() {
 #[inline(never)]
 fn clobber_callee_saved_registers() {
     unsafe {
+        // 注:rbx 不可在此 clobber —— rustc/LLVM 在 x86-64 上硬禁止 rbx
+        // 作为 inline asm 操作数("used internally by LLVM",尝试即编译错,
+        // 2026-08 实编译验证)。若编译器把 GC 指针缓存在 rbx 且跨
+        // maybe_collect 调用,理论上有漏标面(callee-saved 不 spill);
+        // 现无干净规避手段,靠 ASAN 门兜底。
         std::arch::asm!(
             "",
             out("r12") _,

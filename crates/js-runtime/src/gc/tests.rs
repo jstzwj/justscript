@@ -9,6 +9,7 @@
 use crate::gc::heap::{gc, gc_minor, GcHeap};
 use crate::object::ObjectData;
 use crate::value::{Cell, JsFunction, Value};
+use std::cell::RefCell;
 
 #[test]
 fn allocation_is_recorded_and_borrowable() {
@@ -376,7 +377,179 @@ fn minor_clears_weak_edges_to_young_targets() {
     pop_root();
 }
 
+/// old 弱容器在 remembered set 被**消费后**(dirty 已清)的后续 minor 中,
+/// young 目标死亡时弱边仍必须被清理 —— old 容器本轮未被 `borrow_mut` 就
+/// 不 dirty、`visit_gc` 跳过标记;若弱处理据 `is_marked()` 跳过容器,弱边
+/// 残留指向已析构对象(页可能已 dealloc)的悬垂 Value,后续 deref / major
+/// 弱处理即 UAF。
+#[test]
+fn minor_clears_weak_edges_of_undirty_old_containers() {
+    let wrapper = ObjectData::new_handle();
+    wrapper.borrow_mut().class = "WeakRef";
+    crate::gc::heap::register_weak_container(wrapper.header_ptr());
+    push_root(Value::object(wrapper.clone()));
+    gc_minor();
+    gc_minor(); // wrapper 晋升 old。
+    {
+        let target = ObjectData::new_handle();
+        push_root(Value::object(target.clone())); // 目标先保活一轮。
+        let mut w = wrapper.borrow_mut(); // 写屏障:dirty。
+        w.weak_ref_brand = true;
+        w.weak_ref_target = Some(Value::object(target));
+    }
+    gc_minor(); // 消费 remembered、清 dirty;目标有根仍活,弱边保持。
+    assert!(wrapper.borrow().weak_ref_target.is_some());
+    pop_root(); // 目标失去全部强根。
+    gc_minor(); // wrapper 非 dirty 且未标记 —— 弱边仍必须被处理。
+    assert!(
+        wrapper.borrow().weak_ref_target.is_none(),
+        "old 非 dirty 弱容器的 young 死目标必须在本轮 minor 清理"
+    );
+    pop_root();
+}
+
+/// 同一失效窗口的 FinalizationRegistry 面:old registry(非 dirty)的
+/// young 目标死亡 → cell 移除 + cleanup 入队 —— 否则回调永不触发。
+#[test]
+fn minor_fires_finalization_for_young_target_of_old_registry() {
+    let registry = ObjectData::new_handle();
+    crate::gc::heap::register_weak_container(registry.header_ptr());
+    push_root(Value::object(registry.clone()));
+    gc_minor();
+    gc_minor(); // registry 晋升 old。
+    {
+        let target = ObjectData::new_handle();
+        push_root(Value::object(target.clone()));
+        registry.borrow_mut().finalization_registry = Some(FinalizationRegistryData {
+            cleanup_callback: Value::undefined(),
+            registrations: vec![FinalizationRegistration {
+                target: Value::object(target),
+                held_value: Value::string("gone"),
+                unregister_token: None,
+            }],
+        });
+    }
+    gc_minor(); // 消费 dirty;target 有根仍活。
+    let _ = crate::gc::heap::take_pending_finalizations(); // 清空队列基线。
+    pop_root(); // target 死。
+    gc_minor(); // registry 非 dirty:弱边仍须处理 → cleanup 入队。
+    let pending = crate::gc::heap::take_pending_finalizations();
+    assert_eq!(pending.len(), 1, "old registry 的 young 死目标须触发 cleanup");
+    assert!(matches!(
+        pending[0].1.data(),
+        crate::value::ValueData::String(s) if s.as_str() == "gone"
+    ));
+    assert!(
+        registry
+            .borrow()
+            .finalization_registry
+            .as_ref()
+            .unwrap()
+            .registrations
+            .is_empty()
+    );
+    pop_root();
+}
+
 fn obj_is_old(obj: &crate::object::JsObject) -> bool {
     let hdr = obj.header_ptr();
     unsafe { hdr.as_ref().is_old() }
+}
+
+/// 超过 `LARGE_STRIDE`(32KiB)的大对象:必须走老年代逐对象路径(不进
+/// nursery)、计入 old_bytes、remembered 穿透保住构造期引用的 young
+/// 子对象、死亡后释放并把记账减回。
+struct Huge {
+    _pad: [u64; 8192], // 64KiB payload,强制 stride > LARGE_STRIDE。
+    held: Vec<Value>,
+}
+
+impl crate::gc::Trace for Huge {
+    fn trace(&self, v: &mut dyn crate::gc::Visitor) {
+        for val in &self.held {
+            v.visit_value(val);
+        }
+    }
+}
+impl crate::gc::GcObject for Huge {}
+
+thread_local! {
+    /// `Gc<Huge>` 不是引擎 Value,进不了 ROOT_STACK —— 经 extra root
+    /// tracer 精确保活(不依赖保守栈扫描,ASAN/NO_STACK_SCAN 下可跑)。
+    static HUGE_ROOT: RefCell<Option<crate::gc::Gc<Huge>>> = const { RefCell::new(None) };
+}
+
+fn use_large_object(before: usize, base: usize) {
+    crate::gc::heap::add_extra_root_tracer(|v| {
+        HUGE_ROOT.with(|h| {
+            if let Some(h) = h.borrow().as_ref() {
+                v.visit_gc(h.header_ptr());
+            }
+        });
+    });
+    let h = crate::gc::Gc::new(Huge {
+        _pad: [0; 8192],
+        held: vec![Value::object(ObjectData::new_handle())], // 构造期 old→young 边
+    });
+    HUGE_ROOT.with(|r| *r.borrow_mut() = Some(h.clone()));
+    let hdr = h.header_ptr();
+    assert!(unsafe { hdr.as_ref() }.is_old(), "大步进对象必须直入老年代");
+    assert!(GcHeap::old_bytes() > base, "老年代分配必须入账 old_bytes");
+    assert_eq!(GcHeap::allocation_count(), before + 2); // Huge(old) + 子对象(nursery)。
+    gc_minor();
+    // alloc_old 创建即 dirty 入 remembered:构造期的 young 子对象必须
+    // 经 remembered 穿透存活。
+    assert_eq!(h.borrow().held.len(), 1);
+    gc();
+    assert_eq!(h.borrow().held.len(), 1, "精确根 + trace 必须保活 Huge 及子对象");
+    HUGE_ROOT.with(|r| *r.borrow_mut() = None); // 释放精确根。
+}
+
+#[test]
+fn large_object_takes_old_path_and_is_collected() {
+    let before = GcHeap::allocation_count();
+    let base = GcHeap::old_bytes();
+    use_large_object(before, base);
+    gc();
+    assert_eq!(
+        GcHeap::allocation_count(),
+        before,
+        "大对象与子对象都必须被回收"
+    );
+    assert_eq!(
+        GcHeap::old_bytes(),
+        base,
+        "old_bytes 记账必须守恒(死亡对象等量减)"
+    );
+}
+
+/// old_bytes 守恒:nursery 整页晋升入账 → 全部死亡经 major 回收 → 记账
+/// 归零。这是老年代内存真正归还 OS 的链路(3b 整页 dealloc),记账或
+/// 页结算写错会导致 major 风暴(虚高)或老年代无界增长(虚低)。
+#[test]
+fn old_bytes_returns_to_zero_after_old_generation_dies() {
+    let mut keep = Vec::new();
+    for _ in 0..600 {
+        let obj = ObjectData::new_handle();
+        push_root(Value::object(obj.clone()));
+        keep.push(obj);
+    }
+    gc_minor();
+    gc_minor(); // 全部晋升(满页整页晋升 + 尾页按年龄)。
+    let promoted = GcHeap::old_bytes();
+    assert!(promoted > 0, "晋升后 old_bytes 必须有记账");
+    for _ in keep {
+        pop_root();
+    }
+    gc(); // 全部死亡:major 须释放整页并把记账减回零。
+    assert_eq!(
+        GcHeap::old_bytes(),
+        0,
+        "老年代清空后 old_bytes 必须归零(守恒)"
+    );
+    assert_eq!(
+        GcHeap::allocation_count(),
+        0,
+        "全部对象回收后堆必须为空(初始即 0,单测独享线程堆)"
+    );
 }

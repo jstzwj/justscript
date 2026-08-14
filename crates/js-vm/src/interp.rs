@@ -2420,6 +2420,11 @@ impl Interpreter {
                 Ok(Step::More) => {
                     if self.dispatch_depth == 1 {
                         js_runtime::gc::heap::maybe_collect();
+                        // `$262.gc()` 在非安全点(native 回调链内)发起的
+                        // 延迟请求:此刻 native 链已返回,代为执行。
+                        if js_runtime::gc::heap::take_gc_request() {
+                            js_runtime::gc::heap::gc();
+                        }
                         // GC 弱处理可能产生 FinalizationRegistry cleanup 项:
                         // 同样在最外层 opcode 边界触发(native 链都已返回,
                         // 调用 cleanup 回调安全)。空队列检查是纯 TLS 读。
