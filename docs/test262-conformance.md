@@ -33,24 +33,25 @@ appropriate `front-end.json` or `runtime.json` report.
 
 ## Current Front-End Snapshot
 
-Pinned Test262 revision:
+Snapshot taken 2026-08-14 at HEAD `9e35541`. Pinned Test262 revision:
 `64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`.
 
 | Profile | Files/variants | Pass | Fail | Incomplete | Skip |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `language-front-end` | 23,711 / 44,475 | 44,475 | 0 | 0 | 0 |
-| `annexB` front-end | 1,086 / 1,377 | 1,162 | 215 | 0 | 0 |
+| `annexB` front-end | 1,086 / 1,377 | 1,166 | 211 | 0 | 0 |
 
 ## Current Built-ins Runtime Snapshot
 
-The complete pinned `test/built-ins` runtime profile now has its first baseline.
-The report is kept at `target/test262-results/built-ins-runtime/runtime.json`.
+The complete pinned `test/built-ins` runtime profile is executed against the
+current engine. The report is kept at
+`target/test262-results/built-ins-runtime/runtime.json`.
 
 | Profile | Files / variants | Executed | Pass | Fail | Incomplete | Skip |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `built-ins-runtime` | 23,668 / 47,031 | 42,301 | 38,516 | 3,785 | 0 | 4,730 |
+| `built-ins-runtime` | 23,668 / 47,031 | 42,415 | 39,602 | 2,801 | 12 | 4,616 |
 
-The pass rate over executed variants is 91.1%. `INCOMPLETE` is 0. The 10B
+The pass rate over executed variants is 93.4%. The 10B
 object/proxy/array/string/regexp/temporal work raised built-ins from ~6.6k to
 ~35.8k pass; the Object.assign observable-internal-method refactor (`2aa9fb0`)
 added +1,970 fail→pass with zero regressions; the first built-ins workflow
@@ -65,21 +66,26 @@ The largest remaining clusters are missing globals (Atomics /
 DisposableStack / AsyncDisposableStack / ShadowRealm, ~952 variants, 0 pass),
 `Number.prototype.toString` NaN/Infinity handling (~136) and
 `Object.prototype.toString` proxy unwrap (fixed, now only async-from-sync
-iteration edge cases remain). Analysis and buckets are
-kept in `docs/built-ins-runtime-baseline.md`.
+iteration edge cases remain). The 12 `INCOMPLETE` are all regexp-named-group
+Unicode-escape-in-name gaps (pre-existing, not regressions). Analysis and
+buckets are kept in `docs/built-ins-runtime-baseline.md`.
 
 ## Current Language Runtime Snapshot
 
-The complete pinned `test/language` runtime profile now has its first baseline.
-The report is kept at `target/test262-results/language-runtime/runtime.json`.
+The complete pinned `test/language` runtime profile is executed against the
+current engine. The report is kept at
+`target/test262-results/language-runtime/runtime.json`.
 
 | Profile | Files / variants | Executed | Pass | Fail | Incomplete | Skip |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `language-runtime` | 23,711 / 44,475 | 32,149 | 26,882 | 5,265 | 2 | 12,326 |
+| `language-runtime` | 23,711 / 44,475 | 36,114 | 36,114 | 0 | 0 | 8,361 |
 
-The pass rate over executed variants is 83.7%. This is not combined with the
-front-end, built-ins, Annex B, or ECMA-402 profiles. `INCOMPLETE` is 0 and the
-original 41 incomplete variants are all `PASS` (41 / 0 / 0).
+The pass rate over executed variants is 100.0%. This is not combined with the
+front-end, built-ins, Annex B, or ECMA-402 profiles. The 8,361 skipped variants
+are parse-phase negatives (8,252) plus a long tail of unsupported harness
+includes (`fnGlobalObject.js` / `tcoHelper.js` / `proxyTrapsHelper.js` /
+`wellKnownIntrinsicObjects.js`) and the `import-bytes` proposal
+feature-gate; every executed variant passes.
 
 Round 7A (2026-08-04) closed the **computed-property-name-from-await** cluster
 (9/9): `{ [await 9]: 9 }` object literals and `class C { [await 9]() {...} }`
