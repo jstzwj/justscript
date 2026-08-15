@@ -1208,6 +1208,17 @@ impl Interpreter {
             .map(|handle| Value::object(handle.clone()))
     }
 
+    /// The current realm's `%SetPrototype%` (set-operation result sets link
+    /// here).
+    pub fn set_prototype(&self) -> Option<Value> {
+        self.ctx.realm.borrow().set_proto.clone().map(Value::object)
+    }
+
+    /// The current realm's `%MapPrototype%` (grouping results link here).
+    pub fn map_prototype(&self) -> Option<Value> {
+        self.ctx.realm.borrow().map_proto.clone().map(Value::object)
+    }
+
     pub fn regexp_prototype(&self) -> Option<Value> {
         self.ctx
             .realm
@@ -1221,6 +1232,24 @@ impl Interpreter {
     /// `defaultConstructor` argument to `SpeciesConstructor`.
     pub(crate) fn regexp_constructor(&self) -> Option<Value> {
         self.ctx.realm.borrow().globals.get("RegExp").cloned()
+    }
+
+    /// Read the current realm's legacy RegExp last-match record (Annex B
+    /// §22.2.10). The closure runs while both borrows are live, so no
+    /// borrowed handle can escape across a JS call.
+    pub(crate) fn with_legacy_regexp_statics<R>(
+        &self,
+        f: impl FnOnce(&js_runtime::realm::LegacyRegExpStatics) -> R,
+    ) -> R {
+        f(&self.ctx.realm.borrow().legacy_regexp_statics.borrow())
+    }
+
+    /// Overwrite the current realm's legacy RegExp last-match record.
+    pub(crate) fn with_legacy_regexp_statics_mut<R>(
+        &self,
+        f: impl FnOnce(&mut js_runtime::realm::LegacyRegExpStatics) -> R,
+    ) -> R {
+        f(&mut self.ctx.realm.borrow().legacy_regexp_statics.borrow_mut())
     }
 
     /// The current realm's `%StringPrototype%`. Primitive-string wrappers link
@@ -6728,7 +6757,7 @@ impl Interpreter {
     }
 
     /// IteratorValue: observe `result.value` via an ordinary Get.
-    fn iterator_value(
+    pub(crate) fn iterator_value(
         &mut self,
         modules: &BytecodeGraph<'_>,
         result: &Value,
@@ -6798,7 +6827,7 @@ impl Interpreter {
 
     /// IteratorStep (the opcode body). Returns `Some(result)` for a live result
     /// object, or `None` when the iterator is exhausted (push `false`).
-    fn iterator_step(
+    pub(crate) fn iterator_step(
         &mut self,
         modules: &BytecodeGraph<'_>,
         record_value: &Value,
@@ -6846,7 +6875,7 @@ impl Interpreter {
     ///
     /// When `[[Done]]` is already true this is a no-op. When the iterator has
     /// no `return` method (absent, null, or undefined), nothing is called.
-    fn iterator_close(
+    pub(crate) fn iterator_close(
         &mut self,
         modules: &BytecodeGraph<'_>,
         record_value: &Value,
@@ -7042,7 +7071,7 @@ impl Interpreter {
     /// internal loop (`IterCollect`). Closes the iterator unconditionally and
     /// *suppresses* any error raised by `return()`: the caller is about to
     /// re-raise the original abrupt completion, which always wins.
-    fn iterator_close_on_abrupt(&mut self, modules: &BytecodeGraph<'_>, record_value: &Value) {
+    pub(crate) fn iterator_close_on_abrupt(&mut self, modules: &BytecodeGraph<'_>, record_value: &Value) {
         let snapshot = match self.iter_record_snapshot(record_value) {
             Ok(s) => s,
             Err(_) => return,
@@ -15603,7 +15632,7 @@ fn binding_error_value(error: js_runtime::value::BindingError) -> InterpError {
     InterpError::Throw(value)
 }
 
-fn iterator_record_value(record: IteratorRecord) -> Value {
+pub(crate) fn iterator_record_value(record: IteratorRecord) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = object.borrow_mut();

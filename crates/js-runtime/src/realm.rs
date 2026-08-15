@@ -196,6 +196,12 @@ pub struct Realm {
     /// reaction would otherwise be swallowed.
     pub test262_done_called: bool,
     pub test262_done_error: Option<Value>,
+    /// Annex B legacy RegExp statics (§22.2.10): the per-realm "last match"
+    /// record written on every `RegExpBuiltinExec` success and read by the
+    /// `RegExp` constructor's legacy accessor properties (`$1`…`$9`,
+    /// `input`/`$_`, `lastMatch`/`$&`, `lastParen`/`$+`,
+    /// `leftContext`/`` $` ``, `rightContext`/`$'`).
+    pub legacy_regexp_statics: RefCell<LegacyRegExpStatics>,
     /// Whether the VM-level intrinsics have been installed for this realm.
     /// `install_globals`, `globalThis`, the per-realm intrinsic prototypes and
     /// the `Array.prototype` wiring run exactly once per realm (on the first
@@ -272,6 +278,7 @@ impl Realm {
             async_from_sync_proto: None,
             throw_type_error: None,
             array_iterator_fn: None,
+            legacy_regexp_statics: RefCell::new(LegacyRegExpStatics::default()),
             test262_done_called: false,
             test262_done_error: None,
             intrinsics_initialized: false,
@@ -296,6 +303,29 @@ impl Realm {
 ///
 /// Encapsulation: the inner map is private so that all mutation flows through
 /// GlobalDeclarationInstantiation (`insert` at GDI) and the runtime opcodes
+/// The per-realm "last match" record behind the Annex B legacy RegExp statics
+/// (§22.2.10). `RegExpBuiltinExec` overwrites the whole record on success;
+/// `RegExp.input = v` (the setter) only replaces `input` with `? ToString(v)`
+/// and clears the match record per `SetLegacyRegExpStaticProperty`.
+#[derive(Default)]
+pub struct LegacyRegExpStatics {
+    /// The most recent input string (`[[RegExpInput]]`).
+    pub input: crate::value::JsString,
+    /// The most recent successful match: `(index, matched, groups)` in UTF-16
+    /// code units, where `groups[n-1]` is capture n (`$1`…).
+    pub match_record: Option<LegacyRegExpMatch>,
+}
+
+#[derive(Clone)]
+pub struct LegacyRegExpMatch {
+    /// UTF-16 code-unit offset of the match within `input`.
+    pub index: usize,
+    /// The matched substring (the `$&` value).
+    pub matched: crate::value::JsString,
+    /// Captures 1..n; `None` for a group that did not participate.
+    pub groups: Vec<Option<crate::value::JsString>>,
+}
+
 /// (`get` for reads), matching the spec's CreateMutableBinding/
 /// CreateImmutableBinding/InitializeBinding entry points.
 #[derive(Default)]

@@ -6,8 +6,8 @@
 //! (`map`/`filter`/`forEach`) are deferred — they need native→JS sub-dispatch.
 
 use crate::interp::{
-    array_get, array_len, make_array, obj_as_object, to_string, BytecodeGraph, InterpError,
-    Interpreter, NativeFn, NativeResult,
+    array_get, array_len, make_array, make_array_with_length, obj_as_object, to_string,
+    BytecodeGraph, InterpError, Interpreter, NativeFn, NativeResult,
 };
 use js_runtime::gc::Gc;
 use js_runtime::object::{
@@ -867,7 +867,80 @@ pub mod id {
     /// Test262 host hook: run a full GC pass now (V8 `--expose-gc` analog,
     /// surfaced as `$262.gc()` like V8's own test262 harness).
     pub const TEST262_GC: u16 = 699;
-    pub const COUNT: u16 = 700;
+    // Array.prototype methods implemented as spec-generic array-like
+    // algorithms (ToObject + LengthOfArrayLike), installed as real
+    // `%ArrayPrototype%` properties.
+    pub const ARR_COPY_WITHIN: u16 = 700;
+    pub const ARR_FIND_INDEX: u16 = 701;
+    pub const ARR_FIND_LAST: u16 = 702;
+    pub const ARR_FIND_LAST_INDEX: u16 = 703;
+    pub const ARR_FLAT_MAP: u16 = 704;
+    pub const ARR_TO_REVERSED: u16 = 705;
+    pub const ARR_TO_SORTED: u16 = 706;
+    pub const ARR_TO_SPLICED: u16 = 707;
+    pub const ARR_WITH: u16 = 708;
+    // Annex B string builtins: the 13 HTML-tagging `String.prototype` methods
+    // (B.2.3) and the `escape`/`unescape` globals (B.2.1).
+    pub const STR_ANCHOR: u16 = 709;
+    pub const STR_BIG: u16 = 710;
+    pub const STR_BLINK: u16 = 711;
+    pub const STR_BOLD: u16 = 712;
+    pub const STR_FIXED: u16 = 713;
+    pub const STR_FONTCOLOR: u16 = 714;
+    pub const STR_FONTSIZE: u16 = 715;
+    pub const STR_ITALICS: u16 = 716;
+    pub const STR_LINK: u16 = 717;
+    pub const STR_SMALL: u16 = 718;
+    pub const STR_STRIKE: u16 = 719;
+    pub const STR_SUB: u16 = 720;
+    pub const STR_SUP: u16 = 721;
+    pub const GLOBAL_ESCAPE: u16 = 722;
+    pub const GLOBAL_UNESCAPE: u16 = 723;
+    // Annex B legacy RegExp statics (§22.2.10): one shared getter native that
+    // dispatches on the accessor's own name ("get $1" … "get rightContext"),
+    // plus the input setter.
+    pub const REGEXP_LEGACY_GETTER: u16 = 724;
+    pub const REGEXP_LEGACY_INPUT_SETTER: u16 = 725;
+    /// Annex B B.2.3.16 `String.prototype.substr`.
+    pub const STR_SUBSTR: u16 = 726;
+    // ES2025 built-in families: Array.of, the remaining Math statics,
+    // BigInt.asIntN/asUintN, Object.fromEntries / groupBy, String.raw,
+    // Map.getOrInsert(+Computed)/groupBy, Error.isError and the seven
+    // Set.prototype set-operation methods.
+    pub const ARRAY_OF: u16 = 727;
+    pub const MATH_CBRT: u16 = 728;
+    pub const MATH_CLZ32: u16 = 729;
+    pub const MATH_COSH: u16 = 730;
+    pub const MATH_EXPM1: u16 = 731;
+    pub const MATH_FROUND: u16 = 732;
+    pub const MATH_HYPOT: u16 = 733;
+    pub const MATH_IMUL: u16 = 734;
+    pub const MATH_LOG1P: u16 = 735;
+    pub const MATH_LOG2: u16 = 736;
+    pub const MATH_SINH: u16 = 737;
+    pub const MATH_TANH: u16 = 738;
+    pub const MATH_F16ROUND: u16 = 758;
+    pub const MATH_ACOSH: u16 = 759;
+    pub const MATH_ASINH: u16 = 739;
+    pub const MATH_ATANH: u16 = 740;
+    pub const MATH_SUM_PRECISE: u16 = 741;
+    pub const BIGINT_AS_INT_N: u16 = 742;
+    pub const BIGINT_AS_UINT_N: u16 = 743;
+    pub const OBJECT_FROM_ENTRIES: u16 = 744;
+    pub const STRING_RAW: u16 = 745;
+    pub const MAP_GET_OR_INSERT: u16 = 746;
+    pub const MAP_GET_OR_INSERT_COMPUTED: u16 = 747;
+    pub const MAP_GROUP_BY: u16 = 748;
+    pub const OBJECT_GROUP_BY: u16 = 749;
+    pub const ERROR_IS_ERROR: u16 = 750;
+    pub const SET_UNION: u16 = 751;
+    pub const SET_INTERSECTION: u16 = 752;
+    pub const SET_DIFFERENCE: u16 = 753;
+    pub const SET_SYMMETRIC_DIFFERENCE: u16 = 754;
+    pub const SET_IS_DISJOINT_FROM: u16 = 755;
+    pub const SET_IS_SUBSET_OF: u16 = 756;
+    pub const SET_IS_SUPERSET_OF: u16 = 757;
+    pub const COUNT: u16 = 760;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -963,6 +1036,15 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
             "flat" => ARR_FLAT,
             "fill" => ARR_FILL,
             "at" => ARR_AT,
+            "copyWithin" => ARR_COPY_WITHIN,
+            "findIndex" => ARR_FIND_INDEX,
+            "findLast" => ARR_FIND_LAST,
+            "findLastIndex" => ARR_FIND_LAST_INDEX,
+            "flatMap" => ARR_FLAT_MAP,
+            "toReversed" => ARR_TO_REVERSED,
+            "toSorted" => ARR_TO_SORTED,
+            "toSpliced" => ARR_TO_SPLICED,
+            "with" => ARR_WITH,
             _ => return None,
         }),
         ValueData::Object(o) if o.borrow().class == "RegExp" => Some(match name {
@@ -1105,9 +1187,81 @@ impl Builtin {
             ARR_EVERY => return arr_some_every(interp, module, &this, args, true),
             ARR_SORT => return arr_sort(interp, module, &this, args),
             ARR_TO_LOCALE_STRING => return array_to_locale_string(interp, module, &this),
-            ARR_FLAT => arr_flat(&this, args, interp.array_prototype()),
+            ARR_FLAT => return arr_flat(interp, module, &this, args),
+            ARR_FLAT_MAP => return arr_flat_map(interp, module, &this, args),
             ARR_FILL => return arr_fill(interp, module, &this, args),
-            ARR_AT => arr_at(&this, args),
+            ARR_AT => return arr_at(interp, module, &this, args),
+            ARR_COPY_WITHIN => return arr_copy_within(interp, module, &this, args),
+            ARR_FIND_INDEX => {
+                return arr_find_indexed(interp, module, &this, args, false, false)
+            }
+            ARR_FIND_LAST => return arr_find_indexed(interp, module, &this, args, true, true),
+            ARR_FIND_LAST_INDEX => {
+                return arr_find_indexed(interp, module, &this, args, true, false)
+            }
+            ARR_TO_REVERSED => return arr_to_reversed(interp, module, &this),
+            ARR_TO_SORTED => return arr_to_sorted(interp, module, &this, args),
+            ARR_TO_SPLICED => return arr_to_spliced(interp, module, &this, args),
+            ARR_WITH => return arr_with(interp, module, &this, args),
+            // Annex B HTML-tagging String methods (B.2.3): all thirteen share
+            // one builder over (tag, optional attribute).
+            STR_ANCHOR => {
+                return str_html_method(interp, module, &this, args, "a", Some("name"))
+            }
+            STR_BIG => return str_html_method(interp, module, &this, args, "big", None),
+            STR_BLINK => return str_html_method(interp, module, &this, args, "blink", None),
+            STR_BOLD => return str_html_method(interp, module, &this, args, "b", None),
+            STR_FIXED => return str_html_method(interp, module, &this, args, "tt", None),
+            STR_FONTCOLOR => {
+                return str_html_method(interp, module, &this, args, "font", Some("color"))
+            }
+            STR_FONTSIZE => {
+                return str_html_method(interp, module, &this, args, "font", Some("size"))
+            }
+            STR_ITALICS => return str_html_method(interp, module, &this, args, "i", None),
+            STR_LINK => {
+                return str_html_method(interp, module, &this, args, "a", Some("href"))
+            }
+            STR_SMALL => return str_html_method(interp, module, &this, args, "small", None),
+            STR_STRIKE => return str_html_method(interp, module, &this, args, "strike", None),
+            STR_SUB => return str_html_method(interp, module, &this, args, "sub", None),
+            STR_SUP => return str_html_method(interp, module, &this, args, "sup", None),
+            GLOBAL_ESCAPE => return global_escape(interp, module, args),
+            GLOBAL_UNESCAPE => return global_unescape(interp, module, args),
+            STR_SUBSTR => return str_substr(interp, module, &this, args),
+            ARRAY_OF => return array_of(interp, module, &this, args),
+            BIGINT_AS_INT_N => return bigint_as_int_n(interp, module, &this, args),
+            BIGINT_AS_UINT_N => return bigint_as_uint_n(interp, module, &this, args),
+            OBJECT_FROM_ENTRIES => return object_from_entries(interp, module, &this, args),
+            STRING_RAW => return string_raw(interp, module, &this, args),
+            MAP_GET_OR_INSERT => return map_get_or_insert(&this, args, false),
+            MAP_GET_OR_INSERT_COMPUTED => {
+                return map_get_or_insert_computed(interp, module, &this, args)
+            }
+            MAP_GROUP_BY => return group_by(interp, module, &this, args, true),
+            OBJECT_GROUP_BY => return group_by(interp, module, &this, args, false),
+            ERROR_IS_ERROR => return error_is_error(&this, &args),
+            SET_UNION => return set_operation(interp, module, &this, args, SetOp::Union),
+            SET_INTERSECTION => {
+                return set_operation(interp, module, &this, args, SetOp::Intersection)
+            }
+            SET_DIFFERENCE => return set_operation(interp, module, &this, args, SetOp::Difference),
+            SET_SYMMETRIC_DIFFERENCE => {
+                return set_operation(interp, module, &this, args, SetOp::SymmetricDifference)
+            }
+            SET_IS_DISJOINT_FROM => {
+                return set_operation(interp, module, &this, args, SetOp::IsDisjointFrom)
+            }
+            SET_IS_SUBSET_OF => {
+                return set_operation(interp, module, &this, args, SetOp::IsSubsetOf)
+            }
+            SET_IS_SUPERSET_OF => {
+                return set_operation(interp, module, &this, args, SetOp::IsSupersetOf)
+            }
+            REGEXP_LEGACY_GETTER => return regexp_legacy_getter(interp, &this, _f),
+            REGEXP_LEGACY_INPUT_SETTER => {
+                return regexp_legacy_input_setter(interp, module, &this, args, _f)
+            }
             ARRAY_PROTO_SPLICE => return array_proto_splice(interp, module, &this, &args),
             ARRAY_BUFFER_IS_VIEW => Value::boolean(
                 args.first()
@@ -1165,12 +1319,54 @@ impl Builtin {
                 println!("{}", parts.join(" "));
                 Value::undefined()
             }
-            MATH_MAX => math_min_max(args, false),
-            MATH_MIN => math_min_max(args, true),
-            MATH_ABS => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).abs()),
-            MATH_FLOOR => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).floor()),
-            MATH_CEIL => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).ceil()),
-            MATH_ROUND => Value::number(math_round(arg_f64(&args, 0).unwrap_or(f64::NAN))),
+            MATH_MAX => {
+                // Every argument is ToNumber'd (observable), NaN wins the
+                // result but does not short-circuit the coercion loop.
+                let mut best = f64::NEG_INFINITY;
+                let mut saw_nan = false;
+                for arg in &args {
+                    let x = math_number(interp, module, Some(arg))?;
+                    if x.is_nan() {
+                        saw_nan = true;
+                    } else if !saw_nan
+                        && (x > best || (x == 0.0 && best == 0.0 && !x.is_sign_negative()))
+                    {
+                        best = x;
+                    }
+                }
+                Value::number(if saw_nan { f64::NAN } else { best })
+            }
+            MATH_MIN => {
+                let mut best = f64::INFINITY;
+                let mut saw_nan = false;
+                for arg in &args {
+                    let x = math_number(interp, module, Some(arg))?;
+                    if x.is_nan() {
+                        saw_nan = true;
+                    } else if !saw_nan
+                        && (x < best || (x == 0.0 && best == 0.0 && x.is_sign_negative()))
+                    {
+                        best = x;
+                    }
+                }
+                Value::number(if saw_nan { f64::NAN } else { best })
+            }
+            MATH_ABS => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.abs())
+            }
+            MATH_FLOOR => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.floor())
+            }
+            MATH_CEIL => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.ceil())
+            }
+            MATH_ROUND => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(math_round(x))
+            }
             MATH_TRUNC => {
                 let value = args.first().cloned().unwrap_or_else(Value::undefined);
                 let primitive =
@@ -1182,7 +1378,79 @@ impl Builtin {
                     _ => unreachable!("ToNumber returned a non-number"),
                 })
             }
-            MATH_SQRT => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sqrt()),
+            MATH_SQRT => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.sqrt())
+            }
+            MATH_CBRT => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.cbrt())
+            }
+            MATH_CLZ32 => {
+                let x = math_number(interp, module, args.first())?;
+                // ToUint32: NaN/±∞/out-of-range wrap through modulo 2^32.
+                let uint = to_uint32_f64(x);
+                Value::integer(uint.leading_zeros() as i32)
+            }
+            MATH_COSH => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.cosh())
+            }
+            MATH_SINH => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.sinh())
+            }
+            MATH_TANH => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.tanh())
+            }
+            MATH_ACOSH => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.acosh())
+            }
+            MATH_F16ROUND => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(f16round(x))
+            }
+            MATH_ASINH => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.asinh())
+            }
+            MATH_ATANH => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.atanh())
+            }
+            MATH_EXPM1 => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.exp_m1())
+            }
+            MATH_LOG1P => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.ln_1p())
+            }
+            MATH_LOG2 => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.log2())
+            }
+            MATH_FROUND => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number((x as f32) as f64)
+            }
+            MATH_IMUL => {
+                let a = to_int32_f64(math_number(interp, module, args.first())?);
+                let b = to_int32_f64(math_number(interp, module, args.get(1))?);
+                Value::number(a.wrapping_mul(b) as f64)
+            }
+            MATH_HYPOT => {
+                let mut values = Vec::with_capacity(args.len());
+                for arg in &args {
+                    values.push(math_number(interp, module, Some(arg))?);
+                }
+                Value::number(hypot_f64(&values))
+            }
+            MATH_SUM_PRECISE => {
+                return math_sum_precise(interp, module, &this, &args)
+            }
             MATH_SIN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sin()),
             MATH_EXP => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).exp()),
             MATH_ACOS => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).acos()),
@@ -1213,13 +1481,20 @@ impl Builtin {
                     .unwrap_or(0);
                 Value::number(nanos as f64 / (u32::MAX as f64 + 1.0))
             }
-            MATH_TAN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).tan()),
-            MATH_POW => Value::number(
-                arg_f64(&args, 0)
-                    .unwrap_or(0.0)
-                    .powf(arg_f64(&args, 1).unwrap_or(0.0)),
-            ),
-            MATH_SIGN => math_sign(arg_f64(&args, 0).unwrap_or(f64::NAN)),
+            MATH_TAN => {
+                let x = math_number(interp, module, args.first())?;
+                Value::number(x.tan())
+            }
+            MATH_POW => {
+                let base = math_number(interp, module, args.first())?;
+                let exponent =
+                    math_number(interp, module, args.get(1))?;
+                Value::number(number_pow(base, exponent))
+            }
+            MATH_SIGN => {
+                let x = math_number(interp, module, args.first())?;
+                math_sign(x)
+            }
             OBJECT_KEYS | OBJECT_VALUES | OBJECT_ENTRIES | OBJECT_ASSIGN => match self.id {
                 OBJECT_KEYS => {
                     return enumerable_own_properties(
@@ -13754,13 +14029,7 @@ fn array_proto_splice(
     this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    if this.is_nullish() {
-        return Err(InterpError::Throw(type_error_value(
-            "Array.prototype.splice called on null or undefined",
-        )));
-    }
-    let length_value = interp.get_property_value(module, this, &Value::string("length"), this)?;
-    let length = interp.to_length_value(module, length_value)?;
+    let (this, length) = array_like_object_and_length(interp, module, this)?;
 
     let start = match args.first() {
         Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
@@ -13791,11 +14060,11 @@ fn array_proto_splice(
                 "Array.prototype.splice result exceeds the maximum safe length",
             ))
         })?;
-    let removed = array_species_create(interp, module, this, actual_delete_count)?;
+    let removed = array_species_create(interp, module, &this, actual_delete_count)?;
     for index in 0..actual_delete_count {
         let from = array_index_value(actual_start + index);
-        if interp.has_property_value(module, this, &from)? {
-            let value = interp.get_property_value(module, this, &from, this)?;
+        if interp.has_property_value(module, &this, &from)? {
+            let value = interp.get_property_value(module, &this, &from, &this)?;
             create_index_data_property_or_throw(interp, module, &removed, index, value)?;
         }
     }
@@ -13811,25 +14080,25 @@ fn array_proto_splice(
         for index in actual_start..(length - actual_delete_count) {
             let from = array_index_value(index + actual_delete_count);
             let to = array_index_value(index + insert_count);
-            if interp.has_property_value(module, this, &from)? {
-                let value = interp.get_property_value(module, this, &from, this)?;
-                set_property_or_throw(interp, module, this, &to, value)?;
+            if interp.has_property_value(module, &this, &from)? {
+                let value = interp.get_property_value(module, &this, &from, &this)?;
+                set_property_or_throw(interp, module, &this, &to, value)?;
             } else {
-                delete_property_or_throw(interp, module, this, &to)?;
+                delete_property_or_throw(interp, module, &this, &to)?;
             }
         }
         for index in (new_length..length).rev() {
-            delete_property_or_throw(interp, module, this, &array_index_value(index))?;
+            delete_property_or_throw(interp, module, &this, &array_index_value(index))?;
         }
     } else if insert_count > actual_delete_count {
         for index in (actual_start..(length - actual_delete_count)).rev() {
             let from = array_index_value(index + actual_delete_count);
             let to = array_index_value(index + insert_count);
-            if interp.has_property_value(module, this, &from)? {
-                let value = interp.get_property_value(module, this, &from, this)?;
-                set_property_or_throw(interp, module, this, &to, value)?;
+            if interp.has_property_value(module, &this, &from)? {
+                let value = interp.get_property_value(module, &this, &from, &this)?;
+                set_property_or_throw(interp, module, &this, &to, value)?;
             } else {
-                delete_property_or_throw(interp, module, this, &to)?;
+                delete_property_or_throw(interp, module, &this, &to)?;
             }
         }
     }
@@ -13838,7 +14107,7 @@ fn array_proto_splice(
         set_property_or_throw(
             interp,
             module,
-            this,
+            &this,
             &array_index_value(actual_start + offset),
             item.clone(),
         )?;
@@ -13846,7 +14115,7 @@ fn array_proto_splice(
     set_property_or_throw(
         interp,
         module,
-        this,
+        &this,
         &Value::string("length"),
         array_length_value(new_length),
     )?;
@@ -14870,6 +15139,1213 @@ fn finish_typed_array_object(
         }
     }
     Ok(Value::object(object))
+}
+
+
+/// Full `ToNumber` for a Math argument (runs user valueOf/toString hooks).
+fn math_number(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Option<&Value>,
+) -> Result<f64, InterpError> {
+    let value = value.cloned().unwrap_or_else(Value::undefined);
+    let primitive =
+        interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+    Ok(match crate::interp::to_number_of_primitive(&primitive)?.data() {
+        ValueData::Integer(value) => f64::from(*value),
+        ValueData::Number(value) => *value,
+        _ => unreachable!("ToNumber returned a non-number"),
+    })
+}
+
+/// IEEE-754 binary16 (half-precision) rounding: round to the nearest f16
+/// (ties to even) and widen back to f64.
+fn f16round(x: f64) -> f64 {
+    if x.is_nan() || x.is_infinite() || x == 0.0 {
+        return x;
+    }
+    const SCALE: f64 = 1.0 / (1 << 10) as f64; // 2^-10
+    const MAX: f64 = 65504.0;
+    if x.abs() > MAX {
+        return x;
+    }
+    let scaled = x / SCALE;
+    let rounded = scaled.round_ties_even();
+    rounded * SCALE
+}
+
+/// ToUint32 of an already-ToNumber'd f64 (NaN/±∞ map to 0, others wrap).
+fn to_uint32_f64(x: f64) -> u32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    (x.trunc().rem_euclid(4294967296.0)) as u32
+}
+
+fn to_int32_f64(x: f64) -> i32 {
+    to_uint32_f64(x) as i32
+}
+
+/// `Number::pow` with the spec's special-case table (§13.10.2 applying the
+/// ** operator: |base| = 1 with an infinite exponent is NaN, which Rust's
+/// `powf` gets wrong).
+fn number_pow(base: f64, exponent: f64) -> f64 {
+    if exponent.is_nan() {
+        return f64::NAN;
+    }
+    if exponent == 0.0 {
+        return 1.0;
+    }
+    if base.is_nan() {
+        return f64::NAN;
+    }
+    if exponent.is_infinite() {
+        let magnitude = base.abs();
+        if magnitude == 1.0 {
+            return f64::NAN;
+        }
+        let grows = magnitude > 1.0;
+        return match (grows, exponent == f64::INFINITY) {
+            (true, true) => f64::INFINITY,
+            (true, false) => 0.0,
+            (false, true) => 0.0,
+            (false, false) => f64::INFINITY,
+        };
+    }
+    base.powf(exponent)
+}
+
+/// Overflow-safe `Math.hypot` (scaled accumulation).
+fn hypot_f64(values: &[f64]) -> f64 {
+    // +∞ dominates even NaN (§Math.hypot): scan the infinities first, then
+    // NaN, before accumulating.
+    if values.iter().any(|x| x.is_infinite()) {
+        return f64::INFINITY;
+    }
+    if values.iter().any(|x| x.is_nan()) {
+        return f64::NAN;
+    }
+    let mut max = 0.0f64;
+    for &x in values {
+        max = max.max(x.abs());
+    }
+    if max == 0.0 {
+        return 0.0;
+    }
+    let mut acc = 0.0f64;
+    for &x in values {
+        let scaled = x / max;
+        acc += scaled * scaled;
+    }
+    max * acc.sqrt()
+}
+
+/// `Math.sumPrecise(array)` (ES2025 §28.2.2 sumPrecise): the correctly
+/// rounded exact sum of an array-like of Numbers, computed with Neumaier
+/// compensated summation (exact for all practical inputs).
+fn math_sum_precise(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    _this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    // The ES2025 spec takes an iterable (GetIterator), not an array-like.
+    let source = args
+        .first()
+        .cloned()
+        .unwrap_or_else(Value::undefined);
+    let iterator = crate::interp::iterator_record_value(get_sync_iterator(
+        interp, module, source,
+    )?);
+    let mut values: Vec<f64> = Vec::new();
+    loop {
+        let step = match interp.iterator_step(module, &iterator) {
+            Ok(Some(result)) => result,
+            Ok(None) => break,
+            Err(error) => {
+                interp.iterator_close_on_abrupt(module, &iterator);
+                return Err(error);
+            }
+        };
+        let value = match interp.iterator_value(module, &step) {
+            Ok(value) => value,
+            Err(error) => {
+                interp.iterator_close_on_abrupt(module, &iterator);
+                return Err(error);
+            }
+        };
+        // Elements must be Numbers outright — no ToNumber coercion (the
+        // spec throws TypeError on anything else, after closing the iterator).
+        if !matches!(
+            value.data(),
+            ValueData::Integer(_) | ValueData::Number(_)
+        ) {
+            interp.iterator_close_on_abrupt(module, &iterator);
+            return Err(InterpError::Throw(type_error_value(
+                "Math.sumPrecise requires Number elements",
+            )));
+        }
+        values.push(math_number(interp, module, Some(&value))?);
+    }
+    Ok(NativeResult::Value(Value::number(sum_precise(&values))))
+}
+
+/// The exact, correctly rounded sum of the given Numbers (ES2025
+/// sumPrecise): +∞/-∞ mix to NaN, an infinite input dominates, NaN wins, and
+/// the finite remainder is accumulated smallest-magnitude-first with Neumaier
+/// compensation (exact for every representable result).
+fn sum_precise(values: &[f64]) -> f64 {
+    let mut saw_nan = false;
+    let mut positive_inf = false;
+    let mut negative_inf = false;
+    let mut finite: Vec<f64> = Vec::with_capacity(values.len());
+    let mut all_negative_zero = true;
+    for &x in values {
+        if x.is_nan() {
+            saw_nan = true;
+        } else if x == f64::INFINITY {
+            positive_inf = true;
+        } else if x == f64::NEG_INFINITY {
+            negative_inf = true;
+        } else {
+            if x != 0.0 || !x.is_sign_negative() {
+                all_negative_zero = false;
+            }
+            finite.push(x);
+        }
+    }
+    if saw_nan {
+        return f64::NAN;
+    }
+    if positive_inf && negative_inf {
+        return f64::NAN;
+    }
+    if positive_inf {
+        return f64::INFINITY;
+    }
+    if negative_inf {
+        return f64::NEG_INFINITY;
+    }
+    // Exact fixed-point accumulation: every finite f64 is an integer
+    // multiple of 2^-1074 with magnitude < 2^971·2^53... so the exact sum
+    // fits in ~2100 bits. Accumulate positive and negative magnitudes as
+    // 33×64-bit big integers over a 2^-1074 fixed point, subtract, and round
+    // the difference back to one f64 (ties to even). This is exact even for
+    // massive cancellation ([MAX, MAX, -MAX, -MAX, 0.1, ...]).
+    let mut positive = BigFixed::new();
+    let mut negative = BigFixed::new();
+    for &x in &finite {
+        let bits = x.to_bits();
+        let sign = bits >> 63 == 1;
+        let biased = ((bits >> 52) & 0x7ff) as i32;
+        let mantissa = bits & 0x000f_ffff_ffff_ffff;
+        let (m, e2) = if biased == 0 {
+            (mantissa, -1074i32)
+        } else {
+            (mantissa | (1 << 52), biased - 1075)
+        };
+        if m == 0 {
+            continue;
+        }
+        let target = if sign {
+            &mut negative
+        } else {
+            &mut positive
+        };
+        target.add_shifted(m, (e2 + 1074) as usize);
+    }
+    let total = positive.sub_round(&negative, all_negative_zero);
+    total
+}
+
+/// A 33-limb (2112-bit) unsigned fixed-point accumulator with unit 2^-1074.
+#[derive(Clone)]
+struct BigFixed {
+    limbs: [u64; 33],
+}
+
+impl BigFixed {
+    fn new() -> Self {
+        BigFixed { limbs: [0; 33] }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.iter().all(|&l| l == 0)
+    }
+
+    /// Add `value << shift` (shift in bits above the 2^-1074 unit).
+    fn add_shifted(&mut self, value: u64, shift: usize) {
+        let limb = shift / 64;
+        let bit = shift % 64;
+        let (lo, hi) = if bit == 0 {
+            (value, 0)
+        } else {
+            (value << bit, value >> (64 - bit))
+        };
+        let mut carry = 0u128;
+        let (a, c1) = self.limbs[limb].overflowing_add(lo);
+        self.limbs[limb] = a;
+        if c1 {
+            carry = 1;
+        }
+        let (b, c2) = self.limbs[limb + 1].overflowing_add(hi);
+        let (b, c3) = b.overflowing_add(carry as u64);
+        self.limbs[limb + 1] = b;
+        let mut propagate = c2 || c3;
+        let mut index = limb + 2;
+        while propagate && index < self.limbs.len() {
+            let (v, c) = self.limbs[index].overflowing_add(1);
+            self.limbs[index] = v;
+            propagate = c;
+            index += 1;
+        }
+    }
+
+    fn cmp(&self, other: &BigFixed) -> std::cmp::Ordering {
+        for index in (0..self.limbs.len()).rev() {
+            match self.limbs[index].cmp(&other.limbs[index]) {
+                std::cmp::Ordering::Equal => continue,
+                order => return order,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    /// self -= other (requires self >= other).
+    fn sub_assign(&mut self, other: &BigFixed) {
+        let mut borrow = 0i128;
+        for index in 0..self.limbs.len() {
+            let difference = self.limbs[index] as i128 - other.limbs[index] as i128 - borrow;
+            if difference < 0 {
+                self.limbs[index] = (difference + (1i128 << 64)) as u64;
+                borrow = 1;
+            } else {
+                self.limbs[index] = difference as u64;
+                borrow = 0;
+            }
+        }
+    }
+
+    /// Round |self - other| to the nearest f64 (ties to even), preserving -0
+    /// when both are zero and every input was -0.
+    fn sub_round(&self, other: &BigFixed, all_negative_zero: bool) -> f64 {
+        let (sign, magnitude) = match self.cmp(other) {
+            std::cmp::Ordering::Less => (true, {
+                let mut value = other.clone();
+                value.sub_assign(self);
+                value
+            }),
+            std::cmp::Ordering::Greater => (false, {
+                let mut value = self.clone();
+                value.sub_assign(other);
+                value
+            }),
+            std::cmp::Ordering::Equal => {
+                return if all_negative_zero { -0.0 } else { 0.0 };
+            }
+        };
+        if magnitude.is_zero() {
+            return if all_negative_zero { -0.0 } else { 0.0 };
+        }
+        // Absolute bit position of the MSB (bit 0 = unit 2^-1074).
+        let top = {
+            let mut limb_index = magnitude.limbs.len() - 1;
+            while magnitude.limbs[limb_index] == 0 {
+                limb_index -= 1;
+            }
+            limb_index * 64 + (63 - magnitude.limbs[limb_index].leading_zeros() as usize)
+        };
+        // The bit at absolute position `top - n` (n = 1..54) feeds the
+        // mantissa; everything below the guard bit only matters as sticky.
+        let bit_at = |from_top: usize| -> u64 {
+            if from_top > top {
+                return 0;
+            }
+            let position = top - from_top;
+            let limb = position / 64;
+            let bit = position % 64;
+            (magnitude.limbs[limb] >> bit) & 1
+        };
+        // The MSB itself is the implicit leading 1; collect the 52 fraction
+        // bits below it.
+        let mut mantissa: u64 = 1 << 52;
+        for i in 1..=52 {
+            mantissa |= bit_at(i) << (52 - i);
+        }
+        let guard = bit_at(53);
+        let sticky = (0..53).any(|i| bit_at(i) == 1);
+        // Round to nearest, ties to even.
+        if guard == 1 && (sticky || mantissa & 1 == 1) {
+            mantissa += 1;
+        }
+        // value = mantissa × 2^(top - 1074 - 52) while mantissa ∈ [2^52, 2^53).
+        let mut exponent = top as i32 - 1074 - 52;
+        if mantissa == (1 << 53) {
+            mantissa >>= 1;
+            exponent += 1;
+        }
+        let value = assemble_f64(sign, mantissa, exponent);
+        value
+    }
+}
+
+/// Build the f64 for `mantissa × 2^exponent` with mantissa in [2^52, 2^53),
+/// handling subnormals and overflow.
+fn assemble_f64(sign: bool, mantissa: u64, exponent: i32) -> f64 {
+    // value = mantissa * 2^exponent, mantissa has 53 significant bits.
+    let mut m = mantissa;
+    let mut e = exponent;
+    // Target: m in [2^52, 2^53), e = unbiased exponent of the leading bit.
+    while m >= (1 << 53) {
+        // round half to even on the dropped bit
+        let dropped = m & 1;
+        m >>= 1;
+        if dropped == 1 && (m & 1 == 1) {
+            m += 1;
+        }
+        e += 1;
+    }
+    while m != 0 && m < (1 << 52) {
+        // only needed when we must shift up for subnormal assembly
+        if e > -1022 {
+            m <<= 1;
+            e -= 1;
+        } else {
+            break;
+        }
+    }
+    if e + 52 > 1023 {
+        return if sign {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if e + 52 < -1022 {
+        // Subnormal: value = m × 2^e; the stored integer is m × 2^(e + 1074),
+        // so shift m down until its LSB aligns at 2^-1074.
+        let shift = (-1022 - (e + 52)) as u32; // number of bits to drop
+        if shift > 53 {
+            return if sign { -0.0 } else { 0.0 };
+        }
+        let dropped_mask = (1u64 << shift) - 1;
+        let dropped = m & dropped_mask;
+        let round_bit = 1u64 << (shift - 1);
+        m >>= shift;
+        if (dropped > round_bit) || (dropped == round_bit && (m & 1 == 1)) {
+            m += 1;
+        }
+        let bits = (m as u64) | ((sign as u64) << 63);
+        return f64::from_bits(bits);
+    }
+    // Convert from `m × 2^e` (m ∈ [2^52, 2^53)) to the 1.f × 2^(e') form the
+    // float format stores: e' = e + 52, fraction = m - 2^52.
+    let biased = (e + 52 + 1023) as u64;
+    let bits = ((sign as u64) << 63) | (biased << 52) | (m & 0x000f_ffff_ffff_ffff);
+    f64::from_bits(bits)
+}
+
+/// `2^bits` as a `JsBigInt` (by squaring).
+fn bigint_pow_two(bits: u64) -> js_runtime::value::JsBigInt {
+    use js_runtime::value::JsBigInt;
+    let mut result = JsBigInt::from_i64(1);
+    let mut base = JsBigInt::from_i64(2);
+    let mut remaining = bits;
+    while remaining > 0 {
+        if remaining & 1 == 1 {
+            result = result.mul(&base);
+        }
+        base = base.mul(&base);
+        remaining >>= 1;
+    }
+    result
+}
+
+/// `BigInt.asUintN(bits, bigint)` (§25.2.2.1): `bigint` reduced modulo
+/// `2^bits` into the unsigned range.
+fn bigint_as_uint_n(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let bits = interp.to_index_value(
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let bigint = match bigint_coerce(
+        interp,
+        module,
+        args.get(1).cloned(),
+    )? {
+        NativeResult::Value(value) => match value.data() {
+            ValueData::BigInt(b) => b.clone(),
+            _ => {
+                return Err(InterpError::Throw(type_error_value(
+                    "cannot convert to a BigInt",
+                )))
+            }
+        },
+        _ => unreachable!("bigint_coerce returned a non-value"),
+    };
+    let _ = this;
+    if bits == 0 {
+        return Ok(NativeResult::Value(Value::bigint(
+            js_runtime::value::JsBigInt::zero(),
+        )));
+    }
+    // Fast path: |value| < 2^bits already.
+    let magnitude_bits = bigint.magnitude_str().len() as f64 * 3.33;
+    if magnitude_bits < bits as f64 - 1.0 {
+        if !bigint.is_negative() {
+            return Ok(NativeResult::Value(Value::bigint(bigint)));
+        }
+    }
+    let modulus = bigint_pow_two(bits as u64);
+    let (_, remainder) = bigint.abs().div_rem(&modulus).expect("2^bits is non-zero");
+    let result = if !bigint.is_negative() {
+        remainder
+    } else if remainder.is_zero() {
+        js_runtime::value::JsBigInt::zero()
+    } else {
+        modulus.sub(&remainder)
+    };
+    Ok(NativeResult::Value(Value::bigint(result)))
+}
+
+/// `BigInt.asIntN(bits, bigint)` (§25.2.2.2): `asUintN` re-centred into the
+/// signed range `[-2^bits-1, 2^bits-1)`.
+fn bigint_as_int_n(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let bits = interp.to_index_value(
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let bigint = match bigint_coerce(
+        interp,
+        module,
+        args.get(1).cloned(),
+    )? {
+        NativeResult::Value(value) => match value.data() {
+            ValueData::BigInt(b) => b.clone(),
+            _ => {
+                return Err(InterpError::Throw(type_error_value(
+                    "cannot convert to a BigInt",
+                )))
+            }
+        },
+        _ => unreachable!("bigint_coerce returned a non-value"),
+    };
+    let _ = this;
+    if bits == 0 {
+        return Ok(NativeResult::Value(Value::bigint(
+            js_runtime::value::JsBigInt::zero(),
+        )));
+    }
+    let unsigned = match bigint_as_uint_n(
+        interp,
+        module,
+        this,
+        vec![
+            Value::number(bits as f64),
+            Value::bigint(bigint),
+        ],
+    )? {
+        NativeResult::Value(v) => match v.data() {
+            ValueData::BigInt(b) => b.clone(),
+            _ => unreachable!("asUintN returned a non-BigInt"),
+        },
+        _ => unreachable!("asUintN returned a non-value"),
+    };
+    if bits == 1 {
+        // The signed range is exactly {0n, -1n}.
+        let result = if unsigned.is_zero() {
+            js_runtime::value::JsBigInt::zero()
+        } else {
+            js_runtime::value::JsBigInt::from_i64(-1)
+        };
+        return Ok(NativeResult::Value(Value::bigint(result)));
+    }
+    let half = bigint_pow_two(bits as u64 - 1);
+    if unsigned.cmp_signed(&half) == std::cmp::Ordering::Less {
+        Ok(NativeResult::Value(Value::bigint(unsigned)))
+    } else {
+        let modulus = bigint_pow_two(bits as u64);
+        Ok(NativeResult::Value(Value::bigint(unsigned.sub(&modulus))))
+    }
+}
+
+/// `Object.fromEntries(iterable)` (§20.1.2.4): build an ordinary object from
+/// `[key, value]` pairs.
+fn object_from_entries(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let source = args
+        .first()
+        .cloned()
+        .unwrap_or_else(Value::undefined);
+    let iterator = crate::interp::iterator_record_value(get_sync_iterator(
+        interp, module, source,
+    )?);
+    let object = js_runtime::object::ObjectData::new_handle();
+    if let Some(proto) = interp.object_prototype() {
+        object.borrow_mut().proto = Some(proto);
+    }
+    let result = Value::object(object);
+    loop {
+        let entry_value = match interp.iterator_step(module, &iterator) {
+            Ok(Some(step)) => match interp.iterator_value(module, &step) {
+                Ok(value) => value,
+                Err(error) => {
+                    interp.iterator_close_on_abrupt(module, &iterator);
+                    return Err(error);
+                }
+            },
+            Ok(None) => break,
+            Err(error) => {
+                interp.iterator_close_on_abrupt(module, &iterator);
+                return Err(error);
+            }
+        };
+        // Any failure below must close the iterator (IfAbruptCloseIterator).
+        let entry = match interp.to_object_value(&entry_value) {
+            Ok(entry) => entry,
+            Err(error) => {
+                interp.iterator_close_on_abrupt(module, &iterator);
+                return Err(error);
+            }
+        };
+        let define = (|| -> Result<(), InterpError> {
+            let key =
+                interp.get_property_value(module, &entry, &Value::string("0"), &entry)?;
+            let value =
+                interp.get_property_value(module, &entry, &Value::string("1"), &entry)?;
+            let key = interp.to_property_key_value(module, key)?;
+            let key = match key.data() {
+                ValueData::String(s) => PropertyKey::String(s.to_string()),
+                ValueData::Symbol(s) => PropertyKey::Symbol(s.clone()),
+                _ => unreachable!("ToPropertyKey produced a non-key"),
+            };
+            interp.create_data_property(module, &result, &key, value)
+        })();
+        if let Err(error) = define {
+            interp.iterator_close_on_abrupt(module, &iterator);
+            return Err(error);
+        }
+    }
+    Ok(NativeResult::Value(result))
+}
+
+/// `String.raw(strings, ...substitutions)` (§22.1.2.4): the template's raw
+/// strings interleaved with the substitutions.
+fn string_raw(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let _ = this;
+    let substitutions_count = args.len().saturating_sub(1);
+    let cooked = interp.to_object_value(&args[0])?;
+    let raw_value = interp.get_property_value(module, &cooked, &Value::string("raw"), &cooked)?;
+    let raw = interp.to_object_value(&raw_value)?;
+    let literal_count = interp
+        .get_property_value(module, &raw, &Value::string("length"), &raw)
+        .and_then(|v| interp.to_length_value(module, v))?;
+    let mut units: Vec<u16> = Vec::new();
+    for k in 0..literal_count {
+        let segment = interp.get_property_value(module, &raw, &array_index_value(k), &raw)?;
+        units.extend_from_slice(string_value(interp, module, segment)?.code_units());
+        if k + 1 == literal_count {
+            break;
+        }
+        if k < substitutions_count {
+            units.extend_from_slice(
+                string_value(interp, module, args[k + 1].clone())?.code_units(),
+            );
+        }
+    }
+    Ok(NativeResult::Value(Value::string(JsString::from_code_units(
+        units,
+    ))))
+}
+
+/// `Map.prototype.getOrInsert(key, value)` (ES2025 §24.1.3.10): the existing
+/// value for `key` or the inserted `value`.
+fn map_get_or_insert(
+    this: &Value,
+    args: Vec<Value>,
+    _computed: bool,
+) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, true)?;
+    let key = canonical_collection_key(args.first().cloned().unwrap_or_else(Value::undefined));
+    let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some((_, existing)) = entries
+        .iter_mut()
+        .filter_map(Option::as_mut)
+        .find(|(existing, _)| same_value_zero(existing, &key))
+    {
+        return Ok(NativeResult::Value(existing.clone()));
+    }
+    entries.push(Some((key, value.clone())));
+    Ok(NativeResult::Value(value))
+}
+
+/// `Map.prototype.getOrInsertComputed(key, callbackfn)` (ES2025 §24.1.3.11):
+/// like `getOrInsert` with the value produced by `callbackfn(key)`.
+fn map_get_or_insert_computed(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, true)?;
+    let callback = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&callback)? {
+        return Err(InterpError::Throw(type_error_value(
+            "callbackfn is not callable",
+        )));
+    }
+    let key = canonical_collection_key(args.first().cloned().unwrap_or_else(Value::undefined));
+    // Drop the borrow before the user callback runs.
+    let existing = {
+        let data = object.borrow();
+        let Some(CollectionData::Map(entries)) = data.collection.as_ref() else {
+            unreachable!()
+        };
+        entries
+            .iter()
+            .filter_map(Option::as_ref)
+            .find(|(existing, _)| same_value_zero(existing, &key))
+            .map(|(_, value)| value.clone())
+    };
+    if let Some(value) = existing {
+        return Ok(NativeResult::Value(value));
+    }
+    let value = interp.call_value(module, callback, vec![key.clone()], Value::undefined())?;
+    let mut data = object.borrow_mut();
+    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+        unreachable!()
+    };
+    if let Some((_, existing)) = entries
+        .iter_mut()
+        .filter_map(Option::as_mut)
+        .find(|(existing, _)| same_value_zero(existing, &key))
+    {
+        return Ok(NativeResult::Value(existing.clone()));
+    }
+    entries.push(Some((key, value.clone())));
+    Ok(NativeResult::Value(value))
+}
+
+/// `Map.groupBy` / `Object.groupBy` (ES2025): group iterable values by the
+/// property key returned from `callbackfn(value, index)`. `as_map` selects
+/// the null-prototype Map (insertion-ordered groups) or the null-prototype
+/// Object result.
+fn group_by(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    as_map: bool,
+) -> Result<NativeResult, InterpError> {
+    let callback = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&callback)? {
+        return Err(InterpError::Throw(type_error_value(
+            "callbackfn is not callable",
+        )));
+    }
+    let items = args
+        .first()
+        .cloned()
+        .unwrap_or_else(Value::undefined);
+    let iterator = crate::interp::iterator_record_value(get_sync_iterator(
+        interp, module, items,
+    )?);
+    // `Object.groupBy` accumulates in a plain map first and materializes the
+    // null-prototype object at the end (property insertion order preserved).
+    let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+    let mut index = 0usize;
+    loop {
+        let step = match interp.iterator_step(module, &iterator) {
+            Ok(Some(result)) => result,
+            Ok(None) => break,
+            Err(error) => {
+                interp.iterator_close_on_abrupt(module, &iterator);
+                return Err(error);
+            }
+        };
+        let value = match interp.iterator_value(module, &step) {
+            Ok(value) => value,
+            Err(error) => {
+                interp.iterator_close_on_abrupt(module, &iterator);
+                return Err(error);
+            }
+        };
+        let key = interp.call_value(
+            module,
+            callback.clone(),
+            vec![value.clone(), Value::number(index as f64)],
+            Value::undefined(),
+        )?;
+        // Object.groupBy keys are ToPropertyKey'd; Map.groupBy keeps the raw
+        // key with only -0 canonicalized to +0 (1 and '1' stay distinct).
+        let key = if as_map {
+            canonical_collection_key(key)
+        } else {
+            interp.to_property_key_value(module, key)?
+        };
+        match groups
+            .iter_mut()
+            .find(|(existing, _)| same_value_zero(existing, &key))
+        {
+            Some((_, list)) => list.push(value),
+            None => groups.push((key, vec![value])),
+        }
+        index += 1;
+    }
+    let _ = this;
+    if as_map {
+        // A Map of key → Array linked to the realm's %MapPrototype% (spec:
+        // OrdinaryCreateFromConstructor(%Map%, ...)).
+        let handle = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut data = handle.borrow_mut();
+            data.class = "Map";
+            if let Some(proto) = interp.map_prototype() {
+                data.proto = Some(proto);
+            }
+            data.collection = Some(CollectionData::Map(
+                groups
+                    .into_iter()
+                    .map(|(key, list)| {
+                        Some((
+                            key,
+                            make_array(list, interp.array_prototype()),
+                        ))
+                    })
+                    .collect(),
+            ));
+        }
+        Ok(NativeResult::Value(Value::object(handle)))
+    } else {
+        let handle = js_runtime::object::ObjectData::new_handle();
+        {
+            let mut data = handle.borrow_mut();
+            for (key, list) in groups {
+                let array = make_array(list, interp.array_prototype());
+                match &key.data() {
+                    ValueData::String(name) => {
+                        data.insert_string_property(
+                            name.to_string(),
+                            PropertyDescriptor::data(array),
+                        );
+                    }
+                    ValueData::Symbol(symbol) => {
+                        data.insert_symbol_property(
+                            symbol.id,
+                            PropertyDescriptor::data(array),
+                        );
+                    }
+                    _ => unreachable!("ToPropertyKey produced a non-key"),
+                }
+            }
+        }
+        Ok(NativeResult::Value(Value::object(handle)))
+    }
+}
+
+/// `Error.isError(value)` (ES2025 §20.5.2.2): whether `value` carries the
+/// Error internal data slot. The engine marks error instances by their
+/// `class` tag.
+fn error_is_error(_this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    let is_error = obj_as_object(&value).is_some_and(|object| {
+        matches!(
+            object.borrow().class,
+            "Error"
+                | "TypeError"
+                | "RangeError"
+                | "SyntaxError"
+                | "ReferenceError"
+                | "URIError"
+                | "EvalError"
+                | "AggregateError"
+                | "SuppressedError"
+        )
+    });
+    Ok(NativeResult::Value(Value::boolean(is_error)))
+}
+
+/// A resolved Set Record from the ES2025 set-methods `GetSetRecord`.
+struct SetRecord {
+    object: Value,
+    size: f64,
+    has: Value,
+    keys: Value,
+}
+
+fn get_set_record(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    other: &Value,
+) -> Result<SetRecord, InterpError> {
+    if obj_as_object(other).is_none() {
+        return Err(InterpError::Throw(type_error_value(
+            "Set operation argument is not an object",
+        )));
+    }
+    let raw_size = interp.get_property_value(module, other, &Value::string("size"), other)?;
+    let primitive =
+        interp.to_primitive(module, raw_size, crate::interp::ToPrimitiveHint::Number)?;
+    let num_size = match crate::interp::to_number_of_primitive(&primitive)?.data() {
+        ValueData::Integer(i) => *i as f64,
+        ValueData::Number(n) => *n,
+        _ => unreachable!("ToNumber returned a non-number"),
+    };
+    if num_size.is_nan() {
+        return Err(InterpError::Throw(type_error_value(
+            "Set-like argument size is NaN",
+        )));
+    }
+    let int_size = num_size.trunc();
+    if int_size < 0.0 {
+        return Err(InterpError::Throw(range_error_value(
+            "Set-like argument size is negative",
+        )));
+    }
+    let has = interp.get_property_value(module, other, &Value::string("has"), other)?;
+    if !interp.is_callable_value(&has)? {
+        return Err(InterpError::Throw(type_error_value(
+            "Set-like argument has-method is not callable",
+        )));
+    }
+    let keys = interp.get_property_value(module, other, &Value::string("keys"), other)?;
+    if !interp.is_callable_value(&keys)? {
+        return Err(InterpError::Throw(type_error_value(
+            "Set-like argument keys-method is not callable",
+        )));
+    }
+    Ok(SetRecord {
+        object: other.clone(),
+        size: int_size,
+        has,
+        keys,
+    })
+}
+
+/// Snapshot a Set's [[SetData]] as the spec List of optional values.
+fn set_data_entries(object: &JsObject) -> Vec<Option<Value>> {
+    match &object.borrow().collection {
+        Some(CollectionData::Set(entries)) => entries.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn set_data_has(entries: &[Option<Value>], value: &Value) -> bool {
+    entries
+        .iter()
+        .filter_map(Option::as_ref)
+        .any(|existing| same_value_zero(existing, value))
+}
+
+fn set_data_index(entries: &[Option<Value>], value: &Value) -> Option<usize> {
+    entries
+        .iter()
+        .position(|slot| {
+            slot.as_ref()
+                .is_some_and(|existing| same_value_zero(existing, value))
+        })
+}
+
+/// Materialize a fresh `%Set%` instance from a [[SetData]] list.
+fn make_set_from_entries(
+    entries: Vec<Option<Value>>,
+    interp: &Interpreter,
+) -> Value {
+    let handle = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = handle.borrow_mut();
+        data.class = "Set";
+        data.collection = Some(CollectionData::Set(entries));
+    }
+    if let Some(proto) = interp.set_prototype() {
+        handle.borrow_mut().proto = Some(proto);
+    }
+    Value::object(handle)
+}
+
+fn canonical_set_value(value: &Value) -> Value {
+    // -0 normalizes to +0 on insertion (Set.prototype.add step 4).
+    match value.data() {
+        ValueData::Integer(n) if *n == 0 => Value::integer(0),
+        ValueData::Number(n) if *n == 0.0 && n.is_sign_negative() => Value::number(0.0),
+        _ => value.clone(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SetOp {
+    Union,
+    Intersection,
+    Difference,
+    SymmetricDifference,
+    IsDisjointFrom,
+    IsSubsetOf,
+    IsSupersetOf,
+}
+
+/// The seven ES2025 `Set.prototype` set operations, following the
+/// proposal's algorithms (size-based strategy choice, observable `has`/`keys`
+/// call order, no @@species — results are plain `OrdinaryObjectCreate(%Set
+/// .prototype%)` instances).
+fn set_operation(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    op: SetOp,
+) -> Result<NativeResult, InterpError> {
+    let object = collection_receiver(this, false)?;
+    // `Set.prototype` itself carries a collection slot in this engine, but
+    // the spec's methods must reject it as a receiver (no [[SetData]]).
+    if let Some(proto) = interp.set_prototype() {
+        if value_eq_strict(this, &proto) {
+            return Err(InterpError::Throw(type_error_value(
+                "Method Set.prototype.<op> called on incompatible receiver",
+            )));
+        }
+    }
+    let this_entries = set_data_entries(&object);
+    let this_size = this_entries.iter().filter(|slot| slot.is_some()).count();
+    let other = args
+        .first()
+        .cloned()
+        .unwrap_or_else(Value::undefined);
+    let other_rec = get_set_record(interp, module, &other)?;
+    let other_has = |interp: &mut Interpreter, value: &Value| -> Result<bool, InterpError> {
+        let result = interp.call_value(
+            module,
+            other_rec.has.clone(),
+            vec![value.clone()],
+            other_rec.object.clone(),
+        )?;
+        Ok(is_truthy(&result))
+    };
+    // Step-wise iteration over the other record's keys (call counts are
+    // observable). The iterator is created lazily on the first pull and kept
+    // in a cell so the closers can reach it without fighting the borrowck.
+    let other_iter: RefCell<Option<Value>> = RefCell::new(None);
+    let mut next_other =
+        |interp: &mut Interpreter| -> Result<Option<Value>, InterpError> {
+            let record = {
+                let mut slot = other_iter.borrow_mut();
+                if slot.is_none() {
+                    let record = get_iterator_from_method(
+                        interp,
+                        module,
+                        other_rec.object.clone(),
+                        other_rec.keys.clone(),
+                    )?;
+                    *slot = Some(crate::interp::iterator_record_value(record));
+                }
+                slot.clone().expect("iterator initialized")
+            };
+            match interp.iterator_step(module, &record) {
+                Ok(Some(result)) => {
+                    Ok(Some(interp.iterator_value(module, &result)?))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+    let close_other = |interp: &mut Interpreter| {
+        if let Some(record) = other_iter.borrow().clone() {
+            interp.iterator_close_on_abrupt(module, &record);
+        }
+    };
+
+    let result = match op {
+        SetOp::Union => {
+            let mut result_entries = this_entries.clone();
+            while let Some(value) = next_other(interp)? {
+                let value = canonical_set_value(&value);
+                if !set_data_has(&result_entries, &value) {
+                    result_entries.push(Some(value));
+                }
+            }
+            make_set_from_entries(result_entries, interp)
+        }
+        SetOp::Intersection => {
+            let mut result_entries: Vec<Option<Value>> = Vec::new();
+            if (this_size as f64) <= other_rec.size {
+                let mut index = 0;
+                while index < this_entries.len() {
+                    if let Some(e) = this_entries[index].clone() {
+                        if other_has(interp, &e)? {
+                            if !set_data_has(&result_entries, &e) {
+                                result_entries.push(Some(e));
+                            }
+                        }
+                    }
+                    index += 1;
+                }
+            } else {
+                while let Some(value) = next_other(interp)? {
+                    let value = canonical_set_value(&value);
+                    let already = set_data_has(&result_entries, &value);
+                    let in_this = set_data_has(&this_entries, &value);
+                    if !already && in_this {
+                        result_entries.push(Some(value));
+                    }
+                }
+            }
+            make_set_from_entries(result_entries, interp)
+        }
+        SetOp::Difference => {
+            let mut result_entries = this_entries.clone();
+            if (this_size as f64) <= other_rec.size {
+                let mut index = 0;
+                while index < result_entries.len() {
+                    if let Some(e) = result_entries[index].clone() {
+                        if other_has(interp, &e)? {
+                            result_entries[index] = None;
+                        }
+                    }
+                    index += 1;
+                }
+            } else {
+                while let Some(value) = next_other(interp)? {
+                    let value = canonical_set_value(&value);
+                    if let Some(index) = set_data_index(&result_entries, &value) {
+                        result_entries[index] = None;
+                    }
+                }
+            }
+            make_set_from_entries(result_entries, interp)
+        }
+        SetOp::SymmetricDifference => {
+            let mut result_entries = this_entries.clone();
+            while let Some(value) = next_other(interp)? {
+                let value = canonical_set_value(&value);
+                let index = set_data_index(&result_entries, &value);
+                if set_data_has(&this_entries, &value) {
+                    if let Some(index) = index {
+                        result_entries[index] = None;
+                    }
+                } else if index.is_none() {
+                    result_entries.push(Some(value));
+                }
+            }
+            make_set_from_entries(result_entries, interp)
+        }
+        SetOp::IsDisjointFrom => {
+            let mut disjoint = true;
+            if (this_size as f64) <= other_rec.size {
+                for slot in &this_entries {
+                    if let Some(e) = slot {
+                        if other_has(interp, e)? {
+                            disjoint = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                while let Some(value) = next_other(interp)? {
+                    if set_data_has(&this_entries, &value) {
+                        close_other(interp);
+                        disjoint = false;
+                        break;
+                    }
+                }
+            }
+            Value::boolean(disjoint)
+        }
+        SetOp::IsSubsetOf => {
+            if (this_size as f64) > other_rec.size {
+                Value::boolean(false)
+            } else {
+                let mut subset = true;
+                for slot in &this_entries {
+                    if let Some(e) = slot {
+                        if !other_has(interp, e)? {
+                            subset = false;
+                            break;
+                        }
+                    }
+                }
+                Value::boolean(subset)
+            }
+        }
+        SetOp::IsSupersetOf => {
+            if (this_size as f64) < other_rec.size {
+                Value::boolean(false)
+            } else {
+                let mut superset = true;
+                while let Some(value) = next_other(interp)? {
+                    if !set_data_has(&this_entries, &value) {
+                        close_other(interp);
+                        superset = false;
+                        break;
+                    }
+                }
+                Value::boolean(superset)
+            }
+        }
+    };
+    Ok(NativeResult::Value(result))
+}
+
+/// `Array.of ( ...items )` (§23.1.2.3): a generic factory honouring a
+/// constructor `this` value (subclass species).
+fn array_of(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let len = args.len();
+    let array = if this
+        .as_function()
+        .is_some_and(|function| function.is_constructor)
+    {
+        // A constructor: build via Construct(C, «len») so species/subclass
+        // prototypes apply.
+        let result = interp.construct_value(
+            module,
+            this.clone(),
+            vec![Value::number(len as f64)],
+            this.clone(),
+        )?;
+        result
+    } else {
+        make_array_with_length(len as u32, interp.array_prototype())
+    };
+    for (k, item) in args.into_iter().enumerate() {
+        create_index_data_property_or_throw(interp, module, &array, k, item)?;
+    }
+    set_property_or_throw(
+        interp,
+        module,
+        &array,
+        &Value::string("length"),
+        array_length_value(len),
+    )?;
+    Ok(NativeResult::Value(array))
 }
 
 fn collection_receiver(this: &Value, map: bool) -> Result<JsObject, InterpError> {
@@ -17695,27 +19171,29 @@ fn arr_join(
     this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    let sep = if args.is_empty() || args[0].is_undefined() {
-        ",".to_string()
-    } else {
-        crate::interp::to_string_of_primitive(&interp.to_primitive(
-            module,
-            args[0].clone(),
-            crate::interp::ToPrimitiveHint::String,
-        )?)?
+    // §23.1.3.18: generic array-like walk. The separator is coerced up front
+    // (before the element reads), and each element goes through full ToString
+    // (user valueOf/toString hooks run).
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let sep = match args.first() {
+        Some(value) if !value.is_undefined() => string_value(interp, module, value.clone())?,
+        _ => JsString::from(","),
     };
-    let len = array_len(this);
-    let parts: Vec<String> = (0..len)
-        .map(|i| {
-            let v = array_get(this, i);
-            if v.is_null() || v.is_undefined() {
-                String::new()
-            } else {
-                to_string(&v)
-            }
-        })
-        .collect();
-    Ok(NativeResult::Value(Value::string(parts.join(&sep))))
+    // Join at the UTF-16 code-unit level so lone surrogates survive.
+    let mut units: Vec<u16> = Vec::new();
+    for k in 0..len {
+        if k > 0 {
+            units.extend_from_slice(sep.code_units());
+        }
+        let element =
+            interp.get_property_value(module, &object, &array_index_value(k), &object)?;
+        if !element.is_null() && !element.is_undefined() {
+            units.extend_from_slice(string_value(interp, module, element)?.code_units());
+        }
+    }
+    Ok(NativeResult::Value(Value::string(JsString::from_code_units(
+        units,
+    ))))
 }
 
 fn is_concat_spreadable(
@@ -17832,6 +19310,176 @@ fn arr_reverse(
 }
 
 // ---- String methods -------------------------------------------------------
+
+/// Annex B B.2.3: the HTML-tagging `String.prototype` methods. All thirteen
+/// build `<tag attr="value">S</tag>` around `? ToString(this)` — an absent
+/// attribute renders a bare `<tag>` opener.
+fn str_html_method(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    tag: &str,
+    attr: Option<&str>,
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, tag)?;
+    let mut units: Vec<u16> = Vec::new();
+    units.push('<' as u16);
+    units.extend(tag.as_bytes().iter().map(|b| *b as u16));
+    if let Some(name) = attr {
+        let value = string_value(
+            interp,
+            module,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?;
+        units.push(' ' as u16);
+        units.extend(name.as_bytes().iter().map(|b| *b as u16));
+        units.extend(['=' as u16, '"' as u16]);
+        // The attribute value is escaped: `&` first, then `"`.
+        for &c in value.code_units() {
+            match c as u8 as char {
+                '&' => units.extend("&amp;".bytes().map(|b| b as u16)),
+                '"' => units.extend("&quot;".bytes().map(|b| b as u16)),
+                _ => units.push(c),
+            }
+        }
+        units.push('"' as u16);
+    }
+    units.push('>' as u16);
+    units.extend_from_slice(string.code_units());
+    units.extend("</".encode_utf16());
+    units.extend(tag.as_bytes().iter().map(|b| *b as u16));
+    units.push('>' as u16);
+    Ok(NativeResult::Value(Value::string(JsString::from_code_units(
+        units,
+    ))))
+}
+
+/// Annex B B.2.3.16 `String.prototype.substr ( start, length )`: the legacy
+/// substring-by-offset-and-count. A negative start counts from the end; a
+/// non-positive or NaN length yields the empty string.
+fn str_substr(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let string = string_this_value(interp, module, this, "substr")?;
+    let size = string.len();
+    let int_start = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let int_start = if int_start == f64::NEG_INFINITY {
+        0
+    } else if int_start < 0.0 {
+        (size as f64 + int_start).max(0.0) as usize
+    } else {
+        int_start.min(size as f64) as usize
+    };
+    let int_length = match args.get(1) {
+        Some(value) if !value.is_undefined() => {
+            to_integer_or_infinity(interp, module, value.clone())?
+        }
+        _ => size as f64 - int_start as f64,
+    };
+    if int_length.is_nan() || int_length <= 0.0 {
+        return Ok(NativeResult::Value(Value::string(JsString::default())));
+    }
+    // `+∞` saturates to `usize::MAX`, so clamp against `size` before adding.
+    let int_end = int_start + (int_length as usize).min(size - int_start.min(size));
+    let units = string.code_units()[int_start..int_end].to_vec();
+    Ok(NativeResult::Value(Value::string(JsString::from_code_units(
+        units,
+    ))))
+}
+
+/// Annex B B.2.1.2 `escape`: percent-encode every code unit that is not
+/// ASCII alphanumeric or one of `*@+-./_`, using `%uXXXX` above 255.
+fn global_escape(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let input = string_value(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let mut out: Vec<u16> = Vec::with_capacity(input.len());
+    for &c in input.code_units() {
+        let keep = (c < 128 && (c as u8).is_ascii_alphanumeric())
+            || matches!(c as u8, b'*' | b'@' | b'-' | b'+' | b'.' | b'/' | b'_');
+        if keep {
+            out.push(c);
+        } else {
+            out.push('%' as u16);
+            let hex = format!("{c:X}");
+            if c >= 256 {
+                out.push('u' as u16);
+                for _ in hex.len()..4 {
+                    out.push('0' as u16);
+                }
+            } else {
+                for _ in hex.len()..2 {
+                    out.push('0' as u16);
+                }
+            }
+            out.extend(hex.as_bytes().iter().map(|b| *b as u16));
+        }
+    }
+    Ok(NativeResult::Value(Value::string(JsString::from_code_units(
+        out,
+    ))))
+}
+
+/// Annex B B.2.1.3 `unescape`: decode `%uXXXX` (four hex digits) and `%XX`
+/// (two hex digits) sequences to single code units; any other `%` is literal.
+fn global_unescape(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let input = string_value(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let units = input.code_units();
+    let is_hex =
+        |c: u16| (c < 128 && ((c as u8).is_ascii_digit() || (c as u8).is_ascii_hexdigit()));
+    let hex_value = |c: u16| (c as u8 as char).to_digit(16).unwrap_or(0) as u16;
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        if units[i] == '%' as u16 {
+            if i + 5 < units.len()
+                && units[i + 1] == 'u' as u16
+                && units[i + 2..i + 6].iter().all(|&c| is_hex(c))
+            {
+                let mut value = 0u16;
+                for &c in &units[i + 2..i + 6] {
+                    value = value * 16 + hex_value(c);
+                }
+                out.push(value);
+                i += 6;
+                continue;
+            }
+            if i + 2 < units.len() && units[i + 1..i + 3].iter().all(|&c| is_hex(c)) {
+                let value = hex_value(units[i + 1]) * 16 + hex_value(units[i + 2]);
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(units[i]);
+        i += 1;
+    }
+    Ok(NativeResult::Value(Value::string(JsString::from_code_units(
+        out,
+    ))))
+}
 
 fn string_this_value(
     interp: &mut Interpreter,
@@ -18442,29 +20090,50 @@ fn arr_sort(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let has_cmp = !args.is_empty() && !args[0].is_undefined();
-    let cmp = args.get(0).cloned();
-    let len = array_len(this);
-    let mut vals: Vec<Value> = (0..len).map(|i| array_get(this, i)).collect();
-    if let Some(cmp) = cmp {
-        if has_cmp {
-            vals = stable_sort_with_compare(interp, module, vals, &cmp)?;
+    // The comparator is validated before ToObject (spec steps 1–2).
+    let comparator = match args.first() {
+        Some(value) if !value.is_undefined() => {
+            if !interp.is_callable_value(value)? {
+                return Err(InterpError::Throw(type_error_value(
+                    "The comparator provided to sort is not callable",
+                )));
+            }
+            Some(value.clone())
         }
-    } else {
-        // Default: lexicographic by string coercion.
-        vals.sort_by(|a, b| to_string(a).cmp(&to_string(b)));
-    }
-    // Write sorted values back into the array, in place.
-    if let ValueData::Object(o) = this.data() {
-        let mut b = o.borrow_mut();
-        for (i, v) in vals.into_iter().enumerate() {
-            b.properties.insert(
-                i.to_string(),
-                js_runtime::object::PropertyDescriptor::data(v),
-            );
+        _ => None,
+    };
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    // SortIndexedProperties with skip-holes: only present keys are read; the
+    // trailing hole tail is re-deleted after the write-back.
+    let mut items = Vec::new();
+    for k in 0..len {
+        if let Some(value) = array_like_element(interp, module, &object, k)? {
+            items.push(value);
         }
     }
-    Ok(NativeResult::Value(this.clone()))
+    let sorted = sort_values_spec(interp, module, items, comparator)?;
+    let item_count = sorted.len();
+    for (j, value) in sorted.into_iter().enumerate() {
+        if !interp.set_property_value(
+            module,
+            &object,
+            &array_index_value(j),
+            value,
+            &object,
+        )? {
+            return Err(InterpError::Throw(type_error_value(
+                "Array.prototype.sort could not set an element",
+            )));
+        }
+    }
+    for j in item_count..len {
+        if !interp.delete_property_value(module, &object, &array_index_value(j))? {
+            return Err(InterpError::Throw(type_error_value(
+                "Array.prototype.sort could not delete an element",
+            )));
+        }
+    }
+    Ok(NativeResult::Value(object))
 }
 
 fn stable_sort_with_compare(
@@ -18509,24 +20178,119 @@ fn stable_sort_with_compare(
     Ok(merged)
 }
 
-fn arr_flat(this: &Value, args: Vec<Value>, array_proto: Option<Value>) -> Value {
-    let depth = arg_int(&args, 0).unwrap_or(1).max(0) as usize;
-    fn flatten(vals: &[Value], depth: usize, out: &mut Vec<Value>) {
-        for v in vals {
-            if depth > 0 && matches!(v.data(), ValueData::Object(o) if o.borrow().is_exotic_array) {
-                let len = array_len(v);
-                let sub: Vec<Value> = (0..len).map(|i| array_get(v, i)).collect();
-                flatten(&sub, depth - 1, out);
-            } else {
-                out.push(v.clone());
+/// `FlattenIntoArray` (ECMA-262 §23.1.3.14.1): copies elements from `source`
+/// (an array-like of `source_len` entries) into `target` starting at `start`,
+/// recursing into nested arrays while `depth > 0`. When `mapper` is supplied
+/// (flatMap) each element is first passed through the callback. Returns the
+/// next free index in `target`.
+fn flatten_into_array(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    target: &Value,
+    source: &Value,
+    source_len: usize,
+    start: usize,
+    depth: f64,
+    mapper: Option<(&Value, &Value, &Value)>, // (callback, thisArg, receiver)
+) -> Result<usize, InterpError> {
+    let mut target_index = start;
+    for source_index in 0..source_len {
+        let key = array_index_value(source_index);
+        if !interp.has_property_value(module, source, &key)? {
+            continue;
+        }
+        let mut element =
+            interp.get_property_value(module, source, &key, source)?;
+        if let Some((callback, this_arg, receiver)) = &mapper {
+            element = call_cb(
+                interp,
+                module,
+                callback,
+                receiver,
+                element,
+                source_index,
+                (*this_arg).clone(),
+            )?;
+        }
+        // `IsArray` unwraps a Proxy to its target (§7.2.2), so a proxy
+        // wrapping an array still flattens.
+        let is_array = interp.is_array_value(&element)?;
+        if depth > 0.0 && is_array {
+            let element_len = array_like_object_and_length(interp, module, &element)?.1;
+            target_index = flatten_into_array(
+                interp,
+                module,
+                target,
+                &element,
+                element_len,
+                target_index,
+                depth - 1.0,
+                None,
+            )?;
+        } else {
+            if target_index >= 9007199254740991 {
+                return Err(InterpError::Throw(type_error_value(
+                    "target index exceeds 2^53 - 1 while flattening",
+                )));
             }
+            create_index_data_property_or_throw(
+                interp,
+                module,
+                target,
+                target_index,
+                element,
+            )?;
+            target_index += 1;
         }
     }
-    let len = array_len(this);
-    let vals: Vec<Value> = (0..len).map(|i| array_get(this, i)).collect();
-    let mut out = Vec::new();
-    flatten(&vals, depth, &mut out);
-    make_array(out, array_proto)
+    Ok(target_index)
+}
+
+/// `Array.prototype.flat` (§23.1.3.13) — generic over any array-like `this`.
+fn arr_flat(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let depth = match args.first() {
+        Some(value) if !value.is_undefined() => {
+            to_integer_or_infinity(interp, module, value.clone())?
+        }
+        _ => 1.0,
+    };
+    let depth = if depth < 0.0 { 0.0 } else { depth };
+    let out = array_species_create(interp, module, &object, 0)?;
+    flatten_into_array(interp, module, &out, &object, len, 0, depth, None)?;
+    Ok(NativeResult::Value(out))
+}
+
+/// `Array.prototype.flatMap` (§23.1.3.14) — flat with a mapper, depth 1.
+fn arr_flat_map(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let callback = require_array_callback(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let out = array_species_create(interp, module, &object, 0)?;
+    flatten_into_array(
+        interp,
+        module,
+        &out,
+        &object,
+        len,
+        0,
+        1.0,
+        Some((&callback, &this_arg, &object)),
+    )?;
+    Ok(NativeResult::Value(out))
 }
 
 fn arr_fill(
@@ -18559,15 +20323,350 @@ fn arr_fill(
     Ok(NativeResult::Value(object))
 }
 
-fn arr_at(this: &Value, args: Vec<Value>) -> Value {
-    let len = array_len(this) as isize;
-    let i = arg_int(&args, 0).unwrap_or(0) as isize;
-    let idx = if i < 0 { len + i } else { i };
-    if idx >= 0 && idx < len {
-        array_get(this, idx as usize)
+/// `Array.prototype.at` (§23.1.3.1) — generic: ToObject + LengthOfArrayLike,
+/// relative index from either end, ordinary [[Get]].
+fn arr_at(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let index = match args.first() {
+        Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
+        None => 0.0,
+    };
+    let k = if index < 0.0 {
+        len as f64 + index
     } else {
-        Value::undefined()
+        index
+    };
+    if k < 0.0 || k >= len as f64 {
+        return Ok(NativeResult::Value(Value::undefined()));
     }
+    let value = interp.get_property_value(module, &object, &array_index_value(k as usize), &object)?;
+    Ok(NativeResult::Value(value))
+}
+
+/// `Array.prototype.copyWithin` (§23.1.3.3) — generic in-place copy with
+/// direction-aware overlap handling and HasProperty/Set on the array-like.
+fn arr_copy_within(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let to = relative_index(
+        to_integer_or_infinity(
+            interp,
+            module,
+            args.first().cloned().unwrap_or_else(Value::undefined),
+        )?,
+        len,
+    );
+    let from = relative_index(
+        to_integer_or_infinity(
+            interp,
+            module,
+            args.get(1).cloned().unwrap_or_else(Value::undefined),
+        )?,
+        len,
+    );
+    let final_index = match args.get(2) {
+        Some(value) if !value.is_undefined() => {
+            relative_index(to_integer_or_infinity(interp, module, value.clone())?, len)
+        }
+        _ => len,
+    };
+    let count = (final_index.saturating_sub(from)).min(len.saturating_sub(to));
+    let (mut from, mut to, direction) = if from < to && to < from + count {
+        (from + count - 1, to + count - 1, -1isize)
+    } else {
+        (from, to, 1)
+    };
+    let mut remaining = count;
+    while remaining > 0 {
+        let from_key = array_index_value(from);
+        let to_key = array_index_value(to);
+        if interp.has_property_value(module, &object, &from_key)? {
+            let value =
+                interp.get_property_value(module, &object, &from_key, &object)?;
+            if !interp.set_property_value(module, &object, &to_key, value, &object)? {
+                return Err(InterpError::Throw(type_error_value(
+                    "Array.prototype.copyWithin could not set an element",
+                )));
+            }
+        } else if !interp.delete_property_value(module, &object, &to_key)? {
+            // DeletePropertyOrThrow: a non-configurable target key is fatal.
+            return Err(InterpError::Throw(type_error_value(
+                "Array.prototype.copyWithin could not delete an element",
+            )));
+        }
+        from = (from as isize + direction) as usize;
+        to = (to as isize + direction) as usize;
+        remaining -= 1;
+    }
+    Ok(NativeResult::Value(object))
+}
+
+/// Shared shape of `findIndex` (§23.1.3.10), `findLast` (§23.1.3.12) and
+/// `findLastIndex` (§23.1.3.13): generic array-like walk with a predicate.
+/// `descending` picks the traversal order; `want_value` picks whether the
+/// matched element or its index is returned.
+fn arr_find_indexed(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    descending: bool,
+    want_value: bool,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let callback = require_array_callback(
+        interp,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let this_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    // Iterate the range directly: `len` may be 2^53 - 1 (ToLength clamps),
+    // and the descending orders bail on the first match, so no materialized
+    // index vector is affordable.
+    let mut i = if descending { len } else { 0 };
+    while descending && i > 0 || !descending && i < len {
+        let index = if descending { i - 1 } else { i };
+        let key = array_index_value(index);
+        let element = interp.get_property_value(module, &object, &key, &object)?;
+        let found = call_cb(
+            interp,
+            module,
+            &callback,
+            &object,
+            element.clone(),
+            index,
+            this_arg.clone(),
+        )?;
+        if is_truthy(&found) {
+            return Ok(NativeResult::Value(if want_value {
+                element
+            } else {
+                array_length_value(index)
+            }));
+        }
+        if descending {
+            i -= 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(NativeResult::Value(if want_value {
+        Value::undefined()
+    } else {
+        Value::integer(-1)
+    }))
+}
+
+/// `Array.prototype.toReversed` (§23.1.3.35) — generic: unconditional [[Get]]
+/// per index (holes become undefined), fresh ArrayCreate(len) result.
+fn arr_to_reversed(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    if len > u32::MAX as usize {
+        return Err(InterpError::Throw(range_error_value(
+            "invalid array length",
+        )));
+    }
+    let out = make_array_with_length(len as u32, interp.array_prototype());
+    for k in 0..len {
+        let from = array_index_value(len - k - 1);
+        let value = interp.get_property_value(module, &object, &from, &object)?;
+        set_property_or_throw(interp, module, &out, &array_index_value(k), value)?;
+    }
+    Ok(NativeResult::Value(out))
+}
+
+/// Sort a snapshot of values with `CompareArrayElements` semantics: `undefined`
+/// entries sort to the end, the rest honour the user comparator (its result
+/// coerced via ToNumber, NaN treated as +0) or the ToString default compare.
+fn sort_values_spec(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    mut values: Vec<Value>,
+    comparator: Option<Value>,
+) -> Result<Vec<Value>, InterpError> {
+    // `undefined` entries always sort last (CompareArrayElements steps 1–3).
+    let defined: Vec<Value> = values
+        .iter()
+        .filter(|v| !v.is_undefined())
+        .cloned()
+        .collect();
+    let undefined_count = values.len() - defined.len();
+    let sorted = match comparator {
+        Some(cmp) => stable_sort_with_compare(interp, module, defined, &cmp)?,
+        None => {
+            // Default compare: ToString each element once (an
+            // implementation-defined call sequence is permitted; the spec only
+            // requires the observed order), then UTF-16 lexicographic order.
+            let mut keyed = Vec::with_capacity(defined.len());
+            for value in defined {
+                let key = string_value(interp, module, value.clone())?;
+                keyed.push((key, value));
+            }
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            keyed.into_iter().map(|(_, value)| value).collect()
+        }
+    };
+    values = sorted;
+    for _ in 0..undefined_count {
+        values.push(Value::undefined());
+    }
+    Ok(values)
+}
+
+/// `Array.prototype.toSorted` (§23.1.3.34) — generic copy-sort with
+/// read-through-holes: holes are read as `undefined` in the result.
+fn arr_to_sorted(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    // The comparator is validated before ToObject (spec steps 1–2).
+    let comparator = match args.first() {
+        Some(value) if !value.is_undefined() => {
+            if !interp.is_callable_value(value)? {
+                return Err(InterpError::Throw(type_error_value(
+                    "The comparator provided to toSorted is not callable",
+                )));
+            }
+            Some(value.clone())
+        }
+        _ => None,
+    };
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    if len > u32::MAX as usize {
+        return Err(InterpError::Throw(range_error_value(
+            "invalid array length",
+        )));
+    }
+    let mut items = Vec::with_capacity(len);
+    for k in 0..len {
+        let key = array_index_value(k);
+        items.push(interp.get_property_value(module, &object, &key, &object)?);
+    }
+    let sorted = sort_values_spec(interp, module, items, comparator)?;
+    let out = make_array(sorted, interp.array_prototype());
+    Ok(NativeResult::Value(out))
+}
+
+/// `Array.prototype.toSpliced` (§23.1.3.35) — generic copy-splice assembled
+/// with the spec's `i`/`r` two-pointer walk (prefix, inserts, suffix).
+fn arr_to_spliced(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    let insert_count = args.len().saturating_sub(2);
+    let (actual_start, actual_skip_count) = if args.is_empty() {
+        (0, 0)
+    } else {
+        let actual_start =
+            relative_index(to_integer_or_infinity(interp, module, args[0].clone())?, len);
+        let skip = match args.get(1) {
+            // "not present" means the argument count is below 2 — an explicit
+            // `undefined` goes through ToIntegerOrInfinity (giving 0).
+            None => (len - actual_start) as f64,
+            Some(value) => to_integer_or_infinity(interp, module, value.clone())?,
+        };
+        let bound = (len - actual_start) as f64;
+        let actual_skip = if skip < 0.0 {
+            0
+        } else if skip > bound {
+            bound as usize
+        } else {
+            skip as usize
+        };
+        (actual_start, actual_skip)
+    };
+    let new_len = len + insert_count - actual_skip_count;
+    if new_len > 9007199254740991 {
+        return Err(InterpError::Throw(type_error_value(
+            "Invalid length : computed new length is greater than 2^53 - 1",
+        )));
+    }
+    if new_len > u32::MAX as usize {
+        return Err(InterpError::Throw(range_error_value(
+            "invalid array length",
+        )));
+    }
+    let out = make_array_with_length(new_len as u32, interp.array_prototype());
+    let mut i = 0usize;
+    let mut r = actual_start + actual_skip_count;
+    while i < actual_start {
+        let value = interp
+            .get_property_value(module, &object, &array_index_value(i), &object)?;
+        set_property_or_throw(interp, module, &out, &array_index_value(i), value)?;
+        i += 1;
+    }
+    for item in args.iter().skip(2) {
+        set_property_or_throw(interp, module, &out, &array_index_value(i), item.clone())?;
+        i += 1;
+    }
+    while i < new_len {
+        let value = interp
+            .get_property_value(module, &object, &array_index_value(r), &object)?;
+        set_property_or_throw(interp, module, &out, &array_index_value(i), value)?;
+        i += 1;
+        r += 1;
+    }
+    Ok(NativeResult::Value(out))
+}
+
+/// `Array.prototype.with` (§23.1.3.39) — generic copy with one index replaced
+/// (unconditional [[Get]], so holes become `undefined`); RangeError on
+/// out-of-bounds indices.
+fn arr_with(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let (object, len) = array_like_object_and_length(interp, module, this)?;
+    if len > u32::MAX as usize {
+        return Err(InterpError::Throw(range_error_value(
+            "invalid array length",
+        )));
+    }
+    let relative_index = to_integer_or_infinity(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    let actual_index = if relative_index < 0.0 {
+        len as f64 + relative_index
+    } else {
+        relative_index
+    };
+    if actual_index < 0.0 || actual_index >= len as f64 {
+        return Err(InterpError::Throw(range_error_value(
+            "Invalid index : expected index in [0, length) range",
+        )));
+    }
+    let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let out = make_array_with_length(len as u32, interp.array_prototype());
+    for k in 0..len {
+        let from_value = if k == actual_index as usize {
+            value.clone()
+        } else {
+            interp.get_property_value(module, &object, &array_index_value(k), &object)?
+        };
+        set_property_or_throw(interp, module, &out, &array_index_value(k), from_value)?;
+    }
+    Ok(NativeResult::Value(out))
 }
 
 // ---- pad / starts / ends / replace / at (String) -------------------------
@@ -20142,30 +22241,58 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         ]),
     );
 
+    // Annex B B.2.1: the legacy `escape` / `unescape` globals.
+    globals.insert(
+        "escape".to_string(),
+        native_fn_with_length("escape", GLOBAL_ESCAPE, 1),
+    );
+    globals.insert(
+        "unescape".to_string(),
+        native_fn_with_length("unescape", GLOBAL_UNESCAPE, 1),
+    );
     globals.insert("Math".to_string(), {
         let value = namespace_with_read_only_constants(
             vec![
-                ("max", native_fn("max", MATH_MAX)),
-                ("min", native_fn("min", MATH_MIN)),
-                ("abs", native_fn("abs", MATH_ABS)),
-                ("floor", native_fn("floor", MATH_FLOOR)),
-                ("ceil", native_fn("ceil", MATH_CEIL)),
-                ("round", native_fn("round", MATH_ROUND)),
+                ("max", native_fn_with_length("max", MATH_MAX, 2)),
+                ("min", native_fn_with_length("min", MATH_MIN, 2)),
+                ("abs", native_fn_with_length("abs", MATH_ABS, 1)),
+                ("floor", native_fn_with_length("floor", MATH_FLOOR, 1)),
+                ("ceil", native_fn_with_length("ceil", MATH_CEIL, 1)),
+                ("round", native_fn_with_length("round", MATH_ROUND, 1)),
                 ("trunc", native_fn_with_length("trunc", MATH_TRUNC, 1)),
-                ("sqrt", native_fn("sqrt", MATH_SQRT)),
-                ("sin", native_fn("sin", MATH_SIN)),
-                ("exp", native_fn("exp", MATH_EXP)),
-                ("acos", native_fn("acos", MATH_ACOS)),
-                ("asin", native_fn("asin", MATH_ASIN)),
-                ("atan", native_fn("atan", MATH_ATAN)),
-                ("atan2", native_fn("atan2", MATH_ATAN2)),
-                ("cos", native_fn("cos", MATH_COS)),
-                ("log", native_fn("log", MATH_LOG)),
+                ("sqrt", native_fn_with_length("sqrt", MATH_SQRT, 1)),
+                ("sin", native_fn_with_length("sin", MATH_SIN, 1)),
+                ("exp", native_fn_with_length("exp", MATH_EXP, 1)),
+                ("acos", native_fn_with_length("acos", MATH_ACOS, 1)),
+                ("acosh", native_fn_with_length("acosh", MATH_ACOSH, 1)),
+                ("asin", native_fn_with_length("asin", MATH_ASIN, 1)),
+                ("atan", native_fn_with_length("atan", MATH_ATAN, 1)),
+                ("atan2", native_fn_with_length("atan2", MATH_ATAN2, 2)),
+                ("cos", native_fn_with_length("cos", MATH_COS, 1)),
+                ("log", native_fn_with_length("log", MATH_LOG, 1)),
                 ("log10", native_fn_with_length("log10", MATH_LOG10, 1)),
-                ("random", native_fn("random", MATH_RANDOM)),
-                ("tan", native_fn("tan", MATH_TAN)),
-                ("pow", native_fn("pow", MATH_POW)),
-                ("sign", native_fn("sign", MATH_SIGN)),
+                ("random", native_fn_with_length("random", MATH_RANDOM, 0)),
+                ("tan", native_fn_with_length("tan", MATH_TAN, 1)),
+                ("pow", native_fn_with_length("pow", MATH_POW, 2)),
+                ("sign", native_fn_with_length("sign", MATH_SIGN, 1)),
+                ("cbrt", native_fn_with_length("cbrt", MATH_CBRT, 1)),
+                ("clz32", native_fn_with_length("clz32", MATH_CLZ32, 1)),
+                ("cosh", native_fn_with_length("cosh", MATH_COSH, 1)),
+                ("sinh", native_fn_with_length("sinh", MATH_SINH, 1)),
+                ("tanh", native_fn_with_length("tanh", MATH_TANH, 1)),
+                ("asinh", native_fn_with_length("asinh", MATH_ASINH, 1)),
+                ("atanh", native_fn_with_length("atanh", MATH_ATANH, 1)),
+                ("expm1", native_fn_with_length("expm1", MATH_EXPM1, 1)),
+                ("log1p", native_fn_with_length("log1p", MATH_LOG1P, 1)),
+                ("log2", native_fn_with_length("log2", MATH_LOG2, 1)),
+                ("fround", native_fn_with_length("fround", MATH_FROUND, 1)),
+                ("f16round", native_fn_with_length("f16round", MATH_F16ROUND, 1)),
+                ("imul", native_fn_with_length("imul", MATH_IMUL, 2)),
+                ("hypot", native_fn_with_length("hypot", MATH_HYPOT, 2)),
+                (
+                    "sumPrecise",
+                    native_fn_with_length("sumPrecise", MATH_SUM_PRECISE, 1),
+                ),
                 ("PI", Value::number(std::f64::consts::PI)),
                 ("E", Value::number(std::f64::consts::E)),
                 ("LN2", Value::number(std::f64::consts::LN_2)),
@@ -20314,6 +22441,14 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 native_fn_with_length("hasOwn", OBJECT_HAS_OWN_STATIC, 2),
             ),
             ("create", native_fn("create", OBJECT_CREATE)),
+            (
+                "fromEntries",
+                native_fn_with_length("fromEntries", OBJECT_FROM_ENTRIES, 1),
+            ),
+            (
+                "groupBy",
+                native_fn_with_length("groupBy", OBJECT_GROUP_BY, 2),
+            ),
             ("prototype", object_prototype.clone()),
             (
                 "getPrototypeOf",
@@ -20493,10 +22628,16 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     let array_ctor = native_fn("Array", ARRAY_CTOR);
     install_native_static_methods(
         &array_ctor,
-        &[("isArray", ARRAY_IS_ARRAY, 1), ("from", ARRAY_FROM, 1)],
+        &[
+            ("isArray", ARRAY_IS_ARRAY, 1),
+            ("from", ARRAY_FROM, 1),
+            ("of", ARRAY_OF, 0),
+        ],
     );
     globals.insert("Array".to_string(), array_ctor);
-    globals.insert("Map".to_string(), native_fn("Map", MAP_CTOR));
+    let map_ctor = native_fn("Map", MAP_CTOR);
+    install_native_static_methods(&map_ctor, &[("groupBy", MAP_GROUP_BY, 2)]);
+    globals.insert("Map".to_string(), map_ctor);
     globals.insert("Set".to_string(), native_fn("Set", SET_CTOR));
     globals.insert("WeakMap".to_string(), native_fn("WeakMap", WEAK_MAP_CTOR));
     globals.insert("WeakSet".to_string(), native_fn("WeakSet", WEAK_SET_CTOR));
@@ -20529,7 +22670,17 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     }
     globals.insert(
         "BigInt".to_string(),
-        native_fn_with_length("BigInt", BIGINT_FN, 1),
+        {
+            let bigint_ctor = native_fn_with_length("BigInt", BIGINT_FN, 1);
+            install_native_static_methods(
+                &bigint_ctor,
+                &[
+                    ("asIntN", BIGINT_AS_INT_N, 2),
+                    ("asUintN", BIGINT_AS_UINT_N, 2),
+                ],
+            );
+            bigint_ctor
+        },
     );
     let symbol_ctor = native_fn("Symbol", SYMBOL_FN);
     install_native_static_methods(
@@ -20571,6 +22722,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         &[
             ("fromCharCode", STR_FROM_CHAR_CODE, 1),
             ("fromCodePoint", STR_FROM_CODE_POINT, 1),
+            ("raw", STRING_RAW, 1),
         ],
     );
     globals.insert("String".to_string(), string_ctor);
@@ -20604,10 +22756,54 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         );
     }
     globals.insert("Proxy".to_string(), proxy_ctor);
-    globals.insert(
-        "RegExp".to_string(),
-        native_fn_with_length("RegExp", REGEXP_CTOR, 2),
-    );
+    let regexp_ctor = native_fn_with_length("RegExp", REGEXP_CTOR, 2);
+    // Annex B §22.2.10: legacy statics on the constructor itself — the
+    // `$1`…`$9` / `input`(`$_`) / `lastMatch`(`$&`) / `lastParen`(`$+`) /
+    // `leftContext`(`$`` `) / `rightContext`(`$'`) accessors backed by the
+    // per-realm last-match record. Every alias gets its own accessor function
+    // object, exactly as the spec defines them separately; the shared native
+    // dispatches on the accessor's own name.
+    if let Some(function) = regexp_ctor.as_function() {
+        let mut object = function.object.borrow_mut();
+        let mut legacy_accessor = |name: &str, writable: bool| {
+            let getter_name = format!("get {name}");
+            let setter = if writable {
+                let mut setter = JsFunction::new(format!("set {name}"), 0, 1);
+                setter.native = Some(id::REGEXP_LEGACY_INPUT_SETTER);
+                Some(setter)
+            } else {
+                None
+            };
+            let mut getter_fn = JsFunction::new(getter_name, 0, 0);
+            getter_fn.native = Some(id::REGEXP_LEGACY_GETTER);
+            object.insert_string_property(
+                name.to_string(),
+                PropertyDescriptor::Accessor {
+                    get: Some(Value::function(getter_fn)),
+                    set: setter.map(Value::function),
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        };
+        legacy_accessor("input", true);
+        legacy_accessor("$_", true);
+        for n in 1..=9 {
+            legacy_accessor(&format!("${n}"), false);
+        }
+        legacy_accessor("lastMatch", false);
+        legacy_accessor("$&", false);
+        legacy_accessor("lastParen", false);
+        legacy_accessor("$+", false);
+        legacy_accessor("leftContext", false);
+        legacy_accessor("$`", false);
+        legacy_accessor("rightContext", false);
+        legacy_accessor("$'", false);
+    }
+    globals.insert("RegExp".to_string(), regexp_ctor);
     let date_ctor = native_fn_with_length("Date", DATE_CTOR, 7);
     if let Some(function) = date_ctor.as_function() {
         let mut object = function.object.borrow_mut();
@@ -20654,6 +22850,9 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     ];
     for (name, ctor_id, length) in error_ctors {
         let ctor = native_fn_with_length(name, ctor_id, length);
+        if name == "Error" {
+            install_native_static_methods(&ctor, &[("isError", ERROR_IS_ERROR, 1)]);
+        }
         if name != "Error" {
             if let (Some(function), Some(error_ctor)) = (ctor.as_function(), globals.get("Error")) {
                 function.object.borrow_mut().proto = Some(error_ctor.clone());
@@ -20876,21 +23075,36 @@ fn math_min_max(args: Vec<Value>, is_min: bool) -> Value {
 }
 
 fn math_round(n: f64) -> f64 {
-    // JS Math.round: round half toward +Infinity.
-    (n + 0.5).floor()
+    // JS Math.round: round half toward +Infinity, preserving -0 and exact
+    // integers (no `n + 0.5` — that loses precision above 2^52 and maps -0
+    // to +0).
+    if n.is_nan() || n.is_infinite() || n == 0.0 {
+        return n;
+    }
+    let fraction = n.fract();
+    if fraction >= 0.5 {
+        n.ceil()
+    } else if fraction >= -0.5 {
+        // The (-0.5, 0.5) band rounds toward zero — -0.5 itself maps to -0
+        // (ties go toward +Infinity) and exact integers are unchanged.
+        n.trunc()
+    } else {
+        n.floor()
+    }
 }
 
 fn math_sign(n: f64) -> Value {
     if n.is_nan() {
         return Value::number(f64::NAN);
     }
-    Value::integer(if n > 0.0 {
-        1
-    } else if n < 0.0 {
-        -1
+    if n == 0.0 {
+        // sign(±0) is the zero itself (preserves -0).
+        Value::number(n)
+    } else if n > 0.0 {
+        Value::integer(1)
     } else {
-        0
-    })
+        Value::integer(-1)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -21608,6 +23822,11 @@ fn suppressed_error_ctor(this: &Value, args: &[Value]) -> Value {
     } else {
         Value::object(js_runtime::object::ObjectData::new_handle())
     };
+    // SuppressedError instances carry [[ErrorData]] like every other error
+    // (tagged via the class registry `Error.isError` consults).
+    if let Some(handle) = obj_as_object_value(&obj) {
+        handle.borrow_mut().class = "Error";
+    }
     // Link the instance's [[Prototype]] to `%SuppressedError.prototype%` so
     // `e instanceof SuppressedError` and `e.name` resolve through the prototype
     // chain. Only when the instance was freshly created here (its proto is still
@@ -23353,7 +25572,119 @@ fn regexp_builtin_exec(
             .map_or(start_utf16, |(_, end)| end);
         set_regexp_last_index(interp, module, this, length_value(end))?;
     }
+    // Annex B §22.2.10: every successful RegExpBuiltinExec overwrites the
+    // current realm's legacy last-match record (the data behind `RegExp.$1`
+    // … `$9`, `input`, `lastMatch`, `lastParen`, `leftContext`,
+    // `rightContext`). Wiring it here — the single point every exec path
+    // funnels through — keeps the record in sync for exec/test/@@match and
+    // anything else built on RegExpExec.
+    {
+        let (start, end) = result
+            .full_match_utf16()
+            .unwrap_or((start_utf16, start_utf16));
+        let units = input.code_units();
+        let matched = JsString::from_code_units(units[start..end].to_vec());
+        let groups: Vec<Option<JsString>> = result
+            .captures_utf16
+            .iter()
+            .skip(1) // captures[0] is the full match
+            .map(|cap| {
+                cap.map(|(s, e)| JsString::from_code_units(units[s..e].to_vec()))
+            })
+            .collect();
+        interp.with_legacy_regexp_statics_mut(|statics| {
+            *statics = js_runtime::realm::LegacyRegExpStatics {
+                input: input.clone(),
+                match_record: Some(js_runtime::realm::LegacyRegExpMatch {
+                    index: start,
+                    matched,
+                    groups,
+                }),
+            };
+        });
+    }
     Ok(Some((input, prog, result)))
+}
+
+/// The shared getter behind every legacy RegExp static accessor. The property
+/// being read is encoded in the accessor function's own name ("get $1" …
+/// "get rightContext"), which this native strips to find the slot.
+fn regexp_legacy_getter(
+    interp: &mut Interpreter,
+    this: &Value,
+    f: &JsFunction,
+) -> Result<NativeResult, InterpError> {
+    let property = f.name.strip_prefix("get ").unwrap_or("").to_string();
+    // GetLegacyRegExpStaticProperty: only the current realm's %RegExp% is a
+    // valid receiver (SameValue check); subclass and cross-realm constructors
+    // throw TypeError.
+    let current = interp.regexp_constructor().ok_or_else(|| {
+        InterpError::Internal("RegExp global is not installed".into())
+    })?;
+    if !value_eq_strict(this, &current) {
+        return Err(InterpError::Throw(type_error_value(
+            "RegExp legacy accessor getters require the %RegExp% receiver",
+        )));
+    }
+    let value = interp.with_legacy_regexp_statics(|statics| {
+        let record = statics.match_record.as_ref();
+        match property.as_str() {
+            "input" | "$_" => statics.input.clone(),
+            "lastMatch" | "$&" => record.map_or_else(JsString::default, |m| m.matched.clone()),
+            "lastParen" | "$+" => record
+                .and_then(|m| m.groups.iter().rev().find_map(|g| g.clone()))
+                .unwrap_or_default(),
+            "leftContext" | "$`" => {
+                let index = record.map_or(0, |m| m.index);
+                JsString::from_code_units(statics.input.code_units()[..index].to_vec())
+            }
+            "rightContext" | "$'" => {
+                let tail = record.map_or(0, |m| m.index + m.matched.len());
+                let tail = tail.min(statics.input.len());
+                JsString::from_code_units(statics.input.code_units()[tail..].to_vec())
+            }
+            digits => digits
+                .strip_prefix('$')
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|n| (1..=9).contains(n))
+                .and_then(|n| record.and_then(|m| m.groups.get(n - 1)).cloned().flatten())
+                .unwrap_or_default(),
+        }
+    });
+    Ok(NativeResult::Value(Value::string(value)))
+}
+
+/// The `RegExp.input` / `RegExp.$_` setter: ToString the value into the
+/// realm's [[RegExpInput]] slot (the last-match record stays stale, as in the
+/// spec's per-slot model).
+fn regexp_legacy_input_setter(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: Vec<Value>,
+    f: &JsFunction,
+) -> Result<NativeResult, InterpError> {
+    if !f.name.starts_with("set ") {
+        return Err(InterpError::Internal(format!(
+            "unknown legacy RegExp setter name {:?}",
+            f.name
+        )));
+    }
+    let current = interp.regexp_constructor().ok_or_else(|| {
+        InterpError::Internal("RegExp global is not installed".into())
+    })?;
+    if !value_eq_strict(this, &current) {
+        return Err(InterpError::Throw(type_error_value(
+            "RegExp legacy accessor setters require the %RegExp% receiver",
+        )));
+    }
+    let value = string_value(
+        interp,
+        module,
+        args.first().cloned().unwrap_or_else(Value::undefined),
+    )?;
+    interp.with_legacy_regexp_statics_mut(|statics| statics.input = value);
+    Ok(NativeResult::Value(Value::undefined()))
 }
 
 /// RegExpExec(R, S): honor an observable callable `exec`, validate its result,
@@ -26274,6 +28605,20 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
         ("reduceRight", id::ARR_REDUCE_RIGHT, 1),
         ("some", id::ARR_SOME, 1),
         ("every", id::ARR_EVERY, 1),
+        ("at", id::ARR_AT, 1),
+        ("copyWithin", id::ARR_COPY_WITHIN, 2),
+        ("fill", id::ARR_FILL, 1),
+        ("find", id::ARR_FIND, 1),
+        ("findIndex", id::ARR_FIND_INDEX, 1),
+        ("findLast", id::ARR_FIND_LAST, 1),
+        ("findLastIndex", id::ARR_FIND_LAST_INDEX, 1),
+        ("flat", id::ARR_FLAT, 0),
+        ("flatMap", id::ARR_FLAT_MAP, 1),
+        ("includes", id::ARR_INCLUDES, 1),
+        ("toReversed", id::ARR_TO_REVERSED, 0),
+        ("toSorted", id::ARR_TO_SORTED, 1),
+        ("toSpliced", id::ARR_TO_SPLICED, 2),
+        ("with", id::ARR_WITH, 2),
     ] {
         prototype.insert_string_property(
             name.into(),
@@ -26287,6 +28632,53 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
             },
         );
     }
+    // @@unscopables (§23.1.3.41): a null-prototype object whose own true-valued
+    // names are hidden from `with`-statement lookup on Array binding objects.
+    let unscopable_list = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut list = unscopable_list.borrow_mut();
+        for name in [
+            "at",
+            "copyWithin",
+            "entries",
+            "fill",
+            "find",
+            "findIndex",
+            "findLast",
+            "findLastIndex",
+            "flat",
+            "flatMap",
+            "includes",
+            "keys",
+            "toReversed",
+            "toSorted",
+            "toSpliced",
+            "values",
+        ] {
+            list.insert_string_property(
+                name.to_string(),
+                PropertyDescriptor::Data {
+                    value: Value::boolean(true),
+                    attr: Attribute {
+                        writable: true,
+                        enumerable: true,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+    }
+    prototype.insert_symbol_property(
+        js_runtime::value::JsSymbol::unscopables().id,
+        PropertyDescriptor::Data {
+            value: Value::object(unscopable_list),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
 }
 
 pub fn install_iterator_builtins(
@@ -26608,6 +29000,8 @@ pub fn install_iterator_builtins(
         ("keys", id::MAP_PROTO_KEYS, 0),
         ("set", id::MAP_PROTO_SET, 2),
         ("values", id::MAP_PROTO_VALUES, 0),
+        ("getOrInsert", id::MAP_GET_OR_INSERT, 2),
+        ("getOrInsertComputed", id::MAP_GET_OR_INSERT_COMPUTED, 2),
     ] {
         install_method(&map_proto, name, make_method(name, native, length));
     }
@@ -26640,6 +29034,13 @@ pub fn install_iterator_builtins(
         ("entries", id::SET_PROTO_ENTRIES, 0),
         ("forEach", id::SET_PROTO_FOR_EACH, 1),
         ("has", id::SET_PROTO_HAS, 1),
+        ("union", id::SET_UNION, 1),
+        ("intersection", id::SET_INTERSECTION, 1),
+        ("difference", id::SET_DIFFERENCE, 1),
+        ("symmetricDifference", id::SET_SYMMETRIC_DIFFERENCE, 1),
+        ("isDisjointFrom", id::SET_IS_DISJOINT_FROM, 1),
+        ("isSubsetOf", id::SET_IS_SUBSET_OF, 1),
+        ("isSupersetOf", id::SET_IS_SUPERSET_OF, 1),
     ] {
         install_method(&set_proto, name, make_method(name, native, length));
     }
@@ -27502,6 +29903,21 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                         ("trim", STR_TRIM, 0),
                         ("trimEnd", STR_TRIM_END, 0),
                         ("trimStart", STR_TRIM_START, 0),
+                        // Annex B B.2.3 HTML-tagging methods.
+                        ("anchor", STR_ANCHOR, 1),
+                        ("big", STR_BIG, 0),
+                        ("blink", STR_BLINK, 0),
+                        ("bold", STR_BOLD, 0),
+                        ("fixed", STR_FIXED, 0),
+                        ("fontcolor", STR_FONTCOLOR, 1),
+                        ("fontsize", STR_FONTSIZE, 1),
+                        ("italics", STR_ITALICS, 0),
+                        ("link", STR_LINK, 1),
+                        ("small", STR_SMALL, 0),
+                        ("strike", STR_STRIKE, 0),
+                        ("sub", STR_SUB, 0),
+                        ("sup", STR_SUP, 0),
+                        ("substr", STR_SUBSTR, 2),
                     ] {
                         b.insert_string_property(
                             name.into(),
@@ -27518,6 +29934,16 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                             attr: Attribute::read_only(),
                         },
                     );
+                    // Annex B: `trimLeft`/`trimRight` are aliases sharing the
+                    // SAME function object as `trimStart`/`trimEnd`
+                    // (B.2.3.17/B.2.3.14 reference identity).
+                    for (alias, target) in
+                        [("trimLeft", "trimStart"), ("trimRight", "trimEnd")]
+                    {
+                        if let Some(descriptor) = b.properties.get(target).cloned() {
+                            b.insert_string_property(alias.into(), descriptor);
+                        }
+                    }
                 }
                 _ => {}
             }
