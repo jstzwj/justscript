@@ -172,6 +172,10 @@ struct Scope {
     lexical: std::collections::HashMap<String, LexicalBinding>,
     vars: std::collections::HashSet<String>,
     is_function: bool,
+    /// Simple (identifier) catch-parameter names declared in this catch scope.
+    /// Annex B (B.3.5) permits a `var` of the same name directly in the catch
+    /// body — the catch parameter shadows the hoisted function-scoped binding.
+    catch_params: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +189,7 @@ impl Scope {
             lexical: Default::default(),
             vars: Default::default(),
             is_function,
+            catch_params: Default::default(),
         }
     }
 }
@@ -337,13 +342,21 @@ impl Checker {
 
     /// Declare a hoisted `var`/`function` binding in the nearest function
     /// scope. Errors if a lexical binding of the same name exists in that
-    /// function scope.
+    /// function scope — EXCEPT a `var` whose name matches a SIMPLE catch
+    /// parameter of an enclosing catch scope: `try {} catch (e) { var e; }` is
+    /// legal in BOTH sloppy and strict code (the early-error rule only bans a
+    /// *lexical* declaration colliding with the catch parameter; the `var`
+    /// hoists past the catch scope, which the parameter shadows).
     fn declare_var(&mut self, name: &str, span: Span) {
         // `var`/`function` hoist to the nearest function scope.
         let fn_idx = self.scopes.iter().rposition(|s| s.is_function).unwrap_or(0);
-        if self.scopes[fn_idx..]
+        let conflicts_catch_param = self.scopes[fn_idx..]
             .iter()
-            .any(|scope| scope.lexical.contains_key(name))
+            .any(|scope| scope.catch_params.contains(name));
+        if !conflicts_catch_param
+            && self.scopes[fn_idx..]
+                .iter()
+                .any(|scope| scope.lexical.contains_key(name))
         {
             self.err(
                 span,
@@ -402,7 +415,17 @@ impl Checker {
 
     fn check_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Block { body, .. } => {
+            Stmt::Block {
+                body,
+                synthetic_if_clause,
+                ..
+            } => {
+                if *synthetic_if_clause && self.strict {
+                    self.err(
+                        stmt.span(),
+                        "a function declaration cannot be the body of an unbraced if/else clause in strict mode; use a block `{ ... }`",
+                    );
+                }
                 self.check_statement_list_names(body, stmt.span());
                 self.enter(false);
                 for s in body {
@@ -465,7 +488,16 @@ impl Checker {
             } => {
                 let is_for_in = matches!(stmt, Stmt::ForIn { .. });
                 self.enter(false);
-                if let js_syntax::ast::stmt::ForTarget::Var(d) = left {
+                // Annex B web-compat call target (`for (f() in o)`).
+                if let js_syntax::ast::stmt::ForTarget::Call(expr) = left {
+                    if self.strict {
+                        self.err(
+                            expr.span(),
+                            "invalid for-in/of target: a function call is not assignable in strict mode",
+                        );
+                    }
+                    self.check_expr(expr);
+                } else if let js_syntax::ast::stmt::ForTarget::Var(d) = left {
                     // `using`/`await using` are not permitted as `for...in` targets.
                     if is_for_in {
                         if let Decl::Var { kind, span, .. } = d.as_ref() {
@@ -475,6 +507,18 @@ impl Checker {
                                     | js_syntax::ast::stmt::VarKind::AwaitUsing
                             ) {
                                 self.err(*span, "`using` is not allowed in a `for...in` statement");
+                            }
+                        }
+                        // Annex B (B.3.7): a for-in head initializer
+                        // (`for (var a = 0 in obj)`) is sloppy-only.
+                        if self.strict {
+                            if let Decl::Var { declarations, .. } = d.as_ref() {
+                                if declarations.iter().any(|dd| dd.init.is_some()) {
+                                    self.err(
+                                        d.span(),
+                                        "a for-in head initializer is not allowed in strict mode",
+                                    );
+                                }
                             }
                         }
                     }
@@ -599,6 +643,15 @@ impl Checker {
                         let names = bound_names(p);
                         for n in &names {
                             self.declare_lexical(n, p.span());
+                        }
+                        // B.3.5: only a SIMPLE (identifier) catch parameter
+                        // permits a same-name `var` in the catch body (sloppy).
+                        if let Some(n) = simple_catch_param_name(p) {
+                            self.scopes
+                                .last_mut()
+                                .unwrap()
+                                .catch_params
+                                .insert(n.to_string());
                         }
                         self.check_binding_pat(p);
                     }
@@ -1364,7 +1417,11 @@ impl Checker {
                 self.check_expr(arg);
             }
             Expr::Update { arg, span, .. } => {
-                if !is_simple_assignment_target(arg) {
+                // Annex B web-compat: a call operand (`f()++`) is a sloppy-only
+                // runtime `ReferenceError` (after the call runs), not an early
+                // error. Every other non-simple target is a syntax error.
+                let call_target = crate::expr::expr_is_call_target(arg);
+                if !is_simple_assignment_target(arg) && !(call_target && !self.strict) {
                     self.err(
                         *span,
                         "invalid update target: operand is not a simple assignment target",
@@ -1605,6 +1662,17 @@ impl Checker {
                     );
                 }
             }
+            // Annex B web-compat call target: sloppy-only. The runtime
+            // evaluates the call and throws `ReferenceError`.
+            AssignTarget::Call(expr) => {
+                if self.strict {
+                    self.err(
+                        expr.span(),
+                        "invalid assignment target: a function call is not assignable in strict mode",
+                    );
+                }
+                self.check_expr(expr);
+            }
         }
     }
 
@@ -1766,6 +1834,15 @@ fn member_is_simple_assignment_target(member: &MemberExpr) -> bool {
 
 /// Strict-mode FutureReservedWords (Annex B / 12.6.2): these may not be used as
 /// binding identifiers in strict code.
+/// The binding name when a catch parameter is a simple identifier (not a
+/// destructuring pattern) — the Annex B (B.3.5) `var`-redeclaration case.
+fn simple_catch_param_name(pat: &Pat) -> Option<&str> {
+    match pat {
+        Pat::Ident { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 fn is_strict_future_reserved_word(s: &str) -> bool {
     matches!(
         s,
@@ -1810,6 +1887,74 @@ mod tests {
             Ok(_) => Vec::new(),
             Err(ds) => ds.into_iter().map(|d| d.message).collect(),
         }
+    }
+
+    // ---- Annex B web-compat semantics ------------------------------------
+
+    #[test]
+    fn annex_b_if_clause_function_declaration() {
+        // Sloppy: `if (test) function f() {}` in both clause positions (B.3.3),
+        // normalized to an implicit block.
+        assert!(check_src("if (x) function f() {}").is_empty());
+        assert!(check_src("if (x) function f() {} else function g() {}").is_empty());
+        // Nested in a function body / a block.
+        assert!(check_src("function h() { if (x) function f() {} }").is_empty());
+        // Strict code rejects the form.
+        assert!(check_src("'use strict'; if (x) function f() {}")
+            .iter()
+            .any(|m| m.contains("unbraced")));
+        // Async/generator declarations are NOT part of the Annex B production.
+        assert!(!check_src("if (x) async function f() {}").is_empty());
+        assert!(!check_src("if (x) function* f() {}").is_empty());
+        // Other unbraced bodies still reject a plain function declaration.
+        assert!(!check_src("while (x) function f() {}").is_empty());
+        assert!(!check_src("for (;;) function f() {}").is_empty());
+    }
+
+    #[test]
+    fn annex_b_catch_var_redeclaration() {
+        // `var` shadowed by a simple catch parameter is legal in BOTH modes
+        // (B.3.5 / 14.5.1: the early error only covers lexical declarations).
+        assert!(check_src("try {} catch (e) { var e; }").is_empty());
+        assert!(check_src("try {} catch (e) { var e = 1; }").is_empty());
+        assert!(check_src("'use strict'; try {} catch (e) { var e = 1; }").is_empty());
+        // A destructuring catch parameter does NOT permit the redeclaration.
+        assert!(!check_src("try {} catch ({e}) { var e; }").is_empty());
+        // A lexical declaration still conflicts in every mode.
+        assert!(!check_src("try {} catch (e) { let e; }").is_empty());
+    }
+
+    #[test]
+    fn annex_b_for_in_head_initializer() {
+        // `for (var a = 0 in obj)` is sloppy-only (B.3.7).
+        assert!(check_src("for (var a = 0 in {}) ;").is_empty());
+        assert!(check_src("function f() { for (var a = ++x in {}) {} }").is_empty());
+        // Strict / let / const / destructuring / for-of variants are errors.
+        assert!(!check_src("'use strict'; for (var a = 0 in {}) ;").is_empty());
+        assert!(!check_src("for (let a = 0 in {}) ;").is_empty());
+        assert!(!check_src("for (var [a] = 0 in {}) ;").is_empty());
+        assert!(!check_src("for (var a = 0 of []) ;").is_empty());
+        // The C-style declarator keeps its ordinary initializer.
+        assert!(check_src("for (var a = 1, b = 2; false;) ;").is_empty());
+    }
+
+    #[test]
+    fn annex_b_call_assignment_target() {
+        // Sloppy: a CallExpression target parses (B.3.3-era web compat); the
+        // RUNTIME evaluates the call and throws ReferenceError.
+        assert!(check_src("f() = 1").is_empty());
+        assert!(check_src("f() += 1").is_empty());
+        assert!(check_src("f()++").is_empty());
+        assert!(check_src("++f()").is_empty());
+        assert!(check_src("for (f() in {}) ;").is_empty());
+        assert!(check_src("for (f() of []) ;").is_empty());
+        // Strict code rejects every form.
+        assert!(!check_src("'use strict'; f() = 1").is_empty());
+        assert!(!check_src("'use strict'; f()++").is_empty());
+        assert!(!check_src("'use strict'; for (f() in {}) ;").is_empty());
+        // Non-call invalid targets stay errors in sloppy code.
+        assert!(!check_src("1 = 1").is_empty());
+        assert!(!check_src("a?.b = 1").is_empty());
     }
 
     #[test]

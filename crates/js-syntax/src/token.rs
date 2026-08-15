@@ -20,7 +20,13 @@ pub enum TokenKind {
     /// Trivia: `// ...` or `/* ... */`. For block comments, `has_newline` records
     /// whether the comment contains a line terminator — per spec 12.4 such a
     /// comment is treated as a line terminator for Automatic Semicolon Insertion.
-    Comment { is_block: bool, has_newline: bool },
+    /// A comment. `html` marks the Annex B (B.1.3) HTML-like forms (`<!--` /
+    /// line-start `-->`), which module code rejects.
+    Comment {
+        is_block: bool,
+        has_newline: bool,
+        html: bool,
+    },
     /// An identifier; `raw` is the *decoded* identifier text (Unicode escapes
     /// resolved). Keyword classification is done separately via [`Keyword::from_str`].
     Ident(String),

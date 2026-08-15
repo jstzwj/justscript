@@ -6996,7 +6996,7 @@ fn require_pending_stack(
     Ok(data)
 }
 
-fn reference_error_value(message: &str) -> Value {
+pub(crate) fn reference_error_value(message: &str) -> Value {
     error_ctor(
         &Value::undefined(),
         &[Value::string(message)],

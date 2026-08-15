@@ -7,8 +7,17 @@ use crate::Span;
 /// A statement.
 #[derive(Clone, Debug)]
 pub enum Stmt {
-    /// A `{ ... }` block.
-    Block { span: Span, body: Vec<Stmt> },
+    /// A `{ ... }` block. `synthetic_if_clause` marks the Annex B (B.3.3)
+    /// normalization: `if (test) function f() {}` in sloppy code is parsed as
+    /// an implicit block wrapping the clause's function declaration, so the
+    /// block-level-function machinery applies unchanged. Strict code rejects
+    /// the form (the function declaration may not be the body of an unbraced
+    /// clause); the flag preserves that early-error distinction.
+    Block {
+        span: Span,
+        body: Vec<Stmt>,
+        synthetic_if_clause: bool,
+    },
     /// An empty statement `;`.
     Empty(Span),
     /// A `debugger;` statement.
@@ -204,6 +213,10 @@ pub enum ForInit {
 pub enum ForTarget {
     Var(Box<Decl>),
     Pat(Pat),
+    /// `for (f() in obj)` / `for (f() of it)` — a `CallExpression` target.
+    /// Sloppy web-compat syntax: each iteration evaluates the call then throws
+    /// `ReferenceError` (see [`crate::ast::expr::AssignTarget::Call`]).
+    Call(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]

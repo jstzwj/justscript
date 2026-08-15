@@ -198,6 +198,12 @@ pub enum Opcode {
     AsyncGeneratorAwaitReturn,
     /// `throw expr` (pops a value): raise it as an exception.
     Throw,
+    /// Annex B web-compat: a `CallExpression` used as an assignment/update
+    /// target or a for-in/of head (`f() = 1`, `f()++`, `for (f() in o)`).
+    /// The compiler evaluates the call first (for its side effects — the
+    /// callee DOES run); this opcode then raises `ReferenceError`. It does
+    /// NOT pop an operand: the compiler discards the call's value itself.
+    ThrowCallTarget,
     /// Push an exception handler (catch_pc + finally_pc from the function's
     /// handler table at index `operand`).
     TryBegin,

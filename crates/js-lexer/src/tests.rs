@@ -74,6 +74,30 @@ fn lex_comments() {
 }
 
 #[test]
+fn lex_html_comments() {
+    // Annex B (B.1.3): `<!--` opens a to-end-of-line comment at any position.
+    assert_eq!(nontrivia("<!-- html open\nvar x;").len(), 3);
+    assert_eq!(nontrivia("var x = 1 <!-- trailing open comment\n;").len(), 5);
+    // `-->` closes only at line start, optionally after whitespace and
+    // line-terminator-free `/* */` comments; the rest of the line is comment.
+    assert_eq!(nontrivia("x = 1\n--> close comment\ny = 2").len(), 6);
+    assert_eq!(nontrivia("x = 1\n  /* c */ --> close\ny = 2").len(), 6);
+    // Mid-line `-->` stays a decrement/greater-than pair (NOT a comment).
+    let toks = nontrivia("x-->y");
+    assert!(toks.iter().any(|t| matches!(
+        t,
+        TokenKind::Punctuator(js_syntax::Punctuator::Dec)
+    )));
+    // A `-->` before any line terminator, but with a prior significant token
+    // on the same line, is also not a comment.
+    let toks = nontrivia("x -->y");
+    assert!(toks.iter().any(|t| matches!(
+        t,
+        TokenKind::Punctuator(js_syntax::Punctuator::Dec)
+    )));
+}
+
+#[test]
 fn lexes_ecmascript_unicode_space_separators() {
     for whitespace in ['\u{1680}', '\u{202f}', '\u{205f}'] {
         let src = format!("/x/g{whitespace};");

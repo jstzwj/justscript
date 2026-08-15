@@ -369,7 +369,7 @@ impl<'a> Parser<'a> {
             return Err(format!("unexpected '{}' at {}", p.chars[p.pos], p.pos));
         }
         validate_duplicate_named_groups(&ast, &p.names)?;
-        resolve_named_backrefs(&mut ast, &p.names)?;
+        resolve_named_backrefs(&mut ast, &p.names, unicode)?;
         if unicode {
             validate_unicode_backrefs(&ast, p.group_count)?;
         }
@@ -1198,8 +1198,19 @@ impl<'a> Parser<'a> {
             }
             'k' => {
                 // named backreference: \k<name> or \k'name'
-                let name = self.read_backref_name()?;
-                Ok(Ast::NamedBackref(name, self.modifiers.ignore_case))
+                let after_k = self.pos;
+                match self.read_backref_name() {
+                    Ok(name) => Ok(Ast::NamedBackref(name, self.modifiers.ignore_case)),
+                    Err(error) if !self.unicode => {
+                        // Annex B web compat: a malformed name makes the `\k`
+                        // a literal `k`; the remaining text re-parses as
+                        // ordinary pattern atoms (a well-formed but UNDEFINED
+                        // name falls back in `resolve_named_backrefs`).
+                        self.pos = after_k;
+                        Ok(Ast::Char('k', self.modifiers.ignore_case))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             ch if ch.is_ascii_digit() && ch != '0' => {
                 // numeric backreference \1..\9 (possibly multi-digit, take greedy)
@@ -1309,7 +1320,15 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<(), String> {
+/// Resolve `\k<name>` backreferences to their capture-group numbers. In
+/// Unicode mode an unknown name is an error; non-Unicode patterns fall back to
+/// the Annex B legacy reading — the `\k` matches a literal `k` and the
+/// surrounding `<name>` text stays literal (ECMA-262 B.1.4 web compat).
+fn resolve_named_backrefs(
+    ast: &mut Ast,
+    names: &[(String, usize)],
+    unicode: bool,
+) -> Result<(), String> {
     match ast {
         Ast::NamedBackref(name, ignore_case) => {
             let numbers: Vec<_> = names
@@ -1317,13 +1336,28 @@ fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<()
                 .filter_map(|(candidate, number)| (candidate == name).then_some(*number))
                 .collect();
             if numbers.is_empty() {
+                // Annex B fallback: with NO named groups in the pattern and not
+                // in Unicode mode, `\k` reads as a literal `k` followed by the
+                // literal `<name>` text. (Any pattern with named groups was
+                // rejected by the validator before reaching here.)
+                if !unicode && names.is_empty() {
+                    let ignore = *ignore_case;
+                    let mut literal = vec![Ast::Char('k', ignore)];
+                    literal.extend(
+                        format!("<{name}>")
+                            .chars()
+                            .map(|c| Ast::Char(c, ignore)),
+                    );
+                    *ast = Ast::Concat(literal);
+                    return Ok(());
+                }
                 return Err(format!("unknown group name '{name}'"));
             }
             *ast = Ast::Backref(numbers, *ignore_case);
         }
         Ast::Concat(nodes) | Ast::Alt(nodes) => {
             for node in nodes {
-                resolve_named_backrefs(node, names)?;
+                resolve_named_backrefs(node, names, unicode)?;
             }
         }
         Ast::Star(node, _)
@@ -1332,7 +1366,7 @@ fn resolve_named_backrefs(ast: &mut Ast, names: &[(String, usize)]) -> Result<()
         | Ast::Repeat(node, ..)
         | Ast::ResetCaptures(node, _)
         | Ast::Group(node, _)
-        | Ast::Look(node, _, _) => resolve_named_backrefs(node, names)?,
+        | Ast::Look(node, _, _) => resolve_named_backrefs(node, names, unicode)?,
         _ => {}
     }
     Ok(())

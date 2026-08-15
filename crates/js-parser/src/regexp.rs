@@ -31,6 +31,10 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
     let mut named_groups: Vec<(String, Vec<u32>)> = Vec::new();
     let mut backrefs: Vec<String> = Vec::new();
     let mut saw_bare_k = false;
+    // A `\k<` whose name failed to parse. Whether this is legal depends on
+    // the WHOLE pattern (a later `(?<name>...)` still activates named-group
+    // rules), so the verdict is deferred until the scan completes.
+    let mut saw_malformed_k = false;
     // Alternative counters, one per disjunction level (level 0 is the pattern
     // top). A `|` at depth d increments alt_stack[d]. A group's signature is
     // the stack snapshot when it opens — two groups share an alternative iff
@@ -43,10 +47,10 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
                 // Named backreference `\k<name>`.
                 if chars.get(pos + 1) == Some(&'k') {
                     if chars.get(pos + 2) == Some(&'<') {
-                        let Some((_, name)) = read_group_name(&chars, pos + 3) else {
-                            return Err("invalid named backreference");
-                        };
-                        backrefs.push(name);
+                        match read_group_name(&chars, pos + 3) {
+                            Some((_, name)) => backrefs.push(name),
+                            None => saw_malformed_k = true,
+                        }
                     } else {
                         // Bare `\k` (not `\k<`): a literal only if the pattern
                         // has no named groups; once named groups are in play it
@@ -181,8 +185,21 @@ pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'stati
     if (saw_bare_k) && (!named_groups.is_empty() || !backrefs.is_empty()) {
         return Err("bare `\\k` with named groups in play");
     }
-    if let Some(name) = backrefs.iter().find(|n| !defined.contains(&n.as_str())) {
-        return Err("dangling named backreference");
+    // A dangling `\k<name>` is an early error whenever named groups are in
+    // play (any mode). A pattern with NO named groups keeps the Annex B legacy
+    // reading in non-Unicode mode: `\k` is a literal `k` followed by the
+    // literal `<name>` text (implemented by the matching engine). Unicode mode
+    // always errors.
+    if unicode || !named_groups.is_empty() {
+        if let Some(name) = backrefs.iter().find(|n| !defined.contains(&n.as_str())) {
+            return Err("dangling named backreference");
+        }
+        // Same rule for a malformed `\k<...` name: once named groups are in
+        // play (or in Unicode mode) it is a syntax error; a pattern with NO
+        // named groups keeps the Annex B legacy literal reading.
+        if saw_malformed_k {
+            return Err("invalid named backreference");
+        }
     }
 
     if groups.is_empty() {
@@ -819,14 +836,16 @@ mod tests {
         for pattern in ["(?<a>a)(?<a>a)", "(?<a>a)(?<b>b)(?<a>a)"] {
             assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
         }
-        // Dangling backreference (backwards and forwards).
+        // Dangling backreference (backwards and forwards). Unicode mode makes
+        // them errors; non-Unicode patterns fall back to the Annex B legacy
+        // literal reading of `\k` (B.1.4 web compat).
         for pattern in [
             "(?<a>a)\\k<ab>",
             "(?<ab>a)\\k<a>",
             "\\k<a>(?<ab>a)",
             "(?<a>.)\\k<b>",
         ] {
-            assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
+            assert!(validate_pattern(pattern, "").is_ok(), "{pattern}");
             assert!(validate_pattern(pattern, "u").is_err(), "{pattern}");
         }
         // Name character validity.

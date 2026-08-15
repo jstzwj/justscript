@@ -51,6 +51,10 @@ pub struct ParserTokenStream {
     /// Stack of function contexts; the top is the currently-parsing function.
     /// The bottom frame is the top-level script/module context.
     ctx_stack: Vec<FnCtx>,
+    /// Spans of the Annex B (B.1.3) HTML-like comments (`<!--` / line-start
+    /// `-->`), collected during tokenization. Module code rejects them (they
+    /// are Script-only syntax); the parser consults this list after `set_module`.
+    html_comment_spans: Vec<js_syntax::Span>,
 }
 
 impl ParserTokenStream {
@@ -66,6 +70,7 @@ impl ParserTokenStream {
         let src = src.to_string();
         let mut tokens = Vec::new();
         let mut pending_newline = false;
+        let mut html_comment_spans = Vec::new();
         let mut lexer = Lexer::new_with_surrogates(&src, lone_surrogates);
         loop {
             let tok = lexer.advance_token();
@@ -83,11 +88,17 @@ impl ParserTokenStream {
                     tok.kind,
                     TokenKind::Comment {
                         is_block: true,
-                        has_newline: true
+                        has_newline: true,
+                        ..
                     }
                 ) {
                     // A block comment containing a line terminator acts as one.
                     pending_newline = true;
+                } else if matches!(
+                    tok.kind,
+                    TokenKind::Comment { html: true, .. }
+                ) {
+                    html_comment_spans.push(tok.span);
                 }
                 continue;
             }
@@ -108,6 +119,7 @@ impl ParserTokenStream {
             tokens,
             pos: 0,
             ctx_stack: vec![FnCtx::default()],
+            html_comment_spans,
         }
     }
 
@@ -118,6 +130,12 @@ impl ParserTokenStream {
             top.is_async = true;
             top.is_strict = true;
         }
+    }
+
+    /// Spans of the HTML-like comments (Annex B B.1.3) found during
+    /// tokenization. The parser reports them for module goals.
+    pub fn html_comment_spans(&self) -> &[js_syntax::Span] {
+        &self.html_comment_spans
     }
 
     /// The current function context (top of the stack).
@@ -357,7 +375,8 @@ impl ParserTokenStream {
                         tok.kind,
                         TokenKind::Comment {
                             is_block: true,
-                            has_newline: true
+                            has_newline: true,
+                            ..
                         }
                     )
                 {

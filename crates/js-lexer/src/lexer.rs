@@ -30,6 +30,12 @@ pub struct Lexer<'a> {
     /// and the chunk as a separate `Template` token keeps template-continuation
     /// tokens unambiguous with tagged-template literals (`a\`…\``).
     tmpl_pending: bool,
+    /// Byte offset where the current line began: updated after every
+    /// `LineTerminator` token (and after a block comment containing a line
+    /// terminator). The Annex B (B.1.3) `-->` close comment is only valid when
+    /// everything between this offset and the `-->` is whitespace and/or
+    /// line-terminator-free `/* ... */` comments.
+    line_start: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -45,6 +51,7 @@ impl<'a> Lexer<'a> {
             regex_allowed: true,
             tmpl_stack: Vec::new(),
             tmpl_pending: false,
+            line_start: 0,
         }
     }
 
@@ -73,6 +80,7 @@ impl<'a> Lexer<'a> {
             regex_allowed,
             tmpl_stack: Vec::new(),
             tmpl_pending: false,
+            line_start: byte_offset,
         }
     }
 
@@ -97,6 +105,14 @@ impl<'a> Lexer<'a> {
         let first = self.cursor.first();
         let kind = self.advance_kind(first);
         let end = self.cursor.byte_offset();
+        // Track where the current line began, for the Annex B `-->` close
+        // comment's line-start requirement. A line terminator (or a block
+        // comment containing one) starts a new logical line.
+        if matches!(kind, TokenKind::LineTerminator)
+            || matches!(kind, TokenKind::Comment { has_newline: true, .. })
+        {
+            self.line_start = end.0 as usize;
+        }
         // Maintain the regex/division disambiguation state across tokens.
         if !kind.is_trivia() && !matches!(kind, TokenKind::Eof) {
             self.update_regex_state(&kind);
@@ -160,6 +176,7 @@ impl<'a> Lexer<'a> {
             return TokenKind::Comment {
                 is_block: false,
                 has_newline: false,
+                html: false,
             };
         }
 
@@ -200,6 +217,44 @@ impl<'a> Lexer<'a> {
             return TokenKind::LineTerminator;
         }
 
+        // Annex B (B.1.3) HTML-like comments (script code, any strictness).
+        // `<!--` opens a to-end-of-line comment at ANY token position; `-->`
+        // closes one only at the start of a line (optionally preceded by
+        // whitespace and line-terminator-free `/* ... */` comments).
+        if first == '<'
+            && self.cursor.second() == '!'
+            && {
+                let ahead = self.cursor.peek_ahead4();
+                ahead[2] == '-' && ahead[3] == '-'
+            }
+        {
+            self.cursor.bump();
+            self.cursor.bump();
+            self.cursor.bump();
+            self.cursor.bump();
+            self.cursor.eat_while(|c| !is_line_terminator(c));
+            return TokenKind::Comment {
+                is_block: false,
+                has_newline: false,
+                html: true,
+            };
+        }
+        if first == '-'
+            && self.cursor.second() == '-'
+            && self.cursor.peek_ahead4()[2] == '>'
+            && self.html_close_at_line_start()
+        {
+            self.cursor.bump();
+            self.cursor.bump();
+            self.cursor.bump();
+            self.cursor.eat_while(|c| !is_line_terminator(c));
+            return TokenKind::Comment {
+                is_block: false,
+                has_newline: false,
+                html: true,
+            };
+        }
+
         // Comments vs. regex vs. division — all start with `/`.
         if first == '/' {
             match self.cursor.second() {
@@ -208,6 +263,7 @@ impl<'a> Lexer<'a> {
                     return TokenKind::Comment {
                         is_block: false,
                         has_newline: false,
+                        html: false,
                     };
                 }
                 '*' => {
@@ -315,10 +371,42 @@ impl<'a> Lexer<'a> {
             TokenKind::Comment {
                 is_block: true,
                 has_newline,
+                html: false,
             }
         } else {
             TokenKind::Unknown('/')
         }
+    }
+
+    /// Whether the text between the start of the current line and the cursor
+    /// consists solely of whitespace and line-terminator-free `/* ... */`
+    /// comments — the prefix the Annex B (B.1.3) `-->` close comment allows
+    /// after a line terminator.
+    fn html_close_at_line_start(&self) -> bool {
+        let mut rest = &self.src[self.line_start..self.cursor.byte_offset().0 as usize];
+        'outer: while !rest.is_empty() {
+            let first = rest.chars().next().unwrap();
+            if is_whitespace(first) {
+                rest = &rest[first.len_utf8()..];
+                continue;
+            }
+            if rest.starts_with("/*") {
+                let Some(end) = rest.find("*/") else {
+                    return false;
+                };
+                // A delimited comment containing a line terminator is itself
+                // the LineTerminatorSequence — but then `-->` would have to
+                // follow it with nothing between, which this scan continues to
+                // verify. An unterminated one never reaches a `-->` anyway.
+                if rest[..end].chars().any(is_line_terminator) {
+                    return false;
+                }
+                rest = &rest[end + 2..];
+                continue 'outer;
+            }
+            return false;
+        }
+        true
     }
 
     /// A regex literal `/pattern/flags`. This scans only the lexical boundary:

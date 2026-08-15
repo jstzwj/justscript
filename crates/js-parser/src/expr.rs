@@ -79,6 +79,15 @@ pub fn parse_assignment(tokens: &mut ParserTokenStream) -> Result<Expr, Vec<Diag
     parse_assignment_inner(tokens, true)
 }
 
+/// `AssignmentExpression[~In]` — used by a `for` head declarator, where the
+/// `in` terminal belongs to the for-in production, not the initializer
+/// expression (`for (var a = 0 in obj)`, Annex B B.3.7).
+pub(crate) fn parse_assignment_no_in(
+    tokens: &mut ParserTokenStream,
+) -> Result<Expr, Vec<Diagnostic>> {
+    parse_assignment_inner(tokens, false)
+}
+
 fn parse_assignment_inner(
     tokens: &mut ParserTokenStream,
     in_ok: bool,
@@ -118,6 +127,21 @@ fn parse_assignment_inner(
     };
     let eq_span = tokens.span();
     tokens.bump();
+    // Annex B web-compat: a `CallExpression` target (`f() = 1`, `f() += g()`)
+    // parses in sloppy code; the runtime evaluates the call then throws
+    // `ReferenceError`. Strict code rejects it in the early-error checker.
+    if expr_is_call_target(&lhs)
+        && !matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish)
+    {
+        let rhs = parse_assignment_inner(tokens, in_ok)?;
+        let span = Span::new(lhs.span().start, rhs.span().end);
+        return Ok(Expr::Assign {
+            span,
+            op,
+            left: AssignTarget::Call(Box::new(lhs)),
+            right: Box::new(rhs),
+        });
+    }
     // The RHS inherits the `In` grammar parameter (`for (x = a in b; …)` blocks `in`).
     let rhs = parse_assignment_inner(tokens, in_ok)?;
     let target_pattern = assignment_pattern_from_expr(&lhs)
@@ -2227,6 +2251,21 @@ fn array_or_object_to_pat(expr: &Expr) -> Result<Pat, Diagnostic> {
 /// Reinterpret a for-in/of expression head using AssignmentPattern as its
 /// grammar goal. Conversion failures are syntax errors, never placeholder
 /// targets.
+/// Whether `expr` is a `CallExpression` in the assignment-target sense
+/// (Annex B web-compat): a call, a tagged template, or either wrapped in
+/// parentheses. Such a target is accepted syntactically in sloppy code and
+/// throws `ReferenceError` at runtime after the call is evaluated.
+pub(crate) fn expr_is_call_target(expr: &Expr) -> bool {
+    match expr {
+        // The web-compat rule covers the `CallExpression : ... Arguments`
+        // form only — a tagged template (`f\`\``) is ES6 syntax with no
+        // legacy reading and stays a syntax error as an assignment target.
+        Expr::Call(_) => true,
+        Expr::Paren { expr, .. } => expr_is_call_target(expr),
+        _ => false,
+    }
+}
+
 pub(crate) fn assignment_pattern_from_expr(expr: &Expr) -> Result<Pat, Diagnostic> {
     match expr {
         Expr::Paren { expr, .. }
@@ -2287,6 +2326,10 @@ fn assign_target_to_pat(t: &AssignTarget) -> Result<Pat, Diagnostic> {
         }),
         AssignTarget::Pat(p) => Ok(p.clone()),
         AssignTarget::Member(m) => Ok(Pat::Member(m.clone())),
+        AssignTarget::Call(e) => Err(Diagnostic::error(
+            e.span(),
+            "a function call cannot appear in a destructuring pattern",
+        )),
     }
 }
 

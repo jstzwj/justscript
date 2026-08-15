@@ -61,7 +61,11 @@ fn parse_statement_inner(
     ) {
         let (body, close) = expr::parse_block(tokens)?;
         let span = Span::new(span.start, close.end);
-        return Ok(Stmt::Block { span, body });
+        return Ok(Stmt::Block {
+            span,
+            body,
+            synthetic_if_clause: false,
+        });
     }
 
     // Empty statement `;`.
@@ -1145,14 +1149,37 @@ fn parse_function_decl(
     result
 }
 
+/// Annex B (B.3.3) `IfStatement` augmentation: in sloppy code a plain
+/// `function` declaration may BE the body of an `if`/`else` clause. The form
+/// is normalized here into an implicit block wrapping the declaration, so the
+/// block-level-function semantics (block-scoped binding + conditional `var`
+/// hoisting) apply exactly as for `{ function f() {} }`. Strict-mode rejection
+/// is preserved by the early-error checker via `synthetic_if_clause`.
+/// Async/generator declarations are NOT part of the Annex B production and
+/// keep the ordinary unbraced-body error.
+fn normalize_if_clause(stmt: Stmt) -> Stmt {
+    if let Stmt::Decl(decl) = &stmt {
+        if let Decl::Function(f) = decl.as_ref() {
+            if !f.is_async && !f.is_generator {
+                return Stmt::Block {
+                    span: f.span,
+                    body: vec![stmt],
+                    synthetic_if_clause: true,
+                };
+            }
+        }
+    }
+    stmt
+}
+
 fn parse_if(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Diagnostic>> {
     let _ = expr::expect_punctuator(tokens, Punctuator::LParen)?;
     let test = expr::parse_expression(tokens)?;
     let _ = expr::expect_punctuator(tokens, Punctuator::RParen)?;
-    let cons = Box::new(parse_statement(tokens)?);
+    let cons = Box::new(normalize_if_clause(parse_statement(tokens)?));
     let alt = if matches!(tokens.peek_kind(), TokenKind::Keyword(Keyword::Else)) {
         tokens.bump();
-        Some(Box::new(parse_statement(tokens)?))
+        Some(Box::new(normalize_if_clause(parse_statement(tokens)?)))
     } else {
         None
     };
@@ -1271,6 +1298,15 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         // declarator, not the pattern. (`parse_binding_pattern` would wrongly
         // swallow `= 0` as a default and leave the binding uninitialized.)
         let mut pat = expr::parse_binding_target(tokens)?;
+        // `= AssignmentExpression` — parsed once here because BOTH forms use
+        // it: the C-style declarator init, and the Annex B (B.3.7) sloppy
+        // `for (var a = 0 in obj)` initializer. The next terminal (`in`/`of`/
+        // `;`/`,`) decides which production this is.
+        let mut head_init = if tokens.eat_punctuator(Punctuator::Assign) {
+            Some(expr::parse_assignment_no_in(tokens)?)
+        } else {
+            None
+        };
         // for-in / for-of: `pat of expr` / `pat in expr`.
         if matches!(tokens.peek_kind(), TokenKind::Keyword(Keyword::Of)) {
             if tokens.current_token_contains_escape() {
@@ -1280,6 +1316,12 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
                 )]);
             }
             tokens.bump();
+            if head_init.is_some() {
+                return Err(vec![Diagnostic::error(
+                    pat.span(),
+                    "a for-of head may not declare an initializer",
+                )]);
+            }
             let right = Box::new(expr::parse_assignment(tokens)?);
             let _ = expr::expect_punctuator(tokens, Punctuator::RParen)?;
             let body = Box::new(parse_statement(tokens)?);
@@ -1301,6 +1343,29 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         }
         if matches!(tokens.peek_kind(), TokenKind::Keyword(Keyword::In)) {
             tokens.bump();
+            // Annex B (B.3.7): a for-in head initializer is legal only for a
+            // sloppy-mode simple `var` binding (`for (var a = 0 in obj)`).
+            // Destructuring or `let`/`const` initializers are errors in every
+            // mode; strict-mode rejection happens in the early-error checker.
+            if let Some(init) = head_init.take() {
+                if kind != VarKind::Var || !matches!(pat, Pat::Ident { .. }) {
+                    return Err(vec![Diagnostic::error(
+                        pat.span(),
+                        "a for-in head initializer is only valid for a simple `var` binding",
+                    )]);
+                }
+                let decl = make_var_decl(kind, pat, Some(init));
+                let right = Box::new(expr::parse_expression(tokens)?);
+                let _ = expr::expect_punctuator(tokens, Punctuator::RParen)?;
+                let body = Box::new(parse_statement(tokens)?);
+                let end = tokens.span();
+                return Ok(Stmt::ForIn {
+                    span: Span::new(start.start, end.start),
+                    left: ForTarget::Var(Box::new(decl)),
+                    right,
+                    body,
+                });
+            }
             // `for (x in Expression)` — the RHS is a full Expression[+In]
             // (commas / sequence allowed), not a single AssignmentExpression.
             let right = Box::new(expr::parse_expression(tokens)?);
@@ -1318,10 +1383,15 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         let mut declarators = Vec::new();
         loop {
             let pat_span = pat.span();
-            let vinit = if tokens.eat_punctuator(Punctuator::Assign) {
-                Some(expr::parse_assignment(tokens)?)
-            } else {
-                None
+            let vinit = match head_init.take() {
+                Some(init) => Some(init),
+                None => {
+                    if tokens.eat_punctuator(Punctuator::Assign) {
+                        Some(expr::parse_assignment(tokens)?)
+                    } else {
+                        None
+                    }
+                }
             };
             let decl_span = Span::new(pat_span.start, tokens.span().start);
             declarators.push(VarDeclarator {
@@ -1376,11 +1446,18 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         let _ = expr::expect_punctuator(tokens, Punctuator::RParen)?;
         let body = Box::new(parse_statement(tokens)?);
         let end = tokens.span();
+        // Annex B web-compat: `for (f() of it)` — call target, ReferenceError
+        // at runtime (see AssignTarget::Call).
+        let left = if expr::expr_is_call_target(&lhs) {
+            ForTarget::Call(Box::new(lhs))
+        } else {
+            ForTarget::Pat(
+                expr::assignment_pattern_from_expr(&lhs).map_err(|error| vec![error])?,
+            )
+        };
         return Ok(Stmt::ForOf {
             span: Span::new(start.start, end.start),
-            left: ForTarget::Pat(
-                expr::assignment_pattern_from_expr(&lhs).map_err(|error| vec![error])?,
-            ),
+            left,
             right,
             body,
             is_async: for_await,
@@ -1400,11 +1477,17 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         let _ = expr::expect_punctuator(tokens, Punctuator::RParen)?;
         let body = Box::new(parse_statement(tokens)?);
         let end = tokens.span();
+        // Annex B web-compat: `for (f() in obj)` — call target.
+        let left = if expr::expr_is_call_target(&lhs) {
+            ForTarget::Call(Box::new(lhs))
+        } else {
+            ForTarget::Pat(
+                expr::assignment_pattern_from_expr(&lhs).map_err(|error| vec![error])?,
+            )
+        };
         return Ok(Stmt::ForIn {
             span: Span::new(start.start, end.start),
-            left: ForTarget::Pat(
-                expr::assignment_pattern_from_expr(&lhs).map_err(|error| vec![error])?,
-            ),
+            left,
             right,
             body,
         });

@@ -567,6 +567,7 @@ fn assign_target_contains_arguments(target: &AssignTarget) -> bool {
                 || matches!(&member.property, MemberProp::Computed(expr) if contains_arguments(expr))
         }
         AssignTarget::Pat(pat) => pattern_contains_arguments(pat),
+        AssignTarget::Call(expr) => contains_arguments(expr),
     }
 }
 
@@ -664,6 +665,7 @@ fn statement_contains_arguments(stmt: &Stmt) -> bool {
             (match left {
                 ForTarget::Var(decl) => declaration_contains_arguments(decl),
                 ForTarget::Pat(pat) => pattern_contains_arguments(pat),
+                ForTarget::Call(expr) => contains_arguments(expr),
             }) || contains_arguments(right)
                 || statement_contains_arguments(body)
         }

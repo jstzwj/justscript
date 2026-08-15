@@ -3841,6 +3841,13 @@ impl Interpreter {
                 let v = self.top().stack.pop();
                 return Err(InterpError::Throw(v));
             }
+            Opcode::ThrowCallTarget => {
+                return Err(InterpError::Throw(
+                    crate::builtins::reference_error_value(
+                        "Invalid left-hand side in assignment",
+                    ),
+                ));
+            }
             Opcode::TryBegin => {
                 let idx = self.top().func_index;
                 let spec = func_ref(module, idx).handlers[ins.operand as usize];

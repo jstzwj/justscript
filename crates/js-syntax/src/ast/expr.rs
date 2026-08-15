@@ -204,6 +204,11 @@ pub enum AssignTarget {
     Member(Box<MemberExpr>),
     /// A destructuring pattern — resolved to a [`crate::ast::pat::Pat`] by the parser.
     Pat(crate::ast::pat::Pat),
+    /// A `CallExpression` target (`f() = 1`): Annex B web-compat semantics —
+    /// legal syntax in sloppy code, but the assignment evaluates the call (for
+    /// its side effects) and then throws a `ReferenceError` at runtime. Strict
+    /// code rejects the form at parse time.
+    Call(BoxExpr),
 }
 
 #[derive(Clone, Debug)]

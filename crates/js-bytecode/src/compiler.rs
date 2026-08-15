@@ -2586,12 +2586,30 @@ fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx)
         Expr::Assign {
             op, left, right, ..
         } => {
+            // Annex B web-compat call target diverts BEFORE the logical-
+            // assignment path (which requires a preparable target): same
+            // evaluate-then-throw semantics as every other operator.
+            if let AssignTarget::Call(call_expr) = left {
+                compile_expr(call_expr, func, ctx);
+                func.emit_bare(Opcode::Pop);
+                func.emit_bare(Opcode::ThrowCallTarget);
+                func.annotate_since(start_pc, expr.span());
+                return;
+            }
             if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
                 compile_logical_assignment(*op, left, right, func, ctx);
                 func.annotate_since(start_pc, expr.span());
                 return;
             }
             match left {
+                // Annex B web-compat (`f() = g()`): evaluate the call for its
+                // side effects, then throw ReferenceError. The RHS is never
+                // evaluated (the reference fails before assignment evaluation).
+                AssignTarget::Call(call_expr) => {
+                    compile_expr(call_expr, func, ctx);
+                    func.emit_bare(Opcode::Pop);
+                    func.emit_bare(Opcode::ThrowCallTarget);
+                }
                 AssignTarget::Ident {
                     name,
                     parenthesized,
@@ -3659,6 +3677,9 @@ fn for_target_pat(left: &ForTarget) -> &Pat {
             }
         }
         ForTarget::Pat(p) => p,
+        // A call target never binds; `assign_for_target` diverts it to the
+        // evaluate-then-throw path before reaching here.
+        ForTarget::Call(_) => unreachable!("call for-targets bind no pattern"),
     }
 }
 
@@ -3676,7 +3697,7 @@ fn for_target_using_operand(target: &ForTarget) -> Option<u16> {
             },
             _ => None,
         },
-        ForTarget::Pat(_) => None,
+        ForTarget::Pat(_) | ForTarget::Call(_) => None,
     }
 }
 
@@ -3711,6 +3732,15 @@ fn assign_for_target(target: &ForTarget, func: &mut BytecodeFunction, ctx: &mut 
     if let Some(operand) = for_target_using_operand(target) {
         func.emit(Instruction::new(Opcode::AddDisposableResource, operand));
     }
+    // Annex B web-compat (`for (f() in o)`): evaluate the call for its side
+    // effects, discard the value, throw ReferenceError. Reached once per
+    // iteration, before the first enumerated key would be bound.
+    if let ForTarget::Call(expr) = target {
+        compile_expr(expr, func, ctx);
+        func.emit_bare(Opcode::Pop);
+        func.emit_bare(Opcode::ThrowCallTarget);
+        return;
+    }
     match target {
         ForTarget::Var(decl) => {
             let mode = match decl.as_ref() {
@@ -3723,6 +3753,8 @@ fn assign_for_target(target: &ForTarget, func: &mut BytecodeFunction, ctx: &mut 
             lower_pattern(for_target_pat(target), mode, func, ctx);
         }
         ForTarget::Pat(pattern) => lower_pattern(pattern, PatternMode::PutValue, func, ctx),
+        // Diverted above (evaluate-then-throw); never reaches the binding path.
+        ForTarget::Call(_) => unreachable!("call for-targets never bind"),
     }
 }
 
@@ -3999,6 +4031,24 @@ fn compile_for_in(
     let idx = fresh_temp(func, "forin-idx");
     let len = fresh_temp(func, "forin-len");
     let key = fresh_temp(func, "forin-key");
+    // Annex B (B.3.7) sloppy `for (var a = init in obj)`: the initializer runs
+    // exactly once, BEFORE the enumerated expression is evaluated, assigning
+    // over the hoisted `var` binding (which each enumerated key then replaces).
+    if let ForTarget::Var(boxed) = left {
+        if let Decl::Var { declarations, .. } = boxed.as_ref() {
+            for d in declarations {
+                if let Some(init) = &d.init {
+                    compile_expr(init, func, ctx);
+                    let mut names = Vec::new();
+                    collect_pat_bindings(&d.name, &mut names);
+                    for name in names {
+                        let slot = ctx.declare_local(func, &name);
+                        func.emit(Instruction::new(Opcode::StaLocal, slot));
+                    }
+                }
+            }
+        }
+    }
     compile_expr(right, func, ctx);
     func.emit_bare(Opcode::Dup);
     func.emit(Instruction::new(Opcode::StaLocal, object));
@@ -4566,7 +4616,7 @@ fn prepare_assign_target(
         AssignTarget::Member(member) => {
             prepare_assignment_target(&Pat::Member(member.clone()), func, ctx)
         }
-        AssignTarget::Pat(_) => None,
+        AssignTarget::Pat(_) | AssignTarget::Call(_) => None,
     }
 }
 
@@ -4643,7 +4693,7 @@ fn assignment_target_name(target: &AssignTarget) -> Option<String> {
             MemberProp::Private(name) => Some(format!("#{name}")),
             MemberProp::Computed(_) => None,
         },
-        AssignTarget::Pat(_) => None,
+        AssignTarget::Pat(_) | AssignTarget::Call(_) => None,
     }
 }
 
@@ -5734,6 +5784,7 @@ fn stmt_contains_direct_eval(stmt: &Stmt) -> bool {
             let left_has_eval = match left {
                 ForTarget::Var(decl) => decl_contains_direct_eval(decl),
                 ForTarget::Pat(pattern) => pattern_contains_direct_eval(pattern),
+                ForTarget::Call(expr) => expr_contains_direct_eval(expr),
             };
             left_has_eval || expr_contains_direct_eval(right) || stmt_contains_direct_eval(body)
         }
@@ -5821,6 +5872,7 @@ fn assign_target_contains_direct_eval(target: &AssignTarget) -> bool {
         AssignTarget::Ident { .. } => false,
         AssignTarget::Member(member) => member_contains_direct_eval(member),
         AssignTarget::Pat(pattern) => pattern_contains_direct_eval(pattern),
+        AssignTarget::Call(expr) => expr_contains_direct_eval(expr),
     }
 }
 
@@ -5998,6 +6050,16 @@ fn store_binding_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut Compil
     }
 }
 
+/// Whether an update/assignment operand is a `CallExpression` target
+/// (Annex B web-compat): a call, a tagged template, or either parenthesized.
+fn expr_is_call_target(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(_) => true,
+        Expr::Paren { expr, .. } => expr_is_call_target(expr),
+        _ => false,
+    }
+}
+
 fn compile_update(
     op: UpdateOp,
     prefix: bool,
@@ -6017,6 +6079,14 @@ fn compile_update(
     let emit_delta = |func: &mut BytecodeFunction| {
         func.emit_bare(arith);
     };
+    // Annex B web-compat (`f()++` / `++f()`): evaluate the call, then throw
+    // ReferenceError (the ToNumeric/store never happens).
+    if expr_is_call_target(arg) {
+        compile_expr(arg, func, ctx);
+        func.emit_bare(Opcode::Pop);
+        func.emit_bare(Opcode::ThrowCallTarget);
+        return;
+    }
     match arg {
         Expr::Paren { expr, .. } => compile_update(op, prefix, expr, func, ctx, span),
         Expr::Ident { name, .. } => {

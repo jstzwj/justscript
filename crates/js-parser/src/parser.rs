@@ -48,6 +48,14 @@ impl Parser {
     pub fn parse_syntax(mut self, kind: ProgramKind) -> DiagResult<Program> {
         if matches!(kind, ProgramKind::Module) {
             self.tokens.set_module();
+            // HTML-like comments (`<!--` / line-start `-->`) are Script-only
+            // Annex B syntax (B.1.3); module goals reject them.
+            if let Some(span) = self.tokens.html_comment_spans().first().copied() {
+                return Err(vec![js_diagnostics::Diagnostic::error(
+                    span,
+                    "HTML-like comments are not allowed in module code",
+                )]);
+            }
         }
         let start = self.tokens.span();
         let mut stmt = StmtParser::new(&mut self.tokens);
@@ -467,7 +475,9 @@ mod tests {
             "function f() { ++(new.target); }",
             "function* g() { (yield)++; }",
             "++this;",
-            "call()--;",
+            // NOTE: `call()--;` / `call() = value;` are Annex B web-compat
+            // call targets — valid sloppy SYNTAX that throws ReferenceError at
+            // runtime (see early_errors::tests::annex_b_call_assignment_target).
             "({}) = value;",
             "() => ({}) = value;",
             "obj?.value.other++;",
