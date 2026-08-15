@@ -1114,3 +1114,47 @@ pub fn resolving_functions(
 
 
 // ---- Date ---------------------------------------------------------------
+
+
+pub fn register_await_reaction(
+    interp: &mut Interpreter,
+    promise: &Value,
+    await_id: u64,
+) -> Result<(), InterpError> {
+    let promise = promise_object(promise)
+        .ok_or_else(|| InterpError::Internal("await reaction target is not a Promise".into()))?;
+    let reaction = PromiseReaction {
+        on_fulfilled: None,
+        on_rejected: None,
+        result: new_promise(interp),
+        await_id: Some(await_id),
+        capability: None,
+        promise_all: None,
+        promise_all_settled: None,
+        promise_any: None,
+    };
+    let state = {
+        let mut object = promise.borrow_mut();
+        let data = object.promise.as_mut().unwrap();
+        match &data.state {
+            PromiseState::Pending => {
+                data.reactions.push(reaction.clone());
+                None
+            }
+            state => Some(state.clone()),
+        }
+    };
+    if let Some(state) = state {
+        let (argument, rejected) = match state {
+            PromiseState::Fulfilled(value) => (value, false),
+            PromiseState::Rejected(value) => (value, true),
+            PromiseState::Pending => unreachable!(),
+        };
+        interp.enqueue_promise_job(crate::interp::PromiseJob::Reaction {
+            reaction,
+            argument,
+            rejected,
+        });
+    }
+    Ok(())
+}

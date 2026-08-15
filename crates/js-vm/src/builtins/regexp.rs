@@ -1577,3 +1577,149 @@ pub fn regexp_symbol_split(
 //     [target, source, excluded]  ->  [target]
 // where `excluded` is an `Array` whose elements are the already-evaluated
 // property keys (strings or symbols) to omit from the rest.
+
+
+pub fn wire_regexp_constructor(realm: &mut js_runtime::Realm) {
+    let Some(constructor) = realm.globals.get("RegExp").cloned() else {
+        return;
+    };
+    install_native_static_methods(&constructor, &[("escape", id::REGEXP_ESCAPE, 1)]);
+    if let Some(function) = constructor.as_function() {
+        function.object.borrow_mut().insert_symbol_property(
+            js_runtime::value::JsSymbol::species().id,
+            PropertyDescriptor::Accessor {
+                get: Some(native_fn_with_length(
+                    "get [Symbol.species]",
+                    id::ARRAY_BUFFER_SPECIES,
+                    0,
+                )),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    let prototype = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = prototype.borrow_mut();
+        data.class = "Object";
+        data.proto = realm.object_proto.clone().map(Value::object);
+        let attr = Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        for (name, native, length) in [
+            ("exec", id::REGEX_EXEC, 1),
+            ("test", id::REGEX_TEST, 1),
+            ("toString", id::REGEX_TO_STRING, 0),
+        ] {
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value: native_fn_with_length(name, native, length),
+                    attr,
+                },
+            );
+        }
+        for (symbol, name, native, length) in [
+            (
+                js_runtime::value::JsSymbol::r#match(),
+                "[Symbol.match]",
+                id::REGEXP_SYMBOL_MATCH,
+                1,
+            ),
+            (
+                js_runtime::value::JsSymbol::match_all(),
+                "[Symbol.matchAll]",
+                id::REGEXP_SYMBOL_MATCH_ALL,
+                1,
+            ),
+            (
+                js_runtime::value::JsSymbol::search(),
+                "[Symbol.search]",
+                id::REGEXP_SYMBOL_SEARCH,
+                1,
+            ),
+            (
+                js_runtime::value::JsSymbol::replace(),
+                "[Symbol.replace]",
+                id::REGEXP_SYMBOL_REPLACE,
+                2,
+            ),
+            (
+                js_runtime::value::JsSymbol::split(),
+                "[Symbol.split]",
+                id::REGEXP_SYMBOL_SPLIT,
+                2,
+            ),
+        ] {
+            data.insert_symbol_property(
+                symbol.id,
+                PropertyDescriptor::Data {
+                    value: native_fn_with_length(name, native, length),
+                    attr,
+                },
+            );
+        }
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor.clone(),
+                attr,
+            },
+        );
+        // `%RegExpPrototype%` carries the `source`/`flags`/flag getters as
+        // ACCESSOR properties (ECMA-262 22.2.5): each getter brand-checks the
+        // receiver against the `[[OriginalSource]]`/`[[OriginalFlags]]` internal
+        // slot and returns the sentinel only for `%RegExpPrototype%` itself.
+        // Installing them as accessors (not data properties) is what makes a
+        // user `Object.defineProperty(re, "flags", …)` observable: the ordinary
+        // Get walks the receiver's own properties first, then invokes this
+        // getter — whose `Get(R, "flags")` inside `String.prototype.matchAll`
+        // must surface the user's accessor returning `undefined` (→ TypeError).
+        let getter_attr = Attribute {
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        };
+        for (name, native) in [
+            ("source", id::REGEXP_PROTO_SOURCE),
+            ("flags", id::REGEXP_PROTO_FLAGS),
+            ("global", id::REGEXP_PROTO_GLOBAL),
+            ("hasIndices", id::REGEXP_PROTO_HAS_INDICES),
+            ("ignoreCase", id::REGEXP_PROTO_IGNORE_CASE),
+            ("multiline", id::REGEXP_PROTO_MULTILINE),
+            ("dotAll", id::REGEXP_PROTO_DOT_ALL),
+            ("unicode", id::REGEXP_PROTO_UNICODE),
+            ("unicodeSets", id::REGEXP_PROTO_UNICODE_SETS),
+            ("sticky", id::REGEXP_PROTO_STICKY),
+        ] {
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Accessor {
+                    get: Some(native_fn_with_length(&format!("get {name}"), native, 0)),
+                    set: None,
+                    attr: getter_attr,
+                },
+            );
+        }
+    }
+    if let Some(object) = crate::interp::obj_as_object(&constructor) {
+        object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    realm.regexp_proto = Some(prototype);
+}

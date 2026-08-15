@@ -2204,3 +2204,395 @@ pub fn same_value_opt(a: &Option<Value>, b: &Option<Value>) -> bool {
         _ => false,
     }
 }
+
+
+pub fn to_property_descriptor_record(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    desc: &Value,
+) -> Result<DescriptorRecord, InterpError> {
+    if !desc.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Property description must be an object",
+        )));
+    }
+
+    let enumerable = descriptor_field(interp, module, desc, "enumerable")?;
+    let configurable = descriptor_field(interp, module, desc, "configurable")?;
+    let value = descriptor_field(interp, module, desc, "value")?;
+    let writable = descriptor_field(interp, module, desc, "writable")?;
+    let get = descriptor_field(interp, module, desc, "get")?;
+    if let Some(getter) = &get {
+        if !getter.is_undefined() && !interp.is_callable_value(getter)? {
+            return Err(InterpError::Throw(type_error_value(
+                "Getter must be callable or undefined",
+            )));
+        }
+    }
+    let set = descriptor_field(interp, module, desc, "set")?;
+    if let Some(setter) = &set {
+        if !setter.is_undefined() && !interp.is_callable_value(setter)? {
+            return Err(InterpError::Throw(type_error_value(
+                "Setter must be callable or undefined",
+            )));
+        }
+    }
+
+    let presence = Presence {
+        value: value.is_some(),
+        writable: writable.is_some(),
+        get: get.is_some(),
+        set: set.is_some(),
+        enumerable: enumerable.is_some(),
+        configurable: configurable.is_some(),
+    };
+    if (presence.value || presence.writable) && (presence.get || presence.set) {
+        return Err(InterpError::Throw(type_error_value(
+            "Invalid property descriptor: cannot specify both value/writable and get/set",
+        )));
+    }
+
+    let attr = Attribute {
+        writable: writable.as_ref().is_some_and(is_truthy),
+        enumerable: enumerable.as_ref().is_some_and(is_truthy),
+        configurable: configurable.as_ref().is_some_and(is_truthy),
+    };
+    let descriptor = if presence.get || presence.set {
+        PropertyDescriptor::Accessor {
+            get: get.filter(|value| !value.is_undefined()),
+            set: set.filter(|value| !value.is_undefined()),
+            attr,
+        }
+    } else {
+        PropertyDescriptor::Data {
+            value: value.unwrap_or_else(Value::undefined),
+            attr,
+        }
+    };
+    Ok(DescriptorRecord {
+        descriptor,
+        presence,
+    })
+}
+
+pub fn complete_property_descriptor_record(
+    mut record: DescriptorRecord,
+) -> DescriptorRecord {
+    record.presence = match record.descriptor {
+        PropertyDescriptor::Accessor { .. } => Presence {
+            get: true,
+            set: true,
+            enumerable: true,
+            configurable: true,
+            ..Presence::default()
+        },
+        PropertyDescriptor::Data { .. } => Presence {
+            value: true,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+            ..Presence::default()
+        },
+    };
+    record
+}
+
+pub fn is_compatible_property_descriptor(
+    extensible: bool,
+    record: &DescriptorRecord,
+    current: Option<PropertyDescriptor>,
+) -> bool {
+    let object = js_runtime::object::ObjectData::new_handle();
+    object.borrow_mut().non_extensible = !extensible;
+    let key = PropertyKey::String("proxy compatibility".into());
+    if let Some(current) = current {
+        write_own_descriptor(&object, &key, current);
+    }
+    validate_and_apply_property_descriptor(
+        &object,
+        key,
+        record.descriptor.clone(),
+        record.presence,
+        extensible,
+    )
+    .is_ok()
+}
+
+#[cfg(test)]
+mod validate_and_apply_tests {
+    use super::*;
+    use js_runtime::object::ObjectData;
+
+    fn fresh_obj() -> JsObject {
+        ObjectData::new_handle()
+    }
+
+    /// Tests use fully-specified data descriptors: every data/attribute field
+    /// present, no get/set (which would make `desc_is_accessor` true).
+    fn all_present() -> Presence {
+        Presence {
+            value: true,
+            writable: true,
+            get: false,
+            set: false,
+            enumerable: true,
+            configurable: true,
+        }
+    }
+
+    #[test]
+    fn define_new_data_property_succeeds() {
+        // The legacy bug: defining a brand-new property returned "incompatible".
+        let obj = fresh_obj();
+        let desc = PropertyDescriptor::Data {
+            value: Value::integer(1),
+            attr: Attribute::writable(),
+        };
+        validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("x"),
+            desc,
+            Presence {
+                value: true,
+                writable: true,
+                get: false,
+                set: false,
+                enumerable: true,
+                configurable: true,
+            },
+            true,
+        )
+        .unwrap();
+        let b = obj.borrow();
+        let installed = b.properties.get("x").cloned();
+        assert!(matches!(installed, Some(PropertyDescriptor::Data { .. })));
+    }
+
+    #[test]
+    fn define_new_on_non_extensible_throws() {
+        let obj = fresh_obj();
+        obj.borrow_mut().non_extensible = true;
+        let desc = PropertyDescriptor::data(Value::integer(1));
+        let res = validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("x"),
+            desc,
+            Presence {
+                value: true,
+                writable: true,
+                get: false,
+                set: false,
+                enumerable: true,
+                configurable: true,
+            },
+            false,
+        );
+        assert!(matches!(res, Err(InterpError::Throw(_))));
+    }
+
+    #[test]
+    fn redefine_non_configurable_value_with_same_value_ok() {
+        let obj = fresh_obj();
+        let initial = PropertyDescriptor::Data {
+            value: Value::integer(1),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        };
+        validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            initial,
+            all_present(),
+            true,
+        )
+        .unwrap();
+        // Same value, same attrs -> OK.
+        let same = PropertyDescriptor::Data {
+            value: Value::integer(1),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        };
+        let res = validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            same,
+            all_present(),
+            true,
+        );
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn change_non_configurable_value_throws() {
+        let obj = fresh_obj();
+        let initial = PropertyDescriptor::Data {
+            value: Value::integer(1),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        };
+        validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            initial,
+            all_present(),
+            true,
+        )
+        .unwrap();
+        let attempt = PropertyDescriptor::Data {
+            value: Value::integer(2),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        };
+        let res = validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            attempt,
+            all_present(),
+            true,
+        );
+        assert!(matches!(res, Err(InterpError::Throw(_))));
+    }
+
+    #[test]
+    fn data_to_accessor_transition_on_configurable_ok() {
+        let obj = fresh_obj();
+        let initial = PropertyDescriptor::data(Value::integer(1));
+        validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            initial,
+            all_present(),
+            true,
+        )
+        .unwrap();
+        let accessor = PropertyDescriptor::accessor(Some(Value::undefined()), None);
+        let res = validate_and_apply_property_descriptor(
+            &obj,
+            PropertyKey::from_str("k"),
+            accessor,
+            Presence {
+                get: true,
+                set: true,
+                enumerable: true,
+                configurable: true,
+                ..Presence::default()
+            },
+            true,
+        );
+        assert!(res.is_ok());
+        assert!(obj.borrow().properties.get("k").unwrap().is_accessor());
+    }
+}
+
+#[cfg(test)]
+mod define_property_tests {
+    use super::*;
+    use js_runtime::object::ObjectData;
+
+    fn fully_specified_data() -> Presence {
+        Presence {
+            value: true,
+            writable: true,
+            get: false,
+            set: false,
+            enumerable: true,
+            configurable: true,
+        }
+    }
+
+    #[test]
+    fn object_define_property_defines_new_property() {
+        let handle = ObjectData::new_handle();
+        validate_and_apply_property_descriptor(
+            &handle,
+            PropertyKey::String("x".into()),
+            PropertyDescriptor::Data {
+                value: Value::integer(7),
+                attr: Attribute::writable(),
+            },
+            fully_specified_data(),
+            true,
+        )
+        .unwrap();
+        assert!(handle.borrow().properties.contains_key("x"));
+    }
+
+    #[test]
+    fn new_property_rejects_non_extensible_target() {
+        let target = ObjectData::new_handle();
+        let result = validate_and_apply_property_descriptor(
+            &target,
+            PropertyKey::String("y".into()),
+            PropertyDescriptor::Data {
+                value: Value::integer(1),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+            Presence {
+                value: true,
+                ..Presence::default()
+            },
+            false,
+        );
+        assert!(matches!(result, Err(InterpError::Throw(_))));
+    }
+
+    #[test]
+    fn generic_descriptor_preserves_accessor_category() {
+        let target = js_runtime::object::ObjectData::new_handle();
+        let getter = native_fn("get x", id::OBJECT_PROTO_VALUE_OF);
+        target.borrow_mut().insert_string_property(
+            "x".into(),
+            PropertyDescriptor::Accessor {
+                get: Some(getter.clone()),
+                set: None,
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+        validate_and_apply_property_descriptor(
+            &target,
+            PropertyKey::String("x".into()),
+            PropertyDescriptor::Data {
+                value: Value::undefined(),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                },
+            },
+            Presence {
+                enumerable: true,
+                ..Presence::default()
+            },
+            true,
+        )
+        .unwrap();
+        let descriptor = target.borrow().properties.get("x").cloned().unwrap();
+        assert!(descriptor.enumerable());
+        match descriptor {
+            PropertyDescriptor::Accessor { get: Some(get), .. } => {
+                assert!(same_value(&get, &getter));
+            }
+            _ => panic!("generic descriptor changed accessor into data property"),
+        }
+    }
+}

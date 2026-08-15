@@ -1262,3 +1262,121 @@ pub fn make_collection_iterator(
     }
     Value::object(handle)
 }
+
+
+pub fn wire_weak_ref_constructor(realm: &mut js_runtime::Realm) {
+    let Some(constructor) = realm.globals.get("WeakRef").cloned() else {
+        return;
+    };
+    let prototype = js_runtime::object::ObjectData::new_handle();
+    let method_attr = Attribute {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    };
+    {
+        let mut data = prototype.borrow_mut();
+        data.class = "WeakRef";
+        data.proto = realm.object_proto.clone().map(Value::object);
+        data.insert_string_property(
+            "constructor".into(),
+            PropertyDescriptor::Data {
+                value: constructor.clone(),
+                attr: method_attr,
+            },
+        );
+        data.insert_string_property(
+            "deref".into(),
+            PropertyDescriptor::Data {
+                value: native_fn_with_length("deref", id::WEAK_REF_DEREF, 0),
+                attr: method_attr,
+            },
+        );
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("WeakRef"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    if let Some(function) = constructor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    realm.weak_ref_proto = Some(prototype);
+}
+
+pub fn wire_finalization_registry_constructor(realm: &mut js_runtime::Realm) {
+    let Some(constructor) = realm.globals.get("FinalizationRegistry").cloned() else {
+        return;
+    };
+    let prototype = js_runtime::object::ObjectData::new_handle();
+    let method_attr = Attribute {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    };
+    {
+        let mut data = prototype.borrow_mut();
+        data.class = "FinalizationRegistry";
+        data.proto = realm.object_proto.clone().map(Value::object);
+        for (name, value) in [
+            ("constructor", constructor.clone()),
+            (
+                "register",
+                native_fn_with_length("register", id::FINALIZATION_REGISTRY_REGISTER, 2),
+            ),
+            (
+                "unregister",
+                native_fn_with_length("unregister", id::FINALIZATION_REGISTRY_UNREGISTER, 1),
+            ),
+        ] {
+            data.insert_string_property(
+                name.into(),
+                PropertyDescriptor::Data {
+                    value,
+                    attr: method_attr,
+                },
+            );
+        }
+        data.insert_symbol_property(
+            js_runtime::value::JsSymbol::to_string_tag().id,
+            PropertyDescriptor::Data {
+                value: Value::string("FinalizationRegistry"),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
+    }
+    if let Some(function) = constructor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "prototype".into(),
+            PropertyDescriptor::Data {
+                value: Value::object(prototype.clone()),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    realm.finalization_registry_proto = Some(prototype);
+}
