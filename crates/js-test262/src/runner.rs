@@ -343,6 +343,7 @@ const SUPPORTED_INCLUDES: &[&str] = &[
     "deepEqual.js",
     "testAtomics.js",
     "nans.js",
+    "nativeErrors.js",
 ];
 
 /// Harness files that must be evaluated as independent Scripts before the test
@@ -359,6 +360,7 @@ const PREAMBLE_INCLUDES: &[&str] = &[
     "deepEqual.js",
     "testAtomics.js",
     "nans.js",
+    "nativeErrors.js",
 ];
 
 /// Features backed by proposals this engine has not implemented. Tests

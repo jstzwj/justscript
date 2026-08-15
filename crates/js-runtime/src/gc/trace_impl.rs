@@ -211,6 +211,11 @@ impl Trace for PromiseReaction {
         v.visit_opt_value(&self.on_fulfilled);
         v.visit_opt_value(&self.on_rejected);
         v.visit_object(&self.result);
+        if let Some(capability) = &self.capability {
+            v.visit_object(&capability.promise);
+            v.visit_value(&capability.resolve);
+            v.visit_value(&capability.reject);
+        }
         if let Some(e) = &self.promise_all {
             let st = e.state.borrow();
             v.visit_value_slice(&st.values);

@@ -963,7 +963,17 @@ pub mod id {
     // ES2025 json-parse-with-source: JSON.rawJSON / JSON.isRawJSON.
     pub const JSON_RAW_JSON: u16 = 773;
     pub const JSON_IS_RAW_JSON: u16 = 774;
-    pub const COUNT: u16 = 775;
+    // Annex B (B.2.2): Object.prototype __defineGetter__/__defineSetter__.
+    pub const OBJECT_DEFINE_GETTER: u16 = 775;
+    pub const OBJECT_DEFINE_SETTER: u16 = 776;
+    /// `%FunctionPrototype%[@@hasInstance]%` — OrdinaryHasInstance exposed.
+    pub const FUNCTION_HAS_INSTANCE: u16 = 777;
+    /// `get`/`set Error.prototype.stack` (ES2025 error-stack-accessor).
+    pub const ERROR_STACK_GET: u16 = 778;
+    pub const ERROR_STACK_SET: u16 = 779;
+    /// `get [Symbol.species]` — shared by every species-bearing constructor.
+    pub const SPECIES_GETTER: u16 = 780;
+    pub const COUNT: u16 = 781;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1903,7 +1913,11 @@ impl Builtin {
                     .call_value(module, this, values, receiver)
                     .map(NativeResult::Value);
             }
-            FUNCTION_BIND => return bind_function(&this, args),
+            FUNCTION_BIND => return bind_function(interp, module, &this, args),
+            FUNCTION_HAS_INSTANCE => {
+                return function_has_instance(interp, module, &this, &args)
+                    .map(NativeResult::Value);
+            }
             FUNCTION_CTOR => {
                 return dynamic_function(interp, module, args).map(NativeResult::Value)
             }
@@ -1988,14 +2002,22 @@ impl Builtin {
                 return object_has_own(interp, module, object, key);
             }
             OBJECT_LOOKUP_GETTER => {
-                let key = to_property_key_arg(interp, module, args, 0)?;
-                return Ok(NativeResult::Value(object_lookup_getter(&this, &key)));
+                return object_lookup_accessor(interp, module, &this, &args, true)
+                    .map(NativeResult::Value);
             }
             OBJECT_LOOKUP_SETTER => {
-                let key = to_property_key_arg(interp, module, args, 0)?;
-                return Ok(NativeResult::Value(object_lookup_accessor(
-                    &this, &key, false,
-                )));
+                return object_lookup_accessor(interp, module, &this, &args, false)
+                    .map(NativeResult::Value);
+            }
+            OBJECT_DEFINE_GETTER => {
+                let accessor = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                return object_define_accessor(interp, module, &this, &args, accessor, true)
+                    .map(|_| NativeResult::Value(Value::undefined()));
+            }
+            OBJECT_DEFINE_SETTER => {
+                let accessor = args.get(1).cloned().unwrap_or_else(Value::undefined);
+                return object_define_accessor(interp, module, &this, &args, accessor, false)
+                    .map(|_| NativeResult::Value(Value::undefined()));
             }
             OBJECT_CTOR => {
                 // A constructor call (`new Object()` or `super()` in a derived
@@ -2175,29 +2197,32 @@ impl Builtin {
             ARRAY_IS_ARRAY => Value::boolean(
                 matches!(args.get(0).map(|v| v.data().clone()), Some(ValueData::Object(o)) if o.borrow().is_exotic_array),
             ),
-            ERROR_CTOR => return Ok(NativeResult::Value(error_ctor(&this, &args, "Error"))),
+            ERROR_STACK_GET => {
+                return error_stack_get(interp, module, &this).map(NativeResult::Value);
+            }
+            ERROR_STACK_SET => return error_stack_set(interp, module, &this, &args),
             SUPPRESSED_ERROR_CTOR => {
-                return Ok(NativeResult::Value(suppressed_error_ctor(&this, &args)))
+                return suppressed_error_ctor_observable(interp, module, &this, args)
+                    .map(NativeResult::Value);
             }
-            TYPE_ERROR_CTOR => {
-                return Ok(NativeResult::Value(error_ctor(&this, &args, "TypeError")))
-            }
-            RANGE_ERROR_CTOR => {
-                return Ok(NativeResult::Value(error_ctor(&this, &args, "RangeError")))
-            }
-            SYNTAX_ERROR_CTOR => {
-                return Ok(NativeResult::Value(error_ctor(&this, &args, "SyntaxError")))
-            }
-            REF_ERROR_CTOR => {
-                return Ok(NativeResult::Value(error_ctor(
-                    &this,
-                    &args,
-                    "ReferenceError",
-                )))
-            }
-            URI_ERROR_CTOR => return Ok(NativeResult::Value(error_ctor(&this, &args, "URIError"))),
-            EVAL_ERROR_CTOR => {
-                return Ok(NativeResult::Value(error_ctor(&this, &args, "EvalError")))
+            ERROR_CTOR
+            | TYPE_ERROR_CTOR
+            | RANGE_ERROR_CTOR
+            | SYNTAX_ERROR_CTOR
+            | REF_ERROR_CTOR
+            | URI_ERROR_CTOR
+            | EVAL_ERROR_CTOR => {
+                let name = match self.id {
+                    TYPE_ERROR_CTOR => "TypeError",
+                    RANGE_ERROR_CTOR => "RangeError",
+                    SYNTAX_ERROR_CTOR => "SyntaxError",
+                    REF_ERROR_CTOR => "ReferenceError",
+                    URI_ERROR_CTOR => "URIError",
+                    EVAL_ERROR_CTOR => "EvalError",
+                    _ => "Error",
+                };
+                return error_ctor_observable(interp, module, &this, args, name)
+                    .map(NativeResult::Value);
             }
             AGGREGATE_ERROR_CTOR => {
                 let prototype = active_error_prototype("AggregateError");
@@ -2371,17 +2396,26 @@ impl Builtin {
             ASSERT_COMPARE_ARRAY => return assert_compare_array(interp, module, &args),
             COMPARE_ARRAY => return compare_array_native(interp, module, &args),
             DONE => return done(interp, &args),
-            PROMISE_CTOR => return promise_constructor(interp, module, &this, args),
+            PROMISE_CTOR => {
+                return promise_constructor(interp, module, &this, args, is_construct)
+            }
             PROMISE_RESOLVE => {
                 return Ok(NativeResult::Value(promise_resolve(
                     interp, module, &this, args,
                 )?))
             }
             PROMISE_REJECT => {
-                return Ok(NativeResult::Value(promise_rejected(
-                    interp,
-                    args.into_iter().next().unwrap_or_else(Value::undefined),
-                )))
+                // reject (27.5.4.6): NewPromiseCapability(this) + observable
+                // Call(reject, reason) — subclass constructors observe both.
+                let reason = args.into_iter().next().unwrap_or_else(Value::undefined);
+                if !this.is_object() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Promise.reject requires an object this",
+                    )));
+                }
+                let (promise, _resolve, reject) = new_promise_capability(interp, module, &this)?;
+                interp.call_value(module, reject, vec![reason], Value::undefined())?;
+                return Ok(NativeResult::Value(promise));
             }
             PROMISE_ALL => {
                 let iterable = args.into_iter().next().unwrap_or_else(Value::undefined);
@@ -2426,10 +2460,26 @@ impl Builtin {
                     interp.abstract_module_source_prototype(),
                 )));
             }
-            PROMISE_THEN => return promise_then(interp, &this, args),
+            SPECIES_GETTER => return Ok(NativeResult::Value(this.clone())),
+            PROMISE_THEN => return promise_then(interp, module, &this, args),
             PROMISE_CATCH => {
+                // catch (27.5.5.1) is Invoke(promise, "then", « undefined,
+                // onRejected ») — the `then` lookup itself is observable, and
+                // no IsPromise brand check happens here.
                 let on_rejected = args.into_iter().next().unwrap_or_else(Value::undefined);
-                return promise_then(interp, &this, vec![Value::undefined(), on_rejected]);
+                let then = interp.get_property_value(module, &this, &Value::string("then"), &this)?;
+                if !then.is_function() {
+                    return Err(InterpError::Throw(type_error_value(
+                        "Promise.prototype.catch requires a callable then",
+                    )));
+                }
+                let result = interp.call_value(
+                    module,
+                    then,
+                    vec![Value::undefined(), on_rejected],
+                    this.clone(),
+                )?;
+                return Ok(NativeResult::Value(result));
             }
             PROMISE_WITH_RESOLVERS => {
                 return promise_with_resolvers(interp, module, &this).map(NativeResult::Value)
@@ -2533,6 +2583,14 @@ impl Builtin {
                 let promise = _f.bound_object.clone().ok_or_else(|| {
                     InterpError::Internal("Promise resolving function lost its promise".into())
                 })?;
+                // promiseOrEmpty.[[Value]] is empty → this pair already ran.
+                let already_resolved = _f
+                    .promise_resolving
+                    .as_ref()
+                    .is_some_and(|state| std::mem::replace(&mut *state.borrow_mut(), true));
+                if already_resolved {
+                    return Ok(NativeResult::Value(Value::undefined()));
+                }
                 let value = args.into_iter().next().unwrap_or_else(Value::undefined);
                 if self.id == PROMISE_RESOLVING_REJECT {
                     reject_promise(interp, promise, value);
@@ -4607,8 +4665,8 @@ pub(crate) fn wire_promise_constructor(realm: &mut js_runtime::Realm) {
         let mut proto = proto.borrow_mut();
         for (name, value) in [
             ("constructor", promise_ctor.clone()),
-            ("then", native_fn("then", id::PROMISE_THEN)),
-            ("catch", native_fn("catch", id::PROMISE_CATCH)),
+            ("then", native_fn_with_length("then", id::PROMISE_THEN, 2)),
+            ("catch", native_fn_with_length("catch", id::PROMISE_CATCH, 1)),
             (
                 "finally",
                 native_fn_with_length("finally", id::PROMISE_FINALLY, 1),
@@ -4637,6 +4695,30 @@ pub(crate) fn wire_promise_constructor(realm: &mut js_runtime::Realm) {
                 },
             },
         );
+    }
+    // `Promise[Symbol.species]` (27.5.4.10): an accessor whose getter returns
+    // the this value; set accessor undefined; { enumerable: false,
+    // configurable: true }.
+    {
+        let species_getter =
+            native_fn_with_length("get [Symbol.species]", id::SPECIES_GETTER, 0);
+        if let Some(function) = species_getter.as_function() {
+            function.object.borrow_mut().proto = realm.function_proto.clone();
+        }
+        if let Some(constructor) = promise_ctor.as_function() {
+            constructor.object.borrow_mut().insert_symbol_property(
+                js_runtime::value::JsSymbol::species().id,
+                js_runtime::object::PropertyDescriptor::Accessor {
+                    get: Some(species_getter),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
     }
     if let Some(constructor) = promise_ctor.as_function() {
         let with_resolvers = native_fn_with_length("withResolvers", id::PROMISE_WITH_RESOLVERS, 0);
@@ -4742,6 +4824,23 @@ pub(crate) fn wire_function_constructor(realm: &mut js_runtime::Realm) {
             PropertyDescriptor::Data {
                 value: method,
                 attr: method_attr,
+            },
+        );
+    }
+    // `%FunctionPrototype%[@@hasInstance]%` (19.2.3.6): { writable: false,
+    // enumerable: false, configurable: false } — the sole non-configurable
+    // method slot, exactly as the spec fixes it.
+    {
+        let method =
+            native_fn_with_length("[Symbol.hasInstance]", id::FUNCTION_HAS_INSTANCE, 1);
+        if let Some(function) = method.as_function() {
+            function.object.borrow_mut().proto = Some(prototype_value.clone());
+        }
+        prototype.object.borrow_mut().insert_symbol_property(
+            js_runtime::value::JsSymbol::has_instance().id,
+            PropertyDescriptor::Data {
+                value: method,
+                attr: Attribute::read_only(),
             },
         );
     }
@@ -6819,7 +6918,58 @@ fn async_from_sync_continuation(
         afs_reject_on_throw!(interp, promise_resolved(interp, modules, value_wrapper));
     // Invoke(valueWrapperPromise, "then", « F ») — F builds {value: v, done}.
     let f = async_from_sync_value_fn(done);
-    promise_then(interp, &value_wrapper_promise, vec![f])
+    perform_promise_then_internal(interp, &value_wrapper_promise, vec![f])
+}
+
+/// PerformPromiseThen with an intrinsic (non-species, non-observable)
+/// derived promise — for VM-internal continuations (async-from-sync, await)
+/// where `Promise.prototype.then`'s observable species machinery must not
+/// run on the user's behalf.
+pub(crate) fn perform_promise_then_internal(
+    interp: &mut Interpreter,
+    this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let promise = promise_object(this).ok_or_else(|| {
+        InterpError::Throw(type_error_value(
+            "Promise.prototype.then receiver is not a Promise",
+        ))
+    })?;
+    let callable = |value: Option<&Value>| value.filter(|value| value.is_function()).cloned();
+    let reaction = PromiseReaction {
+        on_fulfilled: callable(args.first()),
+        on_rejected: callable(args.get(1)),
+        result: new_promise(interp),
+        await_id: None,
+        capability: None,
+        promise_all: None,
+        promise_all_settled: None,
+        promise_any: None,
+    };
+    let state = {
+        let mut object = promise.borrow_mut();
+        let data = object.promise.as_mut().unwrap();
+        match &data.state {
+            PromiseState::Pending => {
+                data.reactions.push(reaction.clone());
+                None
+            }
+            state => Some(state.clone()),
+        }
+    };
+    if let Some(state) = state {
+        let (argument, rejected) = match state {
+            PromiseState::Fulfilled(value) => (value, false),
+            PromiseState::Rejected(value) => (value, true),
+            PromiseState::Pending => unreachable!(),
+        };
+        interp.enqueue_promise_job(crate::interp::PromiseJob::Reaction {
+            reaction: reaction.clone(),
+            argument,
+            rejected,
+        });
+    }
+    Ok(NativeResult::Value(Value::object(reaction.result)))
 }
 
 /// `%AsyncFromSyncIteratorPrototype%.next ( [ value ] )` (ECMA-262 27.1.5.2.1):
@@ -9058,6 +9208,7 @@ fn async_disposable_stack_dispose_async(
             on_rejected: None,
             result,
             await_id: None,
+            capability: None,
             promise_all: None,
             promise_all_settled: None,
             promise_any: None,
@@ -9139,12 +9290,24 @@ pub(crate) fn resolve_promise(
         return Ok(());
     }
 
-    if let Some(source) = promise_object(&value) {
+    // Promise Resolve Functions step 8: `Get(resolution, "then")` is
+    // observable even when the resolution is a genuine Promise — a
+    // user-overwritten `then` must run through the thenable job path. The
+    // intrinsic adoption fast path below applies only when `then` is still
+    // `%Promise.prototype.then%`.
+    let is_intrinsic_then = |value: &Value| {
+        crate::interp::get_property(value, &Value::string("then"))
+            .as_function()
+            .and_then(|function| function.native)
+            == Some(id::PROMISE_THEN)
+    };
+    if let Some(source) = promise_object(&value).filter(|source| is_intrinsic_then(&value)) {
         let reaction = PromiseReaction {
             on_fulfilled: None,
             on_rejected: None,
             result: promise,
             await_id: None,
+            capability: None,
             promise_all: None,
             promise_all_settled: None,
             promise_any: None,
@@ -9256,6 +9419,7 @@ pub(crate) fn register_await_reaction(
         on_rejected: None,
         result: new_promise(interp),
         await_id: Some(await_id),
+        capability: None,
         promise_all: None,
         promise_all_settled: None,
         promise_any: None,
@@ -9292,6 +9456,13 @@ fn promise_resolve(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<Value, InterpError> {
+    // 27.5.4.7 step 2: a non-Object `this` is a TypeError before anything
+    // else runs.
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise.resolve requires an object this",
+        )));
+    }
     let value = args.into_iter().next().unwrap_or_else(Value::undefined);
     // `Promise.resolve(x)` is `PromiseResolve(this, x)` (ES 27.2.4.5). With a
     // plain `%Promise%` receiver this reduces to `promise_resolved`; a custom
@@ -9397,7 +9568,23 @@ fn promise_constructor(
     modules: &BytecodeGraph<'_>,
     this: &Value,
     args: Vec<Value>,
+    is_construct: bool,
 ) -> Result<NativeResult, InterpError> {
+    // 27.5.3.1 step 1: NewTarget undefined (a plain call, or `Promise.call`)
+    // is a TypeError — even when `this` happens to be an object.
+    if !is_construct {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise constructor requires new",
+        )));
+    }
+    // Step 2 runs BEFORE OrdinaryCreateFromConstructor: a non-callable
+    // executor is a TypeError without ever reading NewTarget.prototype.
+    let executor = args.first().cloned().unwrap_or_else(Value::undefined);
+    if !interp.is_callable_value(&executor)? {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise executor is not callable",
+        )));
+    }
     let Some(object) = (match this.data() {
         ValueData::Object(object) => Some(object.clone()),
         _ => None,
@@ -9414,26 +9601,62 @@ fn promise_constructor(
             reactions: Vec::new(),
         });
     }
-    let executor = args.into_iter().next().unwrap_or_else(Value::undefined);
-    if !executor.is_function() {
-        return Err(InterpError::Throw(type_error_value(
-            "Promise executor is not callable",
-        )));
-    }
-    let (fulfill, reject) = resolving_functions(&object);
-    if let Err(error) =
-        interp.call_value(modules, executor, vec![fulfill, reject], Value::undefined())
-    {
+    let (fulfill, reject) = resolving_functions(interp, &object);
+    if let Err(error) = interp.call_value(
+        modules,
+        executor,
+        vec![fulfill, reject.clone()],
+        Value::undefined(),
+    ) {
         match error {
-            InterpError::Throw(reason) => reject_promise(interp, object.clone(), reason),
+            // 27.5.3.1 step 11: reject *through the resolving function* — an
+            // already-used pair makes this a no-op (exception after resolve).
+            InterpError::Throw(reason) => {
+                interp.call_value(modules, reject, vec![reason], Value::undefined())?;
+            }
             error => return Err(error),
         }
     }
     Ok(NativeResult::Value(Value::object(object)))
 }
 
+/// SpeciesConstructor (7.3.8) with an observable `constructor` /
+/// `[@@species]` lookup pair. A nullish species selects the default
+/// constructor; a non-constructor species is a TypeError.
+pub(crate) fn species_constructor(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    object: &Value,
+    default_constructor: &Value,
+) -> Result<Value, InterpError> {
+    let constructor =
+        interp.get_property_value(modules, object, &Value::string("constructor"), object)?;
+    if constructor.is_undefined() {
+        return Ok(default_constructor.clone());
+    }
+    let species = interp.get_property_value(
+        modules,
+        &constructor,
+        &Value::symbol(js_runtime::value::JsSymbol::species()),
+        &constructor,
+    )?;
+    if species.is_nullish() {
+        return Ok(default_constructor.clone());
+    }
+    let is_constructor = species
+        .as_function()
+        .is_some_and(|function| function.is_constructor);
+    if !is_constructor {
+        return Err(InterpError::Throw(type_error_value(
+            "constructor Symbol.species is not a constructor",
+        )));
+    }
+    Ok(species)
+}
+
 fn promise_then(
     interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
@@ -9443,11 +9666,30 @@ fn promise_then(
         ))
     })?;
     let callable = |value: Option<&Value>| value.filter(|value| value.is_function()).cloned();
+    // then (27.5.5.4): SpeciesConstructor + NewPromiseCapability +
+    // PerformPromiseThen. The reaction settles through the capability's
+    // user-callable resolve/reject so a custom species constructor is
+    // observable (executor double-call, resolve/reject invocation).
+    let default_ctor = interp.promise_constructor().unwrap_or_else(|| this.clone());
+    let ctor = species_constructor(interp, modules, this, &default_ctor)?;
+    let (result, resolve, reject) = new_promise_capability(interp, modules, &ctor)?;
+    let Some(result_handle) = crate::interp::obj_as_object(&result).cloned() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise capability promise is not an object",
+        )));
+    };
     let reaction = PromiseReaction {
         on_fulfilled: callable(args.first()),
         on_rejected: callable(args.get(1)),
-        result: new_promise(interp),
+        result: result_handle,
         await_id: None,
+        capability: Some(js_runtime::object::PromiseCapability {
+            promise: crate::interp::obj_as_object(&result)
+                .expect("checked above")
+                .clone(),
+            resolve,
+            reject,
+        }),
         promise_all: None,
         promise_all_settled: None,
         promise_any: None,
@@ -9493,6 +9735,11 @@ pub(crate) fn new_promise_capability(
     let mut executor = JsFunction::new("", 0, 2);
     executor.native = Some(id::PROMISE_CAPABILITY_EXECUTOR);
     executor.bound_object = Some(capability.clone());
+    executor.object.borrow_mut().proto = interp.function_prototype();
+    executor
+        .object
+        .borrow_mut()
+        .remove_string_property("prototype");
     let executor = Value::function(executor);
     let promise = interp.construct_value(
         modules,
@@ -9852,24 +10099,52 @@ fn promise_capability_executor(
     Ok(NativeResult::Value(Value::undefined()))
 }
 
+/// finally (27.5.5.3): `this` must be an Object; ctor =
+/// SpeciesConstructor(this, %Promise%); a non-callable onFinally passes
+/// through directly; the final `Invoke(promise, "then", ...)` is observable.
 fn promise_finally(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let on_finally = args.into_iter().next().unwrap_or_else(Value::undefined);
-    if !on_finally.is_function() {
-        return promise_then(interp, this, vec![on_finally.clone(), on_finally]);
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise.prototype.finally receiver is not an object",
+        )));
     }
-    let handler = |rejected: bool| {
-        let mut function = JsFunction::new("", 0, 1);
-        function.native = Some(id::PROMISE_FINALLY_HANDLER);
-        function.bound_args = vec![on_finally.clone(), Value::boolean(rejected)];
-        Value::function(function)
+    let on_finally = args.into_iter().next().unwrap_or_else(Value::undefined);
+    let default_ctor = interp.promise_constructor().unwrap_or_else(|| this.clone());
+    let ctor = species_constructor(interp, modules, this, &default_ctor)?;
+    let (then_finally, catch_finally) = if on_finally.is_function() {
+        let make = |rejected: bool| {
+            let mut function = JsFunction::new("", 0, 1);
+            function.native = Some(id::PROMISE_FINALLY_HANDLER);
+            function
+                .object
+                .borrow_mut()
+                .remove_string_property("prototype");
+            function.bound_args = vec![on_finally.clone(), ctor.clone(), Value::boolean(rejected)];
+            Value::function(function)
+        };
+        (make(false), make(true))
+    } else {
+        (on_finally.clone(), on_finally)
     };
-    let _ = modules;
-    promise_then(interp, this, vec![handler(false), handler(true)])
+    // Invoke(promise, "then", « thenFinally, catchFinally »).
+    let then = interp.get_property_value(modules, this, &Value::string("then"), this)?;
+    if !then.is_function() {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise.prototype.finally requires a callable then",
+        )));
+    }
+    let result = interp.call_value(
+        modules,
+        then,
+        vec![then_finally, catch_finally],
+        this.clone(),
+    )?;
+    Ok(NativeResult::Value(result))
 }
 
 fn promise_finally_handler(
@@ -9878,13 +10153,19 @@ fn promise_finally_handler(
     function: &JsFunction,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let on_finally =
-        function.bound_args.first().cloned().ok_or_else(|| {
-            InterpError::Internal("Promise finally handler lost its callback".into())
-        })?;
-    let rejected = function
+    let on_finally = function
+        .bound_args
+        .first()
+        .cloned()
+        .ok_or_else(|| InterpError::Internal("Promise finally handler lost its callback".into()))?;
+    let ctor = function
         .bound_args
         .get(1)
+        .cloned()
+        .unwrap_or_else(|| interp.promise_constructor().unwrap_or(Value::undefined()));
+    let rejected = function
+        .bound_args
+        .get(2)
         .is_some_and(|value| value.to_boolean());
     // Native invocation prepends `bound_args` to the dynamic argument list;
     // the Promise reaction's original value/reason follows that prefix.
@@ -9893,12 +10174,43 @@ fn promise_finally_handler(
         .cloned()
         .unwrap_or_else(Value::undefined);
     let callback_result = interp.call_value(modules, on_finally, Vec::new(), Value::undefined())?;
-    let callback_promise = promise_resolved(interp, modules, callback_result)?;
+    // p = PromiseResolve(ctor, result) — the observable constructor identity
+    // path, not the intrinsic fast path.
+    let p = promise_resolve_observable(interp, modules, &ctor, callback_result)?;
 
     let mut pass = JsFunction::new("", 0, 0);
     pass.native = Some(id::PROMISE_FINALLY_VALUE);
+    pass.object.borrow_mut().remove_string_property("prototype");
     pass.bound_args = vec![original, Value::boolean(rejected)];
-    promise_then(interp, &callback_promise, vec![Value::function(pass)])
+    // Invoke(p, "then", « thunk »).
+    let then = interp.get_property_value(modules, &p, &Value::string("then"), &p)?;
+    if !then.is_function() {
+        return Err(InterpError::Throw(type_error_value(
+            "Promise.prototype.finally requires a callable then",
+        )));
+    }
+    let result = interp.call_value(modules, then, vec![Value::function(pass)], p)?;
+    Ok(NativeResult::Value(result))
+}
+
+/// PromiseResolve (27.5.4.7.1) with the observable `Get(resolution,
+/// "constructor")` identity check.
+pub(crate) fn promise_resolve_observable(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    ctor: &Value,
+    resolution: Value,
+) -> Result<Value, InterpError> {
+    if promise_object(&resolution).is_some() {
+        let resolution_ctor =
+            interp.get_property_value(modules, &resolution, &Value::string("constructor"), &resolution)?;
+        if same_value(&resolution_ctor, ctor) {
+            return Ok(resolution);
+        }
+    }
+    let (promise, resolve, _reject) = new_promise_capability(interp, modules, ctor)?;
+    interp.call_value(modules, resolve, vec![resolution], Value::undefined())?;
+    Ok(promise)
 }
 
 fn promise_finally_value(function: &JsFunction) -> Result<NativeResult, InterpError> {
@@ -9915,13 +10227,26 @@ fn promise_finally_value(function: &JsFunction) -> Result<NativeResult, InterpEr
     Ok(NativeResult::Value(original))
 }
 
-pub(crate) fn resolving_functions(promise: &JsObject) -> (Value, Value) {
+pub(crate) fn resolving_functions(
+    interp: &Interpreter,
+    promise: &JsObject,
+) -> (Value, Value) {
+    // CreateResolvingFunctions: one shared empty/used record per pair, so a
+    // second invocation of either member is a silent no-op.
+    let already_resolved = std::rc::Rc::new(std::cell::RefCell::new(false));
     let resolving = |id: u16| {
         // Promise resolving functions are anonymous built-ins (`name === ""`)
-        // with length 1, including those exposed by Promise.withResolvers.
+        // with length 1, no `prototype`, and no [[Construct]] — including
+        // those exposed by Promise.withResolvers.
         let mut function = JsFunction::new("", 0, 1);
         function.native = Some(id);
         function.bound_object = Some(promise.clone());
+        function.promise_resolving = Some(already_resolved.clone());
+        {
+            let mut object = function.object.borrow_mut();
+            object.proto = interp.function_prototype();
+            object.remove_string_property("prototype");
+        }
         Value::function(function)
     };
     (
@@ -19107,33 +19432,104 @@ fn object_proto_is_prototype_of(
     }
 }
 
-fn object_lookup_getter(this: &Value, args: &[Value]) -> Value {
-    object_lookup_accessor(this, args, true)
+/// Annex B (B.2.2.1/2) `Object.prototype.__lookupGetter__/__lookupSetter__`:
+/// ToObject(this), ToPropertyKey(P), then walk the prototype chain via the
+/// observable `[[GetOwnProperty]]` / `[[GetPrototypeOf]]` internal methods
+/// (so Proxy traps fire); an accessor descriptor yields its get/set half and
+/// any data descriptor yields `undefined`.
+fn object_lookup_accessor(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    getter: bool,
+) -> Result<Value, InterpError> {
+    let object = interp.to_object(this)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    let key_value = interp.to_property_key_value(module, key)?;
+    let key = match key_value.data() {
+        ValueData::Symbol(symbol) => PropertyKey::Symbol(symbol.clone()),
+        _ => PropertyKey::String(crate::interp::prop_name(&key_value)),
+    };
+    let mut current = object;
+    loop {
+        if let Some(descriptor) = interp.get_own_property(module, &current, &key)? {
+            return Ok(match descriptor {
+                PropertyDescriptor::Accessor { get, set, .. } => {
+                    if getter {
+                        get.unwrap_or_else(Value::undefined)
+                    } else {
+                        set.unwrap_or_else(Value::undefined)
+                    }
+                }
+                PropertyDescriptor::Data { .. } => Value::undefined(),
+            });
+        }
+        current = interp.get_prototype_of_value(module, &current)?;
+        if !current.is_object() {
+            return Ok(Value::undefined());
+        }
+    }
 }
 
-fn object_lookup_accessor(this: &Value, args: &[Value], getter: bool) -> Value {
-    let key = args.first().cloned().unwrap_or_else(Value::undefined);
-    let name = crate::interp::prop_name(&key);
-    let mut current = crate::interp::obj_as_object(this).cloned();
-    while let Some(object) = current {
-        let data = object.borrow();
-        if let Some(descriptor) = data.properties.get(&name) {
-            return match descriptor {
-                PropertyDescriptor::Accessor { get, set, .. } => get
-                    .clone()
-                    .filter(|_| getter)
-                    .or_else(|| (!getter).then(|| set.clone()).flatten())
-                    .unwrap_or_else(Value::undefined),
-                PropertyDescriptor::Data { .. } => Value::undefined(),
-            };
-        }
-        current = data
-            .proto
-            .as_ref()
-            .and_then(crate::interp::obj_as_object)
-            .cloned();
+/// Annex B (B.2.2.3/4) `Object.prototype.__defineGetter__/__defineSetter__`:
+/// IsCallable(getter/setter) first (a TypeError before any key coercion),
+/// then ToObject(this), ToPropertyKey(P), and DefinePropertyOrThrow of an
+/// accessor descriptor { [[Get]]/[[Set]]: fn, [[Enumerable]]: true,
+/// [[Configurable]]: true }.
+fn object_define_accessor(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+    accessor: Value,
+    getter: bool,
+) -> Result<(), InterpError> {
+    if !interp.is_callable_value(&accessor)? {
+        return Err(InterpError::Throw(type_error_value(if getter {
+            "Getter must be callable"
+        } else {
+            "Setter must be callable"
+        })));
     }
-    Value::undefined()
+    let object = interp.to_object(this)?;
+    let key = args.first().cloned().unwrap_or_else(Value::undefined);
+    let key_value = interp.to_property_key_value(module, key)?;
+    let descriptor = if getter {
+        PropertyDescriptor::Accessor {
+            get: Some(accessor),
+            set: None,
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: true,
+            },
+        }
+    } else {
+        PropertyDescriptor::Accessor {
+            get: None,
+            set: Some(accessor),
+            attr: Attribute {
+                writable: false,
+                enumerable: true,
+                configurable: true,
+            },
+        }
+    };
+    let record = DescriptorRecord {
+        descriptor,
+        presence: Presence {
+            value: false,
+            writable: false,
+            get: getter,
+            set: !getter,
+            enumerable: true,
+            configurable: true,
+        },
+    };
+    interp.ensure_deferred_namespace_for_key(module, &object, &key_value)?;
+    object_define_property_record(interp, module, object, key_value, record, false)?;
+    Ok(())
 }
 
 fn object_get_prototype(
@@ -23267,7 +23663,77 @@ fn native_has_construct(id: u16) -> bool {
     )
 }
 
-fn bind_function(this: &Value, mut args: Vec<Value>) -> Result<NativeResult, InterpError> {
+/// `%FunctionPrototype%[@@hasInstance]%` (19.2.3.6): the observable
+/// OrdinaryHasInstance(C, V). C unwraps bound functions first, V must be an
+/// object, `C.prototype` is an ordinary observable Get (a poisoned getter
+/// throws), and the prototype walk uses the Proxy-aware
+/// `[[GetPrototypeOf]]`.
+fn function_has_instance(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<Value, InterpError> {
+    let mut constructor = this.clone();
+    // A bound function delegates to its [[BoundTargetFunction]]. A
+    // non-callable C does NOT throw here — OrdinaryHasInstance's first step
+    // returns `false` (the `instanceof` operator raises the TypeError).
+    loop {
+        let Some(bound_target) = constructor
+            .as_function()
+            .and_then(|f| f.bound_target.clone())
+        else {
+            break;
+        };
+        constructor = *bound_target;
+    }
+    if !interp.is_callable_value(&constructor)? {
+        return Ok(Value::boolean(false));
+    }
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    // OrdinaryHasInstance returns false for a primitive before observing
+    // C.prototype.
+    if !value.is_object() {
+        return Ok(Value::boolean(false));
+    }
+    let prototype = interp.get_property_value(
+        module,
+        &constructor,
+        &Value::string("prototype"),
+        &constructor,
+    )?;
+    let Some(target) = obj_as_object(&prototype).cloned() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Function has non-object prototype in instanceof check",
+        )));
+    };
+    let mut current = value;
+    loop {
+        current = interp.get_prototype_of_value(module, &current)?;
+        if current.is_null() {
+            return Ok(Value::boolean(false));
+        }
+        let Some(candidate) = obj_as_object(&current) else {
+            return Err(InterpError::Internal(
+                "GetPrototypeOf returned a non-object, non-null value".into(),
+            ));
+        };
+        if Gc::ptr_eq(candidate, &target) {
+            return Ok(Value::boolean(true));
+        }
+    }
+}
+
+/// Function.prototype.bind (10.2.2): observable Get of `name` and
+/// `length` from the target, `L = max(ToLength(length) - boundCount, 0)`
+/// (only when the target length is a Number), and the bound function's
+/// name is `"bound " + targetName`.
+fn bind_function(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    mut args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
     let target = this.as_function().ok_or_else(|| {
         InterpError::Throw(type_error_value(
             "Function.prototype.bind receiver is not callable",
@@ -23278,15 +23744,56 @@ fn bind_function(this: &Value, mut args: Vec<Value>) -> Result<NativeResult, Int
     } else {
         args.remove(0)
     };
+    // Observable Get(Target, "name"); non-strings become the empty string.
+    let target_name = interp.get_property_value(module, this, &Value::string("name"), this)?;
+    let name = match target_name.data() {
+        ValueData::String(s) => format!("bound {s}"),
+        _ => "bound ".to_string(),
+    };
+    let bound_count = args.len() as f64;
+    let length = if interp
+        .get_own_property(module, this, &PropertyKey::from_str("length"))?
+        .is_some()
+    {
+        let target_len = interp.get_property_value(module, this, &Value::string("length"), this)?;
+        match target_len.data() {
+            ValueData::Number(n) => {
+                if n.is_infinite() && *n > 0.0 {
+                    f64::INFINITY
+                } else {
+                    // `+ 0.0` normalizes a `-0` result to `+0`.
+                    ((n.trunc() - bound_count).max(0.0)) + 0.0
+                }
+            }
+            ValueData::Integer(n) => ((*n as f64 - bound_count).max(0.0)) + 0.0,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
     let mut bound = target.clone();
-    let fresh = JsFunction::new(format!("bound {}", target.name), target.id, 0);
+    let fresh = JsFunction::new_with_length(name.clone(), target.id, 0, 0);
     bound.object = fresh.object;
     bound
         .object
         .borrow_mut()
         .remove_string_property("prototype");
+    // `SetFunctionLength`: the length is re-defined as an own data property
+    // (it can exceed u16 — e.g. a target length of 2**31 or MAX_SAFE_INTEGER
+    // — and may be +∞).
+    bound.object.borrow_mut().insert_string_property(
+        "length".into(),
+        PropertyDescriptor::Data {
+            value: Value::number(length),
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
     bound.object.borrow_mut().proto = target.object.borrow().proto.clone();
-    bound.name = format!("bound {}", target.name);
+    bound.name = name;
     bound.bound_target = Some(Box::new(this.clone()));
     // Binding an already-bound function cannot replace its original receiver.
     // Bound arguments, however, are concatenated in binding order.
@@ -23480,7 +23987,10 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     globals.insert("NaN".to_string(), Value::number(f64::NAN));
     globals.insert("Infinity".to_string(), Value::number(f64::INFINITY));
     globals.insert("eval".to_string(), native_fn("eval", EVAL));
-    globals.insert("Function".to_string(), native_fn("Function", FUNCTION_CTOR));
+    globals.insert(
+        "Function".to_string(),
+        native_fn_with_length("Function", FUNCTION_CTOR, 1),
+    );
 
     globals.insert(
         "console".to_string(),
@@ -23637,11 +24147,19 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         ),
         (
             "__lookupGetter__",
-            native_fn("__lookupGetter__", OBJECT_LOOKUP_GETTER),
+            native_fn_with_length("__lookupGetter__", OBJECT_LOOKUP_GETTER, 1),
         ),
         (
             "__lookupSetter__",
-            native_fn("__lookupSetter__", OBJECT_LOOKUP_SETTER),
+            native_fn_with_length("__lookupSetter__", OBJECT_LOOKUP_SETTER, 1),
+        ),
+        (
+            "__defineGetter__",
+            native_fn_with_length("__defineGetter__", OBJECT_DEFINE_GETTER, 2),
+        ),
+        (
+            "__defineSetter__",
+            native_fn_with_length("__defineSetter__", OBJECT_DEFINE_SETTER, 2),
         ),
     ]);
     if let ValueData::Object(prototype) = object_prototype.data() {
@@ -23652,6 +24170,8 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             "isPrototypeOf",
             "__lookupGetter__",
             "__lookupSetter__",
+            "__defineGetter__",
+            "__defineSetter__",
         ] {
             let Some(mut descriptor) = prototype.properties.remove(name) else {
                 continue;
@@ -23870,8 +24390,11 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
         tagged_namespace(
             "JSON",
             vec![
-                ("stringify", native_fn("stringify", JSON_STRINGIFY)),
-                ("parse", native_fn("parse", JSON_PARSE)),
+                (
+                    "stringify",
+                    native_fn_with_length("stringify", JSON_STRINGIFY, 3),
+                ),
+                ("parse", native_fn_with_length("parse", JSON_PARSE, 2)),
                 ("rawJSON", native_fn_with_length("rawJSON", JSON_RAW_JSON, 1)),
                 ("isRawJSON", native_fn_with_length("isRawJSON", JSON_IS_RAW_JSON, 1)),
             ],
@@ -23893,6 +24416,30 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     install_native_static_methods(&map_ctor, &[("groupBy", MAP_GROUP_BY, 2)]);
     globals.insert("Map".to_string(), map_ctor);
     globals.insert("Set".to_string(), native_fn("Set", SET_CTOR));
+    // `C[Symbol.species]` (getter returns `this`) for the species-bearing
+    // collection constructors. Attributes: accessor, set undefined,
+    // { enumerable: false, configurable: true }.
+    {
+        for name in ["Array", "Map", "Set"] {
+            let Some(constructor) = globals.get(name).and_then(|value| value.as_function()) else {
+                continue;
+            };
+            let species_getter =
+                native_fn_with_length("get [Symbol.species]", id::SPECIES_GETTER, 0);
+            constructor.object.borrow_mut().insert_symbol_property(
+                js_runtime::value::JsSymbol::species().id,
+                js_runtime::object::PropertyDescriptor::Accessor {
+                    get: Some(species_getter),
+                    set: None,
+                    attr: Attribute {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                },
+            );
+        }
+    }
     globals.insert("WeakMap".to_string(), native_fn("WeakMap", WEAK_MAP_CTOR));
     globals.insert("WeakSet".to_string(), native_fn("WeakSet", WEAK_SET_CTOR));
     globals.insert(
@@ -23981,7 +24528,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     );
     globals.insert("String".to_string(), string_ctor);
     globals.insert("Boolean".to_string(), native_fn("Boolean", BOOLEAN_FN));
-    let promise_ctor = native_fn("Promise", PROMISE_CTOR);
+    let promise_ctor = native_fn_with_length("Promise", PROMISE_CTOR, 1);
     install_native_static_methods(
         &promise_ctor,
         &[
@@ -24161,6 +24708,34 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                                 },
                             },
                         );
+                        // `Error.prototype.stack` accessor (ES2025
+                        // error-stack-accessor): the accessor lives ONLY here
+                        // — NativeError prototypes inherit it two links up.
+                        // (Function [[Prototype]] wiring happens later in
+                        // `wire_function_constructor`'s full-object walk.)
+                        let getter = native_fn_with_length("get stack", ERROR_STACK_GET, 0);
+                        let setter = native_fn_with_length("set stack", ERROR_STACK_SET, 1);
+                        proto_handle.borrow_mut().insert_string_property(
+                            "stack".to_string(),
+                            js_runtime::object::PropertyDescriptor::Accessor {
+                                get: Some(getter),
+                                set: Some(setter),
+                                attr: Attribute {
+                                    writable: false,
+                                    enumerable: false,
+                                    configurable: true,
+                                },
+                            },
+                        );
+                        // `%ErrorPrototype%.[[Prototype]]` is
+                        // `%ObjectPrototype%` (19.5.2.1).
+                        if let Some(object_ctor) = globals.get("Object") {
+                            let object_proto =
+                                crate::interp::get_property(object_ctor, &Value::string("prototype"));
+                            if object_proto.is_object() {
+                                proto_handle.borrow_mut().proto = Some(object_proto);
+                            }
+                        }
                     } else if let Some(error_ctor) = globals.get("Error") {
                         // A subclass prototype's [[Prototype]] is
                         // `%ErrorPrototype%` — toString/constructor resolve
@@ -24604,22 +25179,69 @@ fn json_stringify(
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
     let value = args.first().cloned().unwrap_or_else(Value::undefined);
-    let property_list = match args.get(1) {
-        Some(replacer) if matches!(replacer.data(), ValueData::Object(object) if object.borrow().is_exotic_array) => {
-            Some(json_replacer_property_list(interp, module, replacer)?)
+    let replacer = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    // 25.5.2.1 steps 3–4: a callable replacer, or an array-shaped one that
+    // supplies an ordered duplicate-free property list.
+    let (replacer_function, property_list) = if replacer.is_object() {
+        let is_array = interp.is_array_value(&replacer)?;
+        if interp.is_callable_value(&replacer)? {
+            (Some(replacer.clone()), None)
+        } else if is_array {
+            (
+                None,
+                Some(json_replacer_property_list(interp, module, &replacer)?),
+            )
+        } else {
+            (None, None)
         }
-        _ => None,
+    } else {
+        (None, None)
     };
+    // Steps 5–8: the gap — a number clamps to ≤10 spaces, a string to its
+    // first 10 characters (with String/Number wrapper unwrapping).
+    let mut space = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    if let ValueData::Object(object) = space.data() {
+        // Only String/Number wrapper objects unwrap; any other object leaves
+        // the gap empty WITHOUT running user conversion.
+        let slot = object.borrow().primitive_slot.clone();
+        if let Some(slot) = slot {
+            space = slot.value;
+        }
+    }
+    let gap = match space.data() {
+        ValueData::Integer(n) => " ".repeat((*n).clamp(0, 10) as usize),
+        ValueData::Number(n) => " ".repeat((n.trunc().clamp(0.0, 10.0)) as usize),
+        ValueData::String(text) => text.as_str().chars().take(10).collect(),
+        _ => String::new(),
+    };
+    // Step 9: serialize through the «"" → value» wrapper so the top-level
+    // value observes the same replacer/toJSON pipeline as nested ones.
+    let object_proto = interp.object_prototype();
     let mut context = JsonStringifyContext {
         interp,
         module,
         stack: Vec::new(),
         property_list,
+        replacer_function,
+        gap,
+        indent: String::new(),
     };
-    Ok(NativeResult::Value(match context.serialize(&value)? {
-        Some(serialized) => Value::string(serialized),
-        None => Value::undefined(),
-    }))
+    let wrapper = js_runtime::object::ObjectData::new_handle();
+    wrapper.borrow_mut().proto = object_proto;
+    wrapper.borrow_mut().insert_string_property(
+        "".into(),
+        PropertyDescriptor::Data {
+            value,
+            attr: Attribute::writable(),
+        },
+    );
+    let wrapper = Value::object(wrapper);
+    Ok(NativeResult::Value(
+        match context.serialize_property(&wrapper, "")? {
+            Some(serialized) => Value::string(serialized),
+            None => Value::undefined(),
+        },
+    ))
 }
 
 struct JsonStringifyContext<'a, 'm> {
@@ -24629,6 +25251,14 @@ struct JsonStringifyContext<'a, 'm> {
     stack: Vec<js_runtime::object::JsObject>,
     /// Ordered, duplicate-free names supplied by an array replacer.
     property_list: Option<Vec<String>>,
+    /// A callable replacer invoked as `Call(replacer, holder, «key, value»)`
+    /// before unwrapping.
+    replacer_function: Option<Value>,
+    /// The indentation unit from the `space` argument ("" disables pretty
+    /// printing).
+    gap: String,
+    /// Current indentation (gap repeated by nesting depth).
+    indent: String,
 }
 
 fn json_replacer_property_list(
@@ -24676,13 +25306,35 @@ fn json_replacer_property_list(
 }
 
 impl JsonStringifyContext<'_, '_> {
-    fn serialize(&mut self, value: &Value) -> Result<Option<String>, InterpError> {
-        // ECMA-262 SerializeJSONProperty step 1: for an Object or BigInt, if a
-        // callable `toJSON` is present it is invoked (with the property key) and
-        // the rest of serialization operates on the RESULT. Date.prototype.toJSON
-        // routes through this — it performs a number-hint ToPrimitive on the
-        // receiver before returning toISOString(), so the user hook observes the
-        // conversion order.
+    /// `SerializeJSONProperty(state, key, holder)` — the observable Get of
+    /// `holder[key]`, then the shared value pipeline.
+    fn serialize_property(
+        &mut self,
+        holder: &Value,
+        key: &str,
+    ) -> Result<Option<String>, InterpError> {
+        let value = self.interp.get_property_value(
+            self.module,
+            holder,
+            &Value::string(key),
+            holder,
+        )?;
+        self.serialize_value(holder, key, &value)
+    }
+
+    /// SerializeJSONProperty steps 2–10: the `toJSON` hook (invoked WITH the
+    /// property key), the replacer function, primitive unwrapping, and the
+    /// type dispatch.
+    fn serialize_value(
+        &mut self,
+        holder: &Value,
+        key: &str,
+        value: &Value,
+    ) -> Result<Option<String>, InterpError> {
+        // Step 2: a `toJSON` on an Object or BigInt runs first, with the key.
+        // Date.prototype.toJSON routes through this — it performs a
+        // number-hint ToPrimitive on the receiver before returning
+        // toISOString(), so the user hook observes the conversion order.
         let value = match value.data() {
             ValueData::Object(_) | ValueData::BigInt(_) => {
                 let to_json = self.interp.get_property_value(
@@ -24692,13 +25344,38 @@ impl JsonStringifyContext<'_, '_> {
                     value,
                 )?;
                 if to_json.is_function() {
-                    self.interp
-                        .call_value(self.module, to_json, Vec::new(), value.clone())?
+                    self.interp.call_value(
+                        self.module,
+                        to_json,
+                        vec![Value::string(key)],
+                        value.clone(),
+                    )?
                 } else {
                     value.clone()
                 }
             }
             _ => value.clone(),
+        };
+        // Step 3: the replacer function observes (key, value) with the holder
+        // as its receiver.
+        let value = match &self.replacer_function {
+            Some(replacer) => self.interp.call_value(
+                self.module,
+                replacer.clone(),
+                vec![Value::string(key), value.clone()],
+                holder.clone(),
+            )?,
+            None => value,
+        };
+        // Step 4: unwrap Number/String/Boolean wrapper objects.
+        let value = if let ValueData::Object(object) = value.data() {
+            let slot = object.borrow().primitive_slot.clone();
+            match slot {
+                Some(slot) => slot.value,
+                None => value,
+            }
+        } else {
+            value
         };
         // ES2025 json-parse-with-source: an [[IsRawJSON]] object serializes
         // verbatim as its `rawJSON` string (the only way a BigInt can appear
@@ -24717,7 +25394,6 @@ impl JsonStringifyContext<'_, '_> {
             }
         }
         Ok(match value.data() {
-            ValueData::Undefined | ValueData::Function(..) | ValueData::Symbol(_) => None,
             ValueData::Null => Some("null".to_string()),
             ValueData::Boolean(value) => Some(value.to_string()),
             ValueData::Integer(value) => Some(value.to_string()),
@@ -24727,20 +25403,30 @@ impl JsonStringifyContext<'_, '_> {
                 json_number(*value)
             }),
             ValueData::String(value) => Some(json_quote(value.as_str())),
-            ValueData::BigInt(_) | ValueData::Generator(_, _) => None,
-            ValueData::Object(_) => Some(
-                self.serialize_object(
-                    crate::interp::obj_as_object(&value)
-                        .expect("Object branch holds an object")
-                        .clone(),
-                )?,
-            ),
+            ValueData::BigInt(_) => {
+                // Step 8: a BigInt that did not come from rawJSON throws.
+                return Err(InterpError::Throw(error_ctor(
+                    &Value::undefined(),
+                    &[Value::string("Do not know how to serialize a BigInt")],
+                    "TypeError",
+                )));
+            }
+            ValueData::Undefined | ValueData::Function(..) | ValueData::Symbol(_) => None,
+            ValueData::Generator(_, _) => None,
+            ValueData::Object(_) => {
+                let object = crate::interp::obj_as_object(&value)
+                    .expect("Object branch holds an object")
+                    .clone();
+                let is_array = self.interp.is_array_value(&value)?;
+                Some(self.serialize_object_ex(object, is_array)?)
+            }
         })
     }
 
-    fn serialize_object(
+    fn serialize_object_ex(
         &mut self,
         object: js_runtime::object::JsObject,
+        is_array: bool,
     ) -> Result<String, InterpError> {
         if self
             .stack
@@ -24754,7 +25440,7 @@ impl JsonStringifyContext<'_, '_> {
             )));
         }
         self.stack.push(object.clone());
-        let result = if object.borrow().is_exotic_array {
+        let result = if is_array {
             self.serialize_array(&object)
         } else {
             self.serialize_ordinary_object(&object)
@@ -24767,32 +25453,49 @@ impl JsonStringifyContext<'_, '_> {
         &mut self,
         object: &js_runtime::object::JsObject,
     ) -> Result<String, InterpError> {
-        let length = object
-            .borrow()
-            .properties
-            .get("length")
-            .and_then(|descriptor| match descriptor {
-                PropertyDescriptor::Data { value, .. } => match value.data() {
-                    ValueData::Integer(value) => Some(*value as usize),
-                    ValueData::Number(value) => Some(*value as usize),
-                    _ => None,
-                },
-                PropertyDescriptor::Accessor { .. } => None,
-            })
-            .unwrap_or(0);
         let receiver = Value::object(object.clone());
+        // Observable `Get(array, "length")` + ToLength (a Proxy's handler or
+        // a length accessor runs here).
+        let length_value = self.interp.get_property_value(
+            self.module,
+            &receiver,
+            &Value::string("length"),
+            &receiver,
+        )?;
+        let length = self.interp.to_length_value(self.module, length_value)?;
+        let saved_indent = self.indent.clone();
+        self.indent = format!("{}{}", self.indent, self.gap);
         let mut parts = Vec::with_capacity(length);
         for index in 0..length {
-            let key = Value::string(index.to_string());
-            let element =
-                self.interp
-                    .get_property_value(self.module, &receiver, &key, &receiver)?;
+            let key = index.to_string();
+            let element = self.interp.get_property_value(
+                self.module,
+                &receiver,
+                &Value::string(key.clone()),
+                &receiver,
+            )?;
             parts.push(
-                self.serialize(&element)?
+                self.serialize_value(&receiver, &key, &element)?
                     .unwrap_or_else(|| "null".to_string()),
             );
         }
-        Ok(format!("[{}]", parts.join(",")))
+        self.indent = saved_indent;
+        Ok(if parts.is_empty() {
+            "[]".to_string()
+        } else if self.gap.is_empty() {
+            format!("[{}]", parts.join(","))
+        } else {
+            let step = format!("{}{}", self.indent, self.gap);
+            format!(
+                "[\n{}\n{}]",
+                parts
+                    .iter()
+                    .map(|part| format!("{step}{part}"))
+                    .collect::<Vec<_>>()
+                    .join(",\n"),
+                self.indent
+            )
+        })
     }
 
     fn serialize_ordinary_object(
@@ -24800,39 +25503,62 @@ impl JsonStringifyContext<'_, '_> {
         object: &js_runtime::object::JsObject,
     ) -> Result<String, InterpError> {
         let uses_property_list = self.property_list.is_some();
+        let receiver = Value::object(object.clone());
         let keys = match &self.property_list {
             Some(property_list) => property_list.clone(),
-            None => object
-                .borrow_mut()
-                .own_property_keys_ordered()
-                .into_iter()
-                .filter_map(|key| match key {
-                    PropertyKey::String(name) => Some(name),
-                    PropertyKey::Symbol(_) => None,
-                })
-                .collect(),
+            None => {
+                // EnumerableOwnPropertyNames(value, key) through the
+                // observable [[OwnPropertyKeys]] / [[GetOwnProperty]] pair —
+                // a Proxy's traps run.
+                let all_keys = self.interp.own_property_keys(self.module, &receiver)?;
+                let mut keys = Vec::new();
+                for key in all_keys {
+                    let PropertyKey::String(name) = key else { continue };
+                    let is_enumerable = self
+                        .interp
+                        .get_own_property(self.module, &receiver, &PropertyKey::String(name.clone()))?
+                        .is_some_and(|descriptor| descriptor.enumerable());
+                    if is_enumerable {
+                        keys.push(name);
+                    }
+                }
+                keys
+            }
         };
-        let receiver = Value::object(object.clone());
+        let saved_indent = self.indent.clone();
+        self.indent = format!("{}{}", self.indent, self.gap);
         let mut parts = Vec::new();
         for name in keys {
-            if !uses_property_list
-                && !object
-                    .borrow()
-                    .properties
-                    .get(&name)
-                    .is_some_and(PropertyDescriptor::enumerable)
-            {
-                continue;
-            }
-            let key = Value::string(name.as_str());
-            let property =
-                self.interp
-                    .get_property_value(self.module, &receiver, &key, &receiver)?;
-            if let Some(serialized) = self.serialize(&property)? {
-                parts.push(format!("{}:{}", json_quote(&name), serialized));
+            let _ = uses_property_list;
+            let property = self.interp.get_property_value(
+                self.module,
+                &receiver,
+                &Value::string(name.as_str()),
+                &receiver,
+            )?;
+            if let Some(serialized) = self.serialize_value(&receiver, &name, &property)? {
+                // With a non-empty gap the key/value separator is ": ".
+                let separator = if self.gap.is_empty() { ":" } else { ": " };
+                parts.push(format!("{}{}{}", json_quote(&name), separator, serialized));
             }
         }
-        Ok(format!("{{{}}}", parts.join(",")))
+        self.indent = saved_indent;
+        Ok(if parts.is_empty() {
+            "{}".to_string()
+        } else if self.gap.is_empty() {
+            format!("{{{}}}", parts.join(","))
+        } else {
+            let step = format!("{}{}", self.indent, self.gap);
+            format!(
+                "{{\n{}\n{}}}",
+                parts
+                    .iter()
+                    .map(|part| format!("{step}{part}"))
+                    .collect::<Vec<_>>()
+                    .join(",\n"),
+                self.indent
+            )
+        })
     }
 }
 
@@ -24935,17 +25661,16 @@ fn define_non_enumerable_data(obj: &Value, key: &str, value: Value) {
     let Some(handle) = obj_as_object_value(obj) else {
         return;
     };
-    handle.borrow_mut().properties.insert(
-        key.to_string(),
-        js_runtime::object::PropertyDescriptor::Data {
+    handle
+        .borrow_mut()
+        .insert_string_property(key.to_string(), js_runtime::object::PropertyDescriptor::Data {
             value,
             attr: Attribute {
                 writable: true,
                 enumerable: false,
                 configurable: true,
             },
-        },
-    );
+        });
 }
 
 pub(crate) fn active_error_prototype(name: &str) -> Option<Value> {
@@ -25139,6 +25864,192 @@ fn finalization_registry_unregister(
 /// Per spec, `error` and `suppressed` are own, non-enumerable data properties;
 /// `name`/"message" defaults come from `%SuppressedError.prototype%` (only a
 /// non-undefined `message` argument creates an own `message`).
+/// The user-facing Error constructor path: observable `ToString(message)`
+/// (ToPrimitive first, so a `valueOf`/`toString`/`Symbol.toPrimitive` hook and
+/// a Symbol message both behave), then the fast allocator, then
+/// `InstallErrorCause(O, options)` — `HasProperty` + `Get` on `options.cause`.
+fn error_ctor_observable(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    mut args: Vec<Value>,
+    name: &str,
+) -> Result<Value, InterpError> {
+    if let Some(message) = args.first().cloned() {
+        if !message.is_undefined() {
+            let primitive =
+                interp.to_primitive(module, message, crate::interp::ToPrimitiveHint::String)?;
+            args[0] = Value::string(crate::interp::to_string_of_primitive(&primitive)?);
+        }
+    }
+    let options = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let value = error_ctor(this, &args, name);
+    // InstallErrorCause (20.5.8.1).
+    if options.is_object()
+        && interp.has_property_observable(module, &options, &Value::string("cause"))?
+    {
+        let cause =
+            interp.get_property_value(module, &options, &Value::string("cause"), &options)?;
+        define_non_enumerable_data(&value, "cause", cause);
+    }
+    Ok(value)
+}
+
+/// `get Error.prototype.stack` (ES2025): the receiver must be an Object; a
+/// receiver without the [[ErrorData]] slot yields `undefined`; otherwise an
+/// implementation-defined string (`"<class>: <message>"`, or just the class
+/// when there is no message).
+fn error_stack_get(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<Value, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Error.prototype.stack getter called on a non-object",
+        )));
+    }
+    let Some(object) = obj_as_object(this) else {
+        return Ok(Value::undefined());
+    };
+    let object = object.clone();
+    let class = object.borrow().class.clone();
+    if !is_error_class(&class) {
+        return Ok(Value::undefined());
+    }
+    let message = object
+        .borrow()
+        .properties
+        .get("message")
+        .map(|descriptor| match descriptor {
+            PropertyDescriptor::Data { value, .. } => value.clone(),
+            _ => Value::undefined(),
+        })
+        .filter(|value| !value.is_undefined())
+        .map(|value| {
+            let primitive =
+                interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+            crate::interp::to_string_of_primitive(&primitive)
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Value::string(if message.is_empty() {
+        class.to_string()
+    } else {
+        format!("{class}: {message}")
+    }))
+}
+
+/// `set Error.prototype.stack ( v )` via
+/// SetterThatIgnoresPrototypeProperties(this, %Error.prototype%, "stack", v):
+/// `Object` this, String `v`, a TypeError when the receiver IS `%ErrorPrototype%`
+/// (assignment emulation), then an observable own-property path —
+/// CreateDataPropertyOrThrow when no own `stack` exists, otherwise an
+/// ordinary observable `Set` with Throw.
+fn error_stack_set(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    if !this.is_object() {
+        return Err(InterpError::Throw(type_error_value(
+            "Error.prototype.stack setter called on a non-object",
+        )));
+    }
+    let value = args.first().cloned().unwrap_or_else(Value::undefined);
+    // Step 3: `v` must already be a String — no conversion.
+    let ValueData::String(text) = value.data() else {
+        return Err(InterpError::Throw(type_error_value(
+            "Error.prototype.stack setter requires a String value",
+        )));
+    };
+    let _ = text;
+    // Step 2 of SetterThatIgnoresPrototypeProperties: the receiver IS the
+    // home prototype — emulate assignment to a non-writable property.
+    if let Some(home) = active_error_prototype("Error") {
+        if let (Some(this_obj), Some(home_obj)) = (obj_as_object(this), obj_as_object(&home)) {
+            if Gc::ptr_eq(this_obj, home_obj) {
+                return Err(InterpError::Throw(type_error_value(
+                    "cannot assign to Error.prototype.stack",
+                )));
+            }
+        }
+    }
+    let key = PropertyKey::from_str("stack");
+    let existing = interp.get_own_property(module, this, &key)?;
+    if existing.is_none() {
+        interp.create_data_property(module, this, &key, value)?;
+    } else if !interp.set_property_value(module, this, &key.to_value(), value, this)? {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot assign to the existing stack property",
+        )));
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+fn is_error_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Error"
+            | "TypeError"
+            | "RangeError"
+            | "SyntaxError"
+            | "ReferenceError"
+            | "URIError"
+            | "EvalError"
+            | "AggregateError"
+            | "SuppressedError"
+            | "Test262Error"
+    )
+}
+
+/// The error-family name a native constructor id selects (for
+/// GetPrototypeFromConstructor's realm fallback), if any.
+pub(crate) fn error_ctor_name(native: u16) -> Option<&'static str> {
+    use id::*;
+    Some(match native {
+        ERROR_CTOR => "Error",
+        TYPE_ERROR_CTOR => "TypeError",
+        RANGE_ERROR_CTOR => "RangeError",
+        SYNTAX_ERROR_CTOR => "SyntaxError",
+        REF_ERROR_CTOR => "ReferenceError",
+        URI_ERROR_CTOR => "URIError",
+        EVAL_ERROR_CTOR => "EvalError",
+        SUPPRESSED_ERROR_CTOR => "SuppressedError",
+        AGGREGATE_ERROR_CTOR => "AggregateError",
+        _ => return None,
+    })
+}
+
+/// The user-facing SuppressedError path: observable `ToString(message)`
+/// first, then own properties in spec order (`message`, `error`,
+/// `suppressed`), then `InstallErrorCause(O, options)` (4th argument).
+fn suppressed_error_ctor_observable(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    mut args: Vec<Value>,
+) -> Result<Value, InterpError> {
+    if let Some(message) = args.get(2).cloned() {
+        if !message.is_undefined() {
+            let primitive =
+                interp.to_primitive(module, message, crate::interp::ToPrimitiveHint::String)?;
+            args[2] = Value::string(crate::interp::to_string_of_primitive(&primitive)?);
+        }
+    }
+    let options = args.get(3).cloned().unwrap_or_else(Value::undefined);
+    let value = suppressed_error_ctor(this, &args);
+    if options.is_object()
+        && interp.has_property_observable(module, &options, &Value::string("cause"))?
+    {
+        let cause =
+            interp.get_property_value(module, &options, &Value::string("cause"), &options)?;
+        define_non_enumerable_data(&value, "cause", cause);
+    }
+    Ok(value)
+}
+
 fn suppressed_error_ctor(this: &Value, args: &[Value]) -> Value {
     let error = args.get(0).cloned().unwrap_or_else(Value::undefined);
     let suppressed = args.get(1).cloned().unwrap_or_else(Value::undefined);
@@ -25169,16 +26080,15 @@ fn suppressed_error_ctor(this: &Value, args: &[Value]) -> Value {
             }
         });
     }
-    define_non_enumerable_data(&obj, "error", error);
-    define_non_enumerable_data(&obj, "suppressed", suppressed);
-    // `message` is only set when the argument is not `undefined` (ECMA-262
-    // SuppressedError constructor step 5); the empty prototype default covers
-    // the `undefined` case.
+    // Property order per spec: `message` (only when the argument is not
+    // `undefined`), then `error`, then `suppressed`.
     if let Some(msg) = args.get(2) {
         if !msg.is_undefined() {
             define_non_enumerable_data(&obj, "message", Value::string(to_string(msg)));
         }
     }
+    define_non_enumerable_data(&obj, "error", error);
+    define_non_enumerable_data(&obj, "suppressed", suppressed);
     obj
 }
 
@@ -25838,15 +26748,209 @@ fn json_parse(
     let input = args.first().cloned().unwrap_or_else(Value::undefined);
     let primitive = interp.to_primitive(module, input, crate::interp::ToPrimitiveHint::String)?;
     let source = crate::interp::to_string_of_primitive(&primitive)?;
-    parse_json_intrinsic(&source, interp.array_prototype(), interp.object_prototype())
-        .map(NativeResult::Value)
-        .map_err(|error| {
-            InterpError::Throw(error_ctor(
-                &Value::undefined(),
-                &[Value::string(error)],
-                "SyntaxError",
-            ))
-        })
+    let unfiltered = parse_json_intrinsic(
+        &source,
+        interp.array_prototype(),
+        interp.object_prototype(),
+    )
+    .map_err(|error| {
+        InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string(error)],
+            "SyntaxError",
+        ))
+    })?;
+    // 25.5.2.2 step 4: a callable reviver runs InternalizeJSONProperty over
+    // the «"" → unfiltered» wrapper. json-parse-with-source: the reviver
+    // receives a third `context` argument carrying each primitive's original
+    // source text.
+    let reviver = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    if !reviver.is_function() {
+        return Ok(NativeResult::Value(unfiltered));
+    }
+    let (_unfiltered_unused, source_tree) = parse_json_with_source_tree(
+        &source,
+        interp.array_prototype(),
+        interp.object_prototype(),
+    )
+    .map_err(|error| {
+        InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string(error)],
+            "SyntaxError",
+        ))
+    })?;
+    let object_proto = interp.object_prototype();
+    let root = js_runtime::object::ObjectData::new_handle();
+    root.borrow_mut().proto = object_proto;
+    root.borrow_mut().insert_string_property(
+        "".into(),
+        PropertyDescriptor::Data {
+            value: unfiltered,
+            attr: Attribute::writable(),
+        },
+    );
+    let root = Value::object(root);
+    let internalized =
+        internalize_json_property(interp, module, &root, "", &reviver, &source_tree)?;
+    Ok(NativeResult::Value(internalized))
+}
+
+/// InternalizeJSONProperty (25.5.2.2.1): a post-order walk. Children are
+/// internalized first (deleting keys whose reviver returned `undefined`),
+/// then the reviver itself observes each `(name, value)` pair with the
+/// holder as receiver.
+fn internalize_json_property(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    holder: &Value,
+    name: &str,
+    reviver: &Value,
+    node: &std::rc::Rc<JsonSourceNode>,
+) -> Result<Value, InterpError> {
+    let value = interp.get_property_value(module, holder, &Value::string(name), holder)?;
+    let value = if value.is_object() {
+        let is_array = interp.is_array_value(&value)?;
+        if is_array {
+            // Observable length read + ToLength (Proxy handlers run).
+            let length_value = interp.get_property_value(
+                module,
+                &value,
+                &Value::string("length"),
+                &value,
+            )?;
+            let length = interp.to_length_value(module, length_value)?;
+            let mut index = 0usize;
+            while index < length {
+                let key = index.to_string();
+                let child_node = node
+                    .children
+                    .iter()
+                    .find(|(child, _)| *child == key)
+                    .map(|(_, child)| child.clone())
+                    .unwrap_or_else(|| {
+                        std::rc::Rc::new(JsonSourceNode { source: None, children: Vec::new() })
+                    });
+                let new_element = internalize_json_property(
+                    interp,
+                    module,
+                    &value,
+                    &key,
+                    reviver,
+                    &child_node,
+                )?;
+                if new_element.is_undefined() {
+                    // `Perform ? val.[[Delete]](P)` — a `false` result (a
+                    // non-configurable property) is silently ignored.
+                    let _ = interp.delete_property_value(
+                        module,
+                        &value,
+                        &Value::string(key.clone()),
+                    )?;
+                } else {
+                    // `Perform ? CreateDataProperty(val, P, newElement)` — no
+                    // OrThrow: a rejected definition (a non-configurable
+                    // existing property) is silently ignored.
+                    let rejected = interp
+                        .get_own_property(module, &value, &PropertyKey::from_str(key.as_str()))?
+                        .is_some_and(|descriptor| !descriptor.configurable());
+                    if !rejected {
+                        let _ = interp.create_data_property(
+                            module,
+                            &value,
+                            &PropertyKey::from_str(key.as_str()),
+                            new_element,
+                        )?;
+                    }
+                }
+                index += 1;
+            }
+        } else {
+            // EnumerableOwnPropertyNames(value, key) — Proxy-aware.
+            let object = crate::interp::obj_as_object(&value)
+                .expect("checked above")
+                .clone();
+            let keys = object
+                .borrow_mut()
+                .own_property_keys_ordered()
+                .into_iter()
+                .filter_map(|key| match key {
+                    PropertyKey::String(name) => Some(name),
+                    PropertyKey::Symbol(_) => None,
+                })
+                .collect::<Vec<_>>();
+            for key in keys {
+                let is_enumerable = interp
+                    .get_own_property(module, &value, &PropertyKey::from_str(key.as_str()))?
+                    .is_some_and(|descriptor| descriptor.enumerable());
+                if !is_enumerable {
+                    continue;
+                }
+                let child_node = node
+                    .children
+                    .iter()
+                    .find(|(child, _)| *child == key)
+                    .map(|(_, child)| child.clone())
+                    .unwrap_or_else(|| {
+                        std::rc::Rc::new(JsonSourceNode { source: None, children: Vec::new() })
+                    });
+                let new_element = internalize_json_property(
+                    interp,
+                    module,
+                    &value,
+                    &key,
+                    reviver,
+                    &child_node,
+                )?;
+                if new_element.is_undefined() {
+                    // `Perform ? val.[[Delete]](P)` — a `false` result (a
+                    // non-configurable property) is silently ignored.
+                    let _ = interp.delete_property_value(
+                        module,
+                        &value,
+                        &Value::string(key.clone()),
+                    )?;
+                } else {
+                    // `Perform ? CreateDataProperty(val, P, newElement)` — no
+                    // OrThrow: a rejected definition (a non-configurable
+                    // existing property) is silently ignored.
+                    let rejected = interp
+                        .get_own_property(module, &value, &PropertyKey::from_str(key.as_str()))?
+                        .is_some_and(|descriptor| !descriptor.configurable());
+                    if !rejected {
+                        let _ = interp.create_data_property(
+                            module,
+                            &value,
+                            &PropertyKey::from_str(key.as_str()),
+                            new_element,
+                        )?;
+                    }
+                }
+            }
+        }
+        value
+    } else {
+        value
+    };
+    // json-parse-with-source: the reviver's third argument carries the
+    // primitive's original source text (containers get an empty context).
+    let context = js_runtime::object::ObjectData::new_handle();
+    context.borrow_mut().proto = interp.object_prototype();
+    if let Some(source) = &node.source {
+        context.borrow_mut().insert_string_property(
+            "source".into(),
+            PropertyDescriptor::Data {
+                value: Value::string(source.clone()),
+                attr: Attribute::writable(),
+            },
+        );
+    }
+    interp.call_value(
+        module,
+        reviver.clone(),
+        vec![Value::string(name), value, Value::object(context)],
+        holder.clone(),
+    )
 }
 
 /// Parse a JSON text into a [`Value`] using the engine's intrinsic JSON parser
@@ -25885,7 +26989,142 @@ struct JsonParser {
     object_proto: Option<Value>,
 }
 
+/// A node of the json-parse-with-source parallel tree: the parsed value's
+/// original source text (primitives only) plus named children.
+struct JsonSourceNode {
+    source: Option<String>,
+    children: Vec<(String, std::rc::Rc<JsonSourceNode>)>,
+}
+
+/// Parse `source` into `(value, source_node)` — the value tree is built by
+/// the ordinary parser; the source tree records each primitive's literal
+/// text and each container's named children, in document order, so a
+/// reviver's `context` argument can expose `source`.
+fn parse_json_with_source_tree(
+    source: &str,
+    array_proto: Option<Value>,
+    object_proto: Option<Value>,
+) -> Result<(Value, std::rc::Rc<JsonSourceNode>), String> {
+    let mut parser = JsonParser {
+        chars: source.chars().collect(),
+        pos: 0,
+        array_proto,
+        object_proto,
+    };
+    let node = parser.parse_source_node()?;
+    parser.skip_ws();
+    if parser.pos != parser.chars.len() {
+        return Err("unexpected trailing characters".into());
+    }
+    // The value tree must come from the ordinary parser over the SAME text;
+    // rebuild by running parse_json_intrinsic (positions already validated).
+    let value = parse_json_intrinsic(
+        source,
+        parser.array_proto.clone(),
+        parser.object_proto.clone(),
+    )?;
+    Ok((value, node))
+}
+
 impl JsonParser {
+    fn parse_source_node(&mut self) -> Result<std::rc::Rc<JsonSourceNode>, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => {
+                self.bump();
+                let mut children = Vec::new();
+                self.skip_ws();
+                if self.peek() == Some('}') {
+                    self.bump();
+                    return Ok(std::rc::Rc::new(JsonSourceNode {
+                        source: None,
+                        children,
+                    }));
+                }
+                loop {
+                    self.skip_ws();
+                    let name = self.parse_string()?;
+                    self.skip_ws();
+                    if self.bump() != Some(':') {
+                        return Err("expected ':'".into());
+                    }
+                    let child = self.parse_source_node()?;
+                    children.push((name, child));
+                    self.skip_ws();
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some('}') => break,
+                        _ => return Err("expected ',' or '}'".into()),
+                    }
+                }
+                Ok(std::rc::Rc::new(JsonSourceNode {
+                    source: None,
+                    children,
+                }))
+            }
+            Some('[') => {
+                self.bump();
+                let mut children = Vec::new();
+                self.skip_ws();
+                if self.peek() == Some(']') {
+                    self.bump();
+                    return Ok(std::rc::Rc::new(JsonSourceNode {
+                        source: None,
+                        children,
+                    }));
+                }
+                let mut index = 0usize;
+                loop {
+                    let child = self.parse_source_node()?;
+                    children.push((index.to_string(), child));
+                    index += 1;
+                    self.skip_ws();
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some(']') => break,
+                        _ => return Err("expected ',' or ']'".into()),
+                    }
+                }
+                Ok(std::rc::Rc::new(JsonSourceNode {
+                    source: None,
+                    children,
+                }))
+            }
+            Some('"') => {
+                let start = self.pos;
+                let value = self.parse_string()?;
+                let _ = value;
+                Ok(std::rc::Rc::new(JsonSourceNode {
+                    source: Some(self.chars[start..self.pos].iter().collect()),
+                    children: Vec::new(),
+                }))
+            }
+            Some('t') => self.source_lit("true"),
+            Some('f') => self.source_lit("false"),
+            Some('n') => self.source_lit("null"),
+            Some(c) if c == '-' || c.is_ascii_digit() => {
+                let start = self.pos;
+                let value = self.parse_number()?;
+                let _ = value;
+                Ok(std::rc::Rc::new(JsonSourceNode {
+                    source: Some(self.chars[start..self.pos].iter().collect()),
+                    children: Vec::new(),
+                }))
+            }
+            _ => Err("unexpected token".into()),
+        }
+    }
+
+    fn source_lit(&mut self, lit: &str) -> Result<std::rc::Rc<JsonSourceNode>, String> {
+        let start = self.pos;
+        let value = self.parse_lit(lit, Value::undefined())?;
+        let _ = value;
+        Ok(std::rc::Rc::new(JsonSourceNode {
+            source: Some(self.chars[start..self.pos].iter().collect()),
+            children: Vec::new(),
+        }))
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -26043,6 +27282,34 @@ impl JsonParser {
 
 // ---- Number prototype + statics ----
 
+fn define_data_property_or_throw(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    target: &Value,
+    key: &str,
+    value: Value,
+) -> Result<(), InterpError> {
+    // `CreateDataPropertyOrThrow` — observable [[DefineOwnProperty]] (Proxy
+    // defineProperty traps fire; a rejected definition throws).
+    interp
+        .create_data_property(
+            module,
+            target,
+            &PropertyKey::from_str(key),
+            value,
+        )
+        .map_err(|_| {
+            InterpError::Throw(type_error_value("cannot define the property"))
+        })
+}
+
+/// Parse a JSON text into a [`Value`] using the engine's intrinsic JSON parser
+/// (`%JSON.parse%` semantics, minus the realm-global lookup). Host module
+/// loading calls this so a synthetic JSON Module Record's default export is
+/// produced by the intrinsic, never by a runtime `JSON.parse(...)` property
+/// access a dependency could have mutated (`ParseJSONModule`). `array_proto` /
+/// `object_proto` link the result to the realm's own prototypes. Mirrors
+/// `%JSON.parse%`: a trailing non-whitespace character is an error.
 fn num_to_fixed(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,

@@ -59,11 +59,27 @@ pub enum PromiseState {
     Rejected(Value),
 }
 
+/// A PromiseCapability Record (27.5.1.1): the promise plus its
+/// user-callable settle functions. Present on a reaction when it was created
+/// by `Promise.prototype.then` — the reaction job settles through these
+/// (observable `Call`s) instead of the engine's internal fast path, so a
+/// custom species constructor's resolve/reject behave exactly as specified.
+#[derive(Clone, Debug)]
+pub struct PromiseCapability {
+    pub promise: JsObject,
+    pub resolve: Value,
+    pub reject: Value,
+}
+
 #[derive(Clone, Debug)]
 pub struct PromiseReaction {
     pub on_fulfilled: Option<Value>,
     pub on_rejected: Option<Value>,
     pub result: JsObject,
+    /// When set, the reaction job settles this capability via observable
+    /// `Call`s (spec NewPromiseReactionJob steps 8–9) rather than the
+    /// internal settle used by VM-internal reactions.
+    pub capability: Option<PromiseCapability>,
     /// VM continuation resumed by this reaction instead of invoking a JS
     /// handler. `None` for ordinary `.then` reactions.
     pub await_id: Option<u64>,

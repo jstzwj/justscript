@@ -822,6 +822,11 @@ pub struct JsFunction {
     /// Host/native functions may retain one object as internal bound state
     /// (currently Promise resolving functions).
     pub bound_object: Option<JsObject>,
+    /// Shared CreateResolvingFunctions "already resolved" flag for a Promise
+    /// resolving-function pair: the first invocation of either member sets
+    /// it, making every later call a no-op — including a reject that follows
+    /// resolve-with-thenable while the promise is still pending.
+    pub promise_resolving: Option<std::rc::Rc<std::cell::RefCell<bool>>>,
     /// Internal closure state for a Promise.all resolve-element function.
     pub promise_all_resolve: Option<crate::object::PromiseAllResolveElement>,
     /// Internal closure state for a Promise.allSettled resolve/reject-element
@@ -932,6 +937,7 @@ impl JsFunction {
             native: None,
             bound_generator: None,
             bound_object: None,
+            promise_resolving: None,
             promise_all_resolve: None,
             promise_all_settled: None,
             promise_any: None,

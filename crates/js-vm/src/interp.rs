@@ -9590,10 +9590,29 @@ impl Interpreter {
             if let Some(object) = obj_as_object(&value) {
                 object.borrow_mut().proto = self.function_realm_date_prototype(new_target)?;
             }
+        } else if matches!(native, Some(crate::builtins::id::FUNCTION_CTOR)) {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto = self.function_realm_function_prototype(new_target)?;
+            }
+        } else if let Some(name) = native.and_then(crate::builtins::error_ctor_name) {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto = self.function_realm_error_prototype(new_target, name)?;
+            }
         } else if matches!(native, Some(crate::builtins::id::REGEXP_CTOR)) {
             if let Some(object) = obj_as_object(&value) {
                 object.borrow_mut().proto = self.function_realm_regexp_prototype(new_target)?;
             }
+        } else if matches!(native, Some(crate::builtins::id::PROMISE_CTOR)) {
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto = self.function_realm_promise_prototype(new_target)?;
+            }
+        } else if obj_as_object(&value).is_some() {
+            // GetPrototypeFromConstructor's realm fallback consults
+            // GetFunctionRealm(newTarget), which throws a TypeError for a
+            // revoked Proxy newTarget even when the constructed kind has no
+            // explicit fallback branch here. `active_proxy` performs exactly
+            // that revoked check (a no-op for ordinary newTargets).
+            self.active_proxy(new_target)?;
         }
         if let Some(view) =
             obj_as_object(&value).and_then(|object| object.borrow().data_view.clone())
@@ -9786,6 +9805,16 @@ impl Interpreter {
             return Ok(value);
         }
 
+        // 27.5.3.1 step 2 runs before OrdinaryCreateFromConstructor: a
+        // non-callable executor must TypeError without reading
+        // NewTarget.prototype (whose getter may be observably abrupt).
+        if matches!(target_function.native, Some(crate::builtins::id::PROMISE_CTOR))
+            && !self.is_callable_value(args.first().unwrap_or(&Value::undefined()))?
+        {
+            return Err(InterpError::Throw(type_error(
+                "Promise executor is not callable",
+            )));
+        }
         let prototype = self.get_property_value(
             modules,
             &new_target,
@@ -9794,6 +9823,17 @@ impl Interpreter {
         )?;
         let prototype = if prototype.is_object() {
             prototype
+        } else if matches!(target_function.native, Some(crate::builtins::id::PROMISE_CTOR)) {
+            self.function_realm_promise_prototype(&new_target)?
+                .unwrap_or_else(Value::null)
+        } else if let Some(name) = target_function.native.and_then(crate::builtins::error_ctor_name)
+        {
+            // The Error family's intrinsicDefaultProto is the constructor
+            // realm's `%XxxErrorPrototype%`, not `%ObjectPrototype%`.
+            self.function_realm_error_prototype(&new_target, name)?
+                .unwrap_or_else(|| {
+                    js_runtime::value::Value::object(js_runtime::object::ObjectData::new_handle())
+                })
         } else {
             self.function_realm_object_prototype(&new_target)?
         };
@@ -9981,11 +10021,39 @@ impl Interpreter {
 
     /// GetPrototypeFromConstructor's intrinsic fallback uses the realm of the
     /// `newTarget` function, not the currently executing constructor/caller.
+    /// GetFunctionRealm: a bound function's realm is its [[BoundTarget]]'s;
+    /// a Proxy's realm is its target's (the engine materializes callable
+    /// proxies as functions wrapping the target, so the ordinary lookup
+    /// already lands there). Unwraps bound chains, then reads [[Realm]].
+    fn constructor_realm_id(
+        &self,
+        constructor: &Value,
+    ) -> Result<js_runtime::code::RealmId, InterpError> {
+        // GetFunctionRealm step 2: a revoked Proxy has no [[ProxyHandler]] —
+        // a TypeError before the target's realm is consulted.
+        self.active_proxy(constructor)?;
+        let mut current = constructor.clone();
+        loop {
+            // `(realm, bound)` — exactly one is set; the borrow of the
+            // function object ends before `current` is reassigned.
+            let next_or_realm = current.as_function().and_then(|function| {
+                if let Some(next) = function.bound_target.as_deref() {
+                    return Some((None, Some(next.clone())));
+                }
+                let realm = function.object.borrow().function_realm;
+                realm.map(|realm| (Some(realm), None))
+            });
+            match next_or_realm {
+                Some((Some(realm), _)) => return Ok(realm),
+                Some((_, Some(next))) => current = next,
+                _ => break,
+            }
+        }
+        Ok(self.realm_id)
+    }
+
     fn function_realm_object_prototype(&self, constructor: &Value) -> Result<Value, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10007,10 +10075,7 @@ impl Interpreter {
         &self,
         constructor: &Value,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10022,14 +10087,46 @@ impl Interpreter {
         Ok(prototype)
     }
 
+    /// GetPrototypeFromConstructor's `%FunctionPrototype%` fallback — used by
+    /// CreateDynamicFunction, whose fallbackProto depends on the kind; only
+    /// the ordinary case lands here.
+    fn function_realm_function_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = self.constructor_realm_id(constructor)?;
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context.realm.borrow().function_proto.clone();
+        Ok(prototype)
+    }
+
+    fn function_realm_promise_prototype(
+        &self,
+        constructor: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let realm_id = self.constructor_realm_id(constructor)?;
+        let context = self
+            .persistent
+            .borrow()
+            .resolve_realm(realm_id)
+            .ok_or_else(|| {
+                InterpError::Internal(format!("constructor realm {realm_id:?} is not registered"))
+            })?;
+        let prototype = context.realm.borrow().promise_proto.clone();
+        Ok(prototype.map(Value::object))
+    }
+
     fn function_realm_regexp_prototype(
         &self,
         constructor: &Value,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10047,10 +10144,7 @@ impl Interpreter {
     }
 
     fn function_realm_iterator_prototype(&self, constructor: &Value) -> Result<Value, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10072,10 +10166,7 @@ impl Interpreter {
         &self,
         constructor: &Value,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10096,10 +10187,7 @@ impl Interpreter {
         &self,
         constructor: &Value,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10120,10 +10208,7 @@ impl Interpreter {
         &self,
         constructor: &Value,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10145,10 +10230,7 @@ impl Interpreter {
         constructor: &Value,
         name: &str,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10164,10 +10246,7 @@ impl Interpreter {
         &self,
         constructor: &Value,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10188,10 +10267,7 @@ impl Interpreter {
         &self,
         constructor: &Value,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10213,10 +10289,7 @@ impl Interpreter {
         constructor: &Value,
         async_family: bool,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10238,10 +10311,7 @@ impl Interpreter {
         &self,
         constructor: &Value,
     ) -> Result<Option<Value>, InterpError> {
-        let realm_id = constructor
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
-            .unwrap_or(self.realm_id);
+        let realm_id = self.constructor_realm_id(constructor)?;
         let context = self
             .persistent
             .borrow()
@@ -10505,15 +10575,47 @@ impl Interpreter {
                         None => Ok((rejected, argument)),
                     };
                     match outcome {
-                        Ok((true, value)) => {
-                            crate::builtins::reject_promise(self, reaction.result, value)
-                        }
-                        Ok((false, value)) => {
-                            crate::builtins::resolve_promise(self, modules, reaction.result, value)?
-                        }
-                        Err(InterpError::Throw(value)) => {
-                            crate::builtins::reject_promise(self, reaction.result, value)
-                        }
+                        Ok((true, value)) => match &reaction.capability {
+                            Some(capability) => {
+                                self.call_value(
+                                    modules,
+                                    capability.reject.clone(),
+                                    vec![value],
+                                    Value::undefined(),
+                                )?;
+                            }
+                            None => {
+                                crate::builtins::reject_promise(self, reaction.result, value)
+                            }
+                        },
+                        Ok((false, value)) => match &reaction.capability {
+                            Some(capability) => {
+                                self.call_value(
+                                    modules,
+                                    capability.resolve.clone(),
+                                    vec![value],
+                                    Value::undefined(),
+                                )?;
+                            }
+                            None => {
+                                crate::builtins::resolve_promise(
+                                    self, modules, reaction.result, value,
+                                )?;
+                            }
+                        },
+                        Err(InterpError::Throw(value)) => match &reaction.capability {
+                            Some(capability) => {
+                                self.call_value(
+                                    modules,
+                                    capability.reject.clone(),
+                                    vec![value],
+                                    Value::undefined(),
+                                )?;
+                            }
+                            None => {
+                                crate::builtins::reject_promise(self, reaction.result, value)
+                            }
+                        },
                         Err(error) => return Err(error),
                     }
                 }
@@ -10522,13 +10624,26 @@ impl Interpreter {
                     thenable,
                     then,
                 } => {
-                    let (resolve, reject) = crate::builtins::resolving_functions(&promise);
-                    if let Err(error) =
-                        self.call_value(modules, then, vec![resolve, reject], thenable)
-                    {
+                    let (resolve, reject) = crate::builtins::resolving_functions(self, &promise);
+                    if let Err(error) = self.call_value(
+                        modules,
+                        then,
+                        vec![resolve, reject.clone()],
+                        thenable,
+                    ) {
                         match error {
+                            // 27.5.2.2 step 3: reject *through the resolving
+                            // function* — a pair already used by an
+                            // exception-after-resolve inside `then` is a no-op.
                             InterpError::Throw(reason) => {
-                                crate::builtins::reject_promise(self, promise, reason)
+                                if let Err(error) = self.call_value(
+                                    modules,
+                                    reject,
+                                    vec![reason],
+                                    Value::undefined(),
+                                ) {
+                                    return Err(error);
+                                }
                             }
                             error => return Err(error),
                         }
