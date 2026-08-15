@@ -14,7 +14,6 @@ pub mod frame;
 pub mod interp;
 pub mod persistent;
 pub mod regex;
-mod regex_string_properties;
 pub mod stack;
 
 pub use error::{EngineFault, JsException, RuntimeError, RuntimeFrame};
