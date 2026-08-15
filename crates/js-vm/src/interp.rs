@@ -539,6 +539,22 @@ pub struct Interpreter {
     /// cached error if it previously threw. `None` for Script/eval runs (no
     /// module graph).
     evaluation_status: Option<Rc<RefCell<Vec<crate::ModuleEvaluationState>>>>,
+    /// Host-side (js-engine `ModuleGraph`) GC values. The graph is plain Rust
+    /// state OUTSIDE the interpreter, so its namespaces / environment cells /
+    /// evaluation values / waiter promises are invisible to the precise roots
+    /// — and to the (retired) conservative stack scan, which only ever saw the
+    /// Rust stack. A minor GC that fires while such a value is reachable only
+    /// through the graph collects a LIVE object: the Gc box is tombstoned but
+    /// `drop_in_place` has already freed the payload's inner allocations
+    /// (HashMap tables, …), which malloc then reuses — reads through the stale
+    /// handle return subtly corrupted data. The engine refreshes this snapshot
+    /// ([`Interpreter::install_host_roots`]) before every round of bytecode
+    /// execution so the values are traced as precise roots instead.
+    host_roots: Vec<Value>,
+    /// Cell-valued host roots (module environments, namespace/source identity
+    /// cells). Cells are shared handles: tracing them keeps the Values inside
+    /// alive even when no frame holds the cell.
+    host_cell_roots: Vec<js_runtime::value::Cell>,
 }
 
 const DEFAULT_MAX_STEPS: u64 = 10_000_000;
@@ -578,6 +594,8 @@ impl Interpreter {
             dispatch_depth: 0,
             persistent,
             evaluation_status: None,
+            host_roots: Vec::new(),
+            host_cell_roots: Vec::new(),
         };
         // Install the VM intrinsics (global builtins, `globalThis`, the
         // per-realm intrinsic prototypes, and the `Array.prototype` wiring)
@@ -1168,6 +1186,22 @@ impl Interpreter {
         state: Rc<RefCell<Vec<crate::ModuleEvaluationState>>>,
     ) {
         self.evaluation_status = Some(state);
+    }
+
+    /// Replace the host root set with every GC value the engine's
+    /// `ModuleGraph` holds right now (module namespaces, environment/source
+    /// cells, evaluation values, dynamic-import waiter promises). The engine
+    /// calls this before every round of interpreter-driven bytecode
+    /// execution: graph-only values are invisible to the precise roots, so
+    /// without this snapshot a minor GC collects live objects mid-run
+    /// (use-after-free — see `host_roots`).
+    pub fn install_host_roots(
+        &mut self,
+        values: Vec<Value>,
+        cells: Vec<js_runtime::value::Cell>,
+    ) {
+        self.host_roots = values;
+        self.host_cell_roots = cells;
     }
 
     pub fn take_dynamic_import_requests(&mut self) -> Vec<DynamicImportRequest> {
@@ -2370,6 +2404,13 @@ impl Interpreter {
                     v.visit_value(e);
                 }
             }
+        }
+        // Host (engine-side ModuleGraph) values: namespaces, environment
+        // cells, waiters — reachable ONLY through the graph, so they must be
+        // traced explicitly or a minor GC collects them mid-run.
+        v.visit_value_slice(&self.host_roots);
+        for cell in &self.host_cell_roots {
+            v.visit_cell(cell);
         }
     }
 

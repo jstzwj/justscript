@@ -17,6 +17,52 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Snapshot every GC value the [`ModuleGraph`] holds OUTSIDE the interpreter:
+/// namespace shells and deferred namespaces, per-module identity/source cells,
+/// environment cells, evaluation and default-export values, and the
+/// dynamic-import waiter promises. The graph is plain Rust state — invisible
+/// to the interpreter's precise GC roots — so the engine installs this
+/// snapshot as host roots ([`js_vm::Interpreter::install_host_roots`]) before
+/// every round of bytecode execution. Without it a minor GC that fires while
+/// such a value is reachable only through the graph collects a LIVE object:
+/// the payload's inner allocations are freed and later reused, and reads
+/// through the stale handle return subtly corrupted data (observed as flaky
+/// module-namespace `@@toStringTag` lookups in the test262
+/// `dynamic-import/namespace` suite).
+fn module_graph_gc_roots(
+    graph: &ModuleGraph,
+) -> (Vec<Value>, Vec<js_runtime::value::Cell>) {
+    let mut values = Vec::new();
+    let mut cells = Vec::new();
+    for module in &graph.modules {
+        if let Some(namespace) = &module.namespace {
+            values.push(namespace.clone());
+        }
+        if let Some(namespace) = &module.deferred_namespace {
+            values.push(namespace.clone());
+        }
+        if let Some(value) = &module.evaluation_value {
+            values.push(value.clone());
+        }
+        if let Some(value) = &module.default_export_value {
+            values.push(value.clone());
+        }
+        cells.push(module.namespace_cell.clone());
+        cells.push(module.module_source_cell.clone());
+        cells.extend(module.environment.cells().iter().cloned());
+        values.extend(
+            module
+                .dynamic_import_waiters
+                .iter()
+                .map(|promise| Value::object(promise.clone())),
+        );
+    }
+    for waiter in &graph.dynamic_deferred_waiters {
+        values.push(Value::object(waiter.promise.clone()));
+    }
+    (values, cells)
+}
+
 /// Opaque native artifact produced by the JIT/AOT backends.
 #[cfg(any(feature = "jit", feature = "aot"))]
 pub struct NativeArtifact {
@@ -236,6 +282,13 @@ impl Engine {
         }
 
         interpreter.configure_script_dynamic_imports(script_resolutions);
+        // The graph already holds namespace shells and environment cells for
+        // eagerly-resolved dynamic imports; root them before the Script body
+        // runs (its opcode boundaries can trigger a minor GC).
+        {
+            let (values, cells) = module_graph_gc_roots(&graph);
+            interpreter.install_host_roots(values, cells);
+        }
         let value = interpreter
             .run_module_report(compiled.bytecode.clone())
             .map_err(EngineError::from)?;
@@ -1300,6 +1353,16 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         self.drive_until_idle(None)
     }
 
+    /// Refresh the interpreter's host roots from the current graph state.
+    /// Called before every round of interpreter-driven bytecode execution:
+    /// values created or moved into the graph since the last sync (fresh
+    /// namespaces, pushed waiters, evaluation values) must become precise
+    /// roots before any opcode boundary can trigger a GC.
+    fn sync_graph_roots(&mut self) {
+        let (values, cells) = module_graph_gc_roots(self.graph);
+        self.interpreter.install_host_roots(values, cells);
+    }
+
     /// Returns true when a Script emitted a runtime-specifier request that the
     /// outer host must resolve and append to the graph before driving resumes.
     fn drive_until_idle(&mut self, entry: Option<usize>) -> Result<bool, EngineError> {
@@ -1309,6 +1372,10 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             }
             let mut progressed = self.process_dynamic_imports()?;
             progressed |= self.process_dynamic_deferred_waiters()?;
+            // The two processors above mutate the graph (fresh namespaces,
+            // waiter promises); re-sync before the job/resume rounds below
+            // can run bytecode and trigger a collection.
+            self.sync_graph_roots();
             let has_promise_job = self.interpreter.has_promise_jobs();
             progressed |= has_promise_job;
             if has_promise_job {
@@ -1434,6 +1501,9 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                         &mut dependencies,
                         &mut HashSet::new(),
                     )?;
+                    // The waiter promise lives only in the graph until the
+                    // next sync; the inner_evaluation calls below run bytecode
+                    // and can collect at an opcode boundary.
                     self.graph
                         .dynamic_deferred_waiters
                         .push(DynamicDeferredWaiter {
@@ -1441,6 +1511,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                             dependencies: dependencies.clone(),
                             promise: request.promise,
                         });
+                    self.sync_graph_roots();
                     for dependency in dependencies {
                         if self.graph.status(dependency) == ModuleStatus::Linked {
                             if let Err(error) = self.inner_evaluation(dependency) {
@@ -1482,6 +1553,10 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                     self.graph.modules[target]
                         .dynamic_import_waiters
                         .push(request.promise);
+                    // Same as the defer arm: the freshly parked promise (and
+                    // any namespace built by inner_evaluation's completion
+                    // cascade) must be rooted before bytecode runs.
+                    self.sync_graph_roots();
                     if self.graph.status(target) == ModuleStatus::Linked {
                         if let Err(error) = self.inner_evaluation(target) {
                             self.fail_module(target, error)?;
@@ -1513,6 +1588,11 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
             {
                 let namespace = module_namespace_deferred(self.graph, waiter.target)
                     .map_err(EngineError::Module)?;
+                // The fresh deferred namespace (and this waiter's promise,
+                // parked back in `pending` below) are graph-only values; the
+                // resolution may observably call a user `then` getter, so
+                // root them before it runs.
+                self.sync_graph_roots();
                 self.interpreter
                     .resolve_host_promise_report(
                         self.bytecodes,
@@ -1795,6 +1875,10 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         {
             return Ok(js_vm::ModuleExecution::Completed(Value::undefined()));
         }
+        // The last checkpoint before bytecode runs: every graph-held value
+        // must already be a precise root, or the first opcode-boundary GC can
+        // collect live namespaces/environments.
+        self.sync_graph_roots();
         let locals = self.graph.modules[index].environment.snapshot();
         self.interpreter
             .start_module_in_graph_report(self.bytecodes, index, locals, self.code_ids[index])
@@ -1855,6 +1939,10 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     ) -> Result<(), EngineError> {
         self.graph.set_status(index, ModuleStatus::Evaluated);
         self.graph.modules[index].evaluation_value = Some(value);
+        // Root the fresh evaluation value (and any graph changes since the
+        // last sync) before the cascade below resolves waiters and launches
+        // runnable parents — both can execute bytecode.
+        self.sync_graph_roots();
 
         let namespace = self.graph.modules[index]
             .namespace
