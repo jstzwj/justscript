@@ -1,6 +1,7 @@
 # 大文件拆分与重构规划
 
-> 状态：阶段 1 进行中（2026-08-15 起逐步实施）
+> 状态：阶段 1 ✅（ebfcb40）、阶段 2 ✅（9705e91..5ca3a44，builtins 33,578 行 → 27 文件，最大 3,444）。
+> 下一步：阶段 4（js-runtime 按域）→ 阶段 3（interp）→ 阶段 5（外围）。
 > 原则：**只移动代码，不改行为**。每步拆分后 `cargo test --workspace` 全绿 +
 > test262 profile 基线 diff（PASS→FAIL/INCOMPLETE = 0）才进下一步，一步一提交。
 
@@ -48,7 +49,7 @@ js-vm/src/regex/
 手法：子模块统一 `use super::*;` 减少导入手术；共享类型留在 mod.rs（父模块私有项对子模块天然可见），
 跨兄弟模块引用的项标 `pub(super)`。外部引用 `crate::regex::RegexProgram` 不变。
 
-### 阶段 2：builtins.rs 按家族拆分（最大收益，~33,000 行 → ~26 个文件）
+### 阶段 2：builtins.rs 按家族拆分 ✅ 已完成（9705e91..5ca3a44，10 个原子提交）
 
 ```
 js-vm/src/builtins/
