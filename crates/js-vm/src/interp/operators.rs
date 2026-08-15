@@ -672,7 +672,11 @@ pub(crate) fn parse_str_to_number(v: &Value) -> Value {
             Err(_) => return Value::number(f64::NAN),
         }
     };
-    if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 {
+    // -0 must survive: `Number("-0")` is observably −0 (SameValue(+0, −0) is
+    // false), and the Integer representation cannot encode its sign.
+    if n == 0.0 {
+        Value::number(n)
+    } else if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 {
         Value::integer(n as i32)
     } else {
         Value::number(n)

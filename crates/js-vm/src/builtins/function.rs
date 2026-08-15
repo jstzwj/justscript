@@ -108,7 +108,10 @@ pub fn wire_function_constructor(realm: &mut js_runtime::Realm) {
         );
     }
     realm.globals.insert("Function".into(), constructor);
-    realm.function_proto = Some(prototype_value);
+    realm.function_proto = Some(prototype_value.clone());
+    if let Some(thrower) = realm.throw_type_error.clone() {
+        crate::builtins::freeze_throw_type_error(&thrower, Some(&prototype_value));
+    }
 
     // `%GeneratorPrototype%` is a genuine ordinary object. Generator values
     // inherit through their creating function's `.prototype`, which in turn

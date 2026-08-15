@@ -264,6 +264,42 @@ pub fn make_throw_type_error() -> Value {
     native_fn("%ThrowTypeError%", id::THROW_TYPE_ERROR)
 }
 
+/// Apply §10.2.1.3's invariants to the realm's `%ThrowTypeError%` singleton:
+/// non-extensible, `length`/`name` are non-writable AND non-configurable, and
+/// [[Prototype]] is the realm's %FunctionPrototype% (so it IS frozen —
+/// `Object.isFrozen(%ThrowTypeError%)` is observably true).
+pub fn freeze_throw_type_error(thrower: &Value, function_proto: Option<&Value>) {
+    let object = thrower
+        .as_function()
+        .expect("TTE is a function")
+        .object
+        .clone();
+    let mut data = object.borrow_mut();
+    data.non_extensible = true;
+    if let Some(proto) = function_proto {
+        data.proto = Some(proto.clone());
+    }
+    let frozen = Attribute {
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    };
+    data.insert_string_property(
+        "length".to_string(),
+        PropertyDescriptor::Data {
+            value: Value::integer(0),
+            attr: frozen,
+        },
+    );
+    data.insert_string_property(
+        "name".to_string(),
+        PropertyDescriptor::Data {
+            value: Value::string(""),
+            attr: frozen,
+        },
+    );
+}
+
 pub fn reference_error_value(message: &str) -> Value {
     error_ctor(
         &Value::undefined(),

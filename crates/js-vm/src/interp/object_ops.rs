@@ -209,6 +209,20 @@ impl Interpreter {
         if object.borrow().module_namespace.is_some() || object.borrow().non_extensible {
             return Ok(false);
         }
+        // §19.1.3 invariant: the [[Prototype]] of %ObjectPrototype% is null
+        // and immutable — any non-null assignment is refused (test262 observes
+        // this as Object.setPrototypeOf(Object.prototype, x) throwing).
+        if !prototype.is_null()
+            && self
+                .ctx
+                .realm
+                .borrow()
+                .object_proto
+                .as_ref()
+                .is_some_and(|proto| Gc::ptr_eq(proto, &object))
+        {
+            return Ok(false);
+        }
 
         // OrdinarySetPrototypeOf cycle check. Stop at a Proxy because its
         // [[GetPrototypeOf]] may be arbitrary and the ordinary algorithm does
@@ -1742,6 +1756,18 @@ impl Interpreter {
             if let Some(object) = obj_as_object(&value) {
                 object.borrow_mut().proto = self.function_realm_promise_prototype(new_target)?;
             }
+        } else if let Some(native_id) = native.filter(|id| {
+            self.function_realm_intrinsic_prototype(new_target, *id)
+                .map(|proto| proto.is_some())
+                .unwrap_or(false)
+        }) {
+            // Every remaining constructor family (wrappers, Array, ArrayBuffer
+            // family, DataView, TypedArrays, Map/Set/Weak*) resolves its
+            // intrinsic fallback through the shared id→realm-field table.
+            if let Some(object) = obj_as_object(&value) {
+                object.borrow_mut().proto = self
+                    .function_realm_intrinsic_prototype(new_target, native_id)?;
+            }
         } else if obj_as_object(&value).is_some() {
             // GetPrototypeFromConstructor's realm fallback consults
             // GetFunctionRealm(newTarget), which throws a TypeError for a
@@ -2812,13 +2838,18 @@ pub(crate) fn make_array(vals: Vec<Value>, array_proto: Option<Value>) -> Value 
         b.class = "Array";
         b.is_exotic_array = true;
         b.proto = array_proto;
+        // Insert through `insert_string_property` so `property_order` stays in
+        // lockstep (a raw HashMap insert desynchronizes the two and forces the
+        // lexicographic rebuild, losing the spec's index→length→creation
+        // order). Array [[OwnPropertyKeys]]: indices ascending, then `length`
+        // (it exists from creation, before any later string key).
         for (i, v) in vals.iter().enumerate() {
-            b.properties.insert(
+            b.insert_string_property(
                 i.to_string(),
                 js_runtime::object::PropertyDescriptor::data(v.clone()),
             );
         }
-        b.properties.insert(
+        b.insert_string_property(
             "length".to_string(),
             js_runtime::object::PropertyDescriptor::data_with(
                 Value::integer(vals.len() as i32),

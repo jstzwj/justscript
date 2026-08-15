@@ -445,10 +445,10 @@ impl Builtin {
             },
             OBJECT_CREATE => return object_create(interp, module, &args),
             JSON_STRINGIFY => return json_stringify(interp, module, &args),
-            PARSE_INT => parse_int(&args),
-            PARSE_FLOAT => parse_float(&args),
-            IS_NAN => Value::boolean(arg_f64(&args, 0).unwrap_or(f64::NAN).is_nan()),
-            IS_FINITE => Value::boolean(arg_f64(&args, 0).map(|n| n.is_finite()).unwrap_or(false)),
+            PARSE_INT => return Ok(NativeResult::Value(parse_int(interp, module, &args)?)),
+            PARSE_FLOAT => return Ok(NativeResult::Value(parse_float(interp, module, &args)?)),
+            IS_NAN => return Ok(NativeResult::Value(global_is_nan(interp, module, &args)?)),
+            IS_FINITE => return Ok(NativeResult::Value(global_is_finite(interp, module, &args)?)),
             NUMBER_FN => {
                 // Number(value) — FULL ToNumber via the shared ToPrimitive trunk,
                 // so Number({valueOf(){return 7}}) === 7. A BigInt yields its
@@ -655,12 +655,16 @@ impl Builtin {
                     )));
                 }
                 let object = interp.to_object(&this)?;
-                let prototype = crate::interp::obj_as_object(&object)
-                    .and_then(|object| object.borrow().proto.clone())
-                    .unwrap_or_else(Value::null);
+                // [[GetPrototypeOf]] so a Proxy's getPrototypeOf trap (and its
+                // throws / invariant checks) is observable.
+                let prototype = interp.get_prototype_of_value(module, &object)?;
                 return Ok(NativeResult::Value(prototype));
             }
             OBJECT_PROTO_PROTO_SET => {
+                // §B.2.2.1.1: RequireObjectCoercible, then non-object proto is
+                // a no-op, then a non-object receiver is a no-op, then
+                // [[SetPrototypeOf]] — a `false` result (cycle / non-extensible
+                // ordinary object / refused trap) throws TypeError.
                 if this.is_nullish() {
                     return Err(InterpError::Throw(type_error_value(
                         "Object.prototype.__proto__ setter receiver is null or undefined",
@@ -670,24 +674,15 @@ impl Builtin {
                 if !prototype.is_null() && !prototype.is_object() {
                     return Ok(NativeResult::Value(Value::undefined()));
                 }
-                let Some(object) = crate::interp::obj_as_object(&this) else {
-                    return Ok(NativeResult::Value(Value::undefined()));
-                };
-                let mut data = object.borrow_mut();
-                let same = match (&data.proto, prototype.data()) {
-                    (None, ValueData::Null) => true,
-                    (Some(current), _) => value_eq_strict(current, &prototype),
-                    _ => false,
-                };
-                if same {
+                if crate::interp::obj_as_object(&this).is_none() {
                     return Ok(NativeResult::Value(Value::undefined()));
                 }
-                if data.non_extensible {
+                let status = interp.set_prototype_of_value(module, &this, prototype)?;
+                if !status {
                     return Err(InterpError::Throw(type_error_value(
-                        "cannot set the prototype of a non-extensible object",
+                        "cannot set prototype: cyclic or non-extensible",
                     )));
                 }
-                data.proto = Some(prototype);
                 return Ok(NativeResult::Value(Value::undefined()));
             }
             ARRAY_PROTO_TO_STRING => {
@@ -948,10 +943,18 @@ impl Builtin {
             OBJECT_GET_OWN_SYMBOLS => {
                 return object_own_keys(interp, module, &args, OwnKeyKind::Symbols, false);
             }
-            OBJECT_FREEZE => return object_freeze(&args),
-            OBJECT_IS_FROZEN => Value::boolean(object_is_frozen(&args)),
-            OBJECT_SEAL => return object_seal(&args),
-            OBJECT_IS_SEALED => Value::boolean(object_is_sealed(&args)),
+            OBJECT_FREEZE => return object_freeze(interp, module, &args, true),
+            OBJECT_IS_FROZEN => {
+                return Ok(NativeResult::Value(Value::boolean(
+                    object_is_frozen(interp, module, &args, true),
+                )))
+            }
+            OBJECT_SEAL => return object_freeze(interp, module, &args, false),
+            OBJECT_IS_SEALED => {
+                return Ok(NativeResult::Value(Value::boolean(
+                    object_is_frozen(interp, module, &args, false),
+                )))
+            }
             REFLECT_DEFINE_PROP => {
                 return object_define_property_value(interp, module, &args, true);
             }
@@ -1119,19 +1122,22 @@ impl Builtin {
             }
             JSON_PARSE => return json_parse(interp, module, &args),
             NUM_TO_FIXED => return num_to_fixed(interp, module, &this, &args),
-            NUMBER_PROTO_TO_EXPONENTIAL => return num_to_exponential(&this, &args),
+            NUMBER_PROTO_TO_EXPONENTIAL => {
+                return num_to_exponential(interp, module, &this, &args)
+            }
             NUMBER_PROTO_TO_PRECISION => return num_to_precision(interp, module, &this, &args),
             NUM_TO_STRING => {
                 let radix = resolve_radix(interp, module, &args)?;
                 return num_to_string(&this, radix);
             }
             NUM_IS_INTEGER => Value::boolean(num_is_integer(&args)),
-            NUM_IS_FINITE => {
-                Value::boolean(arg_f64(&args, 0).map(|n| n.is_finite()).unwrap_or(false))
-            }
-            NUM_IS_NAN => Value::boolean(arg_f64(&args, 0).map(|n| n.is_nan()).unwrap_or(true)),
-            NUM_PARSE_INT => parse_int(&args),
-            NUM_PARSE_FLOAT => parse_float(&args),
+            NUM_IS_FINITE => Value::boolean(num_is_finite(&args)),
+            NUM_IS_NAN => Value::boolean(num_is_nan(&args)),
+            NUM_IS_SAFE_INTEGER => Value::boolean(num_is_safe_integer(&args)),
+            // Number.parseInt/parseFloat ARE the global intrinsics (same
+            // %parseInt%/%parseFloat% object); keep one implementation.
+            NUM_PARSE_INT => return Ok(NativeResult::Value(parse_int(interp, module, &args)?)),
+            NUM_PARSE_FLOAT => return Ok(NativeResult::Value(parse_float(interp, module, &args)?)),
             STR_TRIM_START => {
                 return str_trim(interp, module, &this, true, false);
             }

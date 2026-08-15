@@ -1398,15 +1398,15 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     let object_prototype = namespace(vec![
         (
             "hasOwnProperty",
-            native_fn("hasOwnProperty", OBJECT_HAS_OWN),
+            native_fn_with_length("hasOwnProperty", OBJECT_HAS_OWN, 1),
         ),
         (
             "propertyIsEnumerable",
-            native_fn("propertyIsEnumerable", OBJECT_PROP_ENUM),
+            native_fn_with_length("propertyIsEnumerable", OBJECT_PROP_ENUM, 1),
         ),
         (
             "isPrototypeOf",
-            native_fn("isPrototypeOf", OBJECT_PROTO_IS_PROTOTYPE_OF),
+            native_fn_with_length("isPrototypeOf", OBJECT_PROTO_IS_PROTOTYPE_OF, 1),
         ),
         (
             "__lookupGetter__",
@@ -1474,7 +1474,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
                 "hasOwn",
                 native_fn_with_length("hasOwn", OBJECT_HAS_OWN_STATIC, 2),
             ),
-            ("create", native_fn("create", OBJECT_CREATE)),
+            ("create", native_fn_with_length("create", OBJECT_CREATE, 2)),
             (
                 "fromEntries",
                 native_fn_with_length("fromEntries", OBJECT_FROM_ENTRIES, 1),
@@ -1518,14 +1518,14 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ),
             (
                 "getOwnPropertyNames",
-                native_fn("getOwnPropertyNames", OBJECT_GET_OWN_NAMES),
+                native_fn_with_length("getOwnPropertyNames", OBJECT_GET_OWN_NAMES, 1),
             ),
             (
                 "getOwnPropertySymbols",
-                native_fn("getOwnPropertySymbols", OBJECT_GET_OWN_SYMBOLS),
+                native_fn_with_length("getOwnPropertySymbols", OBJECT_GET_OWN_SYMBOLS, 1),
             ),
-            ("freeze", native_fn("freeze", OBJECT_FREEZE)),
-            ("isFrozen", native_fn("isFrozen", OBJECT_IS_FROZEN)),
+            ("freeze", native_fn_with_length("freeze", OBJECT_FREEZE, 1)),
+            ("isFrozen", native_fn_with_length("isFrozen", OBJECT_IS_FROZEN, 1)),
             ("seal", native_fn_with_length("seal", OBJECT_SEAL, 1)),
             (
                 "isSealed",
@@ -1598,6 +1598,21 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             js_runtime::object::PropertyDescriptor::Data {
                 value: native_fn("toLocaleString", OBJECT_PROTO_TO_LOCALE_STRING),
                 attr,
+            },
+        );
+    }
+    // §20.1.1: the `Object` constructor function's length is 1 — redefined as a
+    // fresh own property (native functions' length is non-writable).
+    if let Some(function) = object_constructor.as_function() {
+        function.object.borrow_mut().insert_string_property(
+            "length".into(),
+            PropertyDescriptor::Data {
+                value: Value::integer(1),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
             },
         );
     }
@@ -1753,13 +1768,20 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     );
     globals.insert("Symbol".to_string(), symbol_ctor);
 
-    globals.insert("parseInt".to_string(), native_fn("parseInt", PARSE_INT));
+    // Number.parseInt/parseFloat ARE the global intrinsics — the SAME builtin
+    // object (§21.1.2.10/.11 initial values), so create once, install twice.
+    let parse_int_fn = native_fn_with_length("parseInt", PARSE_INT, 2);
+    let parse_float_fn = native_fn_with_length("parseFloat", PARSE_FLOAT, 1);
+    globals.insert("parseInt".to_string(), parse_int_fn.clone());
+    globals.insert("parseFloat".to_string(), parse_float_fn.clone());
     globals.insert(
-        "parseFloat".to_string(),
-        native_fn("parseFloat", PARSE_FLOAT),
+        "isNaN".to_string(),
+        native_fn_with_length("isNaN", IS_NAN, 1),
     );
-    globals.insert("isNaN".to_string(), native_fn("isNaN", IS_NAN));
-    globals.insert("isFinite".to_string(), native_fn("isFinite", IS_FINITE));
+    globals.insert(
+        "isFinite".to_string(),
+        native_fn_with_length("isFinite", IS_FINITE, 1),
+    );
     for (name, native) in [
         ("decodeURI", DECODE_URI),
         ("decodeURIComponent", DECODE_URI_COMPONENT),
@@ -1768,16 +1790,39 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
     ] {
         globals.insert(name.to_string(), native_fn_with_length(name, native, 1));
     }
-    let number_ctor = native_fn("Number", NUMBER_FN);
+    let number_ctor = native_fn_with_length("Number", NUMBER_FN, 1);
     install_native_static_methods(
         &number_ctor,
         &[
             ("isInteger", NUM_IS_INTEGER, 1),
             ("isFinite", NUM_IS_FINITE, 1),
             ("isNaN", NUM_IS_NAN, 1),
-            ("parseInt", NUM_PARSE_INT, 2),
-            ("parseFloat", NUM_PARSE_FLOAT, 1),
+            ("isSafeInteger", NUM_IS_SAFE_INTEGER, 1),
         ],
+    );
+    // Same intrinsic object as the global parseInt/parseFloat.
+    let number_ctor_object = number_ctor.as_function().unwrap().object.clone();
+    number_ctor_object.borrow_mut().insert_string_property(
+        "parseInt".to_string(),
+        PropertyDescriptor::Data {
+            value: parse_int_fn,
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    number_ctor_object.borrow_mut().insert_string_property(
+        "parseFloat".to_string(),
+        PropertyDescriptor::Data {
+            value: parse_float_fn,
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
     );
     globals.insert("Number".to_string(), number_ctor);
     let string_ctor = native_fn("String", STRING_FN);

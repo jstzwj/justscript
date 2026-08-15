@@ -208,6 +208,9 @@ pub fn group_by(
         let handle = js_runtime::object::ObjectData::new_handle();
         {
             let mut data = handle.borrow_mut();
+            // OrdinaryObjectCreate(null): mark the explicit null prototype so
+            // inherited Object.prototype members do NOT resolve (§20.4.1.9).
+            data.explicit_null_prototype = true;
             for (key, list) in groups {
                 let array = make_array(list, interp.array_prototype());
                 match &key.data() {

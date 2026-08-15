@@ -21,6 +21,18 @@ pub fn json_raw_json(
             crate::interp::to_string_of_primitive(&primitive)?
         }
     };
+    // ES2025 §25.6.2: the text must be a JSONParseText with NO leading or
+    // trailing whitespace (stricter than %JSON.parse%).
+    if json_string.len() != json_string
+        .trim_matches(js_runtime::value::is_str_white_space)
+        .len()
+    {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string("JSON.rawJSON text must not be surrounded by whitespace")],
+            "SyntaxError",
+        )));
+    }
     // Validate against the ECMA-404 grammar; reject objects and arrays.
     let is_primitive = parse_json_intrinsic(json_string.as_str(), None, None)
         .ok()
@@ -39,6 +51,8 @@ pub fn json_raw_json(
     {
         let mut data = object.borrow_mut();
         data.is_raw_json = true;
+        // OrdinaryObjectCreate(null) — no inherited members.
+        data.explicit_null_prototype = true;
         // OrdinaryObjectCreate(null) + CreateDataPropertyOrThrow +
         // SetIntegrityLevel(frozen): writable/configurable false.
         data.insert_string_property(
@@ -84,11 +98,23 @@ pub fn json_stringify(
     // first 10 characters (with String/Number wrapper unwrapping).
     let mut space = args.get(2).cloned().unwrap_or_else(Value::undefined);
     if let ValueData::Object(object) = space.data() {
-        // Only String/Number wrapper objects unwrap; any other object leaves
-        // the gap empty WITHOUT running user conversion.
+        // Step 7: ONLY String/Number wrapper objects unwrap, OBSERVABLY
+        // (ToNumber / ToString run the user's valueOf / toString); any other
+        // object leaves the gap empty WITHOUT running user conversion.
         let slot = object.borrow().primitive_slot.clone();
-        if let Some(slot) = slot {
-            space = slot.value;
+        match slot {
+            Some(slot) if slot.brand == js_runtime::object::PrimitiveBrand::Number => {
+                space = to_number_observable(interp, module, space.clone())?
+            }
+            Some(slot) if slot.brand == js_runtime::object::PrimitiveBrand::String => {
+                let prim = interp.to_primitive(
+                    module,
+                    space.clone(),
+                    crate::interp::ToPrimitiveHint::String,
+                )?;
+                space = Value::string(crate::interp::to_string_of_primitive(&prim)?);
+            }
+            _ => {}
         }
     }
     let gap = match space.data() {
@@ -164,19 +190,21 @@ pub fn json_replacer_property_list(
             ValueData::String(_) | ValueData::Integer(_) | ValueData::Number(_) => {
                 Some(crate::interp::to_string_of_primitive(&item)?)
             }
-            ValueData::Object(object) => object
-                .borrow()
-                .primitive_slot
-                .as_ref()
-                .filter(|slot| {
-                    matches!(
-                        slot.brand,
-                        js_runtime::object::PrimitiveBrand::String
-                            | js_runtime::object::PrimitiveBrand::Number
-                    )
-                })
-                .map(|slot| crate::interp::to_string_of_primitive(&slot.value))
-                .transpose()?,
+            ValueData::Object(object) => {
+                let brand = object.borrow().primitive_slot.as_ref().map(|slot| slot.brand);
+                match brand {
+                    Some(js_runtime::object::PrimitiveBrand::String)
+                    | Some(js_runtime::object::PrimitiveBrand::Number) => {
+                        let prim = interp.to_primitive(
+                            module,
+                            item.clone(),
+                            crate::interp::ToPrimitiveHint::String,
+                        )?;
+                        Some(crate::interp::to_string_of_primitive(&prim)?)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         };
         if let Some(name) = name {
@@ -250,10 +278,27 @@ impl JsonStringifyContext<'_, '_> {
             )?,
             None => value,
         };
-        // Step 4: unwrap Number/String/Boolean wrapper objects.
+        // Step 4: unwrap wrapper objects OBSERVABLY — [[NumberData]] runs
+        // ToNumber (valueOf first), [[StringData]] runs ToString (toString
+        // first); a plain Boolean wrapper keeps its slot value unconverted.
         let value = if let ValueData::Object(object) = value.data() {
             let slot = object.borrow().primitive_slot.clone();
             match slot {
+                Some(slot) if slot.brand == js_runtime::object::PrimitiveBrand::Number => {
+                    crate::builtins::to_number_observable(
+                        self.interp,
+                        self.module,
+                        value.clone(),
+                    )?
+                }
+                Some(slot) if slot.brand == js_runtime::object::PrimitiveBrand::String => {
+                    let prim = self.interp.to_primitive(
+                        self.module,
+                        value.clone(),
+                        crate::interp::ToPrimitiveHint::String,
+                    )?;
+                    Value::string(crate::interp::to_string_of_primitive(&prim)?)
+                }
                 Some(slot) => slot.value,
                 None => value,
             }
@@ -285,7 +330,7 @@ impl JsonStringifyContext<'_, '_> {
             } else {
                 json_number(*value)
             }),
-            ValueData::String(value) => Some(json_quote(value.as_str())),
+            ValueData::String(value) => Some(json_quote_units(value.code_units())),
             ValueData::BigInt(_) => {
                 // Step 8: a BigInt that did not come from rawJSON throws.
                 return Err(InterpError::Throw(error_ctor(
@@ -446,17 +491,42 @@ impl JsonStringifyContext<'_, '_> {
 }
 
 pub fn json_quote(s: &str) -> String {
+    json_quote_units(&s.encode_utf16().collect::<Vec<u16>>())
+}
+
+/// QuoteJSONString over the string's UTF-16 code units (ES2025): named
+/// escapes for \b \t \n \f \r, \uXXXX for every other C0 control and U+007F,
+/// and — the well-formed-stringify rule — an UNPAIRED surrogate is escaped
+/// as `\udXXX` instead of being emitted raw. A paired surrogate is combined
+/// and printed as its scalar.
+pub fn json_quote_units(units: &[u16]) -> String {
     let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        match u {
+            0x22 => out.push_str("\\\""),
+            0x5C => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x09 => out.push_str("\\t"),
+            0x0A => out.push_str("\\n"),
+            0x0C => out.push_str("\\f"),
+            0x0D => out.push_str("\\r"),
+            0xD800..=0xDBFF
+                if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) =>
+            {
+                let scalar = 0x10000
+                    + ((u as u32 - 0xD800) << 10)
+                    + (units[i + 1] as u32 - 0xDC00);
+                out.push(char::from_u32(scalar).expect("paired surrogate is a scalar"));
+                i += 2;
+                continue;
+            }
+            0xD800..=0xDFFF => out.push_str(&format!("\\u{u:04x}")),
+            u if u < 0x20 || u == 0x7F => out.push_str(&format!("\\u{u:04x}")),
+            u => out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}')),
         }
+        i += 1;
     }
     out.push('"');
     out
@@ -598,26 +668,32 @@ pub fn internalize_json_property(
                 index += 1;
             }
         } else {
-            // EnumerableOwnPropertyNames(value, key) — Proxy-aware.
-            let object = crate::interp::obj_as_object(&value)
-                .expect("checked above")
-                .clone();
-            let keys = object
-                .borrow_mut()
-                .own_property_keys_ordered()
+            // EnumerableOwnPropertyNames(value, key): the shared Proxy-aware
+            // [[OwnPropertyKeys]] (an `ownKeys` trap runs, and its throws
+            // propagate — reviver-object-own-keys-err), snapshot-filtered to
+            // ENUMERABLE OWN properties UP FRONT — a reviver that deletes or
+            // adds properties mid-walk cannot change the walk (a deleted key
+            // stays in the list, and its Get falls through to the prototype
+            // chain, per node's observable behavior).
+            let keys = interp
+                .own_property_keys(module, &value)?
                 .into_iter()
                 .filter_map(|key| match key {
                     PropertyKey::String(name) => Some(name),
                     PropertyKey::Symbol(_) => None,
                 })
+                .filter(|key| {
+                    matches!(
+                        interp.get_own_property(
+                            module,
+                            &value,
+                            &PropertyKey::from_str(key.as_str()),
+                        ),
+                        Ok(Some(descriptor)) if descriptor.enumerable()
+                    )
+                })
                 .collect::<Vec<_>>();
             for key in keys {
-                let is_enumerable = interp
-                    .get_own_property(module, &value, &PropertyKey::from_str(key.as_str()))?
-                    .is_some_and(|descriptor| descriptor.enumerable());
-                if !is_enumerable {
-                    continue;
-                }
                 let child_node = node
                     .children
                     .iter()
@@ -668,7 +744,18 @@ pub fn internalize_json_property(
     // primitive's original source text (containers get an empty context).
     let context = js_runtime::object::ObjectData::new_handle();
     context.borrow_mut().proto = interp.object_prototype();
-    if let Some(source) = &node.source {
+    // The source is reported ONLY while the parsed value is still in place:
+    // a reviver that overwrites `this[key]` (Set) replaces the property's
+    // value, and the replacement carries no source (node: forward-modified
+    // properties see `context.source === undefined`). Value equality against
+    // a re-parse of the source text decides this without threading parsed
+    // Values (which the GC cannot track) through the source tree.
+    let source_still_valid = node
+        .source
+        .as_ref()
+        .and_then(|source| parse_json_intrinsic(source, None, None).ok())
+        .is_some_and(|parsed| crate::interp::same_value_runtime(&parsed, &value));
+    if let Some(source) = node.source.as_ref().filter(|_| source_still_valid) {
         context.borrow_mut().insert_string_property(
             "source".into(),
             PropertyDescriptor::Data {
@@ -920,7 +1007,11 @@ impl JsonParser {
         let s: String = self.chars[start..self.pos].iter().collect();
         s.parse::<f64>()
             .map(|n| {
-                if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 {
+                // -0 must survive (SameValue-observable); the Integer tag
+                // cannot encode its sign.
+                if n == 0.0 {
+                    Value::number(n)
+                } else if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 {
                     Value::integer(n as i32)
                 } else {
                     Value::number(n)
@@ -956,6 +1047,11 @@ impl JsonParser {
                     }
                     _ => return Err("bad escape".into()),
                 },
+                // ECMA-404 JSONString: a raw code unit below 0x20 must be
+                // escaped; a literal control character is a syntax error.
+                Some(c) if (c as u32) < 0x20 => {
+                    return Err("unescaped control character in string".into())
+                }
                 Some(c) => out.push(c),
             }
         }

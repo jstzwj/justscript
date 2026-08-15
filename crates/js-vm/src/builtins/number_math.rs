@@ -650,20 +650,54 @@ pub fn math_sign(n: f64) -> Value {
     }
 }
 
-pub fn parse_int(args: &[Value]) -> Value {
-    let s = args.get(0).map(to_string).unwrap_or_default();
-    let radix = arg_int(args, 1).filter(|&r| r != 0);
-    let n = parse_int_impl(s.trim(), radix);
-    match n {
+/// Observable ToNumber (§7.1.4): ToPrimitive(number hint) then the primitive
+/// conversion. Symbol/BigInt surface their TypeError here, and every user
+/// `@@toPrimitive`/`valueOf` call happens on the interpreter, in order.
+pub fn to_number_observable(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<Value, InterpError> {
+    let prim = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+    crate::interp::to_number_of_primitive(&prim)
+}
+
+/// `%parseInt%` / `%Number.parseInt%` (§19.3.6.1): observable
+/// ToPrimitive→ToString on the input, observable ToInt32 on the radix, then
+/// the shared trimmed-prefix scan.
+pub fn parse_int(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<Value, InterpError> {
+    let input = args.first().cloned().unwrap_or_else(Value::undefined);
+    // inputString = ToString(string): ToPrimitive with the STRING hint, so
+    // toString runs before valueOf on an ordinary object.
+    let prim = interp.to_primitive(module, input, crate::interp::ToPrimitiveHint::String)?;
+    let s = crate::interp::to_string_of_primitive(&prim)?;
+    // R = ToInt32(radix); an absent/undefined radix is the sentinel 0 (= 10).
+    let radix = match args.get(1) {
+        Some(v) if !v.is_undefined() => {
+            crate::interp::to_int32(&to_number_observable(interp, module, v.clone())?)
+        }
+        _ => 0,
+    };
+    let t = s.trim_matches(js_runtime::value::is_str_white_space);
+    Ok(match parse_int_impl(t, radix) {
+        // -0 must survive: `parseInt("-0")` is Number -0, and the Integer
+        // representation cannot encode its sign.
+        Some(n) if n == 0.0 => Value::number(n),
         Some(n) if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 => {
             Value::integer(n as i32)
         }
         Some(n) => Value::number(n),
         None => Value::number(f64::NAN),
-    }
+    })
 }
 
-pub fn parse_int_impl(s: &str, radix: Option<i32>) -> Option<f64> {
+/// `R` follows §19.3.6.1 steps 5-8: 0 means "unspecified" (base 10, strip
+/// `0x`), 16 keeps the prefix, everything else must be 2..=36 and never strips.
+pub fn parse_int_impl(s: &str, radix: i32) -> Option<f64> {
     let mut chars = s.chars().peekable();
     let mut sign = 1.0;
     if matches!(chars.peek(), Some('+')) {
@@ -672,17 +706,15 @@ pub fn parse_int_impl(s: &str, radix: Option<i32>) -> Option<f64> {
         sign = -1.0;
         chars.next();
     }
-    let mut base = radix.unwrap_or(10) as u32;
-    if base == 16 || (radix.is_none() && matches!(chars.peek(), Some('0'))) {
-        // Allow `0x` prefix only when base 16 (or unspecified leading-0 → still
-        // decimal in modern JS, but accept 0x for base 16).
-    }
-    if (base == 16 || radix.is_none()) && chars.peek() == Some(&'0') {
+    let strip_prefix = radix == 0 || radix == 16;
+    let mut base = if radix == 0 { 10 } else { radix } as u32;
+    if strip_prefix && chars.peek() == Some(&'0') {
         let mut clone = chars.clone();
         clone.next();
         if matches!(clone.peek(), Some('x') | Some('X')) {
             chars.next();
             chars.next();
+            // §19.3.6.1 step 11a: stripping the prefix forces R = 16.
             base = 16;
         }
     }
@@ -709,33 +741,85 @@ pub fn parse_int_impl(s: &str, radix: Option<i32>) -> Option<f64> {
     }
 }
 
-pub fn parse_float(args: &[Value]) -> Value {
-    let s = args.get(0).map(to_string).unwrap_or_default();
-    let trimmed = s.trim_start();
-    // Parse the longest valid float prefix.
-    let end = trimmed
-        .char_indices()
-        .take_while(|(_, c)| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E'))
-        .last()
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    let candidate = &trimmed[..end];
-    match candidate.parse::<f64>() {
-        Ok(n) => {
-            if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 {
-                Value::integer(n as i32)
-            } else {
-                Value::number(n)
-            }
+/// `%parseFloat%` / `%Number.parseFloat%` (§19.3.7.1): observable
+/// ToPrimitive→ToString, then the longest prefix matching
+/// `StrDecimalLiteral` (only leading whitespace is trimmed).
+pub fn parse_float(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<Value, InterpError> {
+    let input = args.first().cloned().unwrap_or_else(Value::undefined);
+    // ToString(string): ToPrimitive with the STRING hint (toString first).
+    let prim = interp.to_primitive(module, input, crate::interp::ToPrimitiveHint::String)?;
+    let s = crate::interp::to_string_of_primitive(&prim)?;
+    let t = s.trim_start_matches(js_runtime::value::is_str_white_space);
+    Ok(match parse_float_prefix(t) {
+        Some(n) if n == 0.0 => Value::number(n),
+        Some(n) if n.fract() == 0.0 && n.is_finite() && n.abs() < i32::MAX as f64 => {
+            Value::integer(n as i32)
         }
-        Err(_) => {
-            if trimmed.starts_with("Infinity") {
-                Value::number(f64::INFINITY)
-            } else {
-                Value::number(f64::NAN)
-            }
+        Some(n) => Value::number(n),
+        None => Value::number(f64::NAN),
+    })
+}
+
+/// Longest-prefix scan of `StrDecimalLiteral`:
+/// `[+-] ( Infinity | DecimalDigits [. DecimalDigits?] | . DecimalDigits ) [e[+-]DecimalDigits]`.
+/// An exponent whose digits never materialize is rolled back ("1e" → 1,
+/// "1e+" → 1). The candidate keeps its sign character (Rust's `parse`
+/// accepts a leading '+'/'-'), so no sign is re-applied afterwards.
+pub fn parse_float_prefix(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut sign = 1.0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        if bytes[i] == b'-' {
+            sign = -1.0;
+        }
+        i += 1;
+    }
+    if s[i..].starts_with("Infinity") {
+        return Some(sign * f64::INFINITY);
+    }
+    let start_digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_len = i - start_digits;
+    let mut frac_len = 0;
+    if i < bytes.len() && bytes[i] == b'.' {
+        let frac_start = i + 1;
+        let mut j = frac_start;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        frac_len = j - frac_start;
+        // Consume the '.' only when it contributes: "1." keeps the dot as part
+        // of the literal, while ".x" (no digits at all) rolls it back.
+        if int_len > 0 || frac_len > 0 {
+            i = j;
         }
     }
+    if int_len == 0 && frac_len == 0 {
+        return None;
+    }
+    // Exponent part: valid only when at least one digit follows; otherwise the
+    // prefix ends before the 'e'.
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let exp_digits = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_digits {
+            i = j;
+        }
+    }
+    s[..i].parse::<f64>().ok()
 }
 
 /// Parse a JSON text into a [`Value`] using the engine's intrinsic JSON parser
@@ -771,21 +855,124 @@ pub fn num_to_fixed(
     ))))
 }
 
-pub fn num_to_exponential(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
+pub fn num_to_exponential(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
     let number = this_wrapper_value(this, js_runtime::object::PrimitiveBrand::Number)?;
     let n = arg_f64(&[number], 0).unwrap_or(f64::NAN);
-    let digits = arg_int(args, 0).unwrap_or(0).max(0) as usize;
+    // §21.1.3.3 step 3: the fractionDigits conversion happens BEFORE the
+    // non-finite shortcut, so a throwing/coercing argument is observable even
+    // for NaN/Infinity receivers.
+    let digits = match args.first().filter(|value| !value.is_undefined()) {
+        Some(value) => Some(to_integer_or_infinity(interp, module, value.clone())?),
+        None => None,
+    };
     if !n.is_finite() {
         return Ok(NativeResult::Value(Value::string(format_number_simple(n))));
     }
-    let raw = format!("{:.*e}", digits, n);
-    let (mantissa, exponent) = raw
-        .split_once('e')
-        .expect("Rust exponential formatting always contains an exponent");
-    let exponent = exponent.parse::<i32>().unwrap_or(0);
-    Ok(NativeResult::Value(Value::string(format!(
-        "{mantissa}e{exponent:+}"
-    ))))
+    let Some(digits) = digits else {
+        // Undefined fractionDigits: the shortest round-trip mantissa (the
+        // exponent form of Number::toString). −0 loses its sign ("0e+0").
+        let n = if n == 0.0 { 0.0 } else { n };
+        let raw = format!("{n:e}");
+        let (mantissa, exponent) = raw
+            .split_once('e')
+            .expect("Rust exponential formatting always contains an exponent");
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        return Ok(NativeResult::Value(Value::string(format!(
+            "{mantissa}e{exponent:+}"
+        ))));
+    };
+    if !(0.0..=100.0).contains(&digits) {
+        return Err(InterpError::Throw(range_error_value(
+            "fractionDigits must be between 0 and 100",
+        )));
+    }
+    let text = format_exponential_decimal(n, digits as usize);
+    Ok(NativeResult::Value(Value::string(text)))
+}
+
+/// Exact decimal `s × 10^d` with `fraction_digits + 1` significant digits,
+/// half-up rounding (§21.1.3.3: "if there are two such possible values, choose
+/// the larger" — NOT Rust's ties-to-even, so (25).toExponential(0) = "3e+1").
+/// Same BigInt approach as `format_fixed_decimal`, but rounded by significant
+/// digits: a log10 estimate of the decimal exponent may be off by one, which
+/// the digit-count normalization below repairs (re-rounding on scale-down, so
+/// no carry is ever lost).
+pub fn format_exponential_decimal(number: f64, fraction_digits: usize) -> String {
+    debug_assert!(number.is_finite());
+    let negative = number.is_sign_negative() && number != 0.0;
+    let body = |text: String| if negative { format!("-{text}") } else { text };
+    if number == 0.0 {
+        return body(if fraction_digits == 0 {
+            "0e+0".to_string()
+        } else {
+            format!("0.{}e+0", "0".repeat(fraction_digits))
+        });
+    }
+    let big = |v: i64| js_runtime::value::JsBigInt::from_i64(v);
+    let pow = |base: i64, exp: u32| {
+        big(base)
+            .pow(&big(exp as i64))
+            .expect("exponent bounded by binary64 range")
+    };
+
+    let bits = number.abs().to_bits();
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    let (mantissa, exponent) = if exponent_bits == 0 {
+        (fraction, -1074i32)
+    } else {
+        (fraction | (1_u64 << 52), exponent_bits - 1023 - 52)
+    };
+
+    // s ≈ |x| / 10^d with d the estimated decimal exponent minus the wanted
+    // fraction digits; num/den is the exact integer ratio of that quotient.
+    let mut d = number.abs().log10().floor() as i32 - fraction_digits as i32;
+    let t = -d;
+    let e2 = exponent + t;
+    let mut num = big(mantissa as i64);
+    let mut den = big(1);
+    if t >= 0 {
+        num = num.mul(&pow(5, t as u32));
+    } else {
+        den = den.mul(&pow(5, (-t) as u32));
+    }
+    if e2 >= 0 {
+        num = num.shl(&big(e2 as i64)).expect("bounded");
+    } else {
+        den = den.shl(&big((-e2) as i64)).expect("bounded");
+    }
+    let (quotient, remainder) = num
+        .div_rem(&den)
+        .expect("denominator is non-zero");
+    let round_up =
+        remainder.mul(&big(2)).cmp_signed(&den) != std::cmp::Ordering::Less;
+    let mut s = if round_up { quotient.add(&big(1)) } else { quotient };
+    let wanted = fraction_digits + 1;
+    // Repair an off-by-one (or more) exponent estimate by digit count.
+    while s.0.len() > wanted {
+        s = s
+            .add(&big(5))
+            .div_rem(&big(10))
+            .expect("non-zero divisor")
+            .0;
+        d += 1;
+    }
+    while s.0.len() < wanted {
+        s = s.mul(&big(10));
+        d -= 1;
+    }
+    let digits = s.0;
+    let mantissa_text = if fraction_digits == 0 {
+        digits
+    } else {
+        format!("{}.{}", &digits[..1], &digits[1..])
+    };
+    body(format!("{mantissa_text}e{:+}", d + fraction_digits as i32))
 }
 
 pub fn num_to_precision(
@@ -918,6 +1105,58 @@ pub fn num_is_integer(args: &[Value]) -> bool {
     match args.get(0).map(|v| v.data().clone()) {
         Some(ValueData::Integer(_)) => true,
         Some(ValueData::Number(n)) if n.fract() == 0.0 && n.is_finite() => true,
+        _ => false,
+    }
+}
+
+/// `isFinite(number)` (§19.5.3): observable ToNumber, then the finite test.
+pub fn global_is_finite(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<Value, InterpError> {
+    let input = args.first().cloned().unwrap_or_else(Value::undefined);
+    let n = to_number_observable(interp, module, input)?;
+    Ok(Value::boolean(
+        crate::interp::num_f64(&n).is_finite(),
+    ))
+}
+
+/// `isNaN(number)` (§19.5.2): observable ToNumber, then the NaN test.
+pub fn global_is_nan(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<Value, InterpError> {
+    let input = args.first().cloned().unwrap_or_else(Value::undefined);
+    let n = to_number_observable(interp, module, input)?;
+    Ok(Value::boolean(crate::interp::num_f64(&n).is_nan()))
+}
+
+/// `Number.isFinite` (§21.1.2.2): NO coercion — a non-Number argument is false.
+pub fn num_is_finite(args: &[Value]) -> bool {
+    matches!(
+        args.first().map(|v| v.data().clone()),
+        Some(ValueData::Integer(_)) | Some(ValueData::Number(_))
+    ) && crate::interp::num_f64(args.first().unwrap()).is_finite()
+}
+
+/// `Number.isNaN` (§21.1.2.3): NO coercion — a non-Number argument is false.
+pub fn num_is_nan(args: &[Value]) -> bool {
+    matches!(
+        args.first().map(|v| v.data().clone()),
+        Some(ValueData::Integer(_)) | Some(ValueData::Number(_))
+    ) && crate::interp::num_f64(args.first().unwrap()).is_nan()
+}
+
+/// `Number.isSafeInteger` (§21.1.2.4): NO coercion; integral Number with
+/// |n| ≤ 2**53 - 1.
+pub fn num_is_safe_integer(args: &[Value]) -> bool {
+    match args.first().map(|v| v.data().clone()) {
+        Some(ValueData::Integer(_)) => true,
+        Some(ValueData::Number(n)) => {
+            n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0
+        }
         _ => false,
     }
 }

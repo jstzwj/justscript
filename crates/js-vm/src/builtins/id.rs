@@ -951,4 +951,6 @@ pub const ERROR_STACK_GET: u16 = 778;
 pub const ERROR_STACK_SET: u16 = 779;
 /// `get [Symbol.species]` — shared by every species-bearing constructor.
 pub const SPECIES_GETTER: u16 = 780;
-pub const COUNT: u16 = 781;
+/// `Number.isSafeInteger` (§21.1.2.4).
+pub const NUM_IS_SAFE_INTEGER: u16 = 781;
+pub const COUNT: u16 = 782;

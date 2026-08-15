@@ -38,14 +38,16 @@ pub fn object_from_entries(
                 return Err(error);
             }
         };
-        // Any failure below must close the iterator (IfAbruptCloseIterator).
-        let entry = match interp.to_object_value(&entry_value) {
-            Ok(entry) => entry,
-            Err(error) => {
-                interp.iterator_close_on_abrupt(module, &iterator);
-                return Err(error);
-            }
-        };
+        // §20.4.1.9 step 5.c: an entry that is not an Object is a TypeError
+        // (NOT ToObject — a primitive string must not be indexed), and the
+        // iterator is closed first (IfAbruptCloseIterator).
+        if !entry_value.is_object() {
+            interp.iterator_close_on_abrupt(module, &iterator);
+            return Err(InterpError::Throw(type_error_value(
+                "Object.fromEntries entry must be an object",
+            )));
+        }
+        let entry = entry_value;
         let define = (|| -> Result<(), InterpError> {
             let key =
                 interp.get_property_value(module, &entry, &Value::string("0"), &entry)?;
@@ -239,9 +241,11 @@ pub fn object_prototype_query(
     args: &[Value],
     enumerable: bool,
 ) -> Result<NativeResult, InterpError> {
-    let object = interp.to_object(this)?;
+    // §20.1.3.2 / §20.1.3.4: ToPropertyKey runs BEFORE ToObject(this), so a
+    // throwing key conversion is observable even for a nullish receiver.
     let key = args.first().cloned().unwrap_or_else(Value::undefined);
     let key = interp.to_property_key_value(module, key)?;
+    let object = interp.to_object(this)?;
     let property_key = match key.data() {
         ValueData::Symbol(symbol) => PropertyKey::Symbol(symbol.clone()),
         _ => PropertyKey::String(crate::interp::prop_name(&key)),
@@ -283,13 +287,16 @@ pub fn object_proto_is_prototype_of(
     this: &Value,
     value: Option<&Value>,
 ) -> Result<bool, InterpError> {
+    // ES2022+ order: a non-Object argument returns false BEFORE the
+    // ToObject(this) coercion (so `isPrototypeOf.call(null, undefined)` is
+    // false, not a TypeError).
+    let Some(mut current) = value.and_then(crate::interp::obj_as_object).cloned() else {
+        return Ok(false);
+    };
     let receiver = interp.to_object(this)?;
     let prototype = crate::interp::obj_as_object(&receiver)
         .expect("ToObject must return an object")
         .clone();
-    let Some(mut current) = value.and_then(crate::interp::obj_as_object).cloned() else {
-        return Ok(false);
-    };
     let mut seen = HashSet::new();
     loop {
         let Some(parent) = current
@@ -1159,105 +1166,161 @@ pub fn object_own_keys(
     )))
 }
 
-pub fn object_freeze(args: &[Value]) -> Result<NativeResult, InterpError> {
+/// §20.1.2.5 Object.freeze / §20.1.2.17 Object.seal — SetIntegrityLevel with
+/// fully observable internal-method calls: [[PreventExtensions]] (trap),
+/// [[OwnPropertyKeys]] (trap), [[GetOwnProperty]] + [[DefineOwnProperty]] per
+/// key (traps). A `false` [[PreventExtensions]] surfaces as a TypeError.
+pub fn object_freeze(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    freeze: bool,
+) -> Result<NativeResult, InterpError> {
     let target = args.first().cloned().unwrap_or_else(Value::undefined);
-    if crate::interp::obj_as_object(&target).is_some_and(|object| {
+    if !target.is_object() {
+        // Freeze/seal return a non-Object argument unchanged.
+        return Ok(NativeResult::Value(target));
+    }
+    let ok = set_integrity_level(interp, module, &target, freeze)?;
+    if !ok {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot freeze or seal: extensions could not be prevented",
+        )));
+    }
+    Ok(NativeResult::Value(target))
+}
+
+/// §8.1.2.2 SetIntegrityLevel ( O, level ). `freeze` selects "frozen" over
+/// "sealed" (sealed keeps data properties writable).
+pub fn set_integrity_level(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    target: &Value,
+    freeze: bool,
+) -> Result<bool, InterpError> {
+    if crate::interp::obj_as_object(target).is_some_and(|object| {
         object
             .borrow()
             .module_namespace
             .as_ref()
             .is_some_and(|namespace| !namespace.is_empty())
     }) {
-        return Err(InterpError::Throw(type_error_value(
-            "module namespace exports cannot be made non-writable",
-        )));
+        return Ok(false);
     }
-    if let Some(object) = crate::interp::obj_as_object(&target) {
-        let mut object = object.borrow_mut();
-        object.non_extensible = true;
-        for descriptor in object.properties.values_mut() {
-            match descriptor {
-                PropertyDescriptor::Data { attr, .. } => {
-                    attr.writable = false;
-                    attr.configurable = false;
-                }
-                PropertyDescriptor::Accessor { attr, .. } => attr.configurable = false,
-            }
-        }
-        for descriptor in object.symbol_properties.values_mut() {
-            match descriptor {
-                PropertyDescriptor::Data { attr, .. } => {
-                    attr.writable = false;
-                    attr.configurable = false;
-                }
-                PropertyDescriptor::Accessor { attr, .. } => attr.configurable = false,
+    // Step 1: [[PreventExtensions]] — a Proxy trap runs; a `false` result
+    // fails the whole operation.
+    if !interp.prevent_extensions_value(module, target)? {
+        return Ok(false);
+    }
+    // ES2025: a TypedArray over a resizable ArrayBuffer refuses the frozen
+    // integrity level outright (its indexed width is not fixed, even at zero
+    // length) — Object.freeze observes a TypeError.
+    if freeze {
+        if let Some(view) = crate::interp::obj_as_object(target)
+            .and_then(|object| object.borrow().typed_array.clone())
+        {
+            if view.storage.borrow().max_byte_length.is_some() {
+                return Ok(false);
             }
         }
     }
-    Ok(NativeResult::Value(target))
+    // Step 3: [[OwnPropertyKeys]] — a Proxy's ownKeys trap runs (and its
+    // returned order drives the per-key defineProperty trap order).
+    let keys = interp.own_property_keys(module, target)?;
+    for key in keys {
+        let key_value = match &key {
+            PropertyKey::String(name) => Value::string(name.clone()),
+            PropertyKey::Symbol(symbol) => Value::symbol(symbol.clone()),
+        };
+        // Freeze consults [[GetOwnProperty]] to know whether to clear
+        // writability; seal defines {configurable:false} unconditionally.
+        let descriptor = if freeze {
+            interp.get_own_property(module, target, &key)?
+        } else {
+            None
+        };
+        let record = DescriptorRecord {
+            descriptor: PropertyDescriptor::Data {
+                value: descriptor
+                    .as_ref()
+                    .map(|d| match d {
+                        PropertyDescriptor::Data { value, .. } => value.clone(),
+                        PropertyDescriptor::Accessor { .. } => Value::undefined(),
+                    })
+                    .unwrap_or_else(Value::undefined),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: descriptor
+                        .as_ref()
+                        .is_some_and(|d| d.enumerable()),
+                    configurable: false,
+                },
+            },
+            presence: Presence {
+                value: false,
+                writable: freeze && descriptor.as_ref().is_some_and(|d| d.is_data()),
+                get: false,
+                set: false,
+                enumerable: false,
+                configurable: true,
+            },
+        };
+        // [[DefineOwnProperty]] with the partial record — a Proxy's
+        // defineProperty trap observes each key in order.
+        object_define_property_record(interp, module, target.clone(), key_value, record, true)?;
+    }
+    Ok(true)
 }
 
-pub fn object_is_frozen(args: &[Value]) -> bool {
-    let Some(target) = args.first() else {
-        return true;
-    };
-    let Some(object) = crate::interp::obj_as_object(target) else {
-        return true;
-    };
-    let object = object.borrow();
-    object.non_extensible
-        && object
-            .module_namespace
-            .as_ref()
-            .is_none_or(|namespace| namespace.is_empty())
-        && object
-            .properties
-            .values()
-            .chain(object.symbol_properties.values())
-            .all(|descriptor| match descriptor {
-                PropertyDescriptor::Data { attr, .. } => !attr.configurable && !attr.writable,
-                PropertyDescriptor::Accessor { attr, .. } => !attr.configurable,
-            })
-}
-
-pub fn object_seal(args: &[Value]) -> Result<NativeResult, InterpError> {
+/// §20.1.2.12 Object.isFrozen / §20.1.2.19 Object.isSealed — TestIntegrityLevel
+/// with observable [[IsExtensible]]/[[OwnPropertyKeys]]/[[GetOwnProperty]].
+pub fn object_is_frozen(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+    frozen: bool,
+) -> bool {
     let target = args.first().cloned().unwrap_or_else(Value::undefined);
-    if let Some(object) = crate::interp::obj_as_object(&target) {
-        let mut object = object.borrow_mut();
-        object.non_extensible = true;
-        for descriptor in object.properties.values_mut() {
-            match descriptor {
-                PropertyDescriptor::Data { attr, .. }
-                | PropertyDescriptor::Accessor { attr, .. } => attr.configurable = false,
-            }
+    if !target.is_object() {
+        // A non-Object argument is vacuously frozen/sealed.
+        return true;
+    }
+    test_integrity_level(interp, module, &target, frozen)
+        .unwrap_or(false)
+}
+
+/// §8.1.2.3 TestIntegrityLevel. An abrupt completion from a trap propagates
+/// through the caller as a throw (the boolean entry point surfaces Ok only).
+pub fn test_integrity_level(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    target: &Value,
+    frozen: bool,
+) -> Result<bool, InterpError> {
+    // Step 2: extensible ⇒ neither frozen nor sealed. [[IsExtensible]] is
+    // observable through a Proxy trap.
+    if interp.is_extensible_value(module, target)? {
+        return Ok(false);
+    }
+    // Step 3: every own property must be non-configurable (sealed) and, for
+    // frozen, data properties must also be non-writable.
+    let keys = interp.own_property_keys(module, target)?;
+    for key in keys {
+        let Some(descriptor) = interp.get_own_property(module, target, &key)? else {
+            continue;
+        };
+        if descriptor.configurable() {
+            return Ok(false);
         }
-        for descriptor in object.symbol_properties.values_mut() {
-            match descriptor {
-                PropertyDescriptor::Data { attr, .. }
-                | PropertyDescriptor::Accessor { attr, .. } => attr.configurable = false,
+        if frozen {
+            if let PropertyDescriptor::Data { attr, .. } = &descriptor {
+                if attr.writable {
+                    return Ok(false);
+                }
             }
         }
     }
-    Ok(NativeResult::Value(target))
-}
-
-pub fn object_is_sealed(args: &[Value]) -> bool {
-    let Some(target) = args.first() else {
-        return true;
-    };
-    let Some(object) = crate::interp::obj_as_object(target) else {
-        return true;
-    };
-    let object = object.borrow();
-    object.non_extensible
-        && object
-            .properties
-            .values()
-            .chain(object.symbol_properties.values())
-            .all(|descriptor| match descriptor {
-                PropertyDescriptor::Data { attr, .. }
-                | PropertyDescriptor::Accessor { attr, .. } => !attr.configurable,
-            })
+    Ok(true)
 }
 
 /// The Reflect operations (§27.1) throw TypeError if `target` is not an
