@@ -408,6 +408,23 @@ impl Trace for JsFunction {
             v.visit_value(&st.resolve);
             v.visit_object(&st.result);
         }
+        if let Some(e) = &self.promise_all_keyed {
+            let st = e.state.borrow();
+            v.visit_value_slice(&st.keys);
+            v.visit_value_slice(&st.values);
+            v.visit_value(&st.resolve);
+        }
+        if let Some(e) = &self.from_async {
+            let st = e.state.borrow();
+            v.visit_value(&st.iterator);
+            v.visit_value(&st.next_method);
+            v.visit_value(&st.items);
+            v.visit_value(&st.a);
+            v.visit_value(&st.mapper);
+            v.visit_value(&st.this_arg);
+            v.visit_value(&st.resolve);
+            v.visit_value(&st.reject);
+        }
         if let Some(t) = &self.bound_target {
             v.visit_value(t);
         }

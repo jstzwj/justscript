@@ -829,6 +829,11 @@ pub struct JsFunction {
     pub promise_all_settled: Option<crate::object::PromiseAllSettledElement>,
     /// Internal closure state for a Promise.any reject-element function.
     pub promise_any: Option<crate::object::PromiseAnyElement>,
+    /// Internal closure state for a Promise.allKeyed/allSettledKeyed
+    /// resolve/reject-element function (PerformPromiseAllKeyed).
+    pub promise_all_keyed: Option<crate::object::PromiseAllKeyedElement>,
+    /// Internal continuation state for an `Array.fromAsync` resume element.
+    pub from_async: Option<crate::object::FromAsyncElement>,
     /// Bound-function internal slots.
     pub bound_target: Option<Box<Value>>,
     pub bound_this: Option<Box<Value>>,
@@ -930,6 +935,8 @@ impl JsFunction {
             promise_all_resolve: None,
             promise_all_settled: None,
             promise_any: None,
+            promise_all_keyed: None,
+            from_async: None,
             bound_target: None,
             bound_this: None,
             bound_args: Vec::new(),

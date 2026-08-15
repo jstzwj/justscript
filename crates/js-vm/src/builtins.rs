@@ -940,7 +940,30 @@ pub mod id {
     pub const SET_IS_DISJOINT_FROM: u16 = 755;
     pub const SET_IS_SUBSET_OF: u16 = 756;
     pub const SET_IS_SUPERSET_OF: u16 = 757;
-    pub const COUNT: u16 = 760;
+    // ES2025 Uint8Array base64/hex conversions (uint8array-base64, Stage 4):
+    // `fromBase64`/`fromHex` are statics on the %Uint8Array% constructor, the
+    // other four live ONLY on %Uint8Array.prototype% (ValidateUint8Array
+    // rejects every other typed-array kind).
+    pub const U8_TO_BASE64: u16 = 760;
+    pub const U8_TO_HEX: u16 = 761;
+    pub const U8_SET_FROM_BASE64: u16 = 762;
+    pub const U8_SET_FROM_HEX: u16 = 763;
+    pub const U8_FROM_BASE64: u16 = 764;
+    pub const U8_FROM_HEX: u16 = 765;
+    // await-dictionary (Stage 3): Promise.allKeyed / Promise.allSettledKeyed
+    // and their shared PerformPromiseAllKeyed element functions.
+    pub const PROMISE_ALL_KEYED: u16 = 766;
+    pub const PROMISE_ALL_SETTLED_KEYED: u16 = 767;
+    pub const PROMISE_ALL_KEYED_FULFILLED: u16 = 768;
+    pub const PROMISE_ALL_KEYED_REJECTED: u16 = 769;
+    // Array.fromAsync (Stage 4) and its promise-resume continuation elements.
+    pub const ARRAY_FROM_ASYNC: u16 = 770;
+    pub const FROM_ASYNC_ON_FULFILLED: u16 = 771;
+    pub const FROM_ASYNC_ON_REJECTED: u16 = 772;
+    // ES2025 json-parse-with-source: JSON.rawJSON / JSON.isRawJSON.
+    pub const JSON_RAW_JSON: u16 = 773;
+    pub const JSON_IS_RAW_JSON: u16 = 774;
+    pub const COUNT: u16 = 775;
 }
 
 fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
@@ -1257,6 +1280,37 @@ impl Builtin {
             }
             SET_IS_SUPERSET_OF => {
                 return set_operation(interp, module, &this, args, SetOp::IsSupersetOf)
+            }
+            U8_TO_BASE64 => return u8_to_base64(interp, module, &this, &args),
+            U8_TO_HEX => return u8_to_hex(&this),
+            U8_SET_FROM_BASE64 => return u8_set_from_base64(interp, module, &this, &args),
+            U8_SET_FROM_HEX => return u8_set_from_hex(interp, module, &this, &args),
+            U8_FROM_BASE64 => return u8_from_base64(interp, module, &args),
+            U8_FROM_HEX => return u8_from_hex(interp, module, &args),
+            PROMISE_ALL_KEYED => {
+                let promises = args.into_iter().next().unwrap_or_else(Value::undefined);
+                return Ok(NativeResult::Value(
+                    interp.perform_promise_all_keyed(module, this, promises, false)?,
+                ));
+            }
+            PROMISE_ALL_SETTLED_KEYED => {
+                let promises = args.into_iter().next().unwrap_or_else(Value::undefined);
+                return Ok(NativeResult::Value(
+                    interp.perform_promise_all_keyed(module, this, promises, true)?,
+                ));
+            }
+            PROMISE_ALL_KEYED_FULFILLED | PROMISE_ALL_KEYED_REJECTED => {
+                return promise_all_keyed_element(interp, module, _f, args)
+            }
+            ARRAY_FROM_ASYNC => return array_from_async(interp, module, &this, &args),
+            FROM_ASYNC_ON_FULFILLED => return from_async_resume(interp, module, _f, args, false),
+            FROM_ASYNC_ON_REJECTED => return from_async_resume(interp, module, _f, args, true),
+            JSON_RAW_JSON => return json_raw_json(interp, module, &args),
+            JSON_IS_RAW_JSON => {
+                return Ok(NativeResult::Value(Value::boolean(
+                    crate::interp::obj_as_object(args.first().unwrap_or(&Value::undefined()))
+                        .is_some_and(|object| object.borrow().is_raw_json),
+                )))
             }
             REGEXP_LEGACY_GETTER => return regexp_legacy_getter(interp, &this, _f),
             REGEXP_LEGACY_INPUT_SETTER => {
@@ -9607,6 +9661,83 @@ fn promise_all_settled_reject_element(
     Ok(NativeResult::Value(Value::undefined()))
 }
 
+/// CreateKeyedPromiseCombinatorResultObject: a **null-prototype** object with
+/// one own data property per entry, in the original OwnPropertyKeys order.
+pub(crate) fn make_keyed_result_object(entries: Vec<(Value, Value)>) -> Value {
+    let object = js_runtime::object::ObjectData::new_handle();
+    // OrdinaryObjectCreate(null): proto stays `None`.
+    for (key, value) in entries {
+        match key.data() {
+            ValueData::Symbol(symbol) => {
+                object.borrow_mut().insert_symbol_property(
+                    symbol.id,
+                    PropertyDescriptor::data(value),
+                );
+            }
+            ValueData::String(name) => {
+                object.borrow_mut().insert_string_property(
+                    name.to_string(),
+                    PropertyDescriptor::data(value),
+                );
+            }
+            _ => {}
+        }
+    }
+    Value::object(object)
+}
+
+/// The shared `Promise.allKeyed`/`allSettledKeyed` element function (spec:
+/// PerformPromiseAllKeyed onFulfilled/onRejected). The onFulfilled element
+/// writes the value (or a fulfilled `{status,value}` record in the settled
+/// variant); the onRejected element — only minted by the settled variant —
+/// writes a rejected `{status,reason}` record. allKeyed passes the capability
+/// reject directly as onRejected instead. Both elements share one
+/// [[AlreadyCalled]] guard per index.
+pub(crate) fn promise_all_keyed_element(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let element = function.promise_all_keyed.clone().ok_or_else(|| {
+        InterpError::Internal("Promise.allKeyed element lost its state".into())
+    })?;
+    let rejected = element.rejected;
+    let completed = {
+        let mut state = element.state.borrow_mut();
+        if state.already_called[element.index] {
+            None
+        } else {
+            state.already_called[element.index] = true;
+            let value = args.into_iter().next().unwrap_or_else(Value::undefined);
+            state.values[element.index] = match (state.settled_variant, rejected) {
+                (false, _) => value,
+                (true, false) => make_settled_record(interp, "fulfilled", value),
+                (true, true) => make_settled_record(interp, "rejected", value),
+            };
+            state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                InterpError::Internal("Promise.allKeyed remaining count underflowed".into())
+            })?;
+            if state.remaining == 0 {
+                let entries = state
+                    .keys
+                    .iter()
+                    .cloned()
+                    .zip(state.values.iter().cloned())
+                    .collect();
+                Some((state.resolve.clone(), entries))
+            } else {
+                None
+            }
+        }
+    };
+    if let Some((resolve, entries)) = completed {
+        let result = make_keyed_result_object(entries);
+        interp.call_value(modules, resolve, vec![result], Value::undefined())?;
+    }
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
 /// The `Promise.any` RESOLVE element function (spec
 /// CreatePromiseAnyResolveElementFunction). The first fulfillment invokes the
 /// capability resolve with the fulfilled value; because the result promise is
@@ -10993,6 +11124,1126 @@ fn typed_array_to_reversed(
         store_typed_array_element(interp, module, &target_view, index, value)?;
     }
     Ok(NativeResult::Value(target))
+}
+
+// ============================================================================
+// ES2025 Uint8Array base64/hex conversions (uint8array-base64, Stage 4).
+//
+// The pure decoding helpers mirror the spec's abstract operations one-for-one
+// (SkipAsciiWhitespace, DecodeBase64Chunk, FromBase64, FromHex): they never
+// invoke user code, so `setFromBase64`/`setFromHex` can decode the whole
+// string first and only then decide between writing the decoded prefix and
+// surfacing the recorded SyntaxError.
+// ============================================================================
+
+/// `FromBase64`'s `lastChunkHandling` option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastChunkHandling {
+    Loose,
+    Strict,
+    StopBeforePartial,
+}
+
+/// The shared `FromBase64`/`FromHex` record: `[[Read]]` (UTF-16 code units
+/// consumed), `[[Bytes]]` and `[[Error]]`.
+struct FromBytesRecord {
+    read: usize,
+    bytes: Vec<u8>,
+    error: bool,
+}
+
+/// SkipAsciiWhitespace: TAB, LF, FF, CR, SPACE only (NBSP and the Unicode
+/// space family stay illegal, unlike IsStringWellFormedUnicode whitespace).
+fn skip_ascii_whitespace(units: &[u16], mut index: usize) -> usize {
+    while index < units.len() {
+        match units[index] {
+            0x0009 | 0x000A | 0x000C | 0x000D | 0x0020 => index += 1,
+            _ => return index,
+        }
+    }
+    index
+}
+
+/// Map one validated base64/base64url code unit to its 6-bit value. Returns
+/// `None` for anything outside the requested alphabet (for `base64url` the
+/// standard `+`/`/` are rejected and `-`/`_` accepted).
+fn base64_sextet(unit: u16, url: bool) -> Option<u8> {
+    match unit {
+        0x41..=0x5A => Some((unit - 0x41) as u8),
+        0x61..=0x7A => Some((unit - 0x61 + 26) as u8),
+        0x30..=0x39 => Some((unit - 0x30 + 52) as u8),
+        0x2B if !url => Some(62),
+        0x2D if url => Some(62),
+        0x2F if !url => Some(63),
+        0x5F if url => Some(63),
+        _ => None,
+    }
+}
+
+/// DecodeBase64Chunk: `chunk[..chunk_length]` holds validated sextets; a
+/// 2-char chunk decodes to 1 byte and a 3-char chunk to 2 bytes, with the
+/// leftover bits optionally required to be zero (`throwOnExtraBits`).
+/// `Err(())` is the spec's SyntaxError.
+fn decode_base64_chunk(
+    chunk: [u8; 4],
+    chunk_length: usize,
+    throw_on_extra_bits: bool,
+) -> Result<Vec<u8>, ()> {
+    let bits = (chunk[0] as u32) << 18
+        | (chunk[1] as u32) << 12
+        | (chunk[2] as u32) << 6
+        | chunk[3] as u32;
+    let bytes = [(bits >> 16) as u8, (bits >> 8) as u8, bits as u8];
+    match chunk_length {
+        2 => {
+            if throw_on_extra_bits && bytes[1] != 0 {
+                return Err(());
+            }
+            Ok(vec![bytes[0]])
+        }
+        3 => {
+            if throw_on_extra_bits && bytes[2] != 0 {
+                return Err(());
+            }
+            Ok(vec![bytes[0], bytes[1]])
+        }
+        _ => Ok(bytes.to_vec()),
+    }
+}
+
+/// FromBase64 (string, alphabet, lastChunkHandling [, maxLength]). `read` is
+/// only advanced past chunks whose bytes were fully decoded, so
+/// `stop-before-partial` and the `maxLength` early exits report the start of
+/// the unconsumed remainder.
+fn from_base64(
+    units: &[u16],
+    url: bool,
+    handling: LastChunkHandling,
+    max_length: usize,
+) -> FromBytesRecord {
+    let length = units.len();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4];
+    let mut chunk_length = 0usize;
+    let mut read = 0usize;
+    let mut index = 0usize;
+    let error = |read: usize, bytes: Vec<u8>| FromBytesRecord {
+        read,
+        bytes,
+        error: true,
+    };
+    if max_length == 0 {
+        return FromBytesRecord {
+            read: 0,
+            bytes,
+            error: false,
+        };
+    }
+    loop {
+        index = skip_ascii_whitespace(units, index);
+        if index == length {
+            if chunk_length > 0 {
+                match handling {
+                    LastChunkHandling::StopBeforePartial => {
+                        return FromBytesRecord {
+                            read,
+                            bytes,
+                            error: false,
+                        };
+                    }
+                    LastChunkHandling::Loose => {
+                        if chunk_length == 1 {
+                            return error(read, bytes);
+                        }
+                        match decode_base64_chunk(chunk, chunk_length, false) {
+                            Ok(mut more) => bytes.append(&mut more),
+                            Err(()) => return error(read, bytes),
+                        }
+                    }
+                    LastChunkHandling::Strict => return error(read, bytes),
+                }
+            }
+            return FromBytesRecord {
+                read: length,
+                bytes,
+                error: false,
+            };
+        }
+        let unit = units[index];
+        index += 1;
+        if unit == b'=' as u16 {
+            // Padding terminates the input; only a 3+1 or 2+2 tail is valid.
+            if chunk_length < 2 {
+                return error(read, bytes);
+            }
+            index = skip_ascii_whitespace(units, index);
+            if chunk_length == 2 {
+                if index == length {
+                    // One '=' after 2 data chars decodes nothing: half a byte
+                    // of padding is missing.
+                    return match handling {
+                        LastChunkHandling::StopBeforePartial => FromBytesRecord {
+                            read,
+                            bytes,
+                            error: false,
+                        },
+                        _ => error(read, bytes),
+                    };
+                }
+                if units[index] == b'=' as u16 {
+                    index = skip_ascii_whitespace(units, index + 1);
+                }
+            }
+            if index < length {
+                return error(read, bytes);
+            }
+            let throw_on_extra_bits = handling == LastChunkHandling::Strict;
+            return match decode_base64_chunk(chunk, chunk_length, throw_on_extra_bits) {
+                Ok(mut more) => {
+                    bytes.append(&mut more);
+                    FromBytesRecord {
+                        read: length,
+                        bytes,
+                        error: false,
+                    }
+                }
+                Err(()) => error(read, bytes),
+            };
+        }
+        let Some(sextet) = base64_sextet(unit, url) else {
+            return error(read, bytes);
+        };
+        chunk[chunk_length] = sextet;
+        chunk_length += 1;
+        let remaining = max_length - bytes.len();
+        if (remaining == 1 && chunk_length == 2) || (remaining == 2 && chunk_length == 3) {
+            // A partial chunk would decode to more bytes than maxLength
+            // allows: stop with the completed prefix.
+            return FromBytesRecord {
+                read,
+                bytes,
+                error: false,
+            };
+        }
+        if chunk_length == 4 {
+            match decode_base64_chunk(chunk, 4, false) {
+                Ok(mut more) => bytes.append(&mut more),
+                Err(()) => return error(read, bytes),
+            }
+            chunk_length = 0;
+            read = index;
+            if bytes.len() == max_length {
+                return FromBytesRecord {
+                    read,
+                    bytes,
+                    error: false,
+                };
+            }
+        }
+    }
+}
+
+/// FromHex (string [, maxLength]). Odd-length input fails before any byte is
+/// produced; a non-hexit pair fails at its own offset, keeping earlier bytes.
+fn from_hex(units: &[u16], max_length: usize) -> FromBytesRecord {
+    fn hex_value(unit: u16) -> Option<u8> {
+        match unit {
+            0x30..=0x39 => Some((unit - 0x30) as u8),
+            0x41..=0x46 => Some((unit - 0x41 + 10) as u8),
+            0x61..=0x66 => Some((unit - 0x61 + 10) as u8),
+            _ => None,
+        }
+    }
+    let length = units.len();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut read = 0usize;
+    if length % 2 != 0 {
+        return FromBytesRecord {
+            read,
+            bytes,
+            error: true,
+        };
+    }
+    while read < length && bytes.len() < max_length {
+        let (hi, lo) = (hex_value(units[read]), hex_value(units[read + 1]));
+        match (hi, lo) {
+            (Some(hi), Some(lo)) => {
+                bytes.push(hi * 16 + lo);
+                read += 2;
+            }
+            _ => {
+                return FromBytesRecord {
+                    read,
+                    bytes,
+                    error: true,
+                }
+            }
+        }
+    }
+    FromBytesRecord {
+        read,
+        bytes,
+        error: false,
+    }
+}
+
+/// ValidateUint8Array: the receiver must be a typed array of exactly the
+/// Uint8Array kind with an in-bounds (non-detached) view. `write` additionally
+/// rejects immutable backing buffers, mirroring ValidateTypedArray(~write~)
+/// — before any argument coercion, so option getters never observe an
+/// incompatible receiver.
+fn validate_uint8_array(this: &Value, write: bool) -> Result<(TypedArrayData, usize), InterpError> {
+    let view = crate::interp::obj_as_object(this)
+        .and_then(|object| object.borrow().typed_array.clone())
+        .ok_or_else(|| {
+            InterpError::Throw(type_error_value(
+                "Receiver must be a Uint8Array instance",
+            ))
+        })?;
+    if view.kind != TypedArrayKind::Uint8 {
+        return Err(InterpError::Throw(type_error_value(
+            "Receiver must be a Uint8Array instance",
+        )));
+    }
+    let length = view.current_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value("TypedArray is detached or out of bounds"))
+    })?;
+    if write && view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot write to an immutable buffer",
+        )));
+    }
+    Ok((view, length))
+}
+
+/// GetUint8ArrayBytes: the len bytes at the view's byteOffset.
+fn get_uint8_array_bytes(view: &TypedArrayData, length: usize) -> Vec<u8> {
+    let storage = view.storage.borrow();
+    storage.bytes[view.byte_offset..view.byte_offset + length].to_vec()
+}
+
+/// SetUint8ArrayBytes: write decoded bytes at the view's byteOffset.
+fn set_uint8_array_bytes(view: &TypedArrayData, bytes: &[u8]) {
+    let mut storage = view.storage.borrow_mut();
+    storage.bytes[view.byte_offset..view.byte_offset + bytes.len()].copy_from_slice(bytes);
+}
+
+/// GetOptionsObject + the `alphabet` read. Returns `(url, opts)` where `opts`
+/// is kept for the subsequent `lastChunkHandling`/`omitPadding` reads.
+fn get_options_object<'v>(
+    _interp: &mut Interpreter,
+    _module: &BytecodeGraph<'_>,
+    options: Option<&'v Value>,
+) -> Result<Option<&'v Value>, InterpError> {
+    match options {
+        None => Ok(None),
+        Some(value) if matches!(value.data(), ValueData::Undefined) => Ok(None),
+        Some(value) if value.is_object() => Ok(Some(value)),
+        Some(_) => Err(InterpError::Throw(type_error_value(
+            "options must be an object",
+        ))),
+    }
+}
+
+/// The `alphabet` option: `undefined` (or absent) selects the standard
+/// alphabet; anything but the exact strings "base64"/"base64url" is a
+/// TypeError (a String *wrapper* object fails the SameValue comparison).
+fn read_alphabet_option(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    opts: Option<&Value>,
+) -> Result<bool, InterpError> {
+    let Some(opts) = opts else {
+        return Ok(false);
+    };
+    let alphabet =
+        interp.get_property_value(module, opts, &Value::string("alphabet"), opts)?;
+    if matches!(alphabet.data(), ValueData::Undefined) {
+        return Ok(false);
+    }
+    match alphabet.data() {
+        ValueData::String(value) if value.as_str() == "base64url" => Ok(true),
+        ValueData::String(value) if value.as_str() == "base64" => Ok(false),
+        _ => Err(InterpError::Throw(type_error_value(
+            "alphabet must be \"base64\" or \"base64url\"",
+        ))),
+    }
+}
+
+/// The `lastChunkHandling` option, with the same exact-string rule.
+fn read_last_chunk_handling(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    opts: Option<&Value>,
+) -> Result<LastChunkHandling, InterpError> {
+    let Some(opts) = opts else {
+        return Ok(LastChunkHandling::Loose);
+    };
+    let value = interp.get_property_value(module, opts, &Value::string("lastChunkHandling"), opts)?;
+    if matches!(value.data(), ValueData::Undefined) {
+        return Ok(LastChunkHandling::Loose);
+    }
+    match value.data() {
+        ValueData::String(value) => match value.as_str() {
+            "loose" => Ok(LastChunkHandling::Loose),
+            "strict" => Ok(LastChunkHandling::Strict),
+            "stop-before-partial" => Ok(LastChunkHandling::StopBeforePartial),
+            _ => Err(InterpError::Throw(type_error_value(
+                "lastChunkHandling must be \"loose\", \"strict\", or \"stop-before-partial\"",
+            ))),
+        },
+        _ => Err(InterpError::Throw(type_error_value(
+            "lastChunkHandling must be \"loose\", \"strict\", or \"stop-before-partial\"",
+        ))),
+    }
+}
+
+/// Uint8Array.prototype.toBase64 ([options]).
+fn u8_to_base64(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_uint8_array(this, false)?;
+    let opts = get_options_object(interp, module, args.first())?;
+    let url = read_alphabet_option(interp, module, opts)?;
+    let omit_padding = match opts {
+        None => false,
+        Some(opts) => interp
+            .get_property_value(module, opts, &Value::string("omitPadding"), opts)?
+            .to_boolean(),
+    };
+    // GetUint8ArrayBytes runs after the option reads: an `alphabet` getter
+    // that mutates the receiver is reflected in the encoded output.
+    let bytes = get_uint8_array_bytes(&view, length);
+    let alphabet: &[u8; 64] = if url {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    } else {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    };
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let b = [group[0], *group.get(1).unwrap_or(&0), *group.get(2).unwrap_or(&0)];
+        out.push(alphabet[(b[0] >> 2) as usize] as char);
+        out.push(alphabet[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        match group.len() {
+            1 => {
+                if !omit_padding {
+                    out.push_str("==");
+                }
+            }
+            2 => {
+                out.push(alphabet[(((b[1] & 0x0F) << 2) | (b[2] >> 6)) as usize] as char);
+                if !omit_padding {
+                    out.push('=');
+                }
+            }
+            _ => {
+                out.push(alphabet[(((b[1] & 0x0F) << 2) | (b[2] >> 6)) as usize] as char);
+                out.push(alphabet[(b[2] & 0x3F) as usize] as char);
+            }
+        }
+    }
+    Ok(NativeResult::Value(Value::string(out)))
+}
+
+/// Uint8Array.prototype.toHex ().
+fn u8_to_hex(this: &Value) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_uint8_array(this, false)?;
+    let bytes = get_uint8_array_bytes(&view, length);
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(NativeResult::Value(Value::string(out)))
+}
+
+/// AllocateUint8Array + copy: the result of `fromBase64`/`fromHex` is always
+/// a plain %Uint8Array% (never a species/subclass).
+fn uint8_array_from_bytes(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    bytes: Vec<u8>,
+) -> Result<Value, InterpError> {
+    let target = typed_array_from_values(
+        interp,
+        module,
+        TypedArrayKind::Uint8,
+        bytes.len(),
+        Vec::new(),
+    )?;
+    if let Some(view) = crate::interp::obj_as_object(&target)
+        .and_then(|object| object.borrow().typed_array.clone())
+    {
+        set_uint8_array_bytes(&view, &bytes);
+    }
+    Ok(target)
+}
+
+fn string_argument_units(value: Option<&Value>) -> Option<&[u16]> {
+    match value.map(|value| value.data()) {
+        Some(ValueData::String(value)) => Some(value.code_units()),
+        _ => None,
+    }
+}
+
+/// Uint8Array.fromBase64 (string [, options]).
+fn u8_from_base64(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let units = string_argument_units(args.first())
+        .ok_or_else(|| InterpError::Throw(type_error_value("string must be a String")))?;
+    let opts = get_options_object(interp, module, args.get(1))?;
+    let url = read_alphabet_option(interp, module, opts)?;
+    let handling = read_last_chunk_handling(interp, module, opts)?;
+    let record = from_base64(units, url, handling, usize::MAX);
+    if record.error {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string("invalid base64 string")],
+            "SyntaxError",
+        )));
+    }
+    Ok(NativeResult::Value(uint8_array_from_bytes(
+        interp, module, record.bytes,
+    )?))
+}
+
+/// Uint8Array.fromHex (string).
+fn u8_from_hex(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let units = string_argument_units(args.first())
+        .ok_or_else(|| InterpError::Throw(type_error_value("string must be a String")))?;
+    let record = from_hex(units, usize::MAX);
+    if record.error {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string("invalid hex string")],
+            "SyntaxError",
+        )));
+    }
+    Ok(NativeResult::Value(uint8_array_from_bytes(
+        interp, module, record.bytes,
+    )?))
+}
+
+/// The `{ read, written }` result object of the two `setFrom*` methods.
+fn make_read_written_record(interp: &Interpreter, read: usize, written: usize) -> Value {
+    let object = js_runtime::object::ObjectData::new_handle();
+    object.borrow_mut().proto = interp.object_prototype();
+    object.borrow_mut().insert_string_property(
+        "read".into(),
+        js_runtime::object::PropertyDescriptor::data(Value::number(read as f64)),
+    );
+    object.borrow_mut().insert_string_property(
+        "written".into(),
+        js_runtime::object::PropertyDescriptor::data(Value::number(written as f64)),
+    );
+    Value::object(object)
+}
+
+/// Uint8Array.prototype.setFromBase64 (string [, options]).
+fn u8_set_from_base64(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_uint8_array(this, true)?;
+    let units = string_argument_units(args.first())
+        .ok_or_else(|| InterpError::Throw(type_error_value("string must be a String")))?;
+    let opts = get_options_object(interp, module, args.get(1))?;
+    let url = read_alphabet_option(interp, module, opts)?;
+    let handling = read_last_chunk_handling(interp, module, opts)?;
+    let record = from_base64(units, url, handling, length);
+    let written = record.bytes.len();
+    set_uint8_array_bytes(&view, &record.bytes);
+    if record.error {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string("invalid base64 string")],
+            "SyntaxError",
+        )));
+    }
+    Ok(NativeResult::Value(make_read_written_record(
+        interp, record.read, written,
+    )))
+}
+
+/// Uint8Array.prototype.setFromHex (string).
+fn u8_set_from_hex(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let (view, length) = validate_uint8_array(this, true)?;
+    let units = string_argument_units(args.first())
+        .ok_or_else(|| InterpError::Throw(type_error_value("string must be a String")))?;
+    let record = from_hex(units, length);
+    let written = record.bytes.len();
+    set_uint8_array_bytes(&view, &record.bytes);
+    if record.error {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string("invalid hex string")],
+            "SyntaxError",
+        )));
+    }
+    Ok(NativeResult::Value(make_read_written_record(
+        interp, record.read, written,
+    )))
+}
+
+// ============================================================================
+// Array.fromAsync (spec: ArrayFromAsync). Driven as a native promise-chain
+// state machine: every `await v` becomes `PromiseResolve(%Promise%,
+// v).then(resume, resumeRejected)` — the exact abstract operation an async
+// function performs — so call order and microtask granularity match a real
+// async method. All synchronous-prologue abrupt completions (mapper check,
+// @@asyncIterator/@@iterator Gets, length Get, Construct) reject the result
+// promise, as in any async function.
+// ============================================================================
+
+fn make_from_async_element(
+    interp: &Interpreter,
+    state: &Rc<std::cell::RefCell<js_runtime::object::FromAsyncState>>,
+    rejected: bool,
+) -> Value {
+    let mut element = JsFunction::new("", 0, 1);
+    element.native = Some(if rejected {
+        id::FROM_ASYNC_ON_REJECTED
+    } else {
+        id::FROM_ASYNC_ON_FULFILLED
+    });
+    element
+        .object
+        .borrow_mut()
+        .remove_string_property("prototype");
+    element.object.borrow_mut().proto = interp.function_prototype();
+    element.from_async = Some(js_runtime::object::FromAsyncElement {
+        state: state.clone(),
+    });
+    Value::function(element)
+}
+
+/// `Await(v)` continuation step index (mirrors `FromAsyncState::step`).
+const FROM_ASYNC_STEP_NEXT_RESULT: u8 = 0;
+const FROM_ASYNC_STEP_MAPPED: u8 = 1;
+const FROM_ASYNC_STEP_ARRAY_VALUE: u8 = 2;
+
+/// Terminal failure: AsyncIteratorClose (iterator mode only — errors from the
+/// array-like path and from post-loop `A.length` Sets never close) followed
+/// by the capability reject.
+fn from_async_fail(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    state: &js_runtime::object::FromAsyncState,
+    reason: Value,
+    close: bool,
+) {
+    if close && state.async_iter {
+        // AsyncIteratorClose: Get "return" (observable), call it if callable;
+        // any abrupt close result is superseded by the original reason.
+        if let Ok(Some(return_method)) =
+            interp.get_optional_method(module, &state.iterator, Value::string("return"))
+        {
+            let _ = interp.call_value(module, return_method, Vec::new(), state.iterator.clone());
+        }
+    }
+    let _ = interp.call_value(
+        module,
+        state.reject.clone(),
+        vec![reason],
+        Value::undefined(),
+    );
+}
+
+/// Attach the resume elements to `PromiseResolve(%Promise%, value)`.
+fn from_async_await(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    state: &Rc<std::cell::RefCell<js_runtime::object::FromAsyncState>>,
+    value: Value,
+    step: u8,
+) -> Result<(), InterpError> {
+    {
+        let mut st = state.borrow_mut();
+        st.step = step;
+    }
+    let promise_ctor = interp
+        .promise_constructor()
+        .ok_or_else(|| InterpError::Internal("%Promise% not wired".into()))?;
+    // PromiseResolve(%Promise%, value): Get(%Promise%, "resolve") then Call.
+    let resolve = interp.get_property_value(
+        module,
+        &promise_ctor,
+        &Value::string("resolve"),
+        &promise_ctor,
+    )?;
+    let awaited = interp.call_value(module, resolve, vec![value], promise_ctor.clone())?;
+    let then = interp.get_property_value(
+        module,
+        &awaited,
+        &Value::string("then"),
+        &awaited,
+    )?;
+    if !interp.is_callable_value(&then)? {
+        return Err(InterpError::Throw(type_error_value(
+            "awaited value then is not callable",
+        )));
+    }
+    let on_fulfilled = make_from_async_element(interp, state, false);
+    let on_rejected = make_from_async_element(interp, state, true);
+    interp.call_value(
+        module,
+        then,
+        vec![on_fulfilled, on_rejected],
+        awaited,
+    )?;
+    Ok(())
+}
+
+/// One unit of synchronous progress: perform the next non-await operation of
+/// iteration k (array-like Get, or the iterator `next()` call), attach the
+/// resume elements to the promised value, and return. Called from the
+/// prologue and from every resume that advances an iteration. Returns
+/// `Err` only for internal (non-throw) interpreter errors; user-code abrupt
+/// completions reject the result promise here.
+fn from_async_advance(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    state: &Rc<std::cell::RefCell<js_runtime::object::FromAsyncState>>,
+) -> Result<(), InterpError> {
+    // Snapshot the driver fields; the RefMut must not be held across the
+    // user-code calls below.
+    let (async_iter, k, len, iterator, next_method, items) = {
+        let st = state.borrow();
+        (
+            st.async_iter,
+            st.k,
+            st.len,
+            st.iterator.clone(),
+            st.next_method.clone(),
+            st.items.clone(),
+        )
+    };
+    if !async_iter {
+        if k >= len {
+            return from_async_finish(interp, module, state, len);
+        }
+        // Array-like loop: Get(arrayLike, Pk) then Await.
+        let key_value = Value::string(k.to_string());
+        match interp.get_property_value(module, &items, &key_value, &items) {
+            Ok(value) => from_async_await(interp, module, state, value, FROM_ASYNC_STEP_ARRAY_VALUE),
+            Err(InterpError::Throw(reason)) => {
+                from_async_fail_with(interp, module, state, reason);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        if k >= 9007199254740991 {
+            from_async_fail_with(
+                interp,
+                module,
+                state,
+                type_error_value("Array.fromAsync index limit exceeded"),
+            );
+            return Ok(());
+        }
+        match interp.call_value(module, next_method, Vec::new(), iterator) {
+            Ok(next_result) => {
+                from_async_await(interp, module, state, next_result, FROM_ASYNC_STEP_NEXT_RESULT)
+            }
+            Err(InterpError::Throw(reason)) => {
+                from_async_fail_with(interp, module, state, reason);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Loop-exit common case: `Set A.length = 𝔽(k)` then resolve with A. A `Set`
+/// abrupt completion rejects (the iterator is already done — never closed).
+fn from_async_finish(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    state: &Rc<std::cell::RefCell<js_runtime::object::FromAsyncState>>,
+    length: usize,
+) -> Result<(), InterpError> {
+    let (a, resolve, reject) = {
+        let st = state.borrow();
+        (st.a.clone(), st.resolve.clone(), st.reject.clone())
+    };
+    match interp.set_property_value(
+        module,
+        &a,
+        &Value::string("length"),
+        array_length_value(length),
+        &a,
+    ) {
+        Ok(_) => {
+            let _ = interp.call_value(module, resolve, vec![a], Value::undefined());
+            Ok(())
+        }
+        Err(InterpError::Throw(reason)) => {
+            let _ = interp.call_value(module, reject, vec![reason], Value::undefined());
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// `from_async_fail` with the close flag derived from the mode (array-like
+/// errors never close anything).
+fn from_async_fail_with(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    state: &Rc<std::cell::RefCell<js_runtime::object::FromAsyncState>>,
+    reason: Value,
+) {
+    let close = state.borrow().async_iter;
+    let st = state.borrow();
+    from_async_fail(interp, module, &st, reason, close);
+}
+
+/// The shared Array.fromAsync resume element (the `.then` handler of every
+/// internal await). `rejected` distinguishes the two attach points.
+fn from_async_resume(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+    rejected: bool,
+) -> Result<NativeResult, InterpError> {
+    let element = function
+        .from_async
+        .clone()
+        .ok_or_else(|| InterpError::Internal("Array.fromAsync resume lost its state".into()))?;
+    let state = element.state;
+    if rejected {
+        // Await rejection: IfAbruptCloseAsyncIterator → close in iterator
+        // mode, then reject.
+        from_async_fail_with(
+            interp,
+            module,
+            &state,
+            args.into_iter().next().unwrap_or_else(Value::undefined),
+        );
+        return Ok(NativeResult::Value(Value::undefined()));
+    }
+    let value = args.into_iter().next().unwrap_or_else(Value::undefined);
+    let step = state.borrow().step;
+    match step {
+        FROM_ASYNC_STEP_NEXT_RESULT => {
+            // Awaited next(): validate the IteratorResult, check `done`, then
+            // map-or-define.
+            if !value.is_object() {
+                // Non-object result: TypeError, iterator NOT closed.
+                let st = state.borrow();
+                from_async_fail(
+                    interp,
+                    module,
+                    &st,
+                    type_error_value("Array.fromAsync iterator result is not an object"),
+                    false,
+                );
+                return Ok(NativeResult::Value(Value::undefined()));
+            }
+            let done = interp.get_property_value(module, &value, &Value::string("done"), &value);
+            let done = match done {
+                Ok(done) => done.to_boolean(),
+                Err(InterpError::Throw(reason)) => {
+                    from_async_fail_with(interp, module, &state, reason);
+                    return Ok(NativeResult::Value(Value::undefined()));
+                }
+                Err(error) => return Err(error),
+            };
+            if done {
+                let k = state.borrow().k;
+                from_async_finish(interp, module, &state, k)?;
+                return Ok(NativeResult::Value(Value::undefined()));
+            }
+            let next_value =
+                match interp.get_property_value(module, &value, &Value::string("value"), &value) {
+                    Ok(next_value) => next_value,
+                    Err(InterpError::Throw(reason)) => {
+                        from_async_fail_with(interp, module, &state, reason);
+                        return Ok(NativeResult::Value(Value::undefined()));
+                    }
+                    Err(error) => return Err(error),
+                };
+            from_async_map_or_define(interp, module, &state, next_value)
+        }
+        FROM_ASYNC_STEP_ARRAY_VALUE => {
+            // Awaited array-like kValue: map-or-define directly.
+            from_async_map_or_define(interp, module, &state, value)
+        }
+        FROM_ASYNC_STEP_MAPPED => {
+            // Awaited mapper result: define Pk then advance.
+            if let Err(InterpError::Throw(reason)) = from_async_define(interp, module, &state, value)
+            {
+                from_async_fail_with(interp, module, &state, reason);
+                return Ok(NativeResult::Value(Value::undefined()));
+            }
+            {
+                let mut st = state.borrow_mut();
+                st.k += 1;
+            }
+            from_async_advance(interp, module, &state)
+        }
+        _ => Err(InterpError::Internal(
+            "Array.fromAsync resume in unknown state".into(),
+        )),
+    }?;
+    Ok(NativeResult::Value(Value::undefined()))
+}
+
+/// `CreateDataPropertyOrThrow(A, Pk, value)` for the current k.
+fn from_async_define(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    state: &Rc<std::cell::RefCell<js_runtime::object::FromAsyncState>>,
+    value: Value,
+) -> Result<(), InterpError> {
+    let (a, k) = {
+        let st = state.borrow();
+        (st.a.clone(), st.k)
+    };
+    match create_index_data_property_or_throw(interp, module, &a, k, value) {
+        Ok(()) => Ok(()),
+        Err(InterpError::Throw(_)) => Err(InterpError::Throw(type_error_value(
+            "Array.fromAsync could not define a property",
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+/// The map-or-define fork shared by the iterator and array-like paths: with
+/// a mapper, Call(mapper, thisArg, «value, k») then Await (resuming at the
+/// MAPPED step); without, define immediately and advance.
+fn from_async_map_or_define(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    state: &Rc<std::cell::RefCell<js_runtime::object::FromAsyncState>>,
+    value: Value,
+) -> Result<(), InterpError> {
+    let (mapping, mapper, this_arg, k) = {
+        let st = state.borrow();
+        (st.mapping, st.mapper.clone(), st.this_arg.clone(), st.k)
+    };
+    if mapping {
+        match interp.call_value(
+            module,
+            mapper,
+            vec![value, Value::number(k as f64)],
+            this_arg,
+        ) {
+            Ok(mapped) => from_async_await(interp, module, state, mapped, FROM_ASYNC_STEP_MAPPED),
+            Err(InterpError::Throw(reason)) => {
+                from_async_fail_with(interp, module, state, reason);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        if let Err(InterpError::Throw(_)) = from_async_define(interp, module, state, value) {
+            from_async_fail_with(
+                interp,
+                module,
+                state,
+                type_error_value("Array.fromAsync could not define a property"),
+            );
+            return Ok(());
+        }
+        {
+            let mut st = state.borrow_mut();
+            st.k += 1;
+        }
+        from_async_advance(interp, module, state)
+    }
+}
+
+/// `Array.fromAsync(items [, mapfn [, thisArg]])` (spec: ArrayFromAsync).
+/// Everything up to the first await runs synchronously; abrupt completions
+/// anywhere reject the returned %Promise%.
+fn array_from_async(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let c = this.clone();
+    let async_items = args.first().cloned().unwrap_or_else(Value::undefined);
+    let mapper = args
+        .get(1)
+        .filter(|value| !value.is_undefined())
+        .cloned()
+        .unwrap_or_else(Value::undefined);
+    let this_arg = args.get(2).cloned().unwrap_or_else(Value::undefined);
+    let promise_ctor = interp
+        .promise_constructor()
+        .ok_or_else(|| InterpError::Internal("%Promise% not wired".into()))?;
+    let (promise, resolve, reject) = new_promise_capability(interp, module, &promise_ctor)?;
+    let state = Rc::new(std::cell::RefCell::new(
+        js_runtime::object::FromAsyncState {
+            async_iter: false,
+            iterator: Value::undefined(),
+            next_method: Value::undefined(),
+            items: async_items.clone(),
+            len: 0,
+            a: Value::undefined(),
+            k: 0,
+            mapping: !mapper.is_undefined(),
+            mapper,
+            this_arg,
+            resolve,
+            reject,
+            step: FROM_ASYNC_STEP_NEXT_RESULT,
+        },
+    ));
+    // The synchronous prologue: any abrupt completion rejects the promise
+    // (async-method semantics) instead of propagating to the caller.
+    macro_rules! bail {
+        ($reason:expr) => {{
+            let _ = interp.call_value(
+                module,
+                state.borrow().reject.clone(),
+                vec![$reason],
+                Value::undefined(),
+            );
+            return Ok(NativeResult::Value(promise));
+        }};
+    }
+    if state.borrow().mapping && !interp.is_callable_value(&state.borrow().mapper)? {
+        bail!(type_error_value("Array.fromAsync mapfn is not callable"));
+    }
+    let is_constructor = c.as_function().is_some_and(|function| function.is_constructor);
+    // Method 1: @@asyncIterator. Method 2: @@iterator (the engine's
+    // GetIteratorRecord wraps a sync iterator as async-from-sync when asked
+    // for an async record). Method 3: fall through to the array-like path.
+    let mut iterator_record: Option<Value> = None;
+    let async_method = match interp.get_property_value(
+        module,
+        &async_items,
+        &Value::symbol(js_runtime::value::JsSymbol::async_iterator()),
+        &async_items,
+    ) {
+        Ok(method) => method,
+        Err(InterpError::Throw(reason)) => bail!(reason),
+        Err(error) => return Err(error),
+    };
+    if async_method.is_undefined() {
+        let sync_method = match interp.get_property_value(
+            module,
+            &async_items,
+            &Value::symbol(js_runtime::value::JsSymbol::iterator()),
+            &async_items,
+        ) {
+            Ok(method) => method,
+            Err(InterpError::Throw(reason)) => bail!(reason),
+            Err(error) => return Err(error),
+        };
+        if !sync_method.is_undefined() {
+            iterator_record = Some(match interp.get_iterator_record(
+                module,
+                async_items.clone(),
+                false,
+            ) {
+                Ok(record) => crate::interp::iterator_record_value(record),
+                Err(InterpError::Throw(reason)) => bail!(reason),
+                Err(error) => return Err(error),
+            });
+        }
+    } else {
+        iterator_record = Some(
+            match interp.get_iterator_record(module, async_items.clone(), true) {
+                Ok(record) => crate::interp::iterator_record_value(record),
+                Err(InterpError::Throw(reason)) => bail!(reason),
+                Err(error) => return Err(error),
+            },
+        );
+    }
+    if let Some(record) = iterator_record {
+        // Iterator paths: Construct(C) with no arguments (or ArrayCreate(0)).
+        let a = if is_constructor {
+            match interp.construct_value(module, c.clone(), Vec::new(), c.clone()) {
+                Ok(a) => a,
+                Err(InterpError::Throw(reason)) => bail!(reason),
+                Err(error) => return Err(error),
+            }
+        } else {
+            array_create_with_length(interp, 0)?
+        };
+        let (iterator, next_method) = match interp.iter_record_snapshot(&record) {
+            Ok(snapshot) => (snapshot.iterator, snapshot.next_method),
+            Err(InterpError::Throw(reason)) => bail!(reason),
+            Err(error) => return Err(error),
+        };
+        {
+            let mut st = state.borrow_mut();
+            st.async_iter = true;
+            st.iterator = iterator;
+            st.next_method = next_method;
+            st.a = a;
+        }
+    } else {
+        // Array-like path: ToObject + LengthOfArrayLike + Construct(C, len).
+        let object = match interp.to_object_value(&async_items) {
+            Ok(object) => object,
+            Err(InterpError::Throw(reason)) => bail!(reason),
+            Err(error) => return Err(error),
+        };
+        let length = match interp.get_property_value(
+            module,
+            &object,
+            &Value::string("length"),
+            &object,
+        ) {
+            Ok(length) => length,
+            Err(InterpError::Throw(reason)) => bail!(reason),
+            Err(error) => return Err(error),
+        };
+        let len = match interp.to_length_value(module, length) {
+            Ok(len) => len,
+            Err(InterpError::Throw(reason)) => bail!(reason),
+            Err(error) => return Err(error),
+        };
+        let a = if is_constructor {
+            match interp.construct_value(
+                module,
+                c.clone(),
+                vec![array_length_value(len)],
+                c.clone(),
+            ) {
+                Ok(a) => a,
+                Err(InterpError::Throw(reason)) => bail!(reason),
+                Err(error) => return Err(error),
+            }
+        } else {
+            // ArrayCreate(len) throws RangeError above 2^32 - 1.
+            if len > u32::MAX as usize {
+                bail!(range_error_value("Array length exceeds 2^32 - 1"));
+            }
+            array_create_with_length(interp, len)?
+        };
+        {
+            let mut st = state.borrow_mut();
+            st.items = object;
+            st.len = len;
+            st.a = a;
+        }
+    }
+    from_async_advance(interp, module, &state)?;
+    Ok(NativeResult::Value(promise))
 }
 
 fn typed_array_sort(
@@ -22621,6 +23872,8 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             vec![
                 ("stringify", native_fn("stringify", JSON_STRINGIFY)),
                 ("parse", native_fn("parse", JSON_PARSE)),
+                ("rawJSON", native_fn_with_length("rawJSON", JSON_RAW_JSON, 1)),
+                ("isRawJSON", native_fn_with_length("isRawJSON", JSON_IS_RAW_JSON, 1)),
             ],
         ),
     );
@@ -22632,6 +23885,7 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("isArray", ARRAY_IS_ARRAY, 1),
             ("from", ARRAY_FROM, 1),
             ("of", ARRAY_OF, 0),
+            ("fromAsync", ARRAY_FROM_ASYNC, 1),
         ],
     );
     globals.insert("Array".to_string(), array_ctor);
@@ -22735,6 +23989,8 @@ pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
             ("reject", PROMISE_REJECT, 1),
             ("all", PROMISE_ALL, 1),
             ("allSettled", PROMISE_ALL_SETTLED, 1),
+            ("allKeyed", PROMISE_ALL_KEYED, 1),
+            ("allSettledKeyed", PROMISE_ALL_SETTLED_KEYED, 1),
             ("race", PROMISE_RACE, 1),
             ("any", PROMISE_ANY, 1),
             ("try", PROMISE_TRY, 1),
@@ -23289,6 +24545,59 @@ fn parse_float(args: &[Value]) -> Value {
     }
 }
 
+/// `JSON.rawJSON ( text )` (ES2025 json-parse-with-source): ToString(text)
+/// must be valid JSON denoting a *primitive* (objects and arrays are
+/// rejected); the result is a frozen null-prototype `{ rawJSON: text }`
+/// object carrying the [[IsRawJSON]] slot.
+fn json_raw_json(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let text = args.first().cloned().unwrap_or_else(Value::undefined);
+    let json_string: String = match text.data() {
+        ValueData::String(value) => value.as_str().to_string(),
+        _ => {
+            let primitive =
+                interp.to_primitive(module, text, crate::interp::ToPrimitiveHint::String)?;
+            crate::interp::to_string_of_primitive(&primitive)?
+        }
+    };
+    // Validate against the ECMA-404 grammar; reject objects and arrays.
+    let is_primitive = parse_json_intrinsic(json_string.as_str(), None, None)
+        .ok()
+        .map(|parsed| {
+            !parsed.is_object() && !matches!(parsed.data(), ValueData::Object(_))
+        })
+        .unwrap_or(false);
+    if !is_primitive {
+        return Err(InterpError::Throw(error_ctor(
+            &Value::undefined(),
+            &[Value::string("not a valid JSON primitive")],
+            "SyntaxError",
+        )));
+    }
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.is_raw_json = true;
+        // OrdinaryObjectCreate(null) + CreateDataPropertyOrThrow +
+        // SetIntegrityLevel(frozen): writable/configurable false.
+        data.insert_string_property(
+            "rawJSON".into(),
+            PropertyDescriptor::Data {
+                value: Value::string(json_string),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                },
+            },
+        );
+    }
+    Ok(NativeResult::Value(Value::object(object)))
+}
+
 fn json_stringify(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -23391,6 +24700,22 @@ impl JsonStringifyContext<'_, '_> {
             }
             _ => value.clone(),
         };
+        // ES2025 json-parse-with-source: an [[IsRawJSON]] object serializes
+        // verbatim as its `rawJSON` string (the only way a BigInt can appear
+        // in JSON.stringify output).
+        if let ValueData::Object(handle) = value.data() {
+            if handle.borrow().is_raw_json {
+                let raw = self.interp.get_property_value(
+                    self.module,
+                    &value,
+                    &Value::string("rawJSON"),
+                    &value,
+                )?;
+                if let ValueData::String(raw) = raw.data() {
+                    return Ok(Some(raw.to_string()));
+                }
+            }
+        }
         Ok(match value.data() {
             ValueData::Undefined | ValueData::Function(..) | ValueData::Symbol(_) => None,
             ValueData::Null => Some("null".to_string()),
@@ -29348,6 +30673,57 @@ pub fn install_iterator_builtins(
             );
         }
         typed_array_protos.insert(name, prototype);
+    }
+
+    // ES2025 uint8array-base64: the conversion family exists only on
+    // %Uint8Array% / %Uint8Array.prototype% — every other typed-array kind
+    // must NOT see these methods (ValidateUint8Array rejects them).
+    {
+        let method_attr = Attribute {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        if let Some(prototype) = typed_array_protos.get("Uint8Array") {
+            for (name, native, length) in [
+                ("toBase64", id::U8_TO_BASE64, 0),
+                ("toHex", id::U8_TO_HEX, 0),
+                ("setFromBase64", id::U8_SET_FROM_BASE64, 1),
+                ("setFromHex", id::U8_SET_FROM_HEX, 1),
+            ] {
+                let method = native_fn_with_length(name, native, length);
+                if let Some(function) = method.as_function() {
+                    function.object.borrow_mut().proto = realm.function_proto.clone();
+                }
+                prototype.borrow_mut().insert_string_property(
+                    name.into(),
+                    PropertyDescriptor::Data {
+                        value: method,
+                        attr: method_attr,
+                    },
+                );
+            }
+        }
+        if let Some(constructor) = realm.globals.get("Uint8Array").cloned() {
+            if let Some(function) = constructor.as_function() {
+                for (name, native, length) in [
+                    ("fromBase64", id::U8_FROM_BASE64, 1),
+                    ("fromHex", id::U8_FROM_HEX, 1),
+                ] {
+                    let method = native_fn_with_length(name, native, length);
+                    if let Some(method) = method.as_function() {
+                        method.object.borrow_mut().proto = realm.function_proto.clone();
+                    }
+                    function.object.borrow_mut().insert_string_property(
+                        name.into(),
+                        PropertyDescriptor::Data {
+                            value: method,
+                            attr: method_attr,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     let array_buffer_proto = js_runtime::object::ObjectData::new_handle();

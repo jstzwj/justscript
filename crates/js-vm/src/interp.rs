@@ -5809,7 +5809,7 @@ impl Interpreter {
         }
     }
 
-    fn get_iterator_record(
+    pub(crate) fn get_iterator_record(
         &mut self,
         modules: &BytecodeGraph<'_>,
         iterable: Value,
@@ -6473,6 +6473,203 @@ impl Interpreter {
         }
     }
 
+    /// PerformPromiseAllKeyed (await-dictionary): the keyed counterpart of
+    /// `Promise.all`/`allSettled`. Instead of an iterator, the enumerable own
+    /// keys of `promises` (in `[[OwnPropertyKeys]]` order) each get one entry;
+    /// the fulfilled result is a null-prototype object mapping key → settled
+    /// value (or `{status, value|reason}` for the settled variant). For the
+    /// `all` variant the capability reject is passed as the onRejected handler
+    /// directly (first rejection wins); the settled variant mints a reject
+    /// element so every element settles.
+    pub(crate) fn perform_promise_all_keyed(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        constructor: Value,
+        promises: Value,
+        settled_variant: bool,
+    ) -> Result<Value, InterpError> {
+        use js_runtime::object::{PromiseAllKeyedElement, PromiseAllKeyedState};
+
+        let (result, capability_resolve, capability_reject) =
+            crate::builtins::new_promise_capability(self, modules, &constructor)?;
+        let promise_resolve = match self.get_property_value(
+            modules,
+            &constructor,
+            &Value::string("resolve"),
+            &constructor,
+        ) {
+            Ok(resolve) if self.is_callable_value(&resolve)? => resolve,
+            Ok(_) => {
+                let reason = type_error("Promise constructor resolve is not callable");
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(InterpError::Throw(reason)) => {
+                self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+                return Ok(result);
+            }
+            Err(error) => return Err(error),
+        };
+        if !promises.is_object() {
+            let reason = type_error("Promise.allKeyed requires an object argument");
+            self.call_value(modules, capability_reject, vec![reason], Value::undefined())?;
+            return Ok(result);
+        }
+        let capability_resolve = Rc::new(capability_resolve);
+        let capability_reject = Rc::new(capability_reject);
+        let aggregate = Rc::new(RefCell::new(PromiseAllKeyedState {
+            keys: Vec::new(),
+            values: Vec::new(),
+            already_called: Vec::new(),
+            remaining: 1,
+            resolve: (*capability_resolve).clone(),
+            settled_variant,
+        }));
+
+        let reject_abrupt = |this: &mut Self, reason: Value| -> Result<Value, InterpError> {
+            this.call_value(
+                modules,
+                (*capability_reject).clone(),
+                vec![reason],
+                Value::undefined(),
+            )?;
+            Ok(result.clone())
+        };
+
+        let all_keys = match self.own_property_keys(modules, &promises) {
+            Ok(keys) => keys,
+            Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+            Err(error) => return Err(error),
+        };
+        for key in all_keys {
+            // [[GetOwnProperty]] + enumerability: absent and non-enumerable
+            // own keys are skipped, but both internal-method calls stay
+            // observable (Proxy traps).
+            let Some(descriptor) = (match self.get_own_property(modules, &promises, &key) {
+                Ok(descriptor) => descriptor,
+                Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+                Err(error) => return Err(error),
+            }) else {
+                continue;
+            };
+            let enumerable = match &descriptor {
+                js_runtime::object::PropertyDescriptor::Data { attr, .. } => attr.enumerable,
+                js_runtime::object::PropertyDescriptor::Accessor { attr, .. } => attr.enumerable,
+            };
+            if !enumerable {
+                continue;
+            }
+            let key_value = key.to_value();
+            let property_value =
+                match self.get_property_value(modules, &promises, &key_value, &promises) {
+                    Ok(value) => value,
+                    Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+                    Err(error) => return Err(error),
+                };
+            let next_promise = match self.call_value(
+                modules,
+                promise_resolve.clone(),
+                vec![property_value],
+                constructor.clone(),
+            ) {
+                Ok(promise) => promise,
+                Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+                Err(error) => return Err(error),
+            };
+            let index = {
+                let mut state = aggregate.borrow_mut();
+                let index = state.values.len();
+                state.keys.push(key_value);
+                state.values.push(Value::undefined());
+                state.already_called.push(false);
+                state.remaining = state.remaining.checked_add(1).ok_or_else(|| {
+                    InterpError::Internal("Promise.allKeyed remaining count overflowed".into())
+                })?;
+                index
+            };
+            let make_element = |rejected: bool| {
+                let mut element = JsFunction::new("", 0, 1);
+                element.native = Some(if rejected {
+                    crate::builtins::id::PROMISE_ALL_KEYED_REJECTED
+                } else {
+                    crate::builtins::id::PROMISE_ALL_KEYED_FULFILLED
+                });
+                element
+                    .object
+                    .borrow_mut()
+                    .remove_string_property("prototype");
+                element.object.borrow_mut().proto = self.function_prototype();
+                element.promise_all_keyed = Some(PromiseAllKeyedElement {
+                    state: aggregate.clone(),
+                    index,
+                    rejected,
+                });
+                Value::function(element)
+            };
+            let on_fulfilled = make_element(false);
+            let on_rejected = if settled_variant {
+                make_element(true)
+            } else {
+                (*capability_reject).clone()
+            };
+            let then = match self.get_property_value(
+                modules,
+                &next_promise,
+                &Value::string("then"),
+                &next_promise,
+            ) {
+                Ok(then) if self.is_callable_value(&then)? => then,
+                Ok(_) => {
+                    return reject_abrupt(self, type_error("Promise then is not callable"))
+                }
+                Err(InterpError::Throw(reason)) => return reject_abrupt(self, reason),
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = self.call_value(
+                modules,
+                then,
+                vec![on_fulfilled, on_rejected],
+                next_promise,
+            ) {
+                match error {
+                    InterpError::Throw(reason) => return reject_abrupt(self, reason),
+                    error => return Err(error),
+                }
+            }
+        }
+        let completed = {
+            let mut state = aggregate.borrow_mut();
+            state.remaining = state.remaining.checked_sub(1).ok_or_else(|| {
+                InterpError::Internal("Promise.allKeyed remaining count underflowed".into())
+            })?;
+            (state.remaining == 0)
+                .then(|| (state.keys.clone(), state.values.clone()))
+        };
+        if let Some((keys, values)) = completed {
+            let entries = keys.into_iter().zip(values).collect();
+            let keyed_result = crate::builtins::make_keyed_result_object(entries);
+            if let Err(error) = self.call_value(
+                modules,
+                (*capability_resolve).clone(),
+                vec![keyed_result],
+                Value::undefined(),
+            ) {
+                match error {
+                    InterpError::Throw(reason) => {
+                        self.call_value(
+                            modules,
+                            (*capability_reject).clone(),
+                            vec![reason],
+                            Value::undefined(),
+                        )?;
+                    }
+                    error => return Err(error),
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) fn perform_promise_any(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -6732,7 +6929,7 @@ impl Interpreter {
     /// iterRecord Value. The record is `Clone` (plain `Value`s plus flags), so
     /// cloning is cheap and avoids holding a `RefCell` borrow across further
     /// interpreter calls (which may mutate the same object).
-    fn iter_record_snapshot(
+    pub(crate) fn iter_record_snapshot(
         &self,
         record_value: &Value,
     ) -> Result<js_runtime::value::IteratorRecord, InterpError> {

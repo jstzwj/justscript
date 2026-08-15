@@ -124,6 +124,63 @@ pub struct PromiseAllSettledState {
     pub resolve: Value,
 }
 
+/// Shared state for `Promise.allKeyed` / `Promise.allSettledKeyed` (spec:
+/// PerformPromiseAllKeyed). Like PerformPromiseAll but keyed: the result is a
+/// **null-prototype object** whose own keys (in `promises.[[OwnPropertyKeys]]`
+/// order, enumerable ones only) map to the settled values. `settled_variant`
+/// switches the `allSettledKeyed` per-element `{status, value|reason}`
+/// records. `keys[i]` is the property key as a Value (String or Symbol).
+#[derive(Clone, Debug)]
+pub struct PromiseAllKeyedElement {
+    pub state: Rc<RefCell<PromiseAllKeyedState>>,
+    pub index: usize,
+    /// `false` = the onFulfilled element, `true` = the onRejected element
+    /// (only minted by the allSettled variant).
+    pub rejected: bool,
+}
+
+#[derive(Debug)]
+pub struct PromiseAllKeyedState {
+    pub keys: Vec<Value>,
+    pub values: Vec<Value>,
+    pub already_called: Vec<bool>,
+    pub remaining: usize,
+    pub resolve: Value,
+    pub settled_variant: bool,
+}
+
+/// Internal continuation state for `Array.fromAsync` (spec: ArrayFromAsync).
+/// The native driver runs synchronously until it must await, then attaches
+/// resume elements to `PromiseResolve(%Promise%, v).then(...)` — observably
+/// identical to an async function's `await` (one microtask per await, the
+/// same user-visible `resolve`/`then` Gets).
+#[derive(Clone, Debug)]
+pub struct FromAsyncElement {
+    pub state: Rc<RefCell<FromAsyncState>>,
+}
+
+#[derive(Debug)]
+pub struct FromAsyncState {
+    /// `true`: async-iterator mode (`iterator` + `next_method`); `false`:
+    /// array-like mode (`items` + `len`).
+    pub async_iter: bool,
+    pub iterator: Value,
+    pub next_method: Value,
+    pub items: Value,
+    pub len: usize,
+    pub a: Value,
+    pub k: usize,
+    pub mapping: bool,
+    pub mapper: Value,
+    pub this_arg: Value,
+    pub resolve: Value,
+    pub reject: Value,
+    /// 0 = resuming with an awaited `next()` IteratorResult; 1 = resuming
+    /// with an awaited mapped value (define + advance); 2 = resuming with an
+    /// awaited array-like kValue (map-or-define).
+    pub step: u8,
+}
+
 /// Shared state for `Promise.any` (spec: PerformPromiseAny). Rejections
 /// accumulate into `errors`; the FIRST fulfillment settles the result promise.
 /// `reject` is the capability reject that receives the AggregateError once
@@ -804,6 +861,11 @@ pub struct ObjectData {
     pub shadow_realm: Option<ShadowRealmData>,
     /// Constructor and inherited constructors used by `instanceof`.
     pub constructor_chain: Vec<ConstructorIdentity>,
+    /// `[[IsRawJSON]]` (ES2025 JSON.rawJSON): this (null-prototype, frozen)
+    /// object serializes verbatim as its `rawJSON` string — even inside
+    /// contexts where the raw text would otherwise be unreachable, such as a
+    /// BigInt embedded via a stringify replacer.
+    pub is_raw_json: bool,
 }
 
 impl ObjectData {
