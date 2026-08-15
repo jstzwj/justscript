@@ -1,7 +1,8 @@
 # 大文件拆分与重构规划
 
-> 状态：阶段 1 ✅（ebfcb40）、阶段 2 ✅（9705e91..5ca3a44，builtins 33,578 行 → 27 文件，最大 3,444）。
-> 下一步：阶段 4（js-runtime 按域）→ 阶段 3（interp）→ 阶段 5（外围）。
+> 状态：阶段 1 ✅（ebfcb40）、阶段 2 ✅（9705e91..5ca3a44，builtins 33,578 行 → 27 文件，最大 3,444）、
+> 阶段 4 ✅（9e27944..cb332c6，value.rs 2,016 → 4 文件、object/mod.rs 1,133 → 6 文件）。
+> 下一步：阶段 3（interp）→ 阶段 5（外围）。
 > 原则：**只移动代码，不改行为**。每步拆分后 `cargo test --workspace` 全绿 +
 > test262 profile 基线 diff（PASS→FAIL/INCOMPLETE = 0）才进下一步，一步一提交。
 
@@ -86,18 +87,18 @@ js-vm/src/interp/
 手法：`impl Interpreter` 块分散到多个文件（同 crate 内合法），**不引入 VmOps trait 抽象**。
 顺序：先抽尾部自由函数（operators/工具）→ object_ops → 其余，最后才动 step()。
 
-### 阶段 4：js-runtime 按域重排
+### 阶段 4：js-runtime 按域重排 ✅ 已完成（9e27944..cb332c6，6 个原子提交）
 
 ```
 js-runtime/src/
-├── value/mod.rs        # Value/ValueData/JsString/JsSymbol
-├── value/bigint.rs     # JsBigInt 算术（~660）
-├── binding.rs          # Cell/BindingCell/DynamicEnvironment（~270）
-├── generator.rs        # GeneratorState/AsyncGeneratorState/Completion（~230）
-├── object/mod.rs       # ObjectData 核心 + 属性
-├── object/promise.rs   # Promise 全家桶数据类型
-├── object/iterator.rs  # IteratorData 系列
-├── object/typed_array.rs
+├── value/mod.rs        # Value/ValueData/JsFunction/JsSymbol + is_str_white_space（823）
+├── value/bigint.rs     # JsBigInt 算术（661）
+├── value/binding.rs    # Cell/BindingCell/DynamicEnvironment/BindingError（275）
+├── value/generator.rs  # GeneratorState/AsyncGeneratorState/Dispose*/IteratorRecord（276）
+├── object/mod.rs       # ObjectData 核心 + Proxy/ShadowRealm/Collection/Arguments 等（640）
+├── object/promise.rs   # Promise/fromAsync 全家桶数据类型（177）
+├── object/iterator.rs  # IteratorData/helpers/WrappedIterator 系列（98）
+├── object/typed_array.rs # TypedArrayKind/TypedArrayData/ArrayBuffer/DataView（238）
 └── gc/                 # 不动
 ```
 
