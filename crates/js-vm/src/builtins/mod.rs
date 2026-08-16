@@ -113,11 +113,64 @@ pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
     None
 }
 
+thread_local! {
+    /// Per-NativeId singleton function values for the virtual builtin-method
+    /// fast path (`builtin_method_id`). Constructing a `JsFunction` costs ~10
+    /// allocations (function box + object handle + prototype + three
+    /// property inserts); property lookups used to pay that on EVERY hit.
+    /// The table holds GC objects and is registered as an extra GC root
+    /// (lazily, once) — without it the next collection would free live
+    /// singleton functions.
+    static NATIVE_METHOD_SINGLETONS: std::cell::RefCell<Vec<Option<Value>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Return (constructing and caching on first use) the shared function Value
+/// for a builtin method id. The `name` comes from the property lookup that
+/// missed, which for a given id is always the same method-name string.
+pub fn builtin_method_value(id: u16, name: &str) -> Value {
+    if std::env::var_os("JS_NO_SINGLETON").is_some() {
+        let mut function = JsFunction::new(name.to_owned(), 0, 1);
+        function.native = Some(id);
+        return Value::function(function);
+    }
+    if let Some(value) = NATIVE_METHOD_SINGLETONS.with(|table| {
+        table.borrow().get(id as usize).and_then(|slot| slot.clone())
+    }) {
+        return value;
+    }
+    let mut function = JsFunction::new(name.to_owned(), 0, 1);
+    function.native = Some(id);
+    let value = Value::function(function);
+    // Register the table as a GC root exactly once, before first insert.
+    static ROOT_REGISTERED: std::sync::Once = std::sync::Once::new();
+    ROOT_REGISTERED.call_once(|| {
+        js_runtime::gc::heap::add_extra_root_tracer(|visitor| {
+            // Shared borrows only here: construction's exclusive borrow
+            // never overlaps a GC safepoint (automatic GC needs
+            // native_depth == 0, and the constructing caller still holds
+            // the value on its stack).
+            NATIVE_METHOD_SINGLETONS.with(|table| {
+                for slot in table.borrow().iter().flatten() {
+                    visitor.visit_value(slot);
+                }
+            });
+        });
+    });
+    NATIVE_METHOD_SINGLETONS.with(|table| {
+        let mut table = table.borrow_mut();
+        if table.len() <= id as usize {
+            table.resize(id as usize + 1, None);
+        }
+        table[id as usize] = Some(value.clone());
+    });
+    value
+}
+
 /// Resolve a method name on a receiver to a builtin id, if any.
 pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
     use id::*;
-    match this.data() {
-        ValueData::Function(..) => Some(match name {
+    match this.data() {        ValueData::Function(..) => Some(match name {
             "call" => FUNCTION_CALL,
             "apply" => FUNCTION_APPLY,
             "bind" => FUNCTION_BIND,

@@ -54,6 +54,9 @@ impl Trace for PropertyDescriptor {
 impl Trace for ObjectData {
     fn trace(&self, v: &mut dyn Visitor) {
         v.visit_value_slice(&self.slots);
+        if let Some(elements) = &self.elements {
+            v.visit_value_slice(elements);
+        }
         for d in self.properties.values() {
             d.trace(v);
         }
@@ -326,8 +329,13 @@ impl Trace for IteratorHelperKind {
     fn trace(&self, v: &mut dyn Visitor) {
         match self {
             IteratorHelperKind::Map { mapper, .. }
-            | IteratorHelperKind::Filter { predicate: mapper, .. }
-            | IteratorHelperKind::FlatMap { mapper, .. } => v.visit_value(mapper),
+            | IteratorHelperKind::Filter { predicate: mapper, .. } => v.visit_value(mapper),
+            IteratorHelperKind::FlatMap { mapper, inner, .. } => {
+                v.visit_value(mapper);
+                if let Some(ir) = inner {
+                    ir.trace(v);
+                }
+            }
             IteratorHelperKind::Take { .. } | IteratorHelperKind::Drop { .. } => {}
             IteratorHelperKind::Concat { iterables, inner, .. } => {
                 for (it, next) in iterables {

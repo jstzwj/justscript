@@ -62,6 +62,23 @@ impl Value {
     pub fn symbol(symbol: JsSymbol) -> Value {
         Value::new(ValueData::Symbol(symbol))
     }
+    /// The private array-hole sentinel marking a deleted index inside an
+    /// `ObjectData.elements` vector. Never observable from JS: property
+    /// operations treat a hole as "no own property at this index". Uses the
+    /// fixed [`JsSymbol::ARRAY_HOLE_ID`] identity so the check is a plain
+    /// integer compare and cloning stays allocation-free.
+    pub fn array_hole() -> Value {
+        Value::new(ValueData::Symbol(JsSymbol {
+            id: JsSymbol::ARRAY_HOLE_ID,
+            description: None,
+        }))
+    }
+    pub fn is_array_hole(&self) -> bool {
+        matches!(
+            self.data(),
+            ValueData::Symbol(s) if s.id == JsSymbol::ARRAY_HOLE_ID
+        )
+    }
     pub fn bigint(value: JsBigInt) -> Value {
         Value::new(ValueData::BigInt(value))
     }
@@ -451,6 +468,11 @@ impl JsSymbol {
     pub fn registered(description: String) -> JsSymbol {
         JsSymbol::new(Some(description))
     }
+
+    /// Identity of the private array-hole sentinel (see [`Value::array_hole`]).
+    /// Dynamically allocated ids start at `1 << 16`, so this fixed id can
+    /// never collide with a real symbol.
+    pub const ARRAY_HOLE_ID: u64 = u64::MAX;
 
     pub fn to_string_tag() -> JsSymbol {
         JsSymbol {

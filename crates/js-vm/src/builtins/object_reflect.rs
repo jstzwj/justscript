@@ -835,6 +835,9 @@ pub fn array_define_own_property(
 
         let (old_length, old_attr) = array_length_descriptor(object)?;
         if new_length >= old_length {
+            // Growing the logical length never materializes elements
+            // (`Object.defineProperty(a, "length", {value: 1e9})` must stay
+            // lazy); only the `length` property value changes.
             return ordinary_define_own_property(object, key, record);
         }
         if !old_attr.writable {
@@ -849,6 +852,12 @@ pub fn array_define_own_property(
         }
         if !ordinary_define_own_property(object, key.clone(), record.clone())? {
             return Ok(false);
+        }
+        // Shrinking syncs the dense vector first: every dense slot is a
+        // configurable default data property, so truncation matches the
+        // per-index delete loop below (which only sees dictionary keys).
+        if let Some(elements) = &mut object.borrow_mut().elements {
+            elements.truncate(new_length as usize);
         }
 
         let mut index = old_length;
@@ -2128,6 +2137,17 @@ pub fn read_own_descriptor(obj: &JsObject, key: &PropertyKey) -> Option<Property
     }
     match key {
         PropertyKey::String(name) => {
+            // Dense elements carry default attributes; a same-index dictionary
+            // key would be stale shadowed state, so the vector wins.
+            if let Some(elements) = borrowed.elements.as_deref() {
+                if let Some(index) = crate::interp::array_index(name) {
+                    if let Some(slot) = elements.get(index) {
+                        if !slot.is_array_hole() {
+                            return Some(PropertyDescriptor::data(slot.clone()));
+                        }
+                    }
+                }
+            }
             let descriptor = borrowed.properties.get(name).cloned()?;
             // Arguments Exotic [[GetOwnProperty]]: a live mapped index's
             // [[Value]] is the shared parameter cell's CURRENT value, not the

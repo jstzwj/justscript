@@ -223,30 +223,60 @@ impl Interpreter {
     pub(crate) fn op_add(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
         let b = self.top().stack.pop();
         let a = self.top().stack.pop();
+        // Primitive fast path: both operands already numeric (the dominant
+        // loop-arithmetic shape) skips the ToPrimitive round-trips —
+        // ToPrimitive of a primitive is an identity, so this is purely
+        // saving two calls, two `Ok` wrappers and two value moves.
+        let result = match (a.data(), b.data()) {
+            (ValueData::Integer(_), ValueData::Integer(_))
+            | (ValueData::Integer(_), ValueData::Number(_))
+            | (ValueData::Number(_), ValueData::Integer(_))
+            | (ValueData::Number(_), ValueData::Number(_)) => numeric_add(a, b),
+            (ValueData::String(ls), ValueData::String(rs)) => {
+                let mut units = Vec::with_capacity(ls.len() + rs.len());
+                units.extend_from_slice(ls.code_units());
+                units.extend_from_slice(rs.code_units());
+                Value::string(js_runtime::value::JsString::from_code_units(units))
+            }
+            _ => self.add_slow(modules, a, b)?,
+        };
+        self.top().stack.push(result);
+        Ok(())
+    }
+
+    /// `+` for operands needing real ToPrimitive (objects/symbols/bigints or
+    /// mixed string/numeric) — the observable conversion order stays
+    /// strictly left→right.
+    fn add_slow(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        a: Value,
+        b: Value,
+    ) -> Result<Value, InterpError> {
         let lp = self.to_primitive(modules, a, ToPrimitiveHint::Default)?;
         let rp = self.to_primitive(modules, b, ToPrimitiveHint::Default)?;
-        let result = if matches!(lp.data(), ValueData::String(_))
-            || matches!(rp.data(), ValueData::String(_))
+        if matches!(lp.data(), ValueData::String(_)) || matches!(rp.data(), ValueData::String(_))
         {
             let ls = to_js_string_of_primitive(&lp)?;
             let rs = to_js_string_of_primitive(&rp)?;
             let mut units = Vec::with_capacity(ls.len() + rs.len());
             units.extend_from_slice(ls.code_units());
             units.extend_from_slice(rs.code_units());
-            Value::string(js_runtime::value::JsString::from_code_units(units))
+            Ok(Value::string(js_runtime::value::JsString::from_code_units(units)))
         } else {
             match (lp.data(), rp.data()) {
-                (ValueData::BigInt(x), ValueData::BigInt(y)) => Value::bigint(x.add(y)),
+                (ValueData::BigInt(x), ValueData::BigInt(y)) => Ok(Value::bigint(x.add(y))),
                 (ValueData::BigInt(_), _) | (_, ValueData::BigInt(_)) => {
-                    return Err(InterpError::Throw(type_error(
+                    Err(InterpError::Throw(type_error(
                         "cannot mix BigInt and other types",
-                    )));
+                    )))
                 }
-                _ => numeric_add(to_number_of_primitive(&lp)?, to_number_of_primitive(&rp)?),
+                _ => Ok(numeric_add(
+                    to_number_of_primitive(&lp)?,
+                    to_number_of_primitive(&rp)?,
+                )),
             }
-        };
-        self.top().stack.push(result);
-        Ok(())
+        }
     }
 
     /// Numeric binary ops (Sub/Mul/Div/Mod/Exp/BitAnd/Or/Xor/Shl/Shr/Ushr):
@@ -1200,7 +1230,23 @@ pub(crate) fn to_string(v: &Value) -> String {
         ValueData::Object(o) => {
             let b = o.borrow();
             if b.is_exotic_array {
-                // Array.prototype.toString === join(",") of elements.
+                // Array.prototype.toString === join(",") of elements. Dense
+                // arrays read straight from the element vector; dictionary
+                // arrays walk `properties` (holes/absent join as "").
+                if let Some(elements) = b.elements.as_deref() {
+                    let parts: Vec<String> = elements
+                        .iter()
+                        .map(|e| {
+                            if e.is_array_hole() || e.is_null() || e.is_undefined() {
+                                String::new()
+                            } else {
+                                to_string(e)
+                            }
+                        })
+                        .collect();
+                    drop(b);
+                    return parts.join(",");
+                }
                 let len = b
                     .properties
                     .get("length")

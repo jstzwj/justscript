@@ -307,31 +307,44 @@ impl Interpreter {
                 let values: Vec<Value> = match src.data() {
                     ValueData::Object(o) => {
                         let b = o.borrow();
-                        let len = b
-                            .properties
-                            .get("length")
-                            .and_then(|d| match d {
-                                js_runtime::object::PropertyDescriptor::Data { value, .. } => {
-                                    Some(value.clone())
-                                }
-                                _ => None,
-                            })
-                            .and_then(|v| match v.data() {
-                                ValueData::Integer(i) => Some(*i as usize),
-                                ValueData::Number(n) => Some(*n as usize),
-                                _ => None,
-                            })
-                            .unwrap_or(0);
-                        (0..len)
-                            .filter_map(|i| {
-                                b.properties.get(&i.to_string()).and_then(|d| match d {
+                        // Dense arrays spread straight from the element
+                        // vector (holes skip); dictionary arrays walk
+                        // `properties` as before.
+                        if let Some(elements) = b.elements.as_deref() {
+                            elements
+                                .iter()
+                                .filter(|v| !v.is_array_hole())
+                                .cloned()
+                                .collect()
+                        } else {
+                            let len = b
+                                .properties
+                                .get("length")
+                                .and_then(|d| match d {
                                     js_runtime::object::PropertyDescriptor::Data {
-                                        value, ..
+                                        value,
+                                        ..
                                     } => Some(value.clone()),
                                     _ => None,
                                 })
-                            })
-                            .collect()
+                                .and_then(|v| match v.data() {
+                                    ValueData::Integer(i) => Some(*i as usize),
+                                    ValueData::Number(n) => Some(*n as usize),
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
+                            (0..len)
+                                .filter_map(|i| {
+                                    b.properties.get(&i.to_string()).and_then(|d| match d {
+                                        js_runtime::object::PropertyDescriptor::Data {
+                                            value,
+                                            ..
+                                        } => Some(value.clone()),
+                                        _ => None,
+                                    })
+                                })
+                                .collect()
+                        }
                     }
                     ValueData::String(s) => s
                         .as_str()

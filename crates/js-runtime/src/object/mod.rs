@@ -261,6 +261,15 @@ pub struct ObjectData {
     pub shape: Option<Shape>,
     /// Fast-path values, indexed by the shape's slot order.
     pub slots: Vec<Value>,
+    /// Dense array-element storage (fast path). `Some` only on Array exotic
+    /// objects in "dense mode": canonical indices `0..len` live here and are
+    /// NOT mirrored in `properties`; a deleted index keeps its slot as the
+    /// private [`crate::value::Value::array_hole`] sentinel. `elements.len()`
+    /// always equals the array `length`. Dictionary-mode arrays (`None`) keep
+    /// using `properties` exactly as before. The two modes compose: lookups
+    /// consult `elements` first, then fall back to `properties`, so legacy
+    /// direct-map mutations remain observable.
+    pub elements: Option<Vec<Value>>,
     /// Slow-path / dictionary-mode properties, used when an object transitions
     /// to "dictionary mode" or stores accessors / non-standard attributes.
     pub properties: HashMap<String, PropertyDescriptor>,
@@ -457,6 +466,37 @@ impl ObjectData {
     /// `property_order` empty; readers detect this and rebuild the order from
     /// the map on demand, so behavior is always deterministic.
     pub fn insert_string_property(&mut self, name: String, descriptor: PropertyDescriptor) {
+        // Dense-mode routing: canonical indices on Array exotic objects with
+        // default data attributes land in `elements` (staying out of
+        // `properties` and `property_order`, which `own_property_keys_ordered`
+        // regenerates from the vector). Non-default attributes or accessors
+        // degrade to dictionary mode first so the descriptor lands in
+        // `properties` exactly as before.
+        if self.is_exotic_array {
+            if let Some(index) = canonical_array_index(&name) {
+                let default_data = matches!(
+                    &descriptor,
+                    PropertyDescriptor::Data { attr, .. } if *attr == Attribute::writable()
+                );
+                if default_data {
+                    if let PropertyDescriptor::Data { value, .. } = &descriptor {
+                        if self.set_dense_element(index, value.clone()) {
+                            // A dictionary key at the same index (written
+                            // before the array densified) is now shadowed
+                            // stale state; drop it so the vector stays the
+                            // single source of truth.
+                            if self.properties.remove(&name).is_some() {
+                                self.property_order.retain(|key| key != &name);
+                            }
+                            return;
+                        }
+                    }
+                }
+                if self.elements.is_some() {
+                    self.degrade_elements();
+                }
+            }
+        }
         // `property_order` mirrors the key set of `properties` (removal drops
         // from both; rebuilds derive from the map), so an O(1) map lookup is
         // an exact substitute for the O(n) vector `contains`.
@@ -466,12 +506,91 @@ impl ObjectData {
         self.properties.insert(name, descriptor);
     }
 
+    /// Write a canonical index into the dense element vector, growing the
+    /// array `length` property to cover the index (grow only). The vector is
+    /// a lazily-materialized PREFIX of the logical array: `elements.len()`
+    /// may trail `length` (`new Array(1e9)` allocates nothing), so a write
+    /// past the vector hole-fills up to `index` (bounded by
+    /// [`SPARSE_DEGRADE_GAP`]). Returns `false` — without mutating anything —
+    /// when that materialization span is too large, telling the caller the
+    /// object should stay/become dictionary-mode for this write.
+    pub fn set_dense_element(&mut self, index: usize, value: Value) -> bool {
+        let len = self.elements.as_deref().map_or(0, <[Value]>::len);
+        if index > len {
+            if index - len > SPARSE_DEGRADE_GAP {
+                return false;
+            }
+            let elements = self.elements.get_or_insert_with(Vec::new);
+            elements.resize(index, Value::array_hole());
+            elements.push(value);
+        } else {
+            let elements = self.elements.get_or_insert_with(Vec::new);
+            if index == len {
+                elements.push(value);
+            } else {
+                elements[index] = value;
+            }
+        }
+        // Grow `length` to cover the new index (never shrink here: shrinks
+        // happen only through the dedicated length-write path).
+        let new_length = index as u32 + 1;
+        if let Some(PropertyDescriptor::Data { value, .. }) = self.properties.get_mut("length") {
+            let current = match value.data() {
+                crate::value::ValueData::Integer(i) => (*i as i64).max(0),
+                crate::value::ValueData::Number(n) if n.is_finite() => (*n as i64).max(0),
+                _ => 0,
+            };
+            if new_length as i64 > current {
+                *value = if let Ok(small) = i32::try_from(new_length) {
+                    crate::value::Value::integer(small)
+                } else {
+                    crate::value::Value::number(new_length as f64)
+                };
+            }
+        }
+        true
+    }
+
+    /// Pour dense elements back into `properties` (dictionary mode). The
+    /// elements' live values win over any stale directly-inserted keys, since
+    /// every read path consulted the vector first.
+    pub fn degrade_elements(&mut self) {
+        let Some(elements) = self.elements.take() else {
+            return;
+        };
+        for (index, value) in elements.into_iter().enumerate() {
+            if value.is_array_hole() {
+                continue;
+            }
+            self.properties
+                .insert(index.to_string(), PropertyDescriptor::data(value));
+        }
+    }
+
     /// Remove a string-keyed property, also dropping it from the order vector.
-    /// Returns the previous descriptor, if any.
+    /// Returns the previous descriptor, if any. On a dense array a canonical
+    /// index removal turns its element slot into the hole sentinel (the
+    /// `length` is untouched) while a concurrently-present dictionary key at
+    /// the same index is also dropped.
     pub fn remove_string_property(&mut self, name: &str) -> Option<PropertyDescriptor> {
-        let previous = self.properties.remove(name);
+        let mut previous = self.properties.remove(name);
         if previous.is_some() {
             self.property_order.retain(|candidate| candidate != name);
+        }
+        if self.is_exotic_array {
+            if let Some(index) = canonical_array_index(name) {
+                if let Some(elements) = &mut self.elements {
+                    if let Some(slot) = elements.get_mut(index) {
+                        if !slot.is_array_hole() {
+                            // The dense slot is the live value (every read path
+                            // consults the vector first); a same-index
+                            // dictionary key removed above was stale.
+                            let value = std::mem::replace(slot, Value::array_hole());
+                            return Some(PropertyDescriptor::data(value));
+                        }
+                    }
+                }
+            }
         }
         previous
     }
@@ -550,6 +669,17 @@ impl ObjectData {
         let mut keys: Vec<PropertyKey> = (0..typed_length)
             .map(|index| PropertyKey::String(index.to_string()))
             .collect();
+        // Dense element storage: canonical indices ascending, skipping holes.
+        let dense_len = self.elements.as_deref().map_or(0, <[Value]>::len);
+        if let Some(elements) = &self.elements {
+            keys.extend(
+                elements
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| !value.is_array_hole())
+                    .map(|(index, _)| PropertyKey::String(index.to_string())),
+            );
+        }
         keys.extend(
             self.property_order
                 .iter()
@@ -557,7 +687,18 @@ impl ObjectData {
                     is_array_index_string(name)
                         .then(|| name.parse::<usize>().ok())
                         .flatten()
-                        .map_or(true, |index| index >= typed_length)
+                        .map_or(true, |index| {
+                            index >= typed_length
+                                // A dictionary key shadowed by a live dense
+                                // slot was already reported above; one at a
+                                // hole position (or past the dense vector)
+                                // is a distinct own property.
+                                && !(index < dense_len
+                                    && self
+                                        .elements
+                                        .as_ref()
+                                        .is_some_and(|e| !e[index].is_array_hole()))
+                        })
                 })
                 .map(|name| PropertyKey::String(name.clone())),
         );
@@ -604,22 +745,40 @@ impl ObjectData {
 /// A canonical array-index string per ECMA-262: `String(n)` where `n` is a
 /// non-negative integer less than 2^32 − 1 (no leading zeros, no sign).
 pub fn is_array_index_string(name: &str) -> bool {
-    if name.is_empty() || name == "0" {
-        return name == "0";
-    }
-    let bytes = name.as_bytes();
-    if bytes[0] == b'0' {
-        return false;
-    }
-    if bytes.iter().all(|b| b.is_ascii_digit()) {
-        // 2^32 - 1 is the canonical upper bound for an array index.
-        match name.parse::<u32>() {
-            Ok(n) => return n != u32::MAX,
-            Err(_) => return false,
-        }
-    }
-    false
+    canonical_array_index(name).is_some()
 }
+
+/// Allocation-free canonical array-index parse (the hot-path form of
+/// `is_array_index_string`): `Some(n)` iff `name == n.to_string()` and
+/// `n < 2^32 - 1`. Hand-rolled to avoid `to_string` comparisons on every
+/// element access.
+pub fn canonical_array_index(name: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 10 {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    if value == u32::MAX {
+        return None;
+    }
+    // Canonical means no leading zeros ("0" itself is fine): the digits
+    // already spell out `ToString(value)`.
+    if bytes[0] == b'0' && bytes.len() > 1 {
+        return None;
+    }
+    Some(value as usize)
+}
+
+/// Max forward gap a dense array tolerates before `set_dense_element`
+/// declines and the array degrades to dictionary mode. Bounds the hole-fill
+/// cost (gap slots × `size_of::<Value>()`) of writes like `a[len + 1e6] = x`.
+pub const SPARSE_DEGRADE_GAP: usize = 1024;
 
 /// A user-facing object reference, with the common ergonomic constructors.
 pub struct Object;

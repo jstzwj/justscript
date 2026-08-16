@@ -406,7 +406,25 @@ impl Interpreter {
                 }
             }
         }
+        // Dense element fast path: a canonical index on a dense array resolves
+        // in the element vector without stringifying the key. Holes and
+        // out-of-vector indices fall through to the ordinary walk
+        // (dictionary keys + proto chain).
+        if !matches!(key.data(), ValueData::Symbol(_)) {
+            if let Some(index) = key_as_array_index(key) {
+                if let Some(value) = dense_element(object, index) {
+                    return Ok(value);
+                }
+            }
+        }
         let mut current = Some(handle.clone());
+        // The key never changes across the walk; stringify once instead of
+        // once per prototype level.
+        let string_key = if matches!(key.data(), ValueData::Symbol(_)) {
+            None
+        } else {
+            Some(prop_name(key))
+        };
         while let Some(candidate) = current {
             // A Proxy on the prototype chain must be read through its [[Get]]
             // trap, not by peering into its internal property tables. Peeking
@@ -454,14 +472,27 @@ impl Interpreter {
                     current = prototype.as_ref().and_then(obj_as_object).cloned();
                     continue;
                 }
-                let name = prop_name(key);
+                let name = string_key
+                    .as_deref()
+                    .unwrap_or("");
+                // Dense elements on this level of the chain (an Array anywhere
+                // on the prototype chain stores its elements in the vector).
+                if let Some(elements) = data.elements.as_deref() {
+                    if let Some(index) = array_index(name) {
+                        if let Some(slot) = elements.get(index) {
+                            if !slot.is_array_hole() {
+                                return Ok(slot.clone());
+                            }
+                        }
+                    }
+                }
                 if let Some(namespace) = &data.module_namespace {
                     return namespace
-                        .get(&name)
+                        .get(name)
                         .map_or_else(|| Ok(Value::undefined()), |cell| cell.get())
                         .map_err(binding_error_value);
                 }
-                (data.properties.get(&name).cloned(), data.proto.clone())
+                (data.properties.get(name).cloned(), data.proto.clone())
             };
             if let Some(descriptor) = descriptor {
                 return match descriptor {
@@ -784,6 +815,18 @@ impl Interpreter {
                             TypedArrayIndex::Ordinary => borrowed.properties.get(name).cloned(),
                         }
                     } else {
+                        // Dense elements carry default attributes; report
+                        // them before the dictionary (a same-index dictionary
+                        // key is stale shadowed state).
+                        if let Some(elements) = borrowed.elements.as_deref() {
+                            if let Some(index) = array_index(name) {
+                                if let Some(slot) = elements.get(index) {
+                                    if !slot.is_array_hole() {
+                                        return Ok(Some(PropertyDescriptor::data(slot.clone())));
+                                    }
+                                }
+                            }
+                        }
                         let descriptor = borrowed.properties.get(name).cloned();
                         if let (Some(descriptor), Some(arguments), Some(index)) =
                             (&descriptor, &borrowed.arguments, array_index(name))
@@ -1186,6 +1229,16 @@ impl Interpreter {
                             TypedArrayIndex::Ordinary => {}
                         }
                     }
+                    // A live dense element is an own property; holes are not.
+                    if let Some(elements) = data.elements.as_deref() {
+                        if let Some(index) = array_index(&name) {
+                            if let Some(slot) = elements.get(index) {
+                                if !slot.is_array_hole() {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
                     data.module_namespace
                         .as_ref()
                         .is_some_and(|namespace| namespace.contains_key(&name))
@@ -1324,7 +1377,26 @@ impl Interpreter {
                 let descriptor = if let Some(id) = symbol_key {
                     data.symbol_properties.get(&id).cloned()
                 } else {
-                    data.properties.get(&name).cloned()
+                    // A live dense element is a default-writable data
+                    // property: found → the receiver-write path takes over
+                    // (OrdinarySetWithOwnDescriptor). A dictionary key at
+                    // the same index is stale shadowed state and must not
+                    // veto the write; holes keep walking.
+                    let dense_hit = data.elements.as_deref().is_some_and(|elements| {
+                        array_index(&name).is_some_and(|index| {
+                            elements
+                                .get(index)
+                                .is_some_and(|slot| !slot.is_array_hole())
+                        })
+                    });
+                    if dense_hit {
+                        Some(PropertyDescriptor::Data {
+                            value: Value::undefined(),
+                            attr: js_runtime::object::Attribute::writable(),
+                        })
+                    } else {
+                        data.properties.get(&name).cloned()
+                    }
                 };
                 (
                     descriptor,
@@ -2190,14 +2262,40 @@ pub(crate) fn prop_name(key: &Value) -> String {
 /// "1.0", "+1", "-1", "1e0" and friends all fail (their canonical form differs),
 /// so `arguments["00"]` is an ordinary property, never a mapped index.
 pub(crate) fn array_index(name: &str) -> Option<usize> {
-    let index = name.parse::<u32>().ok()?;
-    if index == u32::MAX {
-        return None;
+    js_runtime::object::canonical_array_index(name)
+}
+
+/// Canonical array index of a not-yet-stringified property key. Integer and
+/// integral-number keys convert without allocating; string keys parse. A
+/// non-canonical key (negative, fractional, `>= 2^32-1`, "01") yields `None`
+/// and the caller falls back to ordinary named-property handling.
+pub(crate) fn key_as_array_index(key: &Value) -> Option<usize> {
+    match key.data() {
+        ValueData::Integer(i) if *i >= 0 => Some(*i as usize),
+        ValueData::Number(n)
+            if n.fract() == 0.0 && *n >= 0.0 && *n <= (u32::MAX - 1) as f64 =>
+        {
+            Some(*n as usize)
+        }
+        ValueData::String(s) => array_index(s.as_str()),
+        _ => None,
     }
-    if index.to_string() != name {
-        return None;
+}
+
+/// Dense-element lookup on `object` at `index`: `Some(value)` for a live
+/// element, `None` for a hole, an out-of-vector index, or a non-dense object
+/// (callers then continue with the dictionary/proto walk). Shared by the get
+/// fast paths.
+pub(crate) fn dense_element(object: &Value, index: usize) -> Option<Value> {
+    let handle = obj_as_object(object)?;
+    let data = handle.borrow();
+    let elements = data.elements.as_deref()?;
+    let slot = elements.get(index)?;
+    if slot.is_array_hole() {
+        None
+    } else {
+        Some(slot.clone())
     }
-    Some(index as usize)
 }
 
 /// Result of interpreting a string property key on an integer-indexed exotic
@@ -2286,11 +2384,10 @@ pub(crate) fn get_property_string_checked(
     if let Some(value) = crate::builtins::native_static_value(obj, name) {
         return Ok(Some(value));
     }
-    // Known builtin instance methods on arrays/strings resolve to native fns.
+    // Known builtin instance methods on arrays/strings resolve to shared
+    // singleton native fns (one cached Value per id, no per-lookup alloc).
     if let Some(bid) = crate::builtins::builtin_method_id(obj, name) {
-        let mut f = JsFunction::new(name.to_owned(), 0, 1);
-        f.native = Some(bid);
-        return Ok(Some(Value::function(f)));
+        return Ok(Some(crate::builtins::builtin_method_value(bid, name)));
     }
     // Primitive string: `.length` and index access.
     if let ValueData::String(s) = obj.data() {
@@ -2344,6 +2441,16 @@ pub(crate) fn get_property_string_checked(
                 Some(cell) => cell.get().map(Some),
                 None => Ok(None),
             };
+        }
+        // Dense elements on this chain level answer before the dictionary.
+        if let Some(elements) = b.elements.as_deref() {
+            if let Some(index) = array_index(name) {
+                if let Some(slot) = elements.get(index) {
+                    if !slot.is_array_hole() {
+                        return Ok(Some(slot.clone()));
+                    }
+                }
+            }
         }
         if let Some(desc) = b.properties.get(name) {
             return Ok(Some(match desc {
@@ -2411,6 +2518,16 @@ pub(crate) fn has_property(obj: &Value, key: &Value) -> bool {
             || data.properties.contains_key(&name)
         {
             return true;
+        }
+        // Dense elements report present unless the slot is a hole.
+        if let Some(elements) = data.elements.as_deref() {
+            if let Some(index) = array_index(&name) {
+                if let Some(slot) = elements.get(index) {
+                    if !slot.is_array_hole() {
+                        return true;
+                    }
+                }
+            }
         }
         current = data.proto.as_ref().and_then(obj_as_object).cloned();
     }
@@ -2503,7 +2620,10 @@ pub(crate) fn delete_property_strict(
             | Some(js_runtime::object::PropertyDescriptor::Accessor { attr, .. }) => {
                 attr.configurable
             }
-            None => return Ok(true),
+            // Dense-mode deletes (a live element slot) go through the same
+            // `remove_string_property` tail below; a miss there is an absent
+            // property and trivially succeeds.
+            None => true,
         }
     };
     if !configurable {
@@ -2617,6 +2737,33 @@ pub(crate) fn set_property_string_checked(obj: &Value, name: &str, value: Value)
         };
         return length.is_some_and(|length| set_array_length(obj, length));
     }
+    // Dense element write: a canonical index on a dense array (or an array
+    // that can become dense) writes the vector directly — no dictionary key,
+    // no allocation. A live slot always writes in place (dense slots carry
+    // default writable attributes; freeze/seal degrade first). Adding at a
+    // hole or past the end needs extensibility and a tolerable gap;
+    // otherwise degrade and let the dictionary path below take over.
+    if is_array {
+        if let Some(index) = array_index(name) {
+            let mut b = handle.borrow_mut();
+            if let Some(elements) = b.elements.as_deref_mut() {
+                if let Some(slot) = elements.get_mut(index) {
+                    if !slot.is_array_hole() {
+                        *slot = value;
+                        return true;
+                    }
+                }
+            }
+            if !b.non_extensible && !b.properties.contains_key(name) {
+                if b.set_dense_element(index, value.clone()) {
+                    return true;
+                }
+                b.degrade_elements();
+            } else if b.elements.is_some() {
+                b.degrade_elements();
+            }
+        }
+    }
     let new_len = if is_array { array_index(name) } else { None };
     let mut b = handle.borrow_mut();
     if b.non_extensible && !b.properties.contains_key(name) {
@@ -2680,6 +2827,16 @@ pub(crate) fn set_array_length(array: &Value, new_length: u32) -> bool {
         ValueData::Number(value) => *value as u32,
         _ => 0,
     };
+    // Dense mode: shrink truncates the materialized vector (dense slots are
+    // always configurable, so the non-configurable bail-out below cannot
+    // trigger). GROWING must NOT materialize: `a.length = 1e9` is legal and
+    // lazily-backed, so `elements` stays a possibly-short prefix cache and
+    // every read path treats `index >= elements.len()` as a hole.
+    if new_length < old_length {
+        if let Some(elements) = &mut data.elements {
+            elements.truncate(new_length as usize);
+        }
+    }
     if new_length < old_length {
         let mut indices: Vec<u32> = data
             .properties
@@ -2883,6 +3040,9 @@ pub(crate) fn array_len(arr: &Value) -> usize {
             if let Some(view) = &b.typed_array {
                 return view.current_length().unwrap_or(0);
             }
+            // The `length` property is the logical truth: dense `elements`
+            // may be a lazily-materialized prefix shorter than it
+            // (`new Array(1e9)` allocates nothing).
             b.properties
                 .get("length")
                 .and_then(|d| match d {
@@ -2905,6 +3065,11 @@ pub(crate) fn array_len(arr: &Value) -> usize {
 
 /// Read element `i` of an array (undefined if missing).
 pub(crate) fn array_get(arr: &Value, i: usize) -> Value {
+    if let ValueData::Object(_) = arr.data() {
+        if let Some(value) = dense_element(arr, i) {
+            return value;
+        }
+    }
     get_property(arr, &Value::string(i.to_string()))
 }
 
@@ -2913,6 +3078,9 @@ pub(crate) fn array_append(arr: &Value, v: Value) {
         return;
     };
     let mut b = handle.borrow_mut();
+    // Append position is the LOGICAL length (`length` property): dense
+    // `elements` may lag it (lazily materialized prefix), and the gap fill
+    // inside `set_dense_element` materializes the hole span up to it.
     let len = b
         .properties
         .get("length")
@@ -2926,14 +3094,18 @@ pub(crate) fn array_append(arr: &Value, v: Value) {
             _ => None,
         })
         .unwrap_or(0);
-    b.properties.insert(
+    if b.set_dense_element(len, v.clone()) {
+        return;
+    }
+    b.insert_string_property(
         len.to_string(),
         js_runtime::object::PropertyDescriptor::data(v),
     );
-    b.properties.insert(
-        "length".to_string(),
-        js_runtime::object::PropertyDescriptor::data(Value::integer((len + 1) as i32)),
-    );
+    if let Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) =
+        b.properties.get_mut("length")
+    {
+        *value = array_length_value((len + 1) as u32);
+    }
 }
 
 /// Borrow the `JsObject` handle from an object Value, if it is one.
