@@ -1420,7 +1420,7 @@ impl Checker {
                 // Annex B web-compat: a call operand (`f()++`) is a sloppy-only
                 // runtime `ReferenceError` (after the call runs), not an early
                 // error. Every other non-simple target is a syntax error.
-                let call_target = crate::expr::expr_is_call_target(arg);
+                let call_target = crate::pattern::expr_is_call_target(arg);
                 if !is_simple_assignment_target(arg) && !(call_target && !self.strict) {
                     self.err(
                         *span,

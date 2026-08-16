@@ -367,7 +367,7 @@ pub(crate) fn parse_var(
 ) -> Result<Decl, Vec<Diagnostic>> {
     let mut declarations = Vec::new();
     loop {
-        let name = expr::parse_binding_target(tokens)?;
+        let name = crate::pattern::parse_binding_target(tokens)?;
         if matches!(kind, VarKind::Using | VarKind::AwaitUsing)
             && !matches!(name, Pat::Ident { .. })
         {
@@ -629,7 +629,7 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         // A binding *target* (no default) — the `= init` belongs to the
         // declarator, not the pattern. (`parse_binding_pattern` would wrongly
         // swallow `= 0` as a default and leave the binding uninitialized.)
-        let mut pat = expr::parse_binding_target(tokens)?;
+        let mut pat = crate::pattern::parse_binding_target(tokens)?;
         // `= AssignmentExpression` — parsed once here because BOTH forms use
         // it: the C-style declarator init, and the Annex B (B.3.7) sloppy
         // `for (var a = 0 in obj)` initializer. The next terminal (`in`/`of`/
@@ -735,7 +735,7 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
                 break;
             }
             // Subsequent declarators reuse the full binding-target grammar.
-            pat = expr::parse_binding_target(tokens)?;
+            pat = crate::pattern::parse_binding_target(tokens)?;
         }
         let decl = Decl::Var {
             span: Span::new(start.start, tokens.span().start),
@@ -780,11 +780,11 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         let end = tokens.span();
         // Annex B web-compat: `for (f() of it)` — call target, ReferenceError
         // at runtime (see AssignTarget::Call).
-        let left = if expr::expr_is_call_target(&lhs) {
+        let left = if crate::pattern::expr_is_call_target(&lhs) {
             ForTarget::Call(Box::new(lhs))
         } else {
             ForTarget::Pat(
-                expr::assignment_pattern_from_expr(&lhs).map_err(|error| vec![error])?,
+                crate::pattern::assignment_pattern_from_expr(&lhs).map_err(|error| vec![error])?,
             )
         };
         return Ok(Stmt::ForOf {
@@ -810,11 +810,11 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         let body = Box::new(parse_statement(tokens)?);
         let end = tokens.span();
         // Annex B web-compat: `for (f() in obj)` — call target.
-        let left = if expr::expr_is_call_target(&lhs) {
+        let left = if crate::pattern::expr_is_call_target(&lhs) {
             ForTarget::Call(Box::new(lhs))
         } else {
             ForTarget::Pat(
-                expr::assignment_pattern_from_expr(&lhs).map_err(|error| vec![error])?,
+                crate::pattern::assignment_pattern_from_expr(&lhs).map_err(|error| vec![error])?,
             )
         };
         return Ok(Stmt::ForIn {
@@ -932,7 +932,7 @@ fn parse_try(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
     let handler = if tokens.eat_keyword(Keyword::Catch) {
         let catch_start = close.end;
         let param = if tokens.eat_punctuator(Punctuator::LParen) {
-            let p = expr::parse_binding_pattern(tokens)?;
+            let p = crate::pattern::parse_binding_pattern(tokens)?;
             let _ = expr::expect_punctuator(tokens, Punctuator::RParen)?;
             Some(p)
         } else {

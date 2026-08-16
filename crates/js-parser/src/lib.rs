@@ -13,6 +13,7 @@ pub mod early_errors;
 pub mod expr;
 pub mod module_item;
 pub mod parser;
+mod pattern;
 mod regexp;
 pub mod sess;
 mod static_semantics;
