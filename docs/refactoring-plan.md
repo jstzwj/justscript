@@ -2,8 +2,9 @@
 
 > 状态：阶段 1 ✅（ebfcb40）、阶段 2 ✅（9705e91..5ca3a44，builtins 33,578 行 → 27 文件，最大 3,444）、
 > 阶段 4 ✅（9e27944..cb332c6，value.rs 2,016 → 4 文件、object/mod.rs 1,133 → 6 文件）、
-> 阶段 3 ✅（44c3be0..299081b，interp.rs 16,986 行 → 10 文件，最大 2,970）。
-> 下一步：阶段 5（外围：parser/engine/bytecode-compiler）。
+> 阶段 3 ✅（44c3be0..299081b，interp.rs 16,986 行 → 10 文件，最大 2,970）、
+> 阶段 5 ✅（cee4f95..ea493dc，parser/engine/bytecode-compiler 外围全部拆完）。
+> **五阶段重构全部完成。**
 > 原则：**只移动代码，不改行为**。每步拆分后 `cargo test --workspace` 全绿 +
 > test262 profile 基线 diff（PASS→FAIL/INCOMPLETE = 0）才进下一步，一步一提交。
 
@@ -105,7 +106,12 @@ js-runtime/src/
 └── gc/                 # 不动
 ```
 
-### 阶段 5：外围清理（低优先级）
+### 阶段 5：外围清理 ✅ 已完成（cee4f95..ea493dc，5 个原子提交）
+
+module_item.rs(668)/pattern.rs(313) 拆出、parser 测试外移 tests/parser_unit.rs(800)、
+pipeline.rs → engine.rs(940)+module_link.rs(405)+module_eval.rs(684)、
+compiler.rs → compiler/{mod 2835, stmt 1556, expr 1670, pattern 594, class 604}。
+early_errors.rs 按计划未动。
 
 - **js-parser**：stmt.rs 拆出 `module_item.rs`（import/export）；expr.rs 拆出 `pattern.rs`（绑定模式）；
   parser.rs 的 ~790 行测试移到 tests/。early_errors.rs 暂不动。
