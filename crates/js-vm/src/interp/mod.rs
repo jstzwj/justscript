@@ -31,6 +31,14 @@ pub(crate) mod native_id {
     pub const GEN_NEXT: u16 = 0;
     pub const GEN_RETURN: u16 = 1;
     pub const GEN_THROW: u16 = 2;
+    // AsyncGenerator.prototype methods: shared bodies with the sync trio, but
+    // a failed brand check REJECTS the returned promise instead of throwing.
+    // They occupy the slots IMMEDIATELY AFTER the builtin id range — the
+    // `natives[id]` slot table requires every id to sit at its own index
+    // (inserting between 2 and ARR_PUSH would shift every builtin by 3).
+    pub const ASYNC_GEN_NEXT: u16 = crate::builtins::id::COUNT;
+    pub const ASYNC_GEN_RETURN: u16 = crate::builtins::id::COUNT + 1;
+    pub const ASYNC_GEN_THROW: u16 = crate::builtins::id::COUNT + 2;
 }
 
 /// Hidden property keys on array-iterator objects (source + cursor index).
@@ -403,6 +411,17 @@ impl Interpreter {
             host_roots: Vec::new(),
             host_cell_roots: Vec::new(),
         };
+        // Seed the thread-local %ObjectPrototype% for free-function minters
+        // (`iter_result`); `activate_realm` keeps it in sync afterwards.
+        set_current_object_proto(
+            interp
+                .ctx
+                .realm
+                .borrow()
+                .object_proto
+                .as_ref()
+                .map(|proto| Value::object(proto.clone())),
+        );
         // Install the VM intrinsics (global builtins, `globalThis`, the
         // per-realm intrinsic prototypes, and the `Array.prototype` wiring)
         // ONCE per realm. A realm is long-lived and is shared across every
@@ -470,6 +489,15 @@ impl Interpreter {
                     .get("Object")
                     .map(|ctor| get_property(ctor, &Value::string("prototype")));
                 realm.object_proto = object_proto_value.as_ref().and_then(obj_as_object).cloned();
+                // %ObjectPrototype% now exists — publish it to the
+                // thread-local before any later bootstrap step mints an
+                // iterator-result object (CreateIterResultObject).
+                set_current_object_proto(
+                    realm
+                        .object_proto
+                        .as_ref()
+                        .map(|proto| Value::object(proto.clone())),
+                );
                 crate::builtins::wire_intrinsic_namespace_prototypes(&mut realm);
                 crate::builtins::wire_regexp_constructor(&mut realm);
                 crate::builtins::wire_date_constructor(&mut realm);
@@ -730,6 +758,14 @@ impl Interpreter {
                 })?;
             self.ctx = context;
             self.realm_id = id;
+            set_current_object_proto(
+                self.ctx
+                    .realm
+                    .borrow()
+                    .object_proto
+                    .as_ref()
+                    .map(|proto| Value::object(proto.clone())),
+            );
             crate::builtins::activate_error_prototypes(&self.ctx.realm);
         }
         Ok(())
@@ -1481,19 +1517,55 @@ fn default_natives() -> Vec<Box<dyn NativeFn>> {
     let mut v: Vec<Box<dyn NativeFn>> =
         vec![Box::new(GenNext), Box::new(GenReturn), Box::new(GenThrow)];
     v.extend(crate::builtins::all_builtins());
+    // The async-generator trio occupies the slots right after the builtin
+    // range (native_id::ASYNC_GEN_*), keeping `natives[id] == id` aligned.
+    v.push(Box::new(generator::AsyncGenNext));
+    v.push(Box::new(generator::AsyncGenReturn));
+    v.push(Box::new(generator::AsyncGenThrow));
     v
 }
 
-/// Construct an iterator-result object `{ value, done }`.
+/// The current realm's %ObjectPrototype% for free-function object minters
+/// (`iter_result` has 40+ callers and no interpreter handle). Updated at realm
+/// activation; a `None` (no realm yet) leaves the object proto-less, which is
+/// the previous behavior.
+thread_local! {
+    static CURRENT_OBJECT_PROTO: std::cell::RefCell<Option<Value>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn set_current_object_proto(proto: Option<Value>) {
+    // The slot holds a live Gc handle across arbitrary code, so it MUST be a
+    // GC root: register the tracer exactly once (the FIRST Interpreter::new).
+    static TRACER_ONCE: std::sync::Once = std::sync::Once::new();
+    TRACER_ONCE.call_once(|| {
+        js_runtime::gc::heap::add_extra_root_tracer(|visitor| {
+            CURRENT_OBJECT_PROTO.with(|slot| {
+                if let Some(value) = slot.borrow().as_ref() {
+                    visitor.visit_value(value);
+                }
+            });
+        });
+    });
+    CURRENT_OBJECT_PROTO.with(|slot| *slot.borrow_mut() = proto);
+}
+
+fn current_object_proto() -> Option<Value> {
+    CURRENT_OBJECT_PROTO.with(|slot| slot.borrow().clone())
+}
+
+/// Construct an iterator-result object `{ value, done }` with
+/// `[[Prototype]] = %ObjectPrototype%` (CreateIterResultObject §8.7.2).
 pub(crate) fn iter_result(value: Value, done: bool) -> Value {
     let o = js_runtime::object::ObjectData::new_handle();
     {
         let mut b = o.borrow_mut();
-        b.properties.insert(
+        b.proto = current_object_proto();
+        b.insert_string_property(
             "value".to_string(),
             js_runtime::object::PropertyDescriptor::data(value),
         );
-        b.properties.insert(
+        b.insert_string_property(
             "done".to_string(),
             js_runtime::object::PropertyDescriptor::data(Value::boolean(done)),
         );

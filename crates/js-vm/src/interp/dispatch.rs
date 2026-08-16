@@ -513,6 +513,9 @@ impl Interpreter {
             Opcode::AsyncIterClose => {
                 // `[iterRecord] -> []` — AsyncIteratorClose, completion-aware;
                 // the return() result is AWAITED (replay-on-resume pattern).
+                if std::env::var_os("JST_DEBUG_GEN").is_some() {
+                    eprintln!("[AsyncIterClose] opcode");
+                }
                 return self.async_iter_close(modules);
             }
             Opcode::RequireObjectCoercible => {

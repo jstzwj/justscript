@@ -1340,7 +1340,18 @@ impl Interpreter {
         push_result: bool,
         site: AsyncAwaitSite,
     ) -> Result<Step, InterpError> {
-        let awaited = crate::builtins::promise_resolved(self, modules, value)?;
+        // §28.3.3 Await step 2 (IfAbruptRejectPromise): a throwing
+        // `value.constructor` getter (PromiseResolve's species check) REJECTS
+        // the awaited promise — the throw is injected at the await site (so a
+        // `try/catch` around the await/`yield` observes it), never propagated
+        // synchronously out of the suspended frame.
+        let awaited = match crate::builtins::promise_resolved(self, modules, value) {
+            Ok(awaited) => awaited,
+            Err(InterpError::Throw(reason)) => {
+                crate::builtins::promise_rejected(self, reason)
+            }
+            Err(error) => return Err(error),
+        };
         if self.frames.len() == 1 && self.top().func_index == 0 {
             // Top-level await (module body): suspend the whole module, carrying
             // the await-site + push_result so `resume_module_in_graph` routes

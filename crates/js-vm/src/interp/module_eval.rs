@@ -983,11 +983,14 @@ impl Interpreter {
                                 request.promise.clone(),
                                 request.value,
                             ),
-                            GeneratorResumeKind::Return => crate::builtins::fulfill_promise(
-                                self,
-                                request.promise.clone(),
-                                iter_result(request.value, true),
-                            ),
+                            GeneratorResumeKind::Return => {
+                                async_generator_await_return(
+                                    self,
+                                    modules,
+                                    request.promise.clone(),
+                                    request.value.clone(),
+                                )?;
+                            }
                             GeneratorResumeKind::Next => crate::builtins::fulfill_promise(
                                 self,
                                 request.promise.clone(),

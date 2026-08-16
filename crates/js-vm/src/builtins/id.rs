@@ -953,4 +953,17 @@ pub const ERROR_STACK_SET: u16 = 779;
 pub const SPECIES_GETTER: u16 = 780;
 /// `Number.isSafeInteger` (§21.1.2.4).
 pub const NUM_IS_SAFE_INTEGER: u16 = 781;
-pub const COUNT: u16 = 782;
+/// `%AsyncIteratorPrototype%[Symbol.asyncDispose]` (§27.1.2.4).
+pub const ASYNC_ITERATOR_ASYNC_DISPOSE: u16 = 782;
+/// The unwrap closure of asyncDispose's PerformPromiseThen (returns undefined).
+pub const ASYNC_DISPOSE_UNWRAP: u16 = 783;
+/// AsyncGeneratorAwaitReturn's fulfilled handler: fulfills the request promise
+/// (carried in `bound_object`) with `«value: v, done: true»`.
+pub const ASYNC_GEN_AWAIT_RETURN_HANDLER: u16 = 784;
+/// AsyncFromSyncIteratorContinuation's rejected handler: closes the underlying
+/// sync iterator (carried in `bound_object`), then rethrows the reason so the
+/// chained `then` rejects with it. NOTE: 784..=786 are the async-generator
+/// trio's `natives[id]` slots (`native_id::ASYNC_GEN_*` sit at COUNT..COUNT+2);
+/// this one lives AFTER them.
+pub const ASYNC_FROM_SYNC_CLOSE_REJECT: u16 = 787;
+pub const COUNT: u16 = 788;

@@ -32,6 +32,22 @@ pub fn install_async_iterator_prototype(realm: &mut js_runtime::Realm) {
                 },
             },
         );
+        // %Symbol.asyncDispose% (§27.1.2.4, ES2025 explicit-resource-management).
+        p.symbol_properties.insert(
+            js_runtime::value::JsSymbol::async_dispose().id,
+            PropertyDescriptor::Data {
+                value: native_fn_with_length(
+                    "[Symbol.asyncDispose]",
+                    id::ASYNC_ITERATOR_ASYNC_DISPOSE,
+                    0,
+                ),
+                attr: Attribute {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            },
+        );
     }
     realm.async_iterator_proto = Some(proto);
 }
@@ -61,9 +77,9 @@ pub fn install_async_generator_intrinsics(realm: &mut js_runtime::Realm) {
             .as_ref()
             .map(|handle| Value::object(handle.clone()));
         for (name, native, length) in [
-            ("next", crate::interp::native_id::GEN_NEXT, 1),
-            ("return", crate::interp::native_id::GEN_RETURN, 1),
-            ("throw", crate::interp::native_id::GEN_THROW, 1),
+            ("next", crate::interp::native_id::ASYNC_GEN_NEXT, 1),
+            ("return", crate::interp::native_id::ASYNC_GEN_RETURN, 1),
+            ("throw", crate::interp::native_id::ASYNC_GEN_THROW, 1),
         ] {
             let method = native_fn_with_length(name, native, length);
             if let Some(function) = method.as_function() {
@@ -295,34 +311,103 @@ pub fn async_from_sync_value_fn(done: bool) -> Value {
 /// the value (an OBSERVABLE `constructor` lookup — the microtask-precision tests
 /// count it); return `Invoke(valueWrapperPromise, "then", « F »)`. Each `?`
 /// rejects the capability (IfAbruptRejectPromise) rather than throwing.
+/// Best-effort IteratorClose of the wrapped sync iterator: `return` is looked
+/// up and invoked (its result, and any error it raises, are discarded — the
+/// pending rejection wins, §27.1.5.4's closeCompletion handling).
+pub fn afs_close_sync_iterator(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    sync_iterator: &Value,
+) {
+    if let Ok(method) =
+        interp.get_optional_method(modules, sync_iterator, Value::string("return"))
+    {
+        if let Some(method) = method {
+            let _ = interp.call_value(modules, method, Vec::new(), sync_iterator.clone());
+        }
+    }
+}
+
 pub fn async_from_sync_continuation(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,
+    this: &Value,
     result: Value,
+    sync_iterator: Option<&Value>,
 ) -> Result<NativeResult, InterpError> {
-    if !result.is_object() {
-        return Ok(NativeResult::Value(promise_rejected(
-            interp,
-            type_error_value("iterator result is not an object"),
-        )));
+    // Every abrupt below first CLOSES the sync iterator, then rejects —
+    // AsyncFromSyncIteratorContinuation's IfAbruptRejectPromise steps all
+    // perform IteratorClose first.
+    macro_rules! afs_close_reject {
+        ($reason:expr) => {{
+            if let Some(iterator) = sync_iterator {
+                afs_close_sync_iterator(interp, modules, iterator);
+            }
+            return Ok(NativeResult::Value(promise_rejected(interp, $reason)));
+        }};
     }
-    let done_v = afs_reject_on_throw!(
-        interp,
-        interp.get_property_value(modules, &result, &Value::string("done"), &result)
-    );
+    if !result.is_object() {
+        afs_close_reject!(type_error_value("iterator result is not an object"));
+    }
+    let done_v = match interp.get_property_value(modules, &result, &Value::string("done"), &result)
+    {
+        Ok(value) => value,
+        Err(InterpError::Throw(reason)) => afs_close_reject!(reason),
+        Err(error) => return Err(error),
+    };
     let done = is_truthy(&done_v);
     // IteratorValue(result) — Get(result, "value") is ALWAYS performed, even
-    // when done is true (27.1.5.4 step 4); an abrupt getter rejects here.
-    let value_wrapper = afs_reject_on_throw!(
-        interp,
-        interp.get_property_value(modules, &result, &Value::string("value"), &result)
-    );
-    // PromiseResolve(%Promise%, valueWrapper) — IfAbruptRejectPromise.
-    let value_wrapper_promise =
-        afs_reject_on_throw!(interp, promise_resolved(interp, modules, value_wrapper));
-    // Invoke(valueWrapperPromise, "then", « F ») — F builds {value: v, done}.
+    // when done is true (27.1.5.4 step 4); an abrupt getter closes + rejects.
+    let value_wrapper = match interp.get_property_value(
+        modules,
+        &result,
+        &Value::string("value"),
+        &result,
+    ) {
+        Ok(value) => value,
+        Err(InterpError::Throw(reason)) => afs_close_reject!(reason),
+        Err(error) => return Err(error),
+    };
+    // PromiseResolve(%Promise%, valueWrapper) — IfAbruptCloseRejectPromise.
+    let value_wrapper_promise = match promise_resolved(interp, modules, value_wrapper) {
+        Ok(promise) => promise,
+        Err(InterpError::Throw(reason)) => afs_close_reject!(reason),
+        Err(error) => return Err(error),
+    };
+    // A REJECTED awaited value of a NOT-DONE iteration also closes the
+    // iterator first (the for-await closeIterator handler applies to the
+    // value of an iteration that is still running); with done=true the
+    // rejection stands UNTOUCHED (no close — onRejected is undefined).
+    let mut close_reject: Option<Value> = None;
+    // The handler carries the WRAPPER (`this`) — its `async_from_sync` slot
+    // restores the sync iterator as the original Value (a generator Value must
+    // keep its ValueData::Generator identity for the close's `.return` call).
+    if sync_iterator.is_some() && !done {
+        if let Some(wrapper) = crate::interp::obj_as_object(this) {
+            let mut f = JsFunction::new("AsyncFromSyncIterator close+reject", 0, 1);
+            f.native = Some(id::ASYNC_FROM_SYNC_CLOSE_REJECT);
+            f.bound_object = Some(wrapper.clone());
+            f.object.borrow_mut().proto = interp.function_prototype();
+            f.object.borrow_mut().remove_string_property("prototype");
+            close_reject = Some(Value::function(f));
+        }
+    }
+    let chained = if let Some(close_reject) = close_reject {
+        match perform_promise_then_internal(
+            interp,
+            &value_wrapper_promise,
+            vec![Value::undefined(), close_reject],
+        ) {
+            Ok(NativeResult::Value(chained)) => chained,
+            Ok(_) => value_wrapper_promise,
+            Err(error) => return Err(error),
+        }
+    } else {
+        value_wrapper_promise
+    };
+    // Invoke(chained, "then", « F ») — F builds {value: v, done}.
     let f = async_from_sync_value_fn(done);
-    perform_promise_then_internal(interp, &value_wrapper_promise, vec![f])
+    perform_promise_then_internal(interp, &chained, vec![f])
 }
 
 /// `%AsyncFromSyncIteratorPrototype%.next ( [ value ] )` (ECMA-262 27.1.5.2.1):
@@ -358,7 +443,7 @@ pub fn async_from_sync_next(
             type_error_value("iterator result is not an object"),
         )));
     }
-    async_from_sync_continuation(interp, modules, result)
+    async_from_sync_continuation(interp, modules, this, result, Some(&record.iterator))
 }
 
 /// `%AsyncFromSyncIteratorPrototype%.return ( [ value ] )` (ECMA-262
@@ -400,7 +485,7 @@ pub fn async_from_sync_return(
             type_error_value("iterator result is not an object"),
         )));
     }
-    async_from_sync_continuation(interp, modules, result)
+    async_from_sync_continuation(interp, modules, this, result, Some(&record.iterator))
 }
 
 /// `%AsyncFromSyncIteratorPrototype%.throw ( [ value ] )` (ECMA-262
@@ -446,7 +531,7 @@ pub fn async_from_sync_throw(
             type_error_value("iterator result is not an object"),
         )));
     }
-    async_from_sync_continuation(interp, modules, result)
+    async_from_sync_continuation(interp, modules, this, result, Some(&record.iterator))
 }
 
 pub fn array_proto_iterator(
@@ -2670,15 +2755,17 @@ pub fn install_iterator_builtins(
     {
         let mut data = map_proto.borrow_mut();
         data.proto = realm.object_proto.clone().map(Value::object);
+        // %MapPrototype% is an ORDINARY object: no [[MapData]] slot — every
+        // Map.prototype method called on it throws TypeError (the class tag
+        // stays for Object.prototype.toString).
         data.class = "Map";
-        data.collection = Some(CollectionData::Map(Vec::new()));
     }
     let set_proto = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = set_proto.borrow_mut();
         data.proto = realm.object_proto.clone().map(Value::object);
+        // %SetPrototype% likewise carries NO [[SetData]] slot.
         data.class = "Set";
-        data.collection = Some(CollectionData::Set(Vec::new()));
     }
     let weak_map_proto = js_runtime::object::ObjectData::new_handle();
     {

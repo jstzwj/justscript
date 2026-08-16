@@ -116,6 +116,46 @@ impl Builtin {
             STR_SUB => return str_html_method(interp, module, &this, args, "sub", None),
             STR_SUP => return str_html_method(interp, module, &this, args, "sup", None),
             GLOBAL_ESCAPE => return global_escape(interp, module, args),
+            ASYNC_ITERATOR_ASYNC_DISPOSE => {
+                return async_iterator_async_dispose(interp, module, &this)
+            }
+            ASYNC_DISPOSE_UNWRAP => Value::undefined(),
+            ASYNC_FROM_SYNC_CLOSE_REJECT => {
+                // AsyncFromSyncIteratorContinuation's rejected handler: close
+                // the underlying sync iterator (the bound_object carries the
+                // AFS WRAPPER — its `async_from_sync` slot restores the sync
+                // iterator as the original Value, preserving a generator's
+                // ValueData::Generator identity), then rethrow the reason so
+                // the chained `then` rejects with it.
+                let sync_iterator = _f
+                    .bound_object
+                    .clone()
+                    .map(Value::object)
+                    .and_then(|wrapper| async_from_sync_record(&wrapper).ok())
+                    .map(|record| record.iterator);
+                if let Some(iterator) = &sync_iterator {
+                    crate::builtins::afs_close_sync_iterator(interp, module, iterator);
+                }
+                let reason = args.into_iter().next().unwrap_or_else(Value::undefined);
+                let rejection = promise_rejected(interp, reason);
+                return Ok(NativeResult::Value(rejection));
+            }
+            ASYNC_GEN_AWAIT_RETURN_HANDLER => {
+                // bound_object carries the request promise; the argument is
+                // the awaited return value.
+                let Some(promise) = _f.bound_object.clone() else {
+                    return Err(InterpError::Internal(
+                        "await-return handler without its bound request promise".into(),
+                    ));
+                };
+                let value = args.into_iter().next().unwrap_or_else(Value::undefined);
+                crate::builtins::fulfill_promise(
+                    interp,
+                    promise,
+                    crate::interp::iter_result(value, true),
+                );
+                Value::undefined()
+            }
             GLOBAL_UNESCAPE => return global_unescape(interp, module, args),
             STR_SUBSTR => return str_substr(interp, module, &this, args),
             ARRAY_OF => return array_of(interp, module, &this, args),

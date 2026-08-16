@@ -43,6 +43,102 @@ pub fn require_pending_stack(
 
 /// GetDisposeMethod (§27.2.3.1): return the `key` property of `value` if
 /// callable, else throw TypeError. `key` is the dispose symbol for this family.
+/// `%AsyncIteratorPrototype%[Symbol.asyncDispose]` (§27.1.2.4): resolve
+/// `undefined` after invoking (and awaiting) `this.return`. The capability is
+/// created before anything observable, so every abrupt completion below
+/// rejects the RETURNED promise instead of throwing.
+pub fn async_iterator_async_dispose(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+) -> Result<NativeResult, InterpError> {
+    let promise_ctor = interp.promise_constructor().unwrap_or_else(|| {
+        // Bootstrap ordering safety: %Promise% is wired before any user code.
+        unreachable!("asyncDispose called before %Promise% exists")
+    });
+    let (promise, resolve, reject) =
+        new_promise_capability(interp, module, &promise_ctor)?;
+    let reject_with = |interp: &mut Interpreter, value: Value| -> Result<NativeResult, InterpError> {
+        let _ = interp.call_value(module, reject.clone(), vec![value], Value::undefined());
+        Ok(NativeResult::Value(promise.clone()))
+    };
+    // GetMethod(O, "return") — a throwing getter rejects.
+    let return_method = match interp.get_property_value(
+        module,
+        this,
+        &Value::string("return"),
+        this,
+    ) {
+        Ok(method) => method,
+        Err(InterpError::Throw(value)) => return reject_with(interp, value),
+        Err(error) => return Err(error),
+    };
+    if return_method.is_undefined() {
+        let _ = interp.call_value(module, resolve, vec![Value::undefined()], Value::undefined());
+        return Ok(NativeResult::Value(promise));
+    }
+    if !interp.is_callable_value(&return_method)? {
+        return reject_with(
+            interp,
+            type_error_value("iterator return method is not callable"),
+        );
+    }
+    let result = match interp.call_value(module, return_method, Vec::new(), this.clone()) {
+        Ok(result) => result,
+        Err(InterpError::Throw(value)) => return reject_with(interp, value),
+        Err(error) => return Err(error),
+    };
+    // PromiseResolve(%Promise%, result) — a rejected result promise is folded
+    // in here, so its reason surfaces through the reaction's reject path.
+    let wrapper = match promise_resolve_observable(interp, module, &promise_ctor, result) {
+        Ok(wrapper) => wrapper,
+        Err(InterpError::Throw(value)) => return reject_with(interp, value),
+        Err(error) => return Err(error),
+    };
+    // PerformPromiseThen(wrapper, unwrap→undefined, undefined, capability).
+    let unwrap = native_fn_with_length("", id::ASYNC_DISPOSE_UNWRAP, 1);
+    let target_promise = promise_object(&wrapper)
+        .expect("PromiseResolve returns a native promise");
+    let reaction = PromiseReaction {
+        on_fulfilled: Some(unwrap),
+        on_rejected: None,
+        result: new_promise(interp),
+        await_id: None,
+        capability: Some(js_runtime::object::PromiseCapability {
+            promise: promise_object(&promise).expect("capability promise"),
+            resolve: resolve.clone(),
+            reject: reject.clone(),
+        }),
+        promise_all: None,
+        promise_all_settled: None,
+        promise_any: None,
+    };
+    let state = {
+        let mut object = target_promise.borrow_mut();
+        let data = object.promise.as_mut().unwrap();
+        match &data.state {
+            PromiseState::Pending => {
+                data.reactions.push(reaction.clone());
+                None
+            }
+            state => Some(state.clone()),
+        }
+    };
+    if let Some(state) = state {
+        let (argument, rejected) = match state {
+            PromiseState::Fulfilled(value) => (value, false),
+            PromiseState::Rejected(value) => (value, true),
+            PromiseState::Pending => unreachable!(),
+        };
+        interp.enqueue_promise_job(crate::interp::PromiseJob::Reaction {
+            reaction,
+            argument,
+            rejected,
+        });
+    }
+    Ok(NativeResult::Value(promise))
+}
+
 pub fn get_dispose_method(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,

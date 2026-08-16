@@ -373,13 +373,16 @@ pub fn set_operation(
             )));
         }
     }
-    let this_entries = set_data_entries(&object);
-    let this_size = this_entries.iter().filter(|slot| slot.is_some()).count();
     let other = args
         .first()
         .cloned()
         .unwrap_or_else(Value::undefined);
     let other_rec = get_set_record(interp, module, &other)?;
+    // The [[SetData]] snapshot is taken AFTER GetSetRecord: observing the
+    // argument's `size`/`has`/`keys` accessors may mutate `this`, and those
+    // mutations ARE part of the copied data (test262 set-like-class-mutation).
+    let this_entries = set_data_entries(&object);
+    let this_size = this_entries.iter().filter(|slot| slot.is_some()).count();
     let other_has = |interp: &mut Interpreter, value: &Value| -> Result<bool, InterpError> {
         let result = interp.call_value(
             module,
@@ -482,15 +485,22 @@ pub fn set_operation(
             make_set_from_entries(result_entries, interp)
         }
         SetOp::SymmetricDifference => {
+            // §24.2.3.9: start from a copy of this, then for each other-key —
+            //   SetDataHas(O.[[SetData]] **live**, e)? → remove e from the
+            //   RESULT (if present)  [a deleted-from-this key is NOT removed,
+            //   even though the copy still holds it]
+            //   else → append e to the RESULT **tail** (if not already there)
+            // Both sides are keyed on different sets by design (test262
+            // set-like-class-mutation + set-like-class-order pin each).
             let mut result_entries = this_entries.clone();
             while let Some(value) = next_other(interp)? {
                 let value = canonical_set_value(&value);
-                let index = set_data_index(&result_entries, &value);
-                if set_data_has(&this_entries, &value) {
-                    if let Some(index) = index {
+                let in_this_live = set_data_has(&set_data_entries(&object), &value);
+                if in_this_live {
+                    if let Some(index) = set_data_index(&result_entries, &value) {
                         result_entries[index] = None;
                     }
-                } else if index.is_none() {
+                } else if !set_data_has(&result_entries, &value) {
                     result_entries.push(Some(value));
                 }
             }
@@ -499,12 +509,23 @@ pub fn set_operation(
         SetOp::IsDisjointFrom => {
             let mut disjoint = true;
             if (this_size as f64) <= other_rec.size {
-                for slot in &this_entries {
-                    if let Some(e) = slot {
-                        if other_has(interp, e)? {
-                            disjoint = false;
-                            break;
-                        }
+                // Iterate THIS live (§24.2.3.4): a `has` getter that mutates
+                // this must not be asked about entries deleted before the
+                // cursor reaches them (a snapshot would ask about ghosts).
+                let mut cursor = 0usize;
+                loop {
+                    let entries = set_data_entries(&object);
+                    while cursor < entries.len() && entries[cursor].is_none() {
+                        cursor += 1;
+                    }
+                    if cursor >= entries.len() {
+                        break;
+                    }
+                    let e = entries[cursor].clone().expect("non-empty slot");
+                    cursor += 1;
+                    if other_has(interp, &e)? {
+                        disjoint = false;
+                        break;
                     }
                 }
             } else {
@@ -522,13 +543,23 @@ pub fn set_operation(
             if (this_size as f64) > other_rec.size {
                 Value::boolean(false)
             } else {
+                // Live cursor over THIS (§24.2.3.7): deleted entries are never
+                // presented to the other's `has`.
                 let mut subset = true;
-                for slot in &this_entries {
-                    if let Some(e) = slot {
-                        if !other_has(interp, e)? {
-                            subset = false;
-                            break;
-                        }
+                let mut cursor = 0usize;
+                loop {
+                    let entries = set_data_entries(&object);
+                    while cursor < entries.len() && entries[cursor].is_none() {
+                        cursor += 1;
+                    }
+                    if cursor >= entries.len() {
+                        break;
+                    }
+                    let e = entries[cursor].clone().expect("non-empty slot");
+                    cursor += 1;
+                    if !other_has(interp, &e)? {
+                        subset = false;
+                        break;
                     }
                 }
                 Value::boolean(subset)

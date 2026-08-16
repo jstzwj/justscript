@@ -150,8 +150,11 @@ fn collection_methods_brand_check_receivers() {
     assert!(sync_pass(
         "assert.throws(TypeError, function () { Map.prototype.get.call({}); });
          assert.throws(TypeError, function () { Set.prototype.add.call({}); });
-         assert.sameValue(Map.prototype.size, 0);
-         assert.sameValue(Set.prototype.size, 0);"
+         // %MapPrototype%/%SetPrototype% carry NO collection slot: even the
+         // size accessor rejects them (the old `size === 0` reading was an
+         // artifact of installing an empty [[SetData]] on the prototype).
+         assert.throws(TypeError, function () { Map.prototype.size; });
+         assert.throws(TypeError, function () { Set.prototype.size; });"
     ));
 }
 

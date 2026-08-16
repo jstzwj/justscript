@@ -591,7 +591,20 @@ impl Interpreter {
                 // non-promise value synchronously, in which case the reaction is
                 // enqueued and will fire through the microtask queue — ALL
                 // awaits go through a Promise job, never a synchronous fallback.
-                let awaited = crate::builtins::promise_resolved(self, modules, yielded)?;
+                // IfAbruptRejectPromise: a throwing `value.constructor` getter
+                // rejects the awaited promise — the reaction injects the throw
+                // at the await site (an enclosing try/catch observes it).
+                let awaited = match crate::builtins::promise_resolved(
+                    self,
+                    modules,
+                    yielded,
+                ) {
+                    Ok(awaited) => awaited,
+                    Err(InterpError::Throw(reason)) => {
+                        crate::builtins::promise_rejected(self, reason)
+                    }
+                    Err(error) => return Err(error),
+                };
                 let await_id = self.next_async_continuation;
                 self.next_async_continuation += 1;
                 {
@@ -1077,6 +1090,38 @@ impl Interpreter {
             {
                 let mut state = generator.borrow_mut();
                 state.async_state.as_mut().unwrap().await_site = None;
+            }
+            // A rejected await at a yield* site first CLOSES the delegate
+            // (ES2025 yield*: IteratorClose(innerIterator) runs before the
+            // throw is injected, so the inner generator's `finally` executes
+            // even though the outer body never observes the inner iterator).
+            if matches!(
+                site,
+                js_runtime::value::AsyncGeneratorAwaitSite::DelegateResult { .. }
+                    | js_runtime::value::AsyncGeneratorAwaitSite::DelegateValue { .. }
+                    | js_runtime::value::AsyncGeneratorAwaitSite::CloseResult { .. }
+            ) {
+                let delegate = generator.borrow().delegate.clone();
+                if let Some(mut delegate) = delegate {
+                    if !delegate.done {
+                        delegate.done = true;
+                        generator.borrow_mut().delegate = Some(delegate.clone());
+                        if let Ok(method) = self.get_optional_method(
+                            modules,
+                            &delegate.iterator,
+                            Value::string("return"),
+                        ) {
+                            if let Some(method) = method {
+                                let _ = self.call_value(
+                                    modules,
+                                    method,
+                                    Vec::new(),
+                                    delegate.iterator.clone(),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             let target_depth = self.frames.len();
             let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
@@ -1605,6 +1650,94 @@ pub(crate) fn generator_receiver(
 /// caller must start the generator immediately (it was idle), `false` when the
 /// request was queued behind the active one (the queue drains when the active
 /// request settles — AsyncGeneratorResumeNext).
+/// §27.5.3.6 AsyncGeneratorAwaitReturn: complete a `return` request whose
+/// generator is at suspendedStart/completed (no frame to resume) by AWAITING
+/// the return value first — a thenable's settlement drives the request
+/// promise (`{value, done:true}` / rejection), and `undefined` skips the await.
+pub(crate) fn async_generator_await_return(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    request_promise: js_runtime::object::JsObject,
+    value: Value,
+) -> Result<(), InterpError> {
+    if value.is_undefined() {
+        crate::builtins::fulfill_promise(
+            interp,
+            request_promise,
+            iter_result(Value::undefined(), true),
+        );
+        return Ok(());
+    }
+    let promise_ctor = interp
+        .promise_constructor()
+        .expect("%Promise% wired before user code");
+    // PromiseResolve's species check runs Get(x, "constructor") — a broken
+    // promise whose getter throws makes the whole operation REJECT the
+    // request promise (IfAbruptRejectPromise), never a synchronous throw.
+    let wrapper = match crate::builtins::promise_resolve_observable(
+        interp,
+        modules,
+        &promise_ctor,
+        value,
+    ) {
+        Ok(wrapper) => wrapper,
+        Err(InterpError::Throw(reason)) => {
+            crate::builtins::reject_promise(interp, request_promise, reason);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let target = crate::builtins::promise_object(&wrapper)
+        .expect("PromiseResolve returns a native promise");
+    let mut handler = js_runtime::value::JsFunction::new_with_length(
+        "",
+        0,
+        1,
+        1,
+    );
+    handler.native = Some(crate::builtins::id::ASYNC_GEN_AWAIT_RETURN_HANDLER);
+    handler.bound_object = Some(request_promise.clone());
+    handler.object.borrow_mut().proto = interp.function_prototype();
+    handler
+        .object
+        .borrow_mut()
+        .remove_string_property("prototype");
+    let reaction = js_runtime::object::PromiseReaction {
+        on_fulfilled: Some(js_runtime::value::Value::function(handler)),
+        on_rejected: None,
+        result: crate::builtins::promise_pending(interp),
+        await_id: None,
+        capability: None,
+        promise_all: None,
+        promise_all_settled: None,
+        promise_any: None,
+    };
+    let state = {
+        let mut object = target.borrow_mut();
+        let data = object.promise.as_mut().unwrap();
+        match &data.state {
+            js_runtime::object::PromiseState::Pending => {
+                data.reactions.push(reaction.clone());
+                None
+            }
+            state => Some(state.clone()),
+        }
+    };
+    if let Some(state) = state {
+        let (argument, rejected) = match state {
+            js_runtime::object::PromiseState::Fulfilled(value) => (value, false),
+            js_runtime::object::PromiseState::Rejected(value) => (value, true),
+            js_runtime::object::PromiseState::Pending => unreachable!(),
+        };
+        interp.enqueue_promise_job(crate::interp::PromiseJob::Reaction {
+            reaction,
+            argument,
+            rejected,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn begin_async_generator_request(
     generator: &Gc<GeneratorState>,
     kind: GeneratorResumeKind,
@@ -1640,6 +1773,95 @@ pub(crate) fn begin_async_generator_request(
             await_site: None,
         });
         true
+    }
+}
+
+/// §27.5.2.2/.3/.4 AsyncGeneratorBrandCheck: unlike the sync generator
+/// methods (a synchronous TypeError), a failed brand check REJECTS the
+/// returned promise.
+fn async_gen_brand_ok(this: &Value, function: &JsFunction) -> bool {
+    matches!(generator_receiver(this, function), Ok(gen)
+        if gen.borrow().is_async)
+}
+
+pub(crate) struct AsyncGenNext;
+
+impl NativeFn for AsyncGenNext {
+    fn call(
+        &self,
+        interp: &mut Interpreter,
+        modules: &BytecodeGraph<'_>,
+        this: Value,
+        f: &JsFunction,
+        args: Vec<Value>,
+        is_construct: bool,
+        new_target: Option<Value>,
+    ) -> Result<NativeResult, InterpError> {
+        if !async_gen_brand_ok(&this, f) {
+            return Ok(NativeResult::Value(
+                crate::builtins::promise_rejected(
+                    interp,
+                    crate::builtins::type_error_value(
+                        "AsyncGenerator.prototype method called on incompatible receiver",
+                    ),
+                ),
+            ));
+        }
+        GenNext.call(interp, modules, this, f, args, is_construct, new_target)
+    }
+}
+
+pub(crate) struct AsyncGenReturn;
+
+impl NativeFn for AsyncGenReturn {
+    fn call(
+        &self,
+        interp: &mut Interpreter,
+        modules: &BytecodeGraph<'_>,
+        this: Value,
+        f: &JsFunction,
+        args: Vec<Value>,
+        is_construct: bool,
+        new_target: Option<Value>,
+    ) -> Result<NativeResult, InterpError> {
+        if !async_gen_brand_ok(&this, f) {
+            return Ok(NativeResult::Value(
+                crate::builtins::promise_rejected(
+                    interp,
+                    crate::builtins::type_error_value(
+                        "AsyncGenerator.prototype method called on incompatible receiver",
+                    ),
+                ),
+            ));
+        }
+        GenReturn.call(interp, modules, this, f, args, is_construct, new_target)
+    }
+}
+
+pub(crate) struct AsyncGenThrow;
+
+impl NativeFn for AsyncGenThrow {
+    fn call(
+        &self,
+        interp: &mut Interpreter,
+        modules: &BytecodeGraph<'_>,
+        this: Value,
+        f: &JsFunction,
+        args: Vec<Value>,
+        is_construct: bool,
+        new_target: Option<Value>,
+    ) -> Result<NativeResult, InterpError> {
+        if !async_gen_brand_ok(&this, f) {
+            return Ok(NativeResult::Value(
+                crate::builtins::promise_rejected(
+                    interp,
+                    crate::builtins::type_error_value(
+                        "AsyncGenerator.prototype method called on incompatible receiver",
+                    ),
+                ),
+            ));
+        }
+        GenThrow.call(interp, modules, this, f, args, is_construct, new_target)
     }
 }
 
@@ -1708,13 +1930,24 @@ impl NativeFn for GenReturn {
             (state.is_async, state.done, state.started)
         };
         if done || !started {
+            if is_async {
+                // suspendedStart/completed + return: AsyncGeneratorAwaitReturn
+                // — the value is AWAITED before the request settles (a
+                // thenable's settlement drives the returned promise).
+                gen.borrow_mut().done = true;
+                let promise = crate::builtins::promise_pending(interp);
+                async_generator_await_return(
+                    interp,
+                    modules,
+                    promise.clone(),
+                    value,
+                )?;
+                return Ok(NativeResult::Value(Value::object(promise)));
+            }
+            // suspendedStart/completed sync return: the generator is closed
+            // for good (a later `.next()` yields {undefined, done:true}).
             gen.borrow_mut().done = true;
             let result = iter_result(value, true);
-            if is_async {
-                return Ok(NativeResult::Value(crate::builtins::promise_resolved(
-                    interp, modules, result,
-                )?));
-            }
             return Ok(NativeResult::Value(result));
         }
         if is_async {

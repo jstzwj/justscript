@@ -766,7 +766,20 @@ impl Interpreter {
             }
             Ok(NativeResult::ResumeGenerator(generator, kind, argument)) => {
                 self.error_trace = prior_trace;
+                // A native re-entry (Function.prototype.call / apply, Reflect,
+                // IteratorClose, ...) cannot rely on the outer bytecode loop
+                // to advance the resumed frame — drive it HERE to its next
+                // suspension or completion; the iter result lands on the
+                // caller's stack as this call's value.
+                let target_depth = self.frames.len();
                 self.checkout_generator(generator, kind, argument)?;
+                while self.frames.len() > target_depth {
+                    match self.step(modules) {
+                        Ok(Step::More) => {}
+                        Ok(Step::Done(_)) | Ok(Step::Suspend(_)) => break,
+                        Err(error) => self.handle_exception(modules, error, target_depth)?,
+                    }
+                }
             }
             Ok(NativeResult::ResumeAsyncGenerator(generator, kind, argument, promise)) => {
                 self.error_trace = prior_trace;
