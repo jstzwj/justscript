@@ -11,6 +11,7 @@
 pub mod class;
 pub mod early_errors;
 pub mod expr;
+pub mod module_item;
 pub mod parser;
 mod regexp;
 pub mod sess;
