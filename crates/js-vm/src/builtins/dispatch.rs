@@ -1093,9 +1093,18 @@ impl Builtin {
                 return object_own_keys(interp, module, &args, OwnKeyKind::All, true);
             }
             REFLECT_SET_PROTO => return object_set_prototype(interp, module, &args, true),
-            ARRAY_IS_ARRAY => Value::boolean(
-                matches!(args.get(0).map(|v| v.data().clone()), Some(ValueData::Object(o)) if o.borrow().is_exotic_array),
-            ),
+            ARRAY_IS_ARRAY => {
+                // §23.1.2.2 IsArray: a Proxy unwraps to its target (a proxy of
+                // an array IS an array) and a REVOKED proxy throws TypeError.
+                let argument = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(Value::undefined);
+                match interp.is_array_value(&argument) {
+                    Ok(result) => Value::boolean(result),
+                    Err(error) => return Err(error),
+                }
+            }
             ERROR_STACK_GET => {
                 return error_stack_get(interp, module, &this).map(NativeResult::Value);
             }
