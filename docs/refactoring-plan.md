@@ -1,8 +1,9 @@
 # 大文件拆分与重构规划
 
 > 状态：阶段 1 ✅（ebfcb40）、阶段 2 ✅（9705e91..5ca3a44，builtins 33,578 行 → 27 文件，最大 3,444）、
-> 阶段 4 ✅（9e27944..cb332c6，value.rs 2,016 → 4 文件、object/mod.rs 1,133 → 6 文件）。
-> 下一步：阶段 3（interp）→ 阶段 5（外围）。
+> 阶段 4 ✅（9e27944..cb332c6，value.rs 2,016 → 4 文件、object/mod.rs 1,133 → 6 文件）、
+> 阶段 3 ✅（44c3be0..299081b，interp.rs 16,986 行 → 10 文件，最大 2,970）。
+> 下一步：阶段 5（外围：parser/engine/bytecode-compiler）。
 > 原则：**只移动代码，不改行为**。每步拆分后 `cargo test --workspace` 全绿 +
 > test262 profile 基线 diff（PASS→FAIL/INCOMPLETE = 0）才进下一步，一步一提交。
 
@@ -68,7 +69,9 @@ js-vm/src/builtins/
 mod.rs 统一 `pub use`，外部 `crate::builtins::xxx` 引用零改动。
 顺序：helpers.rs → id.rs → 按家族逐个搬（每 2-3 个家族一个 commit）。
 
-### 阶段 3：interp.rs 按职责拆分（最难，放在阶段 2 后）
+### 阶段 3：interp.rs 按职责拆分 ✅ 已完成（44c3be0..299081b，8 个原子提交；generator 部分随 1f1e5c2 入库）
+
+实现与规划的差异：binding 解析并入 call.rs（调用前置解析）；dispose/using 续体并入 generator.rs（挂起语义同域）；realm 原型访问器与 GC 根留在 mod.rs。
 
 ```
 js-vm/src/interp/
