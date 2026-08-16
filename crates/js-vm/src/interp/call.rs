@@ -1326,9 +1326,13 @@ pub(crate) fn func_ref<'a>(module: &'a BytecodeModule, index: usize) -> &'a Byte
 }
 
 pub(crate) fn runtime_frame(module: &BytecodeModule, frame: &CallFrame) -> RuntimeFrame {
+    // The dispatch loop no longer writes `frame.span` per instruction; the
+    // span of the LAST EXECUTED instruction is recovered lazily here (the pc
+    // has already advanced past it) for error/diagnostic rendering.
+    let function = func_ref(module, frame.func_index);
     RuntimeFrame {
-        function: func_ref(module, frame.func_index).name.clone(),
-        span: frame.span,
+        function: function.name.clone(),
+        span: function.source_span(frame.pc.saturating_sub(1)),
         source: module.source.clone(),
     }
 }

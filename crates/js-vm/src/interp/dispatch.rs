@@ -20,20 +20,33 @@ impl Interpreter {
             match self.step(modules) {
                 Ok(Step::More) => {
                     if self.dispatch_depth == 1 {
-                        js_runtime::gc::heap::maybe_collect();
-                        // 手动 gc(`$262.gc()`/宿主 API)在非安全点
-                        // (native 回调链内)发起的延迟请求:此刻 native
-                        // 链已返回,代为执行。
-                        if js_runtime::gc::heap::take_minor_request() {
-                            js_runtime::gc::heap::gc_minor();
+                        // Poll GC / deferred requests / finalization every
+                        // POLL_INTERVAL instructions instead of every one.
+                        // These are TLS reads + counter checks; at 1 poll per
+                        // instruction they rival the fastest opcodes. Nursery
+                        // accounting still bounds allocation drift between
+                        // polls (allocation itself is bounded by the poll
+                        // span), and a manual `$262.gc()` request merely
+                        // executes up to POLL_INTERVAL instructions later —
+                        // unobservable from JS.
+                        self.poll_countdown -= 1;
+                        if self.poll_countdown == 0 {
+                            self.poll_countdown = POLL_INTERVAL;
+                            js_runtime::gc::heap::maybe_collect();
+                            // 手动 gc(`$262.gc()`/宿主 API)在非安全点
+                            // (native 回调链内)发起的延迟请求:此刻 native
+                            // 链已返回,代为执行。
+                            if js_runtime::gc::heap::take_minor_request() {
+                                js_runtime::gc::heap::gc_minor();
+                            }
+                            if js_runtime::gc::heap::take_gc_request() {
+                                js_runtime::gc::heap::gc();
+                            }
+                            // GC 弱处理可能产生 FinalizationRegistry cleanup 项:
+                            // 同样在最外层 opcode 边界触发(native 链都已返回,
+                            // 调用 cleanup 回调安全)。空队列检查是纯 TLS 读。
+                            self.run_finalization_cleanups(modules);
                         }
-                        if js_runtime::gc::heap::take_gc_request() {
-                            js_runtime::gc::heap::gc();
-                        }
-                        // GC 弱处理可能产生 FinalizationRegistry cleanup 项:
-                        // 同样在最外层 opcode 边界触发(native 链都已返回,
-                        // 调用 cleanup 回调安全)。空队列检查是纯 TLS 读。
-                        self.run_finalization_cleanups(modules);
                     }
                 }
                 Ok(done @ (Step::Done(_) | Step::Suspend(_))) => break Ok(done),
@@ -185,24 +198,27 @@ impl Interpreter {
             .ok_or_else(|| InterpError::Internal("active frame has no realm identity".into()))?;
         self.activate_realm(frame_realm)?;
         // Step budget: bound runaway loops so a stuck program surfaces as an
-        // `Internal` error instead of hanging the runner.
+        // `Internal` error instead of hanging the runner. The comparison is
+        // sampled every 1024 steps (the counter still counts every step) —
+        // the budget is a runaway guard, not a precise meter.
         self.steps = self.steps.saturating_add(1);
-        if self.steps > self.max_steps {
+        if self.steps & 0x3FF == 0 && self.steps > self.max_steps {
             return Err(InterpError::Internal(
                 "step budget exceeded (possible infinite loop)".into(),
             ));
         }
         // A plain `yield` resumes at the following instruction. Apply its
         // completion before fetching that instruction; delegated yields replay
-        // `YieldStar`, which consumes the completion itself.
+        // `YieldStar`, which consumes the completion itself. The common case
+        // (a plain frame with no pending resume) exits on one Option check.
         let plain_resume = self.frames.last_mut().and_then(|frame| {
-            let delegated = frame
-                .generator
-                .as_ref()
-                .is_some_and(|generator| generator.borrow().delegate.is_some());
-            (!delegated)
-                .then(|| frame.generator_resume.take())
-                .flatten()
+            frame.generator_resume.is_some().then(|| {
+                let delegated = frame
+                    .generator
+                    .as_ref()
+                    .is_some_and(|generator| generator.borrow().delegate.is_some());
+                (!delegated).then(|| frame.generator_resume.take()).flatten()
+            }).flatten()
         });
         if let Some((kind, value)) = plain_resume {
             match kind {
@@ -248,7 +264,10 @@ impl Interpreter {
         };
         let _ = module_index;
         let module = unsafe { &*module_ptr };
-        // Fetch + advance the PC without holding a long-lived borrow.
+        // Fetch + advance the PC without holding a long-lived borrow. The
+        // per-instruction `frame.span` write is DELIBERATELY GONE: error and
+        // diagnostics paths recover the span lazily from `pc - 1`
+        // (`runtime_frame`), saving a source-map lookup per instruction.
         let ins = {
             let frame = self.frames.last_mut().unwrap();
             let func = func_ref(module, frame.func_index);
@@ -256,7 +275,6 @@ impl Interpreter {
             match func.code.get(pc) {
                 Some(ins) => {
                     frame.pc += 1;
-                    frame.span = func.source_span(pc);
                     *ins
                 }
                 None => {

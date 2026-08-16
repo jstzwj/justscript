@@ -298,6 +298,9 @@ pub struct Interpreter {
     /// hanging the conformance runner.
     steps: u64,
     max_steps: u64,
+    /// Countdown to the next GC / deferred-request / finalization poll in the
+    /// outermost dispatch loop (`POLL_INTERVAL` instructions between polls).
+    poll_countdown: u32,
     /// Frames already crossed by the currently propagating error. This is
     /// needed for native callbacks, whose bytecode frames unwind before the
     /// error returns to the outer dispatch loop.
@@ -353,6 +356,11 @@ pub struct Interpreter {
 }
 
 const DEFAULT_MAX_STEPS: u64 = 10_000_000;
+
+/// Instructions between GC / deferred-request / finalization polls in the
+/// outermost dispatch loop. 64 keeps worst-case nursery overshoot tiny while
+/// removing four TLS-touching checks from every instruction.
+const POLL_INTERVAL: u32 = 64;
 /// Maximum nested call depth. JS recursion drives Rust recursion through
 /// `step → invoke → call_value → step`, so this bounds the native stack and
 /// prevents a stack-overflow abort on deep (or runaway) recursion.
@@ -394,6 +402,7 @@ impl Interpreter {
             natives: default_natives(),
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
+            poll_countdown: POLL_INTERVAL,
             error_trace: Vec::new(),
             jobs: VecDeque::new(),
             suspended_modules: HashMap::new(),
