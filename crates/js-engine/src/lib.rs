@@ -15,12 +15,14 @@
 
 pub mod config;
 pub mod module;
-pub mod pipeline;
+pub mod engine;
+mod module_eval;
+mod module_link;
 
 pub use config::{EngineConfig, ExecutionMode};
 pub use module::{
     CompiledModule, FileModuleLoader, MemoryModuleLoader, ModuleError, ModuleLoader, ModuleStatus,
 };
-pub use pipeline::{Engine, EngineError, ExecOutcome, ExecutionOutcome, RunResult};
+pub use engine::{Engine, EngineError, ExecOutcome, ExecutionOutcome, RunResult};
 
 pub use js_runtime::value::Value;
