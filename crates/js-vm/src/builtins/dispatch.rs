@@ -1531,7 +1531,7 @@ impl Builtin {
                     js_runtime::object::CollectionIteratorKind::KeyValue,
                 )
             }
-            ARRAY_FROM => return array_from(interp, module, &args),
+            ARRAY_FROM => return array_from(interp, module, &this, &args),
             STRING_PROTO_ITERATOR => return string_proto_iterator(interp, module, &this),
             INDEX_ITERATOR_NEXT => return index_iterator_next(interp, module, &this),
             ITERATOR_IDENTITY => return Ok(NativeResult::Value(this)),

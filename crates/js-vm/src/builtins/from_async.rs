@@ -184,8 +184,20 @@ pub fn from_async_finish(
         array_length_value(length),
         &a,
     ) {
-        Ok(_) => {
+        // §23.1.2.2.1.1 step 8: Set(A, "length", 𝔽(len), true) — a REFUSED set
+        // (a read-only own length) is a TypeError rejection, not a silent
+        // resolve with the stale value.
+        Ok(true) => {
             let _ = interp.call_value(module, resolve, vec![a], Value::undefined());
+            Ok(())
+        }
+        Ok(false) => {
+            let _ = interp.call_value(
+                module,
+                reject,
+                vec![type_error_value("Array.fromAsync could not set length")],
+                Value::undefined(),
+            );
             Ok(())
         }
         Err(InterpError::Throw(reason)) => {
@@ -275,7 +287,20 @@ pub fn from_async_resume(
                     }
                     Err(error) => return Err(error),
                 };
-            from_async_map_or_define(interp, module, &state, next_value)
+            // §23.1.2.2.1.1 step 6.p: a SYNC-iterable's value is awaited even
+            // without a mapper (the async-from-sync continuation contract —
+            // awaits-once counts exactly one `then` call); a NATIVE async
+            // iterator's value is already settled and is defined verbatim
+            // (async-iterable-input-does-not-await-input).
+            let (mapping, native_async) = {
+                let st = state.borrow();
+                (st.mapping, st.native_async)
+            };
+            if !native_async && !mapping {
+                from_async_await(interp, module, &state, next_value, FROM_ASYNC_STEP_MAPPED)
+            } else {
+                from_async_map_or_define(interp, module, &state, next_value)
+            }
         }
         FROM_ASYNC_STEP_ARRAY_VALUE => {
             // Awaited array-like kValue: map-or-define directly.
@@ -390,6 +415,7 @@ pub fn array_from_async(
     let state = Rc::new(std::cell::RefCell::new(
         js_runtime::object::FromAsyncState {
             async_iter: false,
+            native_async: false,
             iterator: Value::undefined(),
             next_method: Value::undefined(),
             items: async_items.clone(),
@@ -435,7 +461,10 @@ pub fn array_from_async(
         Err(InterpError::Throw(reason)) => bail!(reason),
         Err(error) => return Err(error),
     };
-    if async_method.is_undefined() {
+    // GetMethod semantics: a NULLISH method (null OR undefined) counts as
+    // absent — `items[Symbol.iterator] = null` still falls through to the
+    // array-like path (asyncitems-iterator-null).
+    if async_method.is_nullish() {
         let sync_method = match interp.get_property_value(
             module,
             &async_items,
@@ -446,7 +475,7 @@ pub fn array_from_async(
             Err(InterpError::Throw(reason)) => bail!(reason),
             Err(error) => return Err(error),
         };
-        if !sync_method.is_undefined() {
+        if !sync_method.is_nullish() {
             iterator_record = Some(match interp.get_iterator_record(
                 module,
                 async_items.clone(),
@@ -482,9 +511,13 @@ pub fn array_from_async(
             Err(InterpError::Throw(reason)) => bail!(reason),
             Err(error) => return Err(error),
         };
+        // @@asyncIterator: native async — its values are settled verbatim;
+        // a @@iterator record awaits each value (async-from-sync contract).
+        let native_async = !async_method.is_nullish();
         {
             let mut st = state.borrow_mut();
             st.async_iter = true;
+            st.native_async = native_async;
             st.iterator = iterator;
             st.next_method = next_method;
             st.a = a;

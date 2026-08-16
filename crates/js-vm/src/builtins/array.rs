@@ -50,6 +50,7 @@ pub fn locale_string_from_values(
 pub fn array_from(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
+    this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
     let source = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -58,6 +59,7 @@ pub fn array_from(
             "Array.from requires an array-like or iterable value",
         )));
     }
+    // §23.1.2.1 step 3: the mapper callable check.
     let map = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let mapping = if map.is_undefined() {
         None
@@ -72,30 +74,138 @@ pub fn array_from(
             args.get(2).cloned().unwrap_or_else(Value::undefined),
         ))
     };
-    let iterable_values =
-        interp.iterable_to_mapped_list_if_present(module, source.clone(), mapping.clone())?;
-    let mapped_during_iteration = iterable_values.is_some();
-    let mut values = match iterable_values {
-        Some(values) => values,
-        None => interp.create_list_from_array_like(module, source)?,
+    // Step 2 IterableToArrayLike: only the METHOD LOOKUP happens up front —
+    // Construct(C) precedes the iteration itself (§23.1.2.1.1: a throwing
+    // constructor body fires before the first `next()`).
+    let iterator_record = interp.get_optional_method(
+        module,
+        &source,
+        Value::symbol(js_runtime::value::JsSymbol::iterator()),
+    )?;
+    // Step 5: a non-constructor THIS falls back to %Array% (never throws).
+    let c = if this
+        .as_function()
+        .is_some_and(|function| function.is_constructor)
+    {
+        this.clone()
+    } else {
+        // %Array% of the active realm (via %ArrayPrototype%.constructor).
+        let proto = interp.array_prototype().ok_or_else(|| {
+            InterpError::Internal("%ArrayPrototype% unavailable".into())
+        })?;
+        let constructor = crate::interp::get_property(&proto, &Value::string("constructor"));
+        if !constructor.is_function() {
+            return Err(InterpError::Internal("%Array% constructor unavailable".into()));
+        }
+        constructor
     };
-    if let Some((map, this_arg)) = mapping {
-        // The iterable path maps while advancing. Array-like sources map here.
-        if !mapped_during_iteration {
-            for (index, value) in values.iter_mut().enumerate() {
-                *value = interp.call_value(
+    // Step 6 / §23.1.2.1.1 step 3: Construct(C). The iterable branch passes
+    // NO arguments; the array-like branch passes «len» — and the LENGTH READ
+    // (observable Get + ToLength) precedes the Construct (forwards-length).
+    let length: usize;
+    let result = if let Some(method) = iterator_record {
+        let result = interp.construct_value(module, c.clone(), Vec::new(), c.clone())?;
+        let record = crate::interp::iterator_record_value(
+            crate::builtins::get_iterator_from_method(
+                interp,
+                module,
+                source.clone(),
+                method,
+            )?,
+        );
+        let mut index = 0usize;
+        loop {
+            let step = match interp.iterator_step(module, &record) {
+                Ok(Some(step)) => step,
+                Ok(None) => break,
+                Err(error) => {
+                    interp.iterator_close_on_abrupt(module, &record);
+                    return Err(error);
+                }
+            };
+            let mut value = match interp.iterator_value(module, &step) {
+                Ok(value) => value,
+                Err(error) => {
+                    interp.iterator_close_on_abrupt(module, &record);
+                    return Err(error);
+                }
+            };
+            if let Some((mapper, this_arg)) = &mapping {
+                value = match interp.call_value(
+                    module,
+                    mapper.clone(),
+                    vec![value, Value::number(index as f64)],
+                    this_arg.clone(),
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        interp.iterator_close_on_abrupt(module, &record);
+                        return Err(error);
+                    }
+                };
+            }
+            if let Err(error) = interp.create_data_property(
+                module,
+                &result,
+                &PropertyKey::from_str(&index.to_string()),
+                value,
+            ) {
+                // IfAbruptCloseIterator: the defining failure closes the
+                // iterator before propagating (a non-configurable existing
+                // property surfaces as a TypeError with return() invoked).
+                interp.iterator_close_on_abrupt(module, &record);
+                return Err(error);
+            }
+            index += 1;
+        }
+        length = index;
+        result
+    } else {
+        // Step 4: LengthOfArrayLike (observable Get + ToLength) BEFORE the
+        // Construct — forwards-length-for-array-likes observes the single
+        // «len» argument too.
+        let length_value =
+            interp.get_property_value(module, &source, &Value::string("length"), &source)?;
+        let len = interp.to_length_value(module, length_value)? as usize;
+        let result = interp.construct_value(
+            module,
+            c.clone(),
+            vec![Value::number(len as f64)],
+            c.clone(),
+        )?;
+        for index in 0..len {
+            let key = index.to_string();
+            let value =
+                interp.get_property_value(module, &source, &Value::string(key.clone()), &source)?;
+            let mapped = match &mapping {
+                Some((map, this_arg)) => interp.call_value(
                     module,
                     map.clone(),
-                    vec![value.clone(), Value::number(index as f64)],
+                    vec![value, Value::number(index as f64)],
                     this_arg.clone(),
-                )?;
-            }
+                )?,
+                None => value,
+            };
+            interp.create_data_property(
+                module,
+                &result,
+                &PropertyKey::from_str(&key),
+                mapped,
+            )?;
         }
-    }
-    Ok(NativeResult::Value(make_array(
-        values,
-        interp.array_prototype(),
-    )))
+        length = len;
+        result
+    };
+    // Step 8: Set(A, "length", 𝔽(len), true) — observable (a poisoned length
+    // setter on the prototype chain fires here).
+    interp.set_property_value(
+        module,
+        &result,
+        &Value::string("length"),
+        Value::number(length as f64),
+        &result,
+    )?;
+    Ok(NativeResult::Value(result))
 }
 
 pub fn to_integer_or_infinity(

@@ -132,6 +132,9 @@ pub struct FromAsyncState {
     /// `true`: async-iterator mode (`iterator` + `next_method`); `false`:
     /// array-like mode (`items` + `len`).
     pub async_iter: bool,
+    /// Iterator mode came from @@asyncIterator (vs a SYNC @@iterator — whose
+    /// values must still be awaited per the async-from-sync contract).
+    pub native_async: bool,
     pub iterator: Value,
     pub next_method: Value,
     pub items: Value,
