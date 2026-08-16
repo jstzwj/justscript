@@ -751,31 +751,32 @@ pub(crate) fn construct_builtin(
         return Ok(Some(Value::object(object)));
     }
     if native == TEMPORAL_PLAIN_DATE_CTOR {
-        let year = to_integer_or_infinity(
+        let year = to_integer_with_truncation(
             interp,
             modules,
             args.first().cloned().unwrap_or_else(Value::undefined),
         )?;
-        let month = to_integer_or_infinity(
+        if !year.is_finite() || year < i32::MIN as f64 || year > i32::MAX as f64 {
+            return Err(InterpError::Throw(range_error_value(
+                "Temporal.PlainDate fields are outside the supported range",
+            )));
+        }
+        let month = to_integer_with_truncation(
             interp,
             modules,
             args.get(1).cloned().unwrap_or_else(Value::undefined),
         )?;
-        let day = to_integer_or_infinity(
+        if !month.is_finite() || month < 0.0 || month > u8::MAX as f64 {
+            return Err(InterpError::Throw(range_error_value(
+                "Temporal.PlainDate fields are outside the supported range",
+            )));
+        }
+        let day = to_integer_with_truncation(
             interp,
             modules,
             args.get(2).cloned().unwrap_or_else(Value::undefined),
         )?;
-        if !year.is_finite()
-            || !month.is_finite()
-            || !day.is_finite()
-            || year < i32::MIN as f64
-            || year > i32::MAX as f64
-            || month < 0.0
-            || month > u8::MAX as f64
-            || day < 0.0
-            || day > u8::MAX as f64
-        {
+        if !day.is_finite() || day < 0.0 || day > u8::MAX as f64 {
             return Err(InterpError::Throw(range_error_value(
                 "Temporal.PlainDate fields are outside the supported range",
             )));
@@ -786,23 +787,22 @@ pub(crate) fn construct_builtin(
         return temporal_plain_date_object(interp, date).map(Some);
     }
     if native == TEMPORAL_PLAIN_MONTH_DAY_CTOR {
-        let month = to_integer_or_infinity(
+        let month = to_integer_with_truncation(
             interp,
             modules,
             args.first().cloned().unwrap_or_else(Value::undefined),
         )?;
-        let day = to_integer_or_infinity(
+        if !month.is_finite() || month <= 0.0 || month > u8::MAX as f64 {
+            return Err(InterpError::Throw(range_error_value(
+                "Temporal.PlainMonthDay fields are outside the supported range",
+            )));
+        }
+        let day = to_integer_with_truncation(
             interp,
             modules,
             args.get(1).cloned().unwrap_or_else(Value::undefined),
         )?;
-        if !month.is_finite()
-            || !day.is_finite()
-            || month <= 0.0
-            || month > u8::MAX as f64
-            || day <= 0.0
-            || day > u8::MAX as f64
-        {
+        if !day.is_finite() || day <= 0.0 || day > u8::MAX as f64 {
             return Err(InterpError::Throw(range_error_value(
                 "Temporal.PlainMonthDay fields are outside the supported range",
             )));
@@ -831,23 +831,22 @@ pub(crate) fn construct_builtin(
         return temporal_plain_month_day_object(interp, month_day).map(Some);
     }
     if native == TEMPORAL_PLAIN_YEAR_MONTH_CTOR {
-        let year = to_integer_or_infinity(
+        let year = to_integer_with_truncation(
             interp,
             modules,
             args.first().cloned().unwrap_or_else(Value::undefined),
         )?;
-        let month = to_integer_or_infinity(
+        if !year.is_finite() || year < i32::MIN as f64 || year > i32::MAX as f64 {
+            return Err(InterpError::Throw(range_error_value(
+                "Temporal.PlainYearMonth fields are outside the supported range",
+            )));
+        }
+        let month = to_integer_with_truncation(
             interp,
             modules,
             args.get(1).cloned().unwrap_or_else(Value::undefined),
         )?;
-        if !year.is_finite()
-            || !month.is_finite()
-            || year < i32::MIN as f64
-            || year > i32::MAX as f64
-            || month <= 0.0
-            || month > u8::MAX as f64
-        {
+        if !month.is_finite() || month <= 0.0 || month > u8::MAX as f64 {
             return Err(InterpError::Throw(range_error_value(
                 "Temporal.PlainYearMonth fields are outside the supported range",
             )));
@@ -903,22 +902,23 @@ pub(crate) fn construct_builtin(
         for (index, field) in fields.iter_mut().enumerate() {
             let value = args.get(index).cloned().unwrap_or_else(Value::undefined);
             if index < 3 || !value.is_undefined() {
-                *field = to_integer_or_infinity(interp, modules, value)?;
+                *field = to_integer_with_truncation(interp, modules, value)?;
             }
-        }
-        if fields.iter().any(|value| !value.is_finite())
-            || fields[0] < i32::MIN as f64
-            || fields[0] > i32::MAX as f64
-            || fields[1..=5]
-                .iter()
-                .any(|value| *value < 0.0 || *value > u8::MAX as f64)
-            || fields[6..]
-                .iter()
-                .any(|value| *value < 0.0 || *value > u16::MAX as f64)
-        {
-            return Err(InterpError::Throw(range_error_value(
-                "Temporal.PlainDateTime fields are outside the supported range",
-            )));
+            // Validate each coerced field immediately (the spec's
+            // ToIntegerWithTruncation + RegulateISODate rejects an out-of-range
+            // value as soon as it is produced, before later args are coerced).
+            let invalid = if index == 0 {
+                !field.is_finite() || *field < i32::MIN as f64 || *field > i32::MAX as f64
+            } else if (1..=5).contains(&index) {
+                !field.is_finite() || *field < 0.0 || *field > u8::MAX as f64
+            } else {
+                !field.is_finite() || *field < 0.0 || *field > u16::MAX as f64
+            };
+            if invalid {
+                return Err(InterpError::Throw(range_error_value(
+                    "Temporal.PlainDateTime fields are outside the supported range",
+                )));
+            }
         }
         let calendar = temporal_calendar_identifier_from_value(args.get(9))?;
         let date_time = temporal_rs::PlainDateTime::try_new(
@@ -941,20 +941,20 @@ pub(crate) fn construct_builtin(
         for (index, field) in fields.iter_mut().enumerate() {
             let value = args.get(index).cloned().unwrap_or_else(Value::undefined);
             if !value.is_undefined() {
-                *field = to_integer_or_infinity(interp, modules, value)?;
+                *field = to_integer_with_truncation(interp, modules, value)?;
             }
-        }
-        if fields.iter().any(|value| !value.is_finite())
-            || fields[..3]
-                .iter()
-                .any(|value| *value < 0.0 || *value > u8::MAX as f64)
-            || fields[3..]
-                .iter()
-                .any(|value| *value < 0.0 || *value > u16::MAX as f64)
-        {
-            return Err(InterpError::Throw(range_error_value(
-                "Temporal.PlainTime fields are outside the supported range",
-            )));
+            // Validate each coerced field immediately (an out-of-range value
+            // throws before later args are coerced).
+            let invalid = if index < 3 {
+                !field.is_finite() || *field < 0.0 || *field > u8::MAX as f64
+            } else {
+                !field.is_finite() || *field < 0.0 || *field > u16::MAX as f64
+            };
+            if invalid {
+                return Err(InterpError::Throw(range_error_value(
+                    "Temporal.PlainTime fields are outside the supported range",
+                )));
+            }
         }
         let time = temporal_rs::PlainTime::try_new(
             fields[0] as u8,

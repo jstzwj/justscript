@@ -158,9 +158,10 @@ pub fn nonshared_array_buffer_storage(
 
 /// `$262.detachArrayBuffer(arrayBuffer)` — the Test262 host hook for
 /// DetachArrayBuffer (§25.1.6.3). Detaches a non-shared ArrayBuffer: clears the
-/// backing store, marks it detached, and clears any resizability so every view
-/// reports length 0 and subsequent element access throws. Shared buffers are
-/// rejected (a SAB cannot be detached).
+/// backing store and marks it detached so every view reports length 0 and
+/// subsequent element access throws. The `[[ArrayBufferMaxByteLength]]` slot is
+/// preserved — `IsResizableArrayBuffer` still returns true for a detached
+/// resizable buffer. Shared buffers are rejected (a SAB cannot be detached).
 pub fn test262_detach_array_buffer(this: &Value, args: &[Value]) -> Result<NativeResult, InterpError> {
     let arg = args.first().cloned().unwrap_or_else(Value::undefined);
     let storage = nonshared_array_buffer_storage(&arg)?;
@@ -172,7 +173,6 @@ pub fn test262_detach_array_buffer(this: &Value, args: &[Value]) -> Result<Nativ
         }
         data.bytes.clear();
         data.detached = true;
-        data.max_byte_length = None;
     }
     let _ = this;
     Ok(NativeResult::Value(Value::undefined()))

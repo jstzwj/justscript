@@ -2949,6 +2949,9 @@ pub fn install_iterator_builtins(
         "join",
         make_method("join", id::TYPED_ARRAY_PROTO_JOIN, 1),
     );
+    // NOTE: `%TypedArray%.prototype.toString` is wired to `%Array%.prototype
+    // .toString` (same function object) in interp/mod.rs after the array
+    // prototype methods are installed.
     for (name, native, length) in [
         ("at", id::TYPED_ARRAY_PROTO_AT, 1),
         ("includes", id::TYPED_ARRAY_PROTO_INCLUDES, 1),

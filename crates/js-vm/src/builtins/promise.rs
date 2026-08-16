@@ -858,22 +858,19 @@ pub fn promise_any_resolve_element(
     let element = function.promise_any.clone().ok_or_else(|| {
         InterpError::Internal("Promise.any resolve element lost its state".into())
     })?;
+    // The resolve element has NO [[AlreadyCalled]] guard: each invocation calls
+    // the capability resolve, so a thenable whose resolve fires multiple times
+    // re-invokes the executor's resolve (the real promise's own
+    // [[AlreadyResolved]] dedups; a custom constructor observes every call).
     let (resolve, reject) = {
-        let mut state = element.state.borrow_mut();
-        if state.already_called[element.index] {
-            (None, None)
-        } else {
-            state.already_called[element.index] = true;
-            (Some(state.resolve.clone()), Some(state.reject.clone()))
-        }
+        let state = element.state.borrow();
+        (state.resolve.clone(), state.reject.clone())
     };
-    if let (Some(resolve), Some(reject)) = (resolve, reject) {
-        let value = args.into_iter().next().unwrap_or_else(Value::undefined);
-        if let Err(InterpError::Throw(reason)) =
-            interp.call_value(modules, resolve, vec![value], Value::undefined())
-        {
-            let _ = interp.call_value(modules, reject, vec![reason], Value::undefined());
-        }
+    let value = args.into_iter().next().unwrap_or_else(Value::undefined);
+    if let Err(InterpError::Throw(reason)) =
+        interp.call_value(modules, resolve, vec![value], Value::undefined())
+    {
+        let _ = interp.call_value(modules, reject, vec![reason], Value::undefined());
     }
     Ok(NativeResult::Value(Value::undefined()))
 }

@@ -553,6 +553,22 @@ impl Interpreter {
                 // `%ArrayPrototype%.toString` (join ",") — a real method so it
                 // shadows `%ObjectPrototype%.toString` under ToPrimitive.
                 crate::builtins::install_array_prototype_methods(&array_proto);
+                // `%TypedArray%.prototype.toString` is the SAME function object
+                // as `%Array%.prototype.toString` (§22.2.3.28): its body calls
+                // the receiver's `join`, so a detached TypedArray still throws
+                // TypeError (join runs ValidateTypedArray).
+                if let Some(typed_array_proto) = realm.typed_array_proto.clone() {
+                    if let Some(array_to_string) = array_proto
+                        .borrow()
+                        .properties
+                        .get("toString")
+                        .cloned()
+                    {
+                        typed_array_proto
+                            .borrow_mut()
+                            .insert_string_property("toString".into(), array_to_string);
+                    }
+                }
                 // Wire `%PromisePrototype%.constructor = %Promise%` and cache
                 // the realm's `%Promise%` for `PromiseResolve`'s species check.
                 crate::builtins::wire_promise_constructor(&mut realm);

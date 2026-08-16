@@ -56,10 +56,16 @@ pub fn decode_base64_chunk(
     chunk_length: usize,
     throw_on_extra_bits: bool,
 ) -> Result<Vec<u8>, ()> {
-    let bits = (chunk[0] as u32) << 18
-        | (chunk[1] as u32) << 12
-        | (chunk[2] as u32) << 6
-        | chunk[3] as u32;
+    // A short chunk's trailing slots may hold stale sextets from a previous
+    // chunk (the caller only fills `chunk_length` entries and never clears the
+    // rest). Zero them so the padding bits are genuinely zero — otherwise a
+    // strict decode sees spurious non-zero padding bits and rejects a valid
+    // input like `Zg==`.
+    let mut c = chunk;
+    for slot in c.iter_mut().skip(chunk_length) {
+        *slot = 0;
+    }
+    let bits = (c[0] as u32) << 18 | (c[1] as u32) << 12 | (c[2] as u32) << 6 | c[3] as u32;
     let bytes = [(bits >> 16) as u8, (bits >> 8) as u8, bits as u8];
     match chunk_length {
         2 => {
@@ -122,6 +128,14 @@ pub fn from_base64(
                         if chunk_length == 1 {
                             return error(read, bytes);
                         }
+                        let tail_bytes = if chunk_length == 2 { 1 } else { 2 };
+                        if bytes.len() + tail_bytes > max_length {
+                            return FromBytesRecord {
+                                read,
+                                bytes,
+                                error: false,
+                            };
+                        }
                         match decode_base64_chunk(chunk, chunk_length, false) {
                             Ok(mut more) => bytes.append(&mut more),
                             Err(()) => return error(read, bytes),
@@ -165,6 +179,16 @@ pub fn from_base64(
                 return error(read, bytes);
             }
             let throw_on_extra_bits = handling == LastChunkHandling::Strict;
+            // A padded tail (2-char → 1 byte, 3-char → 2 bytes) must also fit
+            // within `maxLength`; if it would overflow, stop before it.
+            let tail_bytes = if chunk_length == 2 { 1 } else { 2 };
+            if bytes.len() + tail_bytes > max_length {
+                return FromBytesRecord {
+                    read,
+                    bytes,
+                    error: false,
+                };
+            }
             return match decode_base64_chunk(chunk, chunk_length, throw_on_extra_bits) {
                 Ok(mut more) => {
                     bytes.append(&mut more);
@@ -182,17 +206,17 @@ pub fn from_base64(
         };
         chunk[chunk_length] = sextet;
         chunk_length += 1;
-        let remaining = max_length - bytes.len();
-        if (remaining == 1 && chunk_length == 2) || (remaining == 2 && chunk_length == 3) {
-            // A partial chunk would decode to more bytes than maxLength
-            // allows: stop with the completed prefix.
-            return FromBytesRecord {
-                read,
-                bytes,
-                error: false,
-            };
-        }
         if chunk_length == 4 {
+            // A complete 4-char chunk decodes to 3 bytes. If those bytes would
+            // exceed `maxLength`, stop before this chunk (the spec's early
+            // exit) — the read count points at the unconsumed remainder.
+            if bytes.len() + 3 > max_length {
+                return FromBytesRecord {
+                    read,
+                    bytes,
+                    error: false,
+                };
+            }
             match decode_base64_chunk(chunk, 4, false) {
                 Ok(mut more) => bytes.append(&mut more),
                 Err(()) => return error(read, bytes),
@@ -259,7 +283,11 @@ pub fn from_hex(units: &[u16], max_length: usize) -> FromBytesRecord {
 /// rejects immutable backing buffers, mirroring ValidateTypedArray(~write~)
 /// — before any argument coercion, so option getters never observe an
 /// incompatible receiver.
-pub fn validate_uint8_array(this: &Value, write: bool) -> Result<(TypedArrayData, usize), InterpError> {
+/// RequireInternalSlot + kind check only: the receiver must be a Uint8Array
+/// instance, but no detachedness/length validation — callers that read options
+/// (whose getters may detach the buffer) must re-check `current_length()`
+/// after the side-effects, per the base64/hex algorithms.
+pub fn require_uint8_array(this: &Value) -> Result<TypedArrayData, InterpError> {
     let view = crate::interp::obj_as_object(this)
         .and_then(|object| object.borrow().typed_array.clone())
         .ok_or_else(|| {
@@ -272,6 +300,11 @@ pub fn validate_uint8_array(this: &Value, write: bool) -> Result<(TypedArrayData
             "Receiver must be a Uint8Array instance",
         )));
     }
+    Ok(view)
+}
+
+pub fn validate_uint8_array(this: &Value, write: bool) -> Result<(TypedArrayData, usize), InterpError> {
+    let view = require_uint8_array(this)?;
     let length = view.current_length().ok_or_else(|| {
         InterpError::Throw(type_error_value("TypedArray is detached or out of bounds"))
     })?;
@@ -355,7 +388,7 @@ pub fn u8_to_base64(
     this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    let (view, length) = validate_uint8_array(this, false)?;
+    let view = require_uint8_array(this)?;
     let opts = get_options_object(interp, module, args.first())?;
     let url = read_alphabet_option(interp, module, opts)?;
     let omit_padding = match opts {
@@ -365,7 +398,12 @@ pub fn u8_to_base64(
             .to_boolean(),
     };
     // GetUint8ArrayBytes runs after the option reads: an `alphabet` getter
-    // that mutates the receiver is reflected in the encoded output.
+    // that detaches the receiver must be reflected — re-read the length so a
+    // detached/out-of-bounds view throws TypeError instead of slicing an empty
+    // backing store.
+    let length = view.current_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value("TypedArray is detached or out of bounds"))
+    })?;
     let bytes = get_uint8_array_bytes(&view, length);
     let alphabet: &[u8; 64] = if url {
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -505,12 +543,22 @@ pub fn u8_set_from_base64(
     this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    let (view, length) = validate_uint8_array(this, true)?;
+    let view = require_uint8_array(this)?;
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot write to an immutable buffer",
+        )));
+    }
     let units = string_argument_units(args.first())
         .ok_or_else(|| InterpError::Throw(type_error_value("string must be a String")))?;
     let opts = get_options_object(interp, module, args.get(1))?;
     let url = read_alphabet_option(interp, module, opts)?;
     let handling = read_last_chunk_handling(interp, module, opts)?;
+    // ValidateTypedArray runs after the option reads (an option getter may
+    // detach the buffer), before the string is decoded into the store.
+    let length = view.current_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value("TypedArray is detached or out of bounds"))
+    })?;
     let record = from_base64(units, url, handling, length);
     let written = record.bytes.len();
     set_uint8_array_bytes(&view, &record.bytes);
@@ -533,9 +581,17 @@ pub fn u8_set_from_hex(
     this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    let (view, length) = validate_uint8_array(this, true)?;
+    let view = require_uint8_array(this)?;
+    if view.storage.borrow().immutable {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot write to an immutable buffer",
+        )));
+    }
     let units = string_argument_units(args.first())
         .ok_or_else(|| InterpError::Throw(type_error_value("string must be a String")))?;
+    let length = view.current_length().ok_or_else(|| {
+        InterpError::Throw(type_error_value("TypedArray is detached or out of bounds"))
+    })?;
     let record = from_hex(units, length);
     let written = record.bytes.len();
     set_uint8_array_bytes(&view, &record.bytes);

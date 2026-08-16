@@ -184,7 +184,12 @@ impl Interpreter {
                 .map_err(binding_error_value),
             BindingReference::Object { base, name, strict } => {
                 let key = Value::string(name.as_str());
-                if strict && !self.has_property_value(modules, &base, &key)? {
+                // SetMutableBinding step 2: HasProperty(bindingObject, N) runs
+                // in BOTH strict and sloppy modes (it drives the object
+                // environment's [[HasProperty]] trap). Strict mode additionally
+                // throws a ReferenceError when the binding is absent.
+                let found = self.has_property_value(modules, &base, &key)?;
+                if !found && strict {
                     return Err(InterpError::Throw(crate::builtins::error_ctor(
                         &Value::undefined(),
                         &[Value::string(format!("{name} is not defined"))],

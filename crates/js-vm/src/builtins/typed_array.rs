@@ -720,12 +720,11 @@ pub fn typed_array_subarray(
                 "TypedArray.prototype.subarray called on incompatible receiver",
             ))
         })?;
-    if view.storage.borrow().detached {
-        return Err(InterpError::Throw(type_error_value(
-            "TypedArray buffer is detached",
-        )));
-    }
     let length = view.current_length().unwrap_or(0);
+    // ToInteger(begin)/ToInteger(end) run BEFORE the detachedness check (the
+    // valueOf may detach the buffer, or the buffer may already be detached —
+    // either way the coercions are observable first, then TypedArrayCreate
+    // rejects the detached backing store).
     let begin = relative_index(
         to_integer_or_infinity(
             interp,
@@ -741,6 +740,11 @@ pub fn typed_array_subarray(
         ),
         _ => length,
     };
+    // NOTE: no explicit detachedness check here — the spec lets
+    // TypedArraySpeciesCreate → TypedArrayCreate reject a detached backing
+    // store. A custom species constructor may still be invoked with the
+    // detached buffer and return a non-TypedArray (or a fresh one), which the
+    // algorithm returns as-is.
     let new_length = end.saturating_sub(begin);
     let byte_offset = view
         .byte_offset
@@ -934,6 +938,11 @@ pub fn typed_array_set(
         )));
     }
     let offset = offset_number as usize;
+    // Re-validate after ToInteger(offset): an offset valueOf can detach the
+    // target buffer, which must surface as a TypeError before any write.
+    target
+        .current_length()
+        .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
     let source = args.first().cloned().unwrap_or_else(Value::undefined);
     if source.is_nullish() {
         return Err(InterpError::Throw(type_error_value(

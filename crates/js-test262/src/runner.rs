@@ -344,6 +344,14 @@ const SUPPORTED_INCLUDES: &[&str] = &[
     "testAtomics.js",
     "nans.js",
     "nativeErrors.js",
+    "temporalHelpers.js",
+    "detachArrayBuffer.js",
+    "promiseHelper.js",
+    "dateConstants.js",
+    "assertRelativeDateMs.js",
+    "wellKnownIntrinsicObjects.js",
+    "iteratorZipUtils.js",
+    "proxyTrapsHelper.js",
 ];
 
 /// Harness files that must be evaluated as independent Scripts before the test
@@ -361,6 +369,14 @@ const PREAMBLE_INCLUDES: &[&str] = &[
     "testAtomics.js",
     "nans.js",
     "nativeErrors.js",
+    "temporalHelpers.js",
+    "detachArrayBuffer.js",
+    "promiseHelper.js",
+    "dateConstants.js",
+    "assertRelativeDateMs.js",
+    "wellKnownIntrinsicObjects.js",
+    "iteratorZipUtils.js",
+    "proxyTrapsHelper.js",
 ];
 
 /// Features backed by proposals this engine has not implemented. Tests

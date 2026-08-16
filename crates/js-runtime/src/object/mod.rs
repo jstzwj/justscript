@@ -457,11 +457,13 @@ impl ObjectData {
     /// `property_order` empty; readers detect this and rebuild the order from
     /// the map on demand, so behavior is always deterministic.
     pub fn insert_string_property(&mut self, name: String, descriptor: PropertyDescriptor) {
-        if !self.property_order.contains(&name) {
+        // `property_order` mirrors the key set of `properties` (removal drops
+        // from both; rebuilds derive from the map), so an O(1) map lookup is
+        // an exact substitute for the O(n) vector `contains`.
+        if !self.properties.contains_key(&name) {
             self.property_order.push(name.clone());
         }
         self.properties.insert(name, descriptor);
-        self.normalize_property_order();
     }
 
     /// Remove a string-keyed property, also dropping it from the order vector.

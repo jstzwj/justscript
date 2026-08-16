@@ -1335,6 +1335,12 @@ pub fn to_temporal_instant(
     if let Ok(instant) = temporal_instant_value(&value) {
         return Ok(instant);
     }
+    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
+        // ToTemporalInstant step 1.b fast path: a ZonedDateTime has an
+        // [[InitializedTemporalZonedDateTime]] internal slot, so read its
+        // [[Nanoseconds]] directly rather than coercing through a string.
+        return Ok(zoned.to_instant());
+    }
     let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
     let ValueData::String(source) = primitive.data() else {
         return Err(InterpError::Throw(type_error_value(
@@ -1343,6 +1349,31 @@ pub fn to_temporal_instant(
     };
     temporal_rs::Instant::from_utf8(source.as_bytes())
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))
+}
+
+/// ToIntegerWithTruncation ( argument ): ToNumber then truncate toward zero.
+/// A **NaN** result throws a RangeError (this is the Temporal spec resolution
+/// — `undefined` and non-numeric strings coerce to NaN and are rejected, while
+/// `null`/booleans/`"1.5"` yield 0/1/1 and pass). The generic
+/// `to_integer_or_infinity` maps NaN to 0, which is wrong for Temporal ctors.
+pub fn to_integer_with_truncation(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Value,
+) -> Result<f64, InterpError> {
+    let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
+    let number = crate::interp::to_number_of_primitive(&primitive)?;
+    let number = match number.data() {
+        ValueData::Integer(value) => *value as f64,
+        ValueData::Number(value) => *value,
+        _ => unreachable!("ToNumber returned a non-number"),
+    };
+    if number.is_nan() {
+        return Err(InterpError::Throw(range_error_value(
+            "Temporal fields must be finite integers",
+        )));
+    }
+    Ok(number.trunc())
 }
 
 pub fn temporal_instant_object(
@@ -1487,6 +1518,58 @@ pub fn temporal_positive_u8_field(value: Option<i32>, name: &str) -> Result<Opti
         .transpose()
 }
 
+/// RegulateISODate month: clamp to 1..=12 for "constrain", reject out of range
+/// for "reject". Zero/negative are invalid under either policy.
+pub fn temporal_month_field(
+    value: Option<i32>,
+    overflow: temporal_rs::options::Overflow,
+) -> Result<Option<u8>, InterpError> {
+    value
+        .map(|value| {
+            if value <= 0 {
+                return Err(InterpError::Throw(range_error_value(
+                    "Temporal month field is outside the supported range",
+                )));
+            }
+            match overflow {
+                temporal_rs::options::Overflow::Constrain => Ok(value.min(12) as u8),
+                temporal_rs::options::Overflow::Reject if value > 12 => {
+                    Err(InterpError::Throw(range_error_value(
+                        "Temporal month field is outside the supported range",
+                    )))
+                }
+                temporal_rs::options::Overflow::Reject => Ok(value as u8),
+            }
+        })
+        .transpose()
+}
+
+/// RegulateISODate day: clamp to 1..=31 for "constrain", reject out of range
+/// for "reject". Zero/negative are invalid under either policy.
+pub fn temporal_day_field(
+    value: Option<i32>,
+    overflow: temporal_rs::options::Overflow,
+) -> Result<Option<u8>, InterpError> {
+    value
+        .map(|value| {
+            if value <= 0 {
+                return Err(InterpError::Throw(range_error_value(
+                    "Temporal day field is outside the supported range",
+                )));
+            }
+            match overflow {
+                temporal_rs::options::Overflow::Constrain => Ok(value.min(31) as u8),
+                temporal_rs::options::Overflow::Reject if value > 31 => {
+                    Err(InterpError::Throw(range_error_value(
+                        "Temporal day field is outside the supported range",
+                    )))
+                }
+                temporal_rs::options::Overflow::Reject => Ok(value as u8),
+            }
+        })
+        .transpose()
+}
+
 pub fn to_temporal_plain_month_day(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -1509,22 +1592,20 @@ pub fn to_temporal_plain_month_day(
         )));
     }
     let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
-    let day = temporal_positive_u8_field(
-        temporal_integer_field(interp, module, &value, "day")?,
-        "day",
-    )?;
-    let month = temporal_positive_u8_field(
-        temporal_integer_field(interp, module, &value, "month")?,
-        "month",
-    )?;
+    let day_raw = temporal_integer_field(interp, module, &value, "day")?;
+    let month_raw = temporal_integer_field(interp, module, &value, "month")?;
     let month_code = temporal_month_code_field(interp, module, &value)?;
     let year = temporal_integer_field(interp, module, &value, "year")?;
     let overflow = temporal_overflow_option(interp, module, options)?;
-    if day.is_none() || (month.is_none() && month_code.is_none()) {
+    // CalendarResolveFields validates field presence BEFORE ranges: a missing
+    // required field is a TypeError even when an out-of-range value is present.
+    if day_raw.is_none() || (month_raw.is_none() && month_code.is_none()) {
         return Err(InterpError::Throw(type_error_value(
             "Temporal.PlainMonthDay property bag is missing a required field",
         )));
     }
+    let day = temporal_day_field(day_raw, overflow)?;
+    let month = temporal_month_field(month_raw, overflow)?;
     let partial = temporal_rs::partial::PartialDate::new()
         .with_calendar(calendar)
         .with_year(year)
@@ -1557,13 +1638,11 @@ pub fn to_temporal_plain_year_month(
         )));
     }
     let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
-    let month = temporal_positive_u8_field(
-        temporal_integer_field(interp, module, &value, "month")?,
-        "month",
-    )?;
+    let month_raw = temporal_integer_field(interp, module, &value, "month")?;
     let month_code = temporal_month_code_field(interp, module, &value)?;
     let year = temporal_integer_field(interp, module, &value, "year")?;
     let overflow = temporal_overflow_option(interp, module, options)?;
+    let month = temporal_month_field(month_raw, overflow)?;
     if year.is_none() || (month.is_none() && month_code.is_none()) {
         return Err(InterpError::Throw(type_error_value(
             "Temporal.PlainYearMonth property bag is missing a required field",
@@ -1589,6 +1668,13 @@ pub fn to_temporal_plain_date(
     if let Ok(date) = temporal_plain_date_value(&value) {
         temporal_overflow_option(interp, module, options)?;
         return Ok(date);
+    }
+    if let Ok(date_time) = temporal_plain_date_time_value(&value) {
+        // ToTemporalDate step 2.b fast path: a PlainDateTime has an
+        // [[InitializedTemporalDateTime]] internal slot, so read it directly
+        // rather than triggering any getters on the object.
+        temporal_overflow_option(interp, module, options)?;
+        return Ok(date_time.to_plain_date());
     }
     if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
         temporal_overflow_option(interp, module, options)?;
@@ -1638,23 +1724,50 @@ pub fn to_temporal_plain_date(
             .map(|value| value.parse::<temporal_rs::MonthCode>())
             .transpose()
             .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
-        let regulate = |value: i32| -> Result<u8, InterpError> {
-            // RegulateISODate only constrains positive fields. Zero and
-            // negative month/day values are invalid under either overflow
-            // policy; upper bounds remain the calendar's responsibility.
-            if value <= 0 || value > u8::MAX as i32 {
+        // RegulateISODate: month/day are clamped for "constrain", rejected for
+        // "reject". Zero/negative are invalid under either policy. Month is
+        // clamped to 12 and day to 31 here only to fit the u8 `PartialDate`
+        // slots; temporal_rs then applies the real constrain (days-in-month)
+        // for in-range values.
+        let regulate_month = |value: i32| -> Result<u8, InterpError> {
+            if value <= 0 {
                 return Err(InterpError::Throw(range_error_value(
                     "Temporal.PlainDate field is outside the supported range",
                 )));
             }
-            Ok(value as u8)
+            match overflow {
+                temporal_rs::options::Overflow::Constrain => Ok(value.min(12) as u8),
+                temporal_rs::options::Overflow::Reject if value > 12 => {
+                    Err(InterpError::Throw(range_error_value(
+                        "Temporal.PlainDate field is outside the supported range",
+                    )))
+                }
+                temporal_rs::options::Overflow::Reject => Ok(value as u8),
+            }
+        };
+        let month_u8 = month.map(regulate_month).transpose()?;
+        let regulate_day = |value: i32| -> Result<u8, InterpError> {
+            if value <= 0 {
+                return Err(InterpError::Throw(range_error_value(
+                    "Temporal.PlainDate field is outside the supported range",
+                )));
+            }
+            match overflow {
+                temporal_rs::options::Overflow::Constrain => Ok(value.min(31) as u8),
+                temporal_rs::options::Overflow::Reject if value > 31 => {
+                    Err(InterpError::Throw(range_error_value(
+                        "Temporal.PlainDate field is outside the supported range",
+                    )))
+                }
+                temporal_rs::options::Overflow::Reject => Ok(value as u8),
+            }
         };
         let partial = temporal_rs::partial::PartialDate::new()
             .with_calendar(calendar)
             .with_year(year)
-            .with_month(month.map(regulate).transpose()?)
+            .with_month(month_u8)
             .with_month_code(month_code)
-            .with_day(day.map(regulate).transpose()?);
+            .with_day(day.map(regulate_day).transpose()?);
         return temporal_rs::PlainDate::from_partial(partial, Some(overflow))
             .map_err(|error| InterpError::Throw(temporal_error_value(error)));
     }
@@ -1895,7 +2008,7 @@ pub fn temporal_duration_relative_to_property_bag(
 ) -> Result<temporal_rs::options::RelativeTo, InterpError> {
     let calendar_value =
         interp.get_property_value(module, value, &Value::string("calendar"), value)?;
-    let calendar = temporal_calendar_from_value(Some(&calendar_value))?;
+    let calendar = temporal_calendar_slot_aware(interp, module, &calendar_value)?;
     let day = temporal_small_integer_field::<u8>(interp, module, value, "day")?;
     let hour = temporal_small_integer_field::<u8>(interp, module, value, "hour")?;
     let microsecond = temporal_small_integer_field::<u16>(interp, module, value, "microsecond")?;
@@ -2321,6 +2434,21 @@ pub fn temporal_calendar_from_value(
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
 
+/// GetTemporalCalendarWithISODefault + ToTemporalCalendar: a calendar-like
+/// that is a Temporal object with a [[Calendar]] internal slot yields that
+/// slot's calendar directly (no getter / no string coercion); anything else
+/// must be a calendar-identifier string.
+pub fn temporal_calendar_slot_aware(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    calendar_value: &Value,
+) -> Result<temporal_rs::Calendar, InterpError> {
+    if calendar_value.is_undefined() {
+        return Ok(temporal_rs::Calendar::ISO);
+    }
+    to_temporal_calendar_identifier(interp, module, calendar_value.clone())
+}
+
 pub fn temporal_calendar_identifier_from_value(
     value: Option<&Value>,
 ) -> Result<temporal_rs::Calendar, InterpError> {
@@ -2703,6 +2831,15 @@ pub fn to_temporal_plain_date_time(
         temporal_overflow_option(interp, module, options)?;
         return Ok(date_time);
     }
+    if let Ok(date) = temporal_plain_date_value(&value) {
+        // ToTemporalDateTime step 2.b fast path: a PlainDate has an
+        // [[InitializedTemporalDate]] internal slot, so read it directly
+        // rather than triggering any getters on the object.
+        temporal_overflow_option(interp, module, options)?;
+        return date
+            .to_plain_date_time(None)
+            .map_err(|error| InterpError::Throw(temporal_error_value(error)));
+    }
     if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
         temporal_overflow_option(interp, module, options)?;
         return Ok(zoned.to_plain_date_time());
@@ -2721,7 +2858,7 @@ pub fn to_temporal_plain_date_time(
 
     let calendar_value =
         interp.get_property_value(module, &value, &Value::string("calendar"), &value)?;
-    let calendar = temporal_calendar_from_value(Some(&calendar_value))?;
+    let calendar = temporal_calendar_slot_aware(interp, module, &calendar_value)?;
     let day = temporal_small_integer_field::<u8>(interp, module, &value, "day")?;
     let hour = temporal_small_integer_field::<u8>(interp, module, &value, "hour")?;
     let microsecond = temporal_small_integer_field::<u16>(interp, module, &value, "microsecond")?;
@@ -2942,7 +3079,7 @@ pub fn to_temporal_zoned_date_time_with_options(
 
     let calendar_value =
         interp.get_property_value(module, &value, &Value::string("calendar"), &value)?;
-    let calendar = temporal_calendar_from_value(Some(&calendar_value))?;
+    let calendar = temporal_calendar_slot_aware(interp, module, &calendar_value)?;
     let day = temporal_small_integer_field::<u8>(interp, module, &value, "day")?;
     let hour = temporal_small_integer_field::<u8>(interp, module, &value, "hour")?;
     let microsecond = temporal_small_integer_field::<u16>(interp, module, &value, "microsecond")?;
