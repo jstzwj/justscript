@@ -1740,7 +1740,7 @@ pub(crate) fn propkey_name(key: &PropKey) -> Option<String> {
     }
 }
 
-pub(crate) fn bigint_property_name(raw: &str) -> String {
+pub fn bigint_property_name(raw: &str) -> String {
     let cleaned = raw.strip_suffix('n').unwrap_or(raw).replace('_', "");
     let (radix, digits) = if let Some(digits) = cleaned
         .strip_prefix("0x")
