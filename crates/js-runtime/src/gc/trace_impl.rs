@@ -141,6 +141,10 @@ impl Trace for ObjectData {
             // 保证即使注册顺序变化,子 realm 的全局对象也不会被误回收。
             sr.realm.realm.borrow().trace(v);
         }
+        // 阶段 4:正则槽的 pattern 是 GC 共享字符串,需标记。
+        if let Some(re) = &self.regexp {
+            v.visit_js_string(&re.pattern);
+        }
     }
 
     /// 弱边清理(mark 后、sweep 前):WeakRef target、WeakMap key、
@@ -304,7 +308,8 @@ impl Trace for IteratorSource {
     fn trace(&self, v: &mut dyn Visitor) {
         match self {
             IteratorSource::Indexed(base) => v.visit_value(base),
-            IteratorSource::String(_) => {}
+            // 阶段 4:字符串快照是 GC 共享指针,需标记。
+            IteratorSource::String(s) => v.visit_js_string(s),
             IteratorSource::Map(m) | IteratorSource::Set(m) => v.visit_object(m),
         }
     }
@@ -313,6 +318,7 @@ impl Trace for IteratorSource {
 impl Trace for RegExpStringIteratorData {
     fn trace(&self, v: &mut dyn Visitor) {
         v.visit_value(&self.regexp);
+        v.visit_js_string(&self.string);
     }
 }
 
@@ -603,6 +609,18 @@ impl Trace for crate::realm::Realm {
         v.visit_object(&self.global_object);
         for val in self.globals.values() {
             v.visit_value(val);
+        }
+        // 阶段 4:Annex B legacy RegExp 静态记录持有裸 GC 字符串
+        //（input / matched / groups),需标记。
+        {
+            let statics = self.legacy_regexp_statics.borrow();
+            v.visit_js_string(&statics.input);
+            if let Some(record) = &statics.match_record {
+                v.visit_js_string(&record.matched);
+                for group in record.groups.iter().flatten() {
+                    v.visit_js_string(group);
+                }
+            }
         }
         for (_name, cell) in self.global_lexical.borrow().iter() {
             v.visit_cell(cell);

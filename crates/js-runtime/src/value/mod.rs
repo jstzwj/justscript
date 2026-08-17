@@ -443,18 +443,25 @@ impl JsFunction {
 
 // --- string / symbol / bigint --------------------------------------------
 
-pub use js_syntax::Utf16String as JsString;
+mod string;
+pub use string::{intern_str, intern_units, JsString, JsStr};
 
 /// A unique Symbol value. Identity is by address (the `Arc` pointer), matching
 /// the spec's "distinct symbol" semantics.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct JsSymbol {
     pub id: u64,
-    pub description: Option<String>,
+    /// 阶段 4:描述改为 GC 共享字符串(well-known 构造走驻留,for-of 每
+    /// 次迭代的 `Symbol.iterator()` 不再分配)。
+    pub description: Option<JsString>,
 }
 
 impl JsSymbol {
     pub fn new(description: Option<String>) -> JsSymbol {
+        Self::new_shared(description.map(JsString::new))
+    }
+
+    pub fn new_shared(description: Option<JsString>) -> JsSymbol {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Keep dynamically allocated identities disjoint from the fixed
         // well-known-symbol range below.
@@ -462,6 +469,19 @@ impl JsSymbol {
         JsSymbol {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             description,
+        }
+    }
+
+    /// GC trace 辅助:描述字符串的 GC 句柄(无描述为 None)。
+    pub fn description_ref(&self) -> Option<&JsString> {
+        self.description.as_ref()
+    }
+
+    /// well-known symbol 的驻留描述构造(命中共享实例,零分配)。
+    fn well_known(id: u64, description: &'static str) -> JsSymbol {
+        JsSymbol {
+            id,
+            description: Some(intern_str(description)),
         }
     }
 
@@ -475,108 +495,63 @@ impl JsSymbol {
     pub const ARRAY_HOLE_ID: u64 = u64::MAX;
 
     pub fn to_string_tag() -> JsSymbol {
-        JsSymbol {
-            id: 1,
-            description: Some("Symbol.toStringTag".into()),
-        }
+        Self::well_known(1, "Symbol.toStringTag")
     }
 
     pub fn iterator() -> JsSymbol {
-        JsSymbol {
-            id: 2,
-            description: Some("Symbol.iterator".into()),
-        }
+        Self::well_known(2, "Symbol.iterator")
     }
 
     pub fn async_iterator() -> JsSymbol {
-        JsSymbol {
-            id: 3,
-            description: Some("Symbol.asyncIterator".into()),
-        }
+        Self::well_known(3, "Symbol.asyncIterator")
     }
 
     pub fn to_primitive() -> JsSymbol {
-        JsSymbol {
-            id: 4,
-            description: Some("Symbol.toPrimitive".into()),
-        }
+        Self::well_known(4, "Symbol.toPrimitive")
     }
 
     pub fn unscopables() -> JsSymbol {
-        JsSymbol {
-            id: 5,
-            description: Some("Symbol.unscopables".into()),
-        }
+        Self::well_known(5, "Symbol.unscopables")
     }
 
     pub fn dispose() -> JsSymbol {
-        JsSymbol {
-            id: 6,
-            description: Some("Symbol.dispose".into()),
-        }
+        Self::well_known(6, "Symbol.dispose")
     }
 
     pub fn async_dispose() -> JsSymbol {
-        JsSymbol {
-            id: 7,
-            description: Some("Symbol.asyncDispose".into()),
-        }
+        Self::well_known(7, "Symbol.asyncDispose")
     }
 
     pub fn has_instance() -> JsSymbol {
-        JsSymbol {
-            id: 8,
-            description: Some("Symbol.hasInstance".into()),
-        }
+        Self::well_known(8, "Symbol.hasInstance")
     }
 
     pub fn species() -> JsSymbol {
-        JsSymbol {
-            id: 9,
-            description: Some("Symbol.species".into()),
-        }
+        Self::well_known(9, "Symbol.species")
     }
 
     pub fn is_concat_spreadable() -> JsSymbol {
-        JsSymbol {
-            id: 10,
-            description: Some("Symbol.isConcatSpreadable".into()),
-        }
+        Self::well_known(10, "Symbol.isConcatSpreadable")
     }
 
     pub fn r#match() -> JsSymbol {
-        JsSymbol {
-            id: 11,
-            description: Some("Symbol.match".into()),
-        }
+        Self::well_known(11, "Symbol.match")
     }
 
     pub fn match_all() -> JsSymbol {
-        JsSymbol {
-            id: 12,
-            description: Some("Symbol.matchAll".into()),
-        }
+        Self::well_known(12, "Symbol.matchAll")
     }
 
     pub fn replace() -> JsSymbol {
-        JsSymbol {
-            id: 13,
-            description: Some("Symbol.replace".into()),
-        }
+        Self::well_known(13, "Symbol.replace")
     }
 
     pub fn search() -> JsSymbol {
-        JsSymbol {
-            id: 14,
-            description: Some("Symbol.search".into()),
-        }
+        Self::well_known(14, "Symbol.search")
     }
 
     pub fn split() -> JsSymbol {
-        JsSymbol {
-            id: 15,
-            description: Some("Symbol.split".into()),
-        }
+        Self::well_known(15, "Symbol.split")
     }
 }
 

@@ -29,6 +29,12 @@ impl Utf16String {
         }
     }
 
+    /// 消耗式取出 code units(零拷贝移交所有权;utf8 视图随之丢弃)。
+    /// codegen 边界把 parser 产物转成运行期 `JsString` 时使用。
+    pub fn into_code_units(self) -> Vec<u16> {
+        self.code_units
+    }
+
     /// Lossy UTF-8 view for host APIs, diagnostics, and identifiers. Runtime
     /// string semantics must use `code_units()` instead.
     pub fn as_str(&self) -> &str {

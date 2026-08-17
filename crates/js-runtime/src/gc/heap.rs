@@ -846,9 +846,24 @@ impl GcHeap {
             hdr.mark_white();
             if !hdr.is_old() {
                 let can_promote = hdr.age() >= PROMO_AGE || promo_by_ratio;
-                if can_promote && !has_young_child(hdr) {
+                if can_promote {
+                    // 引用环上的对象(prototype↔constructor 是 JS 最常见的
+                    // 环)互相看到 young child,旧版"无 young child 才晋升"
+                    // 的前置条件在环上永远不成立 —— 晋升整体停摆,幸存者
+                    // 每轮 minor 全量重扫(实测 marked 50k+ 线性涨、
+                    // promoted=0)。改为照常晋升,把仍持 young 边的对象登记
+                    // remembered:下轮 minor 经 remembered 穿透标记其 young
+                    // 子引用;第 5 步清理会在子引用晋升后自动出表,稳态
+                    // 收敛(与写屏障同一条 old→young 维护通道)。
+                    let young_child = has_young_child(hdr);
                     hdr.make_old();
                     self.promoted_count += 1;
+                    if young_child && !hdr.is_dirty() {
+                        hdr.set_dirty();
+                        REMEMBERED.with(|r| {
+                            r.borrow_mut().push(NonNull::from(hdr));
+                        });
+                    }
                 } else {
                     has_young_live = true;
                 }
@@ -992,6 +1007,12 @@ impl GcHeap {
         BUMP_TOP.with(|t| t.set(0));
         BUMP_LIMIT.with(|l| l.set(0));
         self.allocated_since_minor = 0;
+        // 5b. 动态 major 阈值:活集合本身超过默认阈值时(长活大对象图,
+        // 如数万实例的负载),固定 32MB 会让每次安全点都触发 major(major
+        // 不收缩活集合 → old_bytes 不变 → 风暴)。major 后按存活量的
+        // 2 倍重算(下限保持默认),使 major 只在显著增长后再次发生 ——
+        // 与 V8/JVM 的堆扩容启发式同构。
+        self.major_threshold = (self.old_bytes.saturating_mul(2)).max(DEFAULT_MAJOR_THRESHOLD);
         // 6. 统计入账 + trace。
         let elapsed = started.elapsed();
         self.last_major = Some(GcPassStats {

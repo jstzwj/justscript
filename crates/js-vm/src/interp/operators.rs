@@ -196,8 +196,16 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         value: Value,
     ) -> Result<Value, InterpError> {
-        if let ValueData::Symbol(_) = value.data() {
-            return Ok(value);
+        // ToPropertyKey 快路径:String/Symbol 已是属性键终态,恒等返回
+        //(clone = GC 指针拷贝,零分配)。GetMember/SetProp 每次属性访问
+        // 都经此处;此前对 String key 重新构造 JsString 是属性路径临时
+        // GC 分配的最大头(实测 prop-dense 每轮 minor ~14k 个 107B 临时
+        // 字符串)。Integer 不做恒等:下游(Object.groupBy 的 key 处理、
+        // Proxy 转发等)存在"转换产物必为 String/Symbol"的窄契约,
+        // 恒等会让 Integer 漏进这些路径(built-ins 8 项 pass→fail 实证)。
+        match value.data() {
+            ValueData::String(_) | ValueData::Symbol(_) => return Ok(value),
+            _ => {}
         }
         let prim = self.to_primitive(modules, value, ToPrimitiveHint::String)?;
         if let ValueData::Symbol(_) = prim.data() {

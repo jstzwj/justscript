@@ -30,8 +30,15 @@ impl ConstantPool {
     }
 
     /// Intern a string constant; returns its index.
+    ///
+    /// 阶段 4:常量字符串经全局驻留表分配 —— 驻留表作为 GC 根保活,
+    /// `BytecodeModule`(GC 图外的 `Rc`)持有常量字符串因此安全(否则
+    /// minor GC 会回收复用常量,`LdaConst` 读到内容错乱的字符串);跨模块
+    /// 同名常量合并为同一实例,`==` 可指针短路。`Into<JsString>` 的临时
+    /// 实例(非驻留)在此被丢弃,GC 稍后回收,仅一次性编译期成本。
     pub fn intern_str(&mut self, s: impl Into<JsString>) -> u16 {
-        let s = s.into();
+        let fresh = s.into();
+        let s = js_runtime::value::intern_units(fresh.code_units());
         if let Some(&i) = self.by_str.get(&s) {
             return i;
         }

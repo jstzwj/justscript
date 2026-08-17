@@ -87,8 +87,22 @@ pub trait Visitor {
                 // Generator 的身份对象不被 GeneratorState 持有,需单独标记。
                 self.visit_gc(o.header_ptr());
             }
+            // 阶段 4:字符串与 Symbol 描述改为 GC 共享指针,trace 只标记
+            // header —— JsStr 无 GC 子引用,不再递归。
+            ValueData::String(s) => self.visit_js_string(s),
+            ValueData::Symbol(sym) => {
+                if let Some(s) = sym.description_ref() {
+                    self.visit_js_string(s);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// 标记一个 GC 共享字符串(裸 `JsString` 字段的 trace 入口 —— 阶段 4
+    /// 起字符串可以脱离 `Value` 直接作为 Rust 结构体字段存在)。
+    fn visit_js_string(&mut self, s: &crate::value::JsString) {
+        self.visit_gc(s.gc_handle().header_ptr());
     }
     fn visit_opt_value(&mut self, v: &Option<crate::value::Value>) {
         if let Some(v) = v {
@@ -319,6 +333,28 @@ impl<T: GcObject + 'static> Gc<T> {
     /// 由原始 box 指针重建句柄(仅 [`heap::alloc`] 内部使用)。
     pub(crate) fn from_raw(nn: NonNull<GcBox<T>>) -> Gc<T> {
         Gc { ptr: nn, _marker: PhantomData }
+    }
+
+    /// 逻辑不可变对象的内容引用(绕过 RefCell 借用标志)。
+    ///
+    /// 与 [`Gc::borrow`] 的差异在于返回引用的生命周期绑 `&self` 而非临时
+    /// guard —— 这让 `fn as_str(&self) -> &str` 这类视图方法成为可能
+    /// (guard 在方法返回时 drop,而视图必须存活到调用方作用域)。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证:
+    /// 1. `T` 初始化后内容**永不修改** —— 包括内部可变字段只允许幂等的
+    ///    逻辑不可变写(如 `OnceCell` 的首次填充)。没有 mutator 意味着
+    ///    标志复位后逃逸出去的引用不会观察到写,也无数据竞争。
+    /// 2. 返回引用存活期间调用方保持该 `Gc` 句柄(或等价的可达性),
+    ///    使对象不被回收。non-moving GC 保证地址稳定,回收只发生在
+    ///    安全点(见 [`heap::NativeScope`] 的 native 期间禁 GC 纪律)。
+    pub unsafe fn as_immutable(&self) -> &T {
+        let guard = self.borrow();
+        let r: &T = &*guard;
+        // SAFETY: 依赖上述契约;transmute 仅延长生命周期,不改变指针。
+        unsafe { std::mem::transmute(r) }
     }
 }
 

@@ -480,9 +480,12 @@ impl Interpreter {
         source_text: String,
         eval_style: bool,
     ) -> Result<Value, (InterpError, bool)> {
+        // 阶段 4:JsString(Gc)→Utf16String(parser 输入)边界转换,冷路径。
         let source = std::sync::Arc::new(js_syntax::SourceFile::from_utf16(
             "<evalScript>",
-            &JsString::from(source_text),
+            &js_syntax::Utf16String::from_code_units(
+                JsString::from(source_text).code_units().to_vec(),
+            ),
         ));
         let sess = js_parser::ParseSess::from_shared(source.clone());
         // The source is always parsed with the Script goal (an independent
@@ -799,7 +802,10 @@ impl Interpreter {
             reject_var_arguments: direct && site_reject_var_arguments,
             var_declared_name_conflicts: site_var_conflicts,
         };
-        let source = std::sync::Arc::new(js_syntax::SourceFile::from_utf16("<eval>", &source_text));
+        let source = std::sync::Arc::new(js_syntax::SourceFile::from_utf16(
+            "<eval>",
+            &js_syntax::Utf16String::from_code_units(source_text.code_units().to_vec()),
+        ));
         let sess = js_parser::ParseSess::from_shared(source.clone());
         let program = js_parser::Parser::new(&sess)
             .parse_syntax(js_syntax::ProgramKind::Script)
