@@ -204,7 +204,9 @@ impl Interpreter {
         // Proxy 转发等)存在"转换产物必为 String/Symbol"的窄契约,
         // 恒等会让 Integer 漏进这些路径(built-ins 8 项 pass→fail 实证)。
         match value.data() {
-            ValueData::String(_) | ValueData::Symbol(_) => return Ok(value),
+            ValueData::String(_) | ValueData::Symbol(_) | ValueData::Integer(_) => {
+                return Ok(value)
+            }
             _ => {}
         }
         let prim = self.to_primitive(modules, value, ToPrimitiveHint::String)?;

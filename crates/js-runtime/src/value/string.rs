@@ -98,6 +98,12 @@ impl JsString {
         unsafe { self.0.as_immutable() }
     }
 
+    /// 该字符串的 GC 堆地址(non-moving:地址即身份)。Interpreter 的
+    /// global-lexical 缓存以驻留常量名的指针为键。
+    pub fn gc_addr(&self) -> usize {
+        self.0.addr()
+    }
+
     pub(crate) fn gc_handle(&self) -> &Gc<JsStr> {
         &self.0
     }

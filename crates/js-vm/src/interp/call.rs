@@ -230,6 +230,33 @@ impl Interpreter {
             .or_else(|| self.outer_dynamic_binding_cell(name))
     }
 
+    /// Cached lookup of a GlobalEnvironmentRecord Declarative-sub-record
+    /// binding. The name MUST come from the constant pool (an interned
+    /// `JsString`, stable pointer identity) — the cache keys on that pointer.
+    /// A binding's cell is stable per (realm, name) once created, so entries
+    /// never invalidate; a miss just runs the record lookup and fills.
+    pub(crate) fn global_lexical_cell_cached(
+        &mut self,
+        name: &js_runtime::value::JsString,
+    ) -> Option<js_runtime::value::Cell> {
+        let key = (self.realm_id, name.gc_addr());
+        if let Some(cell) = self.global_cell_cache.get(&key) {
+            return Some(cell.clone());
+        }
+        let cell = self
+            .ctx
+            .realm
+            .borrow()
+            .global_lexical
+            .borrow()
+            .get(name.as_str())
+            .cloned();
+        if let Some(cell) = &cell {
+            self.global_cell_cache.insert(key, cell.clone());
+        }
+        cell
+    }
+
     pub(crate) fn current_dynamic_binding_cell(&self, name: &str) -> Option<js_runtime::value::Cell> {
         let frame = self.frames.last()?;
         frame

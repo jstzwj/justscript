@@ -166,10 +166,17 @@ pub fn group_by(
         )?;
         // Object.groupBy keys are ToPropertyKey'd; Map.groupBy keeps the raw
         // key with only -0 canonicalized to +0 (1 and '1' stay distinct).
+        // ToPropertyKey 的规范产物是 String/Symbol —— Integer 直通形态
+        // (`a[i]` 下标优化)在此规范化为十进制字符串,保证 SameValueZero
+        // 分组判等与键插入一致(1 与 '1' 归同组)。
         let key = if as_map {
             canonical_collection_key(key)
         } else {
-            interp.to_property_key_value(module, key)?
+            let key = interp.to_property_key_value(module, key)?;
+            match key.data() {
+                ValueData::Integer(i) => Value::string(i.to_string()),
+                _ => key,
+            }
         };
         match groups
             .iter_mut()
@@ -223,6 +230,14 @@ pub fn group_by(
                     ValueData::Symbol(symbol) => {
                         data.insert_symbol_property(
                             symbol.id,
+                            PropertyDescriptor::data(array),
+                        );
+                    }
+                    // ToPropertyKey 的 Integer 直通形态:属性键的最终
+                    // 形态是十进制字符串。
+                    ValueData::Integer(i) => {
+                        data.insert_string_property(
+                            i.to_string(),
                             PropertyDescriptor::data(array),
                         );
                     }

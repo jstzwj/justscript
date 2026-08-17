@@ -25,8 +25,9 @@ pub use typed_array::*;
 
 use crate::gc::Gc;
 use crate::value::Value;
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// A shared, mutable handle to an object on the GC heap.
@@ -272,7 +273,7 @@ pub struct ObjectData {
     pub elements: Option<Vec<Value>>,
     /// Slow-path / dictionary-mode properties, used when an object transitions
     /// to "dictionary mode" or stores accessors / non-standard attributes.
-    pub properties: HashMap<String, PropertyDescriptor>,
+    pub properties: std::collections::HashMap<String, PropertyDescriptor>,
     /// Insertion order of string property names, mirroring the spec's
     /// `[[OwnPropertyKeys]]` ordering for ordinary objects (array indices first
     /// in numeric order, then string keys in creation order, then symbols in
@@ -283,14 +284,14 @@ pub struct ObjectData {
     /// Insertion order of symbol ids, mirroring the spec's symbol-key ordering
     /// (creation order). Mirrors `property_order` for symbol keys.
     pub symbol_order: Vec<u64>,
-    pub symbol_properties: HashMap<u64, PropertyDescriptor>,
+    pub symbol_properties: std::collections::HashMap<u64, PropertyDescriptor>,
     /// Private fields/methods/accessors, intentionally outside ordinary own
     /// property storage so reflection and string/symbol property operations
     /// cannot observe them.
-    pub private_elements: HashMap<PrivateName, PropertyDescriptor>,
+    pub private_elements: std::collections::HashMap<PrivateName, PropertyDescriptor>,
     /// Private methods/accessors created once during class evaluation and
     /// installed at that class's base/derived instance-initialization boundary.
-    pub private_instance_elements: HashMap<PrivateName, PropertyDescriptor>,
+    pub private_instance_elements: std::collections::HashMap<PrivateName, PropertyDescriptor>,
     /// The internal prototype (`[[Prototype]]`), or `None` for the null proto.
     pub proto: Option<Value>,
     /// Distinguishes `Object.create(null)` from ordinary objects whose

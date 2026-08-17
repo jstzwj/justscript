@@ -286,6 +286,61 @@ impl Interpreter {
         key: &Value,
         receiver: &Value,
     ) -> Result<Value, InterpError> {
+        // ── Ordinary-object own-property fast path ──────────────────────
+        // Integer key(数组下标 `a[i]` 的主形态):dense elements 直读,
+        // 全程零字符串化。miss(hole/越界/dictionary 数组/非数组对象)
+        // 落到下方完整路径,由 prop_name 兜底转字符串。
+        if let ValueData::Integer(index) = key.data() {
+            if *index >= 0 {
+                if let Some(handle) = obj_as_object(object) {
+                    let data = handle.borrow();
+                    if data.proxy.is_none()
+                        && data.arguments.is_none()
+                        && data.typed_array.is_none()
+                    {
+                        if let Some(elements) = data.elements.as_deref() {
+                            if let Some(slot) = elements.get(*index as usize) {
+                                if !slot.is_array_hole() {
+                                    return Ok(slot.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // String key + 普通对象:一次 borrow 内完成全部会改变查找语义的
+        // exotic 排除(proxy/arguments/typedArray/namespace/deferred)与
+        // 查找本身。命中 Data 只 clone value(不 clone Attribute);dense
+        // 元素直读;查找名经 `&str` 借用(常量池驻留串零分配)。任何
+        // miss(accessor、proto 链、primitive receiver、exotic 对象)落到
+        // 下方完整路径,语义由它兜底。
+        if let ValueData::String(name) = key.data() {
+            if let Some(handle) = obj_as_object(object) {
+                let data = handle.borrow();
+                if data.proxy.is_none()
+                    && data.arguments.is_none()
+                    && data.typed_array.is_none()
+                    && data.module_namespace.is_none()
+                    && data.deferred_module.is_none()
+                {
+                    if let Some(elements) = data.elements.as_deref() {
+                        if let Some(index) = array_index(name.as_str()) {
+                            if let Some(slot) = elements.get(index) {
+                                if !slot.is_array_hole() {
+                                    return Ok(slot.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(PropertyDescriptor::Data { value, .. }) =
+                        data.properties.get(name.as_str())
+                    {
+                        return Ok(value.clone());
+                    }
+                }
+            }
+        }
         if let Some(proxy) = self.active_proxy(object)? {
             let trap = self.get_property_value(
                 modules,
@@ -304,7 +359,7 @@ impl Interpreter {
             return self.call_value(
                 modules,
                 trap,
-                vec![proxy.target, key.clone(), receiver.clone()],
+                vec![proxy.target, proxy_trap_key(key), receiver.clone()],
                 proxy.handler,
             );
         }
@@ -419,43 +474,119 @@ impl Interpreter {
         }
         let mut current = Some(handle.clone());
         // The key never changes across the walk; stringify once instead of
-        // once per prototype level.
-        let string_key = if matches!(key.data(), ValueData::Symbol(_)) {
-            None
-        } else {
-            Some(prop_name(key))
+        // once per prototype level. A String key borrows directly (interned
+        // constant-pool names resolve without an allocation); only numeric
+        // keys materialize an owned canonical name.
+        let owned_name;
+        let name_opt: Option<&str> = match key.data() {
+            ValueData::Symbol(_) => None,
+            ValueData::String(s) => Some(s.as_str()),
+            _ => {
+                owned_name = prop_name(key);
+                Some(owned_name.as_str())
+            }
         };
         while let Some(candidate) = current {
-            // A Proxy on the prototype chain must be read through its [[Get]]
-            // trap, not by peering into its internal property tables. Peeking
-            // would silently skip the `get` trap and, for nested chains, miss
-            // e.g. `Symbol.toPrimitive` inherited through a Proxy. Delegate back
-            // to `get_property_value` so the trap path (and revocation check)
-            // runs with the original receiver.
-            if obj_as_object(&Value::object(candidate.clone()))
-                .is_some_and(|o| o.borrow().proxy.is_some())
-            {
-                return self.get_property_value(
-                    modules,
-                    &Value::object(candidate.clone()),
-                    key,
-                    receiver,
-                );
-            }
-            self.ensure_deferred_namespace_for_key(
-                modules,
-                &Value::object(candidate.clone()),
-                key,
-            )?;
-            let (descriptor, prototype) = {
+            // One borrow per chain level: the proxy probe is folded into the
+            // main lookup (the Proxy recursion and deferred-namespace
+            // materialization need `&mut self` / their own borrow, so they
+            // pass out as markers and run after this guard drops).
+            let outcome = {
                 let data = candidate.borrow();
-                if let ValueData::Symbol(symbol) = key.data() {
-                    let descriptor = data.symbol_properties.get(&symbol.id).cloned();
-                    let prototype = data.proto.clone();
-                    drop(data);
+                if data.proxy.is_some() {
+                    WalkOutcome::Proxy
+                } else if data.deferred_module.is_some() {
+                    WalkOutcome::Deferred
+                } else if let ValueData::Symbol(symbol) = key.data() {
+                    match data.symbol_properties.get(&symbol.id) {
+                        Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) => {
+                            WalkOutcome::Value(value.clone())
+                        }
+                        Some(js_runtime::object::PropertyDescriptor::Accessor { get, .. }) => {
+                            WalkOutcome::Accessor(get.clone())
+                        }
+                        None => WalkOutcome::Miss(data.proto.clone()),
+                    }
+                } else {
+                    let name = name_opt.unwrap_or("");
+                    // Dense elements on this level of the chain (an Array
+                    // anywhere on the prototype chain stores its elements in
+                    // the vector).
+                    if let Some(elements) = data.elements.as_deref() {
+                        if let Some(index) = array_index(name) {
+                            if let Some(slot) = elements.get(index) {
+                                if !slot.is_array_hole() {
+                                    return Ok(slot.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(namespace) = &data.module_namespace {
+                        return namespace
+                            .get(name)
+                            .map_or_else(|| Ok(Value::undefined()), |cell| cell.get())
+                            .map_err(binding_error_value);
+                    }
+                    match data.properties.get(name) {
+                        Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) => {
+                            WalkOutcome::Value(value.clone())
+                        }
+                        Some(js_runtime::object::PropertyDescriptor::Accessor { get, .. }) => {
+                            WalkOutcome::Accessor(get.clone())
+                        }
+                        None => WalkOutcome::Miss(data.proto.clone()),
+                    }
+                }
+            };
+            match outcome {
+                // A Proxy on the prototype chain must be read through its
+                // [[Get]] trap, not by peering into its internal property
+                // tables. Delegate back to `get_property_value` so the trap
+                // path (and revocation check) runs with the original receiver.
+                WalkOutcome::Proxy => {
+                    return self.get_property_value(
+                        modules,
+                        &Value::object(candidate),
+                        key,
+                        receiver,
+                    );
+                }
+                // Deferred namespaces materialize (possibly evaluating the
+                // module) and this level is then re-read once — the namespace
+                // may have just been established.
+                WalkOutcome::Deferred => {
+                    self.ensure_deferred_namespace_for_key(
+                        modules,
+                        &Value::object(candidate.clone()),
+                        key,
+                    )?;
+                    let (descriptor, prototype) = {
+                        let data = candidate.borrow();
+                        if let ValueData::Symbol(symbol) = key.data() {
+                            // 原路径的顺序:symbol 键查 symbol_properties,
+                            // 永不触达 namespace(ensure 对 symbol 键也是
+                            // no-op —— @@toStringTag 读不得物化模块)。
+                            (
+                                data.symbol_properties.get(&symbol.id).cloned(),
+                                data.proto.clone(),
+                            )
+                        } else if let Some(namespace) = &data.module_namespace {
+                            return namespace
+                                .get(name_opt.unwrap_or(""))
+                                .map_or_else(|| Ok(Value::undefined()), |cell| cell.get())
+                                .map_err(binding_error_value);
+                        } else {
+                            (
+                                data.properties.get(name_opt.unwrap_or("")).cloned(),
+                                data.proto.clone(),
+                            )
+                        }
+                    };
                     if let Some(descriptor) = descriptor {
                         return match descriptor {
-                            js_runtime::object::PropertyDescriptor::Data { value, .. } => Ok(value),
+                            js_runtime::object::PropertyDescriptor::Data { value, .. } => {
+                                Ok(value)
+                            }
                             js_runtime::object::PropertyDescriptor::Accessor { get, .. } => {
                                 match get {
                                     Some(getter) if getter.is_function() => self.call_value(
@@ -470,42 +601,20 @@ impl Interpreter {
                         };
                     }
                     current = prototype.as_ref().and_then(obj_as_object).cloned();
-                    continue;
                 }
-                let name = string_key
-                    .as_deref()
-                    .unwrap_or("");
-                // Dense elements on this level of the chain (an Array anywhere
-                // on the prototype chain stores its elements in the vector).
-                if let Some(elements) = data.elements.as_deref() {
-                    if let Some(index) = array_index(name) {
-                        if let Some(slot) = elements.get(index) {
-                            if !slot.is_array_hole() {
-                                return Ok(slot.clone());
-                            }
-                        }
-                    }
-                }
-                if let Some(namespace) = &data.module_namespace {
-                    return namespace
-                        .get(name)
-                        .map_or_else(|| Ok(Value::undefined()), |cell| cell.get())
-                        .map_err(binding_error_value);
-                }
-                (data.properties.get(name).cloned(), data.proto.clone())
-            };
-            if let Some(descriptor) = descriptor {
-                return match descriptor {
-                    js_runtime::object::PropertyDescriptor::Data { value, .. } => Ok(value),
-                    js_runtime::object::PropertyDescriptor::Accessor { get, .. } => match get {
+                WalkOutcome::Value(value) => return Ok(value),
+                WalkOutcome::Accessor(get) => {
+                    return match get {
                         Some(getter) if getter.is_function() => {
                             self.call_value(modules, getter, Vec::new(), receiver.clone())
                         }
                         _ => Ok(Value::undefined()),
-                    },
-                };
+                    };
+                }
+                WalkOutcome::Miss(proto) => {
+                    current = proto.as_ref().and_then(obj_as_object).cloned();
+                }
             }
-            current = prototype.as_ref().and_then(obj_as_object).cloned();
         }
         // The prototype chain terminates at the realm's `%ObjectPrototype%`.
         // Objects whose `[[Prototype]]` is None — notably primitive wrappers
@@ -1193,7 +1302,7 @@ impl Interpreter {
                 .call_value(
                     modules,
                     trap,
-                    vec![proxy.target.clone(), key.clone()],
+                    vec![proxy.target.clone(), proxy_trap_key(key)],
                     proxy.handler,
                 )?
                 .to_boolean();
@@ -1265,6 +1374,87 @@ impl Interpreter {
         value: Value,
         receiver: &Value,
     ) -> Result<bool, InterpError> {
+        // ── Integer-key dense write ─────────────────────────────────────
+        // `a[i] = v` 的 dense live slot 形态:零字符串化直写。hole/越界
+        // (hole-fill/degrade 语义)落到完整路径由 prop_name 兜底。
+        if let ValueData::Integer(index) = key.data() {
+            if *index >= 0 {
+                if let Some(handle) = obj_as_object(object) {
+                    if obj_as_object(receiver).is_some_and(|r| Gc::ptr_eq(r, handle)) {
+                        let mut data = handle.borrow_mut();
+                        if data.proxy.is_none()
+                            && data.arguments.is_none()
+                            && data.typed_array.is_none()
+                        {
+                            if let Some(elements) = data.elements.as_deref_mut() {
+                                if let Some(slot) = elements.get_mut(*index as usize) {
+                                    if !slot.is_array_hole() {
+                                        *slot = value;
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // ── Ordinary-object own-write fast path ─────────────────────────
+        // `obj.x = v` 的主形态:String key、普通对象、receiver 就是 object
+        // 本身、own Data 可写属性。单次 borrow_mut 原地换值 —— 等价于
+        // OrdinarySet 找到自身 data 描述符后的写回,但跳过完整路径的
+        // proto 链遍历 + set_receiver_data_property → set_property_checked
+        // 二次全查(~10 次 borrow + 2 次键 String 分配)。Array 的 length
+        // 写、hole/越界索引(hole-fill/degrade 语义)与一切 miss 落到
+        // 下方完整路径兜底。
+        if let ValueData::String(name) = key.data() {
+            if let Some(handle) = obj_as_object(object) {
+                if obj_as_object(receiver).is_some_and(|r| Gc::ptr_eq(r, handle)) {
+                    let mut data = handle.borrow_mut();
+                    if data.proxy.is_none()
+                        && data.arguments.is_none()
+                        && data.typed_array.is_none()
+                        && data.module_namespace.is_none()
+                        && data.deferred_module.is_none()
+                    {
+                        if data.is_exotic_array {
+                            if let Some(index) = array_index(name.as_str()) {
+                                if let Some(elements) = data.elements.as_deref_mut() {
+                                    if let Some(slot) = elements.get_mut(index) {
+                                        if !slot.is_array_hole() {
+                                            *slot = value;
+                                            return Ok(true);
+                                        }
+                                    }
+                                }
+                                // hole/越界/无 elements:hole-fill、
+                                // extensibility 与 degrade 判定交给完整路径。
+                            } else if name.as_str() == "length" {
+                                // `length` 写走 set_array_length(收缩删元素)。
+                            } else if let Some(PropertyDescriptor::Data {
+                                value: slot,
+                                attr,
+                            }) = data.properties.get_mut(name.as_str())
+                            {
+                                if !attr.writable {
+                                    return Ok(false);
+                                }
+                                *slot = value;
+                                return Ok(true);
+                            }
+                        } else if let Some(PropertyDescriptor::Data { value: slot, attr }) =
+                            data.properties.get_mut(name.as_str())
+                        {
+                            if !attr.writable {
+                                return Ok(false);
+                            }
+                            *slot = value;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(proxy) = self.active_proxy(object)? {
             let trap = self.get_property_value(
                 modules,
@@ -1286,7 +1476,7 @@ impl Interpreter {
                     trap,
                     vec![
                         proxy.target.clone(),
-                        key.clone(),
+                        proxy_trap_key(key),
                         value.clone(),
                         receiver.clone(),
                     ],
@@ -1347,7 +1537,16 @@ impl Interpreter {
             ValueData::Symbol(symbol) => Some(symbol.id),
             _ => None,
         };
-        let name = prop_name(key);
+        // String key borrows the canonical name (interned constants resolve
+        // without an allocation); only numeric keys materialize one.
+        let owned_name;
+        let name = match key.data() {
+            ValueData::String(s) => s.as_str(),
+            _ => {
+                owned_name = prop_name(key);
+                owned_name.as_str()
+            }
+        };
         let mut current = Some(handle);
         while let Some(candidate) = current {
             let candidate_value = Value::object(candidate.clone());
@@ -1395,7 +1594,7 @@ impl Interpreter {
                             attr: js_runtime::object::Attribute::writable(),
                         })
                     } else {
-                        data.properties.get(&name).cloned()
+                        data.properties.get(name).cloned()
                     }
                 };
                 (
@@ -1455,7 +1654,7 @@ impl Interpreter {
                 .call_value(
                     modules,
                     trap,
-                    vec![proxy.target.clone(), key.clone()],
+                    vec![proxy.target.clone(), proxy_trap_key(key)],
                     proxy.handler,
                 )
                 .map(|result| result.to_boolean())?;
@@ -1668,7 +1867,7 @@ impl Interpreter {
             .call_value(
                 modules,
                 trap,
-                vec![proxy.target.clone(), key.clone(), descriptor],
+                vec![proxy.target.clone(), proxy_trap_key(key), descriptor],
                 proxy.handler,
             )
             .map(|result| is_truthy(&result))?;
@@ -2243,6 +2442,32 @@ impl Interpreter {
 }
 
 
+
+/// One prototype-chain level's lookup result inside `get_property_value`'s
+/// single-borrow walk. `Proxy` / `Deferred` need their own borrow or `&mut
+/// self`, so they pass out of the borrow scope as markers.
+enum WalkOutcome {
+    /// Own data-property hit — the value, ready to return.
+    Value(Value),
+    /// Own accessor hit — the getter (possibly absent → `undefined`).
+    Accessor(Option<Value>),
+    /// This level is a Proxy — re-enter `get_property_value` for the trap.
+    Proxy,
+    /// This level is a deferred namespace — materialize, then re-read once.
+    Deferred,
+    /// Not found here; keep walking with the next prototype.
+    Miss(Option<Value>),
+}
+
+/// Proxy trap arguments carry the spec's property-key form (String/Symbol).
+/// `ToPropertyKey`'s Integer pass-through (array-index `a[i]`) is normalized
+/// to its decimal string here, at the JS-observable boundary.
+pub(crate) fn proxy_trap_key(key: &Value) -> Value {
+    match key.data() {
+        ValueData::Integer(i) => Value::string(i.to_string()),
+        _ => key.clone(),
+    }
+}
 
 /// Convert a property-key value to its canonical string name.
 pub(crate) fn prop_name(key: &Value) -> String {

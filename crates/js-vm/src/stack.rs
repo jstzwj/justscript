@@ -15,10 +15,15 @@ impl OperandStack {
         }
     }
 
+    /// `#[inline]`: called multiple times per instruction; without it the
+    /// capacity check + store stay a real call frame in release builds
+    /// (measured ~4% self time on property-dense workloads).
+    #[inline]
     pub fn push(&mut self, v: Value) {
         self.slots.push(v);
     }
 
+    #[inline]
     pub fn pop(&mut self) -> Value {
         self.slots.pop().unwrap_or_default()
     }

@@ -624,6 +624,7 @@ name = "js-runtime"
 version = "0.1.0"
 dependencies = [
  "js-syntax",
+ "rustc-hash",
  "temporal_rs",
 ]
 
@@ -655,6 +656,7 @@ dependencies = [
  "js-runtime",
  "js-syntax",
  "regex-syntax",
+ "rustc-hash",
  "temporal_rs",
  "unicode-normalization",
  "unicode-properties",

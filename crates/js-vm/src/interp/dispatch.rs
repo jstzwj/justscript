@@ -196,7 +196,12 @@ impl Interpreter {
             .last()
             .and_then(|frame| frame.realm_id)
             .ok_or_else(|| InterpError::Internal("active frame has no realm identity".into()))?;
-        self.activate_realm(frame_realm)?;
+        // 同 realm 的常见情形是一次比较;把判断提到调用外,让
+        // activate_realm 的 realm 切换主体(ResolveRealm + 原型重装)
+        // 落进 cold 路径,热路径不再为它付调用帧。
+        if self.realm_id != frame_realm {
+            self.activate_realm(frame_realm)?;
+        }
         // Step budget: bound runaway loops so a stuck program surfaces as an
         // `Internal` error instead of hanging the runner. The comparison is
         // sampled every 1024 steps (the counter still counts every step) —
@@ -976,12 +981,15 @@ impl Interpreter {
                     self.top().stack.push(value);
                     return Ok(Step::More);
                 }
-                let (lexical_cell, binding, global_object) = {
+                let lexical_cell = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => self.global_lexical_cell_cached(s),
+                    _ => None,
+                };
+                let (binding, global_object) = {
                     let realm = self.ctx.realm.borrow();
-                    let lexical_cell = realm.global_lexical.borrow().get(name).cloned();
                     let binding = realm.globals.get(name).cloned();
                     let global_object = realm.global_object.clone();
-                    (lexical_cell, binding, global_object)
+                    (binding, global_object)
                 };
                 let v = if let Some(cell) = lexical_cell {
                     cell.get().map_err(binding_error_value)?
@@ -993,19 +1001,38 @@ impl Interpreter {
                     // native function from `realm.globals`). So consult the
                     // global object FIRST, falling back to intrinsics only when
                     // no own/inherited property exists.
-                    let global = Value::object(global_object);
-                    if let Some(value) =
-                        get_property_string_checked(&global, name).map_err(binding_error_value)?
-                    {
+                    //
+                    // The global object is an ordinary object (never a Proxy/
+                    // TypedArray/arguments receiver), so an OWN Data hit is
+                    // answerable with a single borrow — skipping
+                    // `get_property_string_checked`'s builtin-method table
+                    // scan and exotic exclusions. Accessor/proto/intrinsic
+                    // lookups keep the full path below.
+                    let own_data = {
+                        let global = global_object.borrow();
+                        match global.properties.get(name) {
+                            Some(PropertyDescriptor::Data { value, .. }) => Some(value.clone()),
+                            _ => None,
+                        }
+                    };
+                    if let Some(value) = own_data {
                         value
                     } else {
-                        binding.ok_or_else(|| {
-                            InterpError::Throw(crate::builtins::error_ctor(
-                                &Value::undefined(),
-                                &[Value::string(format!("{name} is not defined"))],
-                                "ReferenceError",
-                            ))
-                        })?
+                        let global = Value::object(global_object);
+                        if let Some(value) =
+                            get_property_string_checked(&global, name)
+                                .map_err(binding_error_value)?
+                        {
+                            value
+                        } else {
+                            binding.ok_or_else(|| {
+                                InterpError::Throw(crate::builtins::error_ctor(
+                                    &Value::undefined(),
+                                    &[Value::string(format!("{name} is not defined"))],
+                                    "ReferenceError",
+                                ))
+                            })?
+                        }
                     }
                 };
                 self.top().stack.push(v);
@@ -1061,12 +1088,15 @@ impl Interpreter {
                     self.top().stack.push(typeof_(value));
                     return Ok(Step::More);
                 }
-                let (lexical_cell, intrinsic, global_object) = {
+                let lexical_cell = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => self.global_lexical_cell_cached(s),
+                    _ => None,
+                };
+                let (intrinsic, global_object) = {
                     let realm = self.ctx.realm.borrow();
-                    let lexical_cell = realm.global_lexical.borrow().get(name).cloned();
                     let intrinsic = realm.globals.get(name).cloned();
                     let global_object = realm.global_object.clone();
-                    (lexical_cell, intrinsic, global_object)
+                    (intrinsic, global_object)
                 };
                 let value = if let Some(cell) = lexical_cell {
                     Some(cell.get().map_err(binding_error_value)?)
@@ -1107,14 +1137,10 @@ impl Interpreter {
                         .map_err(binding_error_value)?;
                     return Ok(Step::More);
                 }
-                let lexical_cell = self
-                    .ctx
-                    .realm
-                    .borrow()
-                    .global_lexical
-                    .borrow()
-                    .get(name)
-                    .cloned();
+                let lexical_cell = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => self.global_lexical_cell_cached(s),
+                    _ => None,
+                };
                 if let Some(cell) = lexical_cell {
                     cell.set_mutable_with_strict(v, strict)
                         .map_err(binding_error_value)?;
@@ -1131,11 +1157,31 @@ impl Interpreter {
                     // unresolvable name still slips through here as an implicit
                     // global — that is the separate identifier-Reference timing
                     // fix (step 2), not the restricted-global descriptor.
-                    let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-                    let wrote = set_property_string_checked(&global, name, v);
-                    if !wrote && strict {
-                        let message = format!("Cannot assign to read only property '{name}'");
-                        return Err(InterpError::Throw(type_error(&message)));
+                    //
+                    // An OWN writable Data property (the steady state of every
+                    // declared `var`/function global) is updated in place with
+                    // one borrow; accessors, read-only, deleted and new names
+                    // keep the full path below.
+                    let global_handle = self.ctx.realm.borrow().global_object.clone();
+                    let directly_written = {
+                        let mut global = global_handle.borrow_mut();
+                        match global.properties.get_mut(name) {
+                            Some(PropertyDescriptor::Data { value: slot, attr })
+                                if attr.writable =>
+                            {
+                                *slot = v.clone();
+                                true
+                            }
+                            _ => false,
+                        }
+                    };
+                    if !directly_written {
+                        let global = Value::object(global_handle);
+                        let wrote = set_property_string_checked(&global, name, v);
+                        if !wrote && strict {
+                            let message = format!("Cannot assign to read only property '{name}'");
+                            return Err(InterpError::Throw(type_error(&message)));
+                        }
                     }
                 }
             }
@@ -1184,14 +1230,10 @@ impl Interpreter {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
-                let cell = self
-                    .ctx
-                    .realm
-                    .borrow()
-                    .global_lexical
-                    .borrow()
-                    .get(name)
-                    .cloned();
+                let cell = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => self.global_lexical_cell_cached(s),
+                    _ => None,
+                };
                 let cell = cell.ok_or_else(|| {
                     InterpError::Throw(crate::builtins::error_ctor(
                         &Value::undefined(),
@@ -1208,14 +1250,10 @@ impl Interpreter {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
-                let cell = self
-                    .ctx
-                    .realm
-                    .borrow()
-                    .global_lexical
-                    .borrow()
-                    .get(name)
-                    .cloned();
+                let cell = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => self.global_lexical_cell_cached(s),
+                    _ => None,
+                };
                 let cell = cell.ok_or_else(|| {
                     InterpError::Throw(crate::builtins::error_ctor(
                         &Value::undefined(),
@@ -1238,14 +1276,10 @@ impl Interpreter {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
-                let cell = self
-                    .ctx
-                    .realm
-                    .borrow()
-                    .global_lexical
-                    .borrow()
-                    .get(name)
-                    .cloned();
+                let cell = match module.constants.get(ins.operand).data() {
+                    ValueData::String(s) => self.global_lexical_cell_cached(s),
+                    _ => None,
+                };
                 let cell = cell.ok_or_else(|| {
                     InterpError::Throw(crate::builtins::error_ctor(
                         &Value::undefined(),

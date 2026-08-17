@@ -1297,7 +1297,7 @@ pub(crate) fn construct_builtin(
 
 /// Install the global builtins (`console`, `Math`, `Object`, `JSON`, `Array`,
 /// `parseInt`, `Number`, …) into the realm's global map.
-pub fn install_globals(globals: &mut std::collections::HashMap<String, Value>) {
+pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
     use id::*;
     globals.insert("undefined".to_string(), Value::undefined());
     globals.insert("NaN".to_string(), Value::number(f64::NAN));

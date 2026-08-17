@@ -301,6 +301,16 @@ pub struct Interpreter {
     /// Countdown to the next GC / deferred-request / finalization poll in the
     /// outermost dispatch loop (`POLL_INTERVAL` instructions between polls).
     poll_countdown: u32,
+    /// (realm, interned-name-pointer) → binding-cell cache for the
+    /// GlobalEnvironmentRecord's Declarative sub-record. A global lexical
+    /// binding is stable per (realm, name) once created — redeclaration
+    /// throws SyntaxError and the record has no delete — so the cache never
+    /// needs invalidation. Keys use the interned constant-pool string's
+    /// pointer (stable identity); misses fall through to the record itself.
+    global_cell_cache: rustc_hash::FxHashMap<
+        (js_runtime::code::RealmId, usize),
+        js_runtime::value::Cell,
+    >,
     /// Frames already crossed by the currently propagating error. This is
     /// needed for native callbacks, whose bytecode frames unwind before the
     /// error returns to the outer dispatch loop.
@@ -403,6 +413,7 @@ impl Interpreter {
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
             poll_countdown: POLL_INTERVAL,
+            global_cell_cache: rustc_hash::FxHashMap::default(),
             error_trace: Vec::new(),
             jobs: VecDeque::new(),
             suspended_modules: HashMap::new(),
@@ -1524,6 +1535,12 @@ impl Interpreter {
                     v.visit_value(e);
                 }
             }
+        }
+        // Cached global-lexical cells share identity with the realm's
+        // GlobalLexicalRecord cells (traced via `realm` above); listed here
+        // so the cache stays correct even if that sharing ever changes.
+        for cell in self.global_cell_cache.values() {
+            v.visit_cell(cell);
         }
         // Host (engine-side ModuleGraph) values: namespaces, environment
         // cells, waiters — reachable ONLY through the graph, so they must be

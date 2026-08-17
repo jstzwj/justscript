@@ -10,6 +10,7 @@ description = "Stack-based bytecode interpreter for JustScript"
 [dependencies]
 js-syntax.workspace = true
 js-runtime.workspace = true
+rustc-hash.workspace = true
 js-bytecode.workspace = true
 js-diagnostics.workspace = true
 js-parser.workspace = true

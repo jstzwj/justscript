@@ -8,8 +8,9 @@ use crate::builtins;
 use crate::code::RealmId;
 use crate::object::JsObject;
 use crate::value::{Cell, Value};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub struct Realm {
     /// The stable, engine-scoped identity of this realm (allocated once by the
@@ -25,7 +26,7 @@ pub struct Realm {
     /// The global object (`globalThis`).
     pub global_object: JsObject,
     /// Named globals cached for fast lookup during startup.
-    pub globals: HashMap<String, Value>,
+    pub globals: FxHashMap<String, Value>,
     /// The GlobalEnvironmentRecord's Declarative sub-record: top-level
     /// `let`/`const`/`class` bindings established by classic Scripts in this
     /// realm. Persistent across Script executions (a later Script observes —
@@ -43,7 +44,7 @@ pub struct Realm {
     /// remains a declaration even if its property descriptor alone cannot
     /// reveal how it was created. GlobalDeclarationInstantiation consults this
     /// record for `HasVarDeclaration` before admitting a later lexical binding.
-    pub global_var_names: RefCell<HashSet<String>>,
+    pub global_var_names: RefCell<FxHashSet<String>>,
     /// Per-realm native Error prototype registry. The VM's legacy free error
     /// constructors consult an active thread-local view, but ownership lives
     /// here and the interpreter swaps that view whenever execution crosses a
@@ -222,9 +223,9 @@ impl Realm {
         let mut realm = Realm {
             realm_id,
             global_object: crate::object::ObjectData::new_handle(),
-            globals: HashMap::new(),
+            globals: FxHashMap::default(),
             global_lexical: RefCell::new(GlobalLexicalRecord::default()),
-            global_var_names: RefCell::new(HashSet::new()),
+            global_var_names: RefCell::new(FxHashSet::default()),
             error_prototypes: HashMap::new(),
             object_proto: None,
             function_proto: None,
@@ -330,7 +331,7 @@ pub struct LegacyRegExpMatch {
 /// CreateImmutableBinding/InitializeBinding entry points.
 #[derive(Default)]
 pub struct GlobalLexicalRecord {
-    bindings: HashMap<String, Cell>,
+    bindings: FxHashMap<String, Cell>,
 }
 
 impl GlobalLexicalRecord {

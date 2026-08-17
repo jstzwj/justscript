@@ -57,6 +57,9 @@ pub fn object_from_entries(
             let key = match key.data() {
                 ValueData::String(s) => PropertyKey::String(s.to_string()),
                 ValueData::Symbol(s) => PropertyKey::Symbol(s.clone()),
+                // ToPropertyKey 的 Integer 直通形态(键来自 entry[0]):
+                // 属性键的最终形态是十进制字符串。
+                ValueData::Integer(i) => PropertyKey::String(i.to_string()),
                 _ => unreachable!("ToPropertyKey produced a non-key"),
             };
             interp.create_data_property(module, &result, &key, value)

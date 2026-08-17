@@ -9,4 +9,5 @@ description = "Value system, objects, GC, builtins and realm for JustScript"
 
 [dependencies]
 js-syntax.workspace = true
+rustc-hash.workspace = true
 temporal_rs.workspace = true
