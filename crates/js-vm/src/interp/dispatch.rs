@@ -710,20 +710,22 @@ impl Interpreter {
                 }
                 let fresh = match kind {
                     js_bytecode::local::BindingKind::Let => {
-                        js_runtime::value::Cell::uninitialized(true)
+                        js_runtime::value::Cell::inline_uninitialized(true)
                     }
                     js_bytecode::local::BindingKind::Const => {
-                        js_runtime::value::Cell::uninitialized(false)
+                        js_runtime::value::Cell::inline_uninitialized(false)
                     }
                     js_bytecode::local::BindingKind::FunctionName => {
-                        js_runtime::value::Cell::uninitialized_immutable(false)
+                        js_runtime::value::Cell::inline_uninitialized_immutable(false)
                     }
                     // Var/Parameter: an already-initialized mutable cell. The
                     // compiler does not currently emit RenewLocal for these,
-                    // but the opcode honors the kind if it ever does.
+                    // but the opcode honors the kind if it ever does. 阶段
+                    // 2b：新 cell 以 Inline 物化（尚未被任何闭包捕获）；
+                    // 之后的捕获点负责提升。
                     js_bytecode::local::BindingKind::Var
                     | js_bytecode::local::BindingKind::Parameter => {
-                        js_runtime::value::Cell::mutable(Value::undefined())
+                        js_runtime::value::Cell::inline_mutable(Value::undefined())
                     }
                 };
                 frame.locals[idx] = fresh;

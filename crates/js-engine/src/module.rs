@@ -448,6 +448,14 @@ impl ModuleEnvironment {
         &self.bindings
     }
 
+    /// Mutable view for module-function instantiation. The cells here are
+    /// born Shared (`fresh_module_environment`), so `ensure_shared` at the
+    /// capture site is an idempotent pass-through — the `&mut` only satisfies
+    /// the shared-promotion contract of inline frame locals.
+    pub fn cells_mut(&mut self) -> &mut [Cell] {
+        &mut self.bindings
+    }
+
     pub fn snapshot(&self) -> Vec<Cell> {
         self.bindings.clone()
     }

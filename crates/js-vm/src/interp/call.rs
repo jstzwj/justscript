@@ -85,13 +85,16 @@ impl Interpreter {
         }
 
         let (local, upvalue) = {
-            let frame = self.frames.last().expect("active frame");
+            // BindingReference 要把 cell 带出本帧（跨 RHS 求值存活），
+            // Inline 局部必须先提升为 Shared 再克隆，否则提升后双方各持
+            // 独立副本，RHS 期间闭包/eval 的写入对 put 不可见。
+            let frame = self.frames.last_mut().expect("active frame");
             let function = func_ref(module, frame.func_index);
             (
                 function
                     .locals
                     .get(name)
-                    .map(|slot| frame.locals[slot as usize].clone()),
+                    .map(|slot| frame.locals[slot as usize].ensure_shared()),
                 function
                     .upvalue_names
                     .iter()
@@ -963,6 +966,7 @@ impl Interpreter {
         // gives a `let`/`const` binding its Temporal Dead Zone before the
         // declarator's `InitLocal` runs.
         nf.locals = build_locals(func, &args);
+        promote_eval_site_locals(func, &mut nf.locals);
         initialize_function_name_binding(func, &callee, &nf.locals)?;
         nf.upvalues = f.upvalues.clone();
         nf.outer_dynamic_environments = f.dynamic_environments.clone();
@@ -1079,7 +1083,9 @@ impl Interpreter {
                     if name.is_empty() || !seen.insert(name) {
                         continue;
                     }
-                    cells[i] = Some(locals[i].clone());
+                    // mapped arguments 的参数槽与形参共享同一 cell；该
+                    // 引用随 ArgumentsData 离开帧，Inline 参数必须先提升。
+                    cells[i] = Some(locals[i].ensure_shared());
                 }
                 cells
             } else {
@@ -1346,12 +1352,16 @@ pub(crate) fn func_meta(module: &BytecodeModule, id: usize) -> (u16, u16, js_syn
 /// Build a fresh local-cell vector for `func`, honoring per-slot
 /// [`BindingKind`]:
 ///
-/// - `Var`/synthesized slots → `Cell::mutable(undefined)` (hoisted, may be
-///   read before their declarator runs).
-/// - `Parameter` → `Cell::mutable(arg)`, or `mutable(undefined)` when fewer
-///   arguments were supplied than the slot position.
-/// - `Let` → `Cell::uninitialized(true)` (TDZ until `InitLocal`).
-/// - `Const` → `Cell::uninitialized(false)` (TDZ, then immutable).
+/// - `Var`/synthesized slots → inline mutable cell (hoisted, may be read
+///   before their declarator runs).
+/// - `Parameter` → inline mutable cell with the argument value, or
+///   `undefined` when fewer arguments were supplied than the slot position.
+/// - `Let` → inline TDZ cell until `InitLocal`.
+/// - `Const` → inline TDZ cell, then immutable.
+///
+/// 阶段 2b：全部 slot 以 `Inline` 形态物化（零 GC 分配）。slot 一旦被
+/// 闭包捕获 / mapped arguments / BindingReference / direct eval 引用而
+/// 离开本帧，捕获点负责 `ensure_shared` 提升。
 ///
 /// The top-level `<main>` function has no `kinds` metadata (its slots come
 /// from the generic `CallFrame::for_module` path), so callers that need the
@@ -1360,25 +1370,45 @@ pub(crate) fn build_locals(func: &BytecodeFunction, args: &[Value]) -> Vec<js_ru
     use js_runtime::value::Cell;
     let kinds = func.locals.kinds();
     let mut locals: Vec<Cell> = (0..func.locals.slot_count())
-        .map(|_| Cell::mutable(Value::undefined()))
+        .map(|_| Cell::inline_mutable(Value::undefined()))
         .collect();
     for (slot, kind) in kinds.iter().enumerate() {
         if slot >= locals.len() {
             break;
         }
         let cell = match kind {
-            BindingKind::Var => Cell::mutable(Value::undefined()),
+            BindingKind::Var => Cell::inline_mutable(Value::undefined()),
             BindingKind::Parameter => {
                 let arg = args.get(slot).cloned().unwrap_or_else(Value::undefined);
-                Cell::mutable(arg)
+                Cell::inline_mutable(arg)
             }
-            BindingKind::Let => Cell::uninitialized(true),
-            BindingKind::Const => Cell::uninitialized(false),
-            BindingKind::FunctionName => Cell::uninitialized_immutable(false),
+            BindingKind::Let => Cell::inline_uninitialized(true),
+            BindingKind::Const => Cell::inline_uninitialized(false),
+            BindingKind::FunctionName => Cell::inline_uninitialized_immutable(false),
         };
         locals[slot] = cell;
     }
     locals
+}
+
+/// sloppy direct eval 在运行期把帧局部绑定 cell 随 outer_bindings 带出帧
+///（eval 代码可读写该绑定）。eval site 引用的局部槽编译期已知
+///（`BytecodeFunction.eval_environments`）—— 在帧构造时就把这些 Inline
+/// 槽一次性提升为 Shared，eval_realm 的捕获路径无需再感知提升（那里的
+/// frame 借用结构也容不下临时提升 pass）。无 eval 的函数零开销。
+pub(crate) fn promote_eval_site_locals(
+    func: &BytecodeFunction,
+    locals: &mut [js_runtime::value::Cell],
+) {
+    for site in &func.eval_environments {
+        for binding in &site.bindings {
+            if let js_bytecode::module::EvalBindingSource::Local(slot) = binding.source {
+                if let Some(cell) = locals.get_mut(slot as usize) {
+                    cell.ensure_shared();
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn binding_error_value(error: js_runtime::value::BindingError) -> InterpError {

@@ -40,7 +40,7 @@ impl Interpreter {
         module: &BytecodeModule,
         module_index: usize,
         function_id: u32,
-        locals: &[js_runtime::value::Cell],
+        locals: &mut [js_runtime::value::Cell],
         code_id: js_runtime::code::CodeId,
         module_instance: Option<js_runtime::code::ModuleInstanceId>,
     ) -> Result<Value, String> {
@@ -54,12 +54,18 @@ impl Interpreter {
                     function.name
                 ));
             }
-            let cell = locals.get(spec.index as usize).cloned().ok_or_else(|| {
-                format!(
-                    "top-level function {} captures missing slot {}",
-                    function.name, spec.index
-                )
-            })?;
+            // 顶层函数声明的 upvalue 引用随闭包离开 locals 向量：Inline
+            // 槽先提升为 Shared（引擎侧传入的模块环境 cells 天生 Shared，
+            // ensure_shared 幂等直通）。
+            let cell = locals
+                .get_mut(spec.index as usize)
+                .map(|slot| slot.ensure_shared())
+                .ok_or_else(|| {
+                    format!(
+                        "top-level function {} captures missing slot {}",
+                        function.name, spec.index
+                    )
+                })?;
             upvalues.push(cell);
         }
         let mut value = JsFunction::new_with_length(
@@ -291,10 +297,10 @@ impl Interpreter {
         // 5. Pre-instantiate top-level functions and define them on the global
         //    object (CreateGlobalFunctionBinding: configurable+writable+
         //    enumerable; overwrites any var placeholder from step 5/earlier).
-        let locals = build_locals(&module.main, &[]);
+        let mut locals = build_locals(&module.main, &[]);
         for (name, fid) in &decls.functions {
             let value = self
-                .instantiate_module_function(module, 0, *fid, &locals, code_id, None)
+                .instantiate_module_function(module, 0, *fid, &mut locals, code_id, None)
                 .map_err(|message| {
                     InterpError::Throw(crate::builtins::error_ctor(
                         &Value::undefined(),

@@ -75,7 +75,7 @@ pub(crate) fn instantiate_module_functions_from(
                     &module.compiled.bytecode,
                     module_index,
                     function_id,
-                    module.environment.cells(),
+                    module.environment.cells_mut(),
                     code_ids[module_index],
                     Some(module_instance_ids[module_index]),
                 )

@@ -1447,6 +1447,7 @@ impl Interpreter {
         // the TDZ so a generator body reading them before the declarator runs
         // raises ReferenceError, and parameter slots receive their argument.
         let mut locals = build_locals(func, &args);
+        crate::interp::promote_eval_site_locals(func, &mut locals);
         initialize_function_name_binding(func, &callee, &locals)?;
         let _ = slot_count;
         // Non-arrow generators get an Arguments exotic object too (arrow

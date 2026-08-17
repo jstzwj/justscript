@@ -44,6 +44,21 @@ impl Interpreter {
         let func = func_ref(module, id as usize);
         let is_arrow = func.is_arrow;
         // Capture upvalue cells from the current (enclosing) frame.
+        // 阶段 2b：先将被捕获的 Inline 局部提升为 Shared（cell 引用将随
+        // 闭包离开本帧的 locals 向量，提升保证闭包与后续帧内读写共享同
+        // 一单元）；已 Shared 的槽 ensure_shared 幂等直通。提升后再走原
+        // 不可变捕获循环（含 deferred module 环境的 fallback —— 那一套
+        // cells 由引擎侧构造，天生 Shared）。
+        if !func.upvalues.is_empty() {
+            let frame = self.frames.last_mut().unwrap();
+            for spec in &func.upvalues {
+                if spec.is_local {
+                    if let Some(slot) = frame.locals.get_mut(spec.index as usize) {
+                        slot.ensure_shared();
+                    }
+                }
+            }
+        }
         let mut upvalues = Vec::with_capacity(func.upvalues.len());
         for spec in &func.upvalues {
             let frame = self.frames.last().unwrap();

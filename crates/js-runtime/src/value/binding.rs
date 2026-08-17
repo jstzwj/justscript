@@ -8,11 +8,28 @@ use super::*;
 /// An indirect cell is a read-only view of another binding. This models module
 /// import bindings without making the exporting binding itself immutable.
 ///
-/// GC-managed (`Gc<BindingCell>`): cells are the mechanism by which closure
-/// cycles form — a cell's value may reference a function whose upvalues
-/// include the very same cell — so they must live on the tracing heap.
 #[derive(Clone)]
-pub struct Cell(Gc<BindingCell>);
+pub struct Cell(CellInner);
+
+/// Cell 的两种物化形态（阶段 2b 按需 Cell 化）。
+///
+/// `Inline`：未捕获的帧局部绑定，状态直接内联在帧的 `locals: Vec<Cell>`
+/// 里 —— 构造零 GC 分配、写零屏障（帧在每轮 GC 作为根全量扫描；被挂起
+/// 生成器的帧在 checkout 期间无人写入）。只有 `build_locals` / `RenewLocal`
+/// 诞生 Inline cell。一旦引用要离开当前帧的 locals 向量（闭包捕获 /
+/// mapped arguments / BindingReference / direct eval 外层绑定），捕获点
+/// 必须先 [`Cell::ensure_shared`] 提升为 `Shared` 再克隆 —— 否则提升后双
+/// 方各持独立副本，写入互相不可见（闭包共享/TDZ 语义回归）。
+///
+/// `Shared`：GC 堆上的共享单元 —— 天生共享的模块绑定、动态环境、this
+/// 绑定、import 间接视图，以及一切被提升过的帧局部。闭包环
+/// （cell 值引用的函数又捕获同一 cell）只可能经由 Shared 形成，所以
+/// 只有 Shared 需要 GC 堆驻留。
+#[derive(Clone)]
+enum CellInner {
+    Inline(RefCell<BindingState>),
+    Shared(Gc<BindingCell>),
+}
 
 /// A declarative Environment Record whose bindings may be introduced at
 /// runtime by sloppy direct eval. The record is shared by frames and closures
@@ -78,6 +95,7 @@ impl crate::gc::Trace for BindingCell {
 }
 impl crate::gc::GcObject for BindingCell {}
 
+#[derive(Clone)]
 struct BindingState {
     value: Option<Value>,
     mutable: bool,
@@ -99,22 +117,26 @@ pub enum BindingError {
 
 impl Cell {
     pub fn initialized(value: Value, mutable: bool) -> Self {
-        Self(Gc::new(BindingCell::Direct(RefCell::new(BindingState {
-            value: Some(value),
-            mutable,
-            strict: !mutable,
-        }))))
+        Self(CellInner::Shared(Gc::new(BindingCell::Direct(
+            RefCell::new(BindingState {
+                value: Some(value),
+                mutable,
+                strict: !mutable,
+            }),
+        ))))
     }
 
     /// Create an initialized immutable binding with an explicit [[Strict]]
     /// bit. Named function-expression bindings use `strict = false`; ordinary
     /// lexical constants and imports use the default strict immutable helper.
     pub fn initialized_immutable(value: Value, strict: bool) -> Self {
-        Self(Gc::new(BindingCell::Direct(RefCell::new(BindingState {
-            value: Some(value),
-            mutable: false,
-            strict,
-        }))))
+        Self(CellInner::Shared(Gc::new(BindingCell::Direct(
+            RefCell::new(BindingState {
+                value: Some(value),
+                mutable: false,
+                strict,
+            }),
+        ))))
     }
 
     pub fn mutable(value: Value) -> Self {
@@ -122,39 +144,115 @@ impl Cell {
     }
 
     pub fn uninitialized(mutable: bool) -> Self {
-        Self(Gc::new(BindingCell::Direct(RefCell::new(BindingState {
-            value: None,
-            mutable,
-            strict: !mutable,
-        }))))
+        Self(CellInner::Shared(Gc::new(BindingCell::Direct(
+            RefCell::new(BindingState {
+                value: None,
+                mutable,
+                strict: !mutable,
+            }),
+        ))))
     }
 
     pub fn uninitialized_immutable(strict: bool) -> Self {
-        Self(Gc::new(BindingCell::Direct(RefCell::new(BindingState {
-            value: None,
-            mutable: false,
-            strict,
-        }))))
+        Self(CellInner::Shared(Gc::new(BindingCell::Direct(
+            RefCell::new(BindingState {
+                value: None,
+                mutable: false,
+                strict,
+            }),
+        ))))
     }
 
     pub fn immutable_import(target: Cell) -> Self {
-        Self(Gc::new(BindingCell::Indirect(target)))
+        Self(CellInner::Shared(Gc::new(BindingCell::Indirect(target))))
     }
 
-    /// 该 cell 的 GC header 指针(标记用)。
+    // ---- Inline（未捕获帧局部）构造器：语义与 Shared 版本逐字段一致 ----
+
+    /// Initialized mutable inline binding (`Var`/`Parameter`/scratch slots).
+    pub fn inline_mutable(value: Value) -> Self {
+        Self(CellInner::Inline(RefCell::new(BindingState {
+            value: Some(value),
+            mutable: true,
+            strict: false,
+        })))
+    }
+
+    /// TDZ-uninitialized inline binding. `mutable` follows the declaration
+    /// flavor (`let` → true, `const` → false); `strict = !mutable`.
+    pub fn inline_uninitialized(mutable: bool) -> Self {
+        Self(CellInner::Inline(RefCell::new(BindingState {
+            value: None,
+            mutable,
+            strict: !mutable,
+        })))
+    }
+
+    /// TDZ-uninitialized immutable inline binding with an explicit [[Strict]]
+    /// bit (named function-expression name slots use `strict = false`).
+    pub fn inline_uninitialized_immutable(strict: bool) -> Self {
+        Self(CellInner::Inline(RefCell::new(BindingState {
+            value: None,
+            mutable: false,
+            strict,
+        })))
+    }
+
+    /// 就地把 `Inline` 提升为 `Shared` 并返回共享克隆；已是 `Shared`
+    /// 直接克隆（幂等，无额外分配）。捕获点（闭包 / mapped arguments /
+    /// BindingReference / direct eval）在把 cell 克隆带出帧的 locals 向量
+    /// 之前必须调用本方法，之后所有持有者共享同一 GC 单元。
+    pub fn ensure_shared(&mut self) -> Cell {
+        if let CellInner::Inline(state) = &self.0 {
+            let snapshot = state.borrow().clone();
+            self.0 = CellInner::Shared(Gc::new(BindingCell::Direct(RefCell::new(
+                snapshot,
+            ))));
+        }
+        self.clone()
+    }
+
+    /// GC 追踪入口：`Inline` 无 header，直接追内联值（帧 locals 作为根
+    /// 全量扫描时经由 `visit_cell` 到达）；`Shared` 标记 GC header。
+    pub(crate) fn visit_with<V: crate::gc::Visitor + ?Sized>(&self, visitor: &mut V) {
+        match &self.0 {
+            CellInner::Inline(state) => {
+                if let Some(value) = &state.borrow().value {
+                    visitor.visit_value(value);
+                }
+            }
+            CellInner::Shared(g) => visitor.visit_gc(g.header_ptr()),
+        }
+    }
+
+    /// 该 cell 的 GC header 指针（标记/写屏障用）。仅 `Shared` 形态有
+    /// header —— `Inline` 调用本方法是内部不变量违规（write_barrier 与
+    /// visit_cell 都只在 Shared arm 内到达此处）。
     pub(crate) fn header_ptr(&self) -> std::ptr::NonNull<crate::gc::GcHeader> {
-        self.0.header_ptr()
+        match &self.0 {
+            CellInner::Shared(g) => g.header_ptr(),
+            CellInner::Inline(_) => unreachable!("inline cell has no GC header"),
+        }
     }
 
     pub fn get(&self) -> Result<Value, BindingError> {
-        let guard = self.0.borrow();
-        match &*guard {
-            BindingCell::Direct(state) => state
+        match &self.0 {
+            CellInner::Inline(state) => state
                 .borrow()
                 .value
                 .clone()
                 .ok_or(BindingError::Uninitialized),
-            BindingCell::Indirect(target) => target.get(),
+            CellInner::Shared(g) => {
+                let guard = g.borrow();
+                match &*guard {
+                    BindingCell::Direct(state) => state
+                        .borrow()
+                        .value
+                        .clone()
+                        .ok_or(BindingError::Uninitialized),
+                    BindingCell::Indirect(target) => target.get(),
+                }
+            }
         }
     }
 
@@ -173,22 +271,36 @@ impl Cell {
     /// rejecting assignment writes to an immutable cell. Indirect import
     /// bindings are always immutable.
     pub fn initialize(&self, value: Value) -> Result<(), BindingError> {
-        let guard = self.0.borrow();
-        match &*guard {
-            BindingCell::Direct(state) => {
+        match &self.0 {
+            // Inline：不驻 GC 堆，无屏障 —— 所在帧每轮 GC 作为根全量扫描
+            //（被挂起生成器的帧在 checkout 期间无人写入）。
+            CellInner::Inline(state) => {
                 let mut state = state.borrow_mut();
                 if state.value.is_some() {
                     return Err(BindingError::Immutable);
                 }
                 state.value = Some(value);
-                // 写屏障:内层 RefCell 的写入绕过 `Gc::borrow_mut` —— old
-                // cell 写入 young 值必须进 remembered set,否则下轮 minor
-                // 丢失 old→young 边(local 槽里的迭代器/对象被误回收,
-                // 2026-08 for-of 大数组实锤 SEGV 的根因)。
-                crate::gc::heap::write_barrier(self.0.header_ptr());
                 Ok(())
             }
-            BindingCell::Indirect(_) => Err(BindingError::Immutable),
+            CellInner::Shared(g) => {
+                let guard = g.borrow();
+                match &*guard {
+                    BindingCell::Direct(state) => {
+                        let mut state = state.borrow_mut();
+                        if state.value.is_some() {
+                            return Err(BindingError::Immutable);
+                        }
+                        state.value = Some(value);
+                        // 写屏障:内层 RefCell 的写入绕过 `Gc::borrow_mut` —— old
+                        // cell 写入 young 值必须进 remembered set,否则下轮 minor
+                        // 丢失 old→young 边(local 槽里的迭代器/对象被误回收,
+                        // 2026-08 for-of 大数组实锤 SEGV 的根因)。
+                        crate::gc::heap::write_barrier(g.header_ptr());
+                        Ok(())
+                    }
+                    BindingCell::Indirect(_) => Err(BindingError::Immutable),
+                }
+            }
         }
     }
 
@@ -209,9 +321,9 @@ impl Cell {
         value: Value,
         reference_strict: bool,
     ) -> Result<(), BindingError> {
-        let guard = self.0.borrow();
-        match &*guard {
-            BindingCell::Direct(state) => {
+        match &self.0 {
+            // Inline：见 initialize —— 帧根全量扫描，无需屏障。
+            CellInner::Inline(state) => {
                 let mut state = state.borrow_mut();
                 if state.value.is_none() {
                     return Err(BindingError::Uninitialized);
@@ -224,12 +336,32 @@ impl Cell {
                     };
                 }
                 state.value = Some(value);
-                // 写屏障:同 initialize —— 内层 RefCell 绕过 Gc::borrow_mut,
-                // old cell 的 old→young 边必须显式进 remembered set。
-                crate::gc::heap::write_barrier(self.0.header_ptr());
                 Ok(())
             }
-            BindingCell::Indirect(_) => Err(BindingError::Immutable),
+            CellInner::Shared(g) => {
+                let guard = g.borrow();
+                match &*guard {
+                    BindingCell::Direct(state) => {
+                        let mut state = state.borrow_mut();
+                        if state.value.is_none() {
+                            return Err(BindingError::Uninitialized);
+                        }
+                        if !state.mutable {
+                            return if state.strict || reference_strict {
+                                Err(BindingError::Immutable)
+                            } else {
+                                Ok(())
+                            };
+                        }
+                        state.value = Some(value);
+                        // 写屏障:同 initialize —— 内层 RefCell 绕过 Gc::borrow_mut,
+                        // old cell 的 old→young 边必须显式进 remembered set。
+                        crate::gc::heap::write_barrier(g.header_ptr());
+                        Ok(())
+                    }
+                    BindingCell::Indirect(_) => Err(BindingError::Immutable),
+                }
+            }
         }
     }
 
@@ -244,20 +376,30 @@ impl Cell {
     }
 
     pub fn is_initialized(&self) -> bool {
-        let guard = self.0.borrow();
-        match &*guard {
-            BindingCell::Direct(state) => state.borrow().value.is_some(),
-            BindingCell::Indirect(target) => target.is_initialized(),
+        match &self.0 {
+            CellInner::Inline(state) => state.borrow().value.is_some(),
+            CellInner::Shared(g) => {
+                let guard = g.borrow();
+                match &*guard {
+                    BindingCell::Direct(state) => state.borrow().value.is_some(),
+                    BindingCell::Indirect(target) => target.is_initialized(),
+                }
+            }
         }
     }
 
     pub fn ptr_eq(left: &Cell, right: &Cell) -> bool {
-        let lg = left.0.borrow();
-        let rg = right.0.borrow();
-        match (&*lg, &*rg) {
-            (BindingCell::Indirect(left), _) => Cell::ptr_eq(left, right),
-            (_, BindingCell::Indirect(right)) => Cell::ptr_eq(left, right),
-            _ => Gc::ptr_eq(&left.0, &right.0),
+        // Inline 是帧局部私有形态，从不参与身份比较（唯一调用方是模块
+        // 绑定/namespace cell 的同一性检查，它们天生 Shared）；含 Inline
+        // 的比较保守返回 false（Indirect 递归到底也是 false）。
+        let (CellInner::Shared(lg), CellInner::Shared(rg)) = (&left.0, &right.0) else {
+            return false;
+        };
+        let (lguard, rguard) = (lg.borrow(), rg.borrow());
+        match (&*lguard, &*rguard) {
+            (BindingCell::Indirect(inner), _) => Cell::ptr_eq(inner, right),
+            (_, BindingCell::Indirect(inner)) => Cell::ptr_eq(left, inner),
+            _ => Gc::ptr_eq(lg, rg),
         }
     }
 }

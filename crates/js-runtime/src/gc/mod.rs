@@ -109,7 +109,10 @@ pub trait Visitor {
         }
     }
     fn visit_cell(&mut self, c: &crate::value::Cell) {
-        self.visit_gc(c.header_ptr());
+        // Cell 有两种物化形态：Shared（GC 堆单元 → 标 header）与 Inline
+        //（帧局部内联 → 直接追内联值，无 header）。委托 Cell::visit_with
+        // 分派，避免本 trait 依赖 Cell 的私有枚举细节。
+        c.visit_with(self);
     }
     fn visit_dynamic_env(&mut self, e: &crate::value::DynamicEnvironment) {
         self.visit_gc(e.header_ptr());
