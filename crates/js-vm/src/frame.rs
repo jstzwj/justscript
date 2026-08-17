@@ -194,20 +194,18 @@ pub struct ActiveTry {
 }
 
 impl CallFrame {
-    pub fn new(func_index: usize, slot_count: u16, span: Span) -> CallFrame {
-        Self::for_module(None, func_index, slot_count, span)
+    pub fn new(func_index: usize, span: Span) -> CallFrame {
+        Self::for_module(None, func_index, span)
     }
 
     /// Construct a module-graph frame: bytecode is later resolved via
     /// `graph_slot` against the active graph. Script/eval frames start here
     /// (with `graph_slot = None`) and then call [`CallFrame::set_stored_code`]
     /// to attach engine-store bytecode.
-    pub fn for_module(
-        graph_slot: Option<usize>,
-        func_index: usize,
-        slot_count: u16,
-        span: Span,
-    ) -> CallFrame {
+    /// 阶段 3a：不再按 `slot_count` 预分配 locals —— 每个调用方都会在
+    /// 压栈前用 `build_locals`/`with_locals` 覆盖，预分配的 Shared cell
+    /// 从未被读就被丢弃（每 slot 一次白费的 Gc 分配）。
+    pub fn for_module(graph_slot: Option<usize>, func_index: usize, span: Span) -> CallFrame {
         CallFrame {
             realm_id: None,
             graph_slot,
@@ -215,9 +213,7 @@ impl CallFrame {
             code_source: FrameCodeSource::ModuleGraph,
             func_index,
             pc: 0,
-            locals: (0..slot_count)
-                .map(|_| new_cell(Value::undefined()))
-                .collect(),
+            locals: Vec::new(),
             arguments: Vec::new(),
             upvalues: Vec::new(),
             dynamic_environment: new_dynamic_environment(),
@@ -226,7 +222,9 @@ impl CallFrame {
             binding_references: HashMap::new(),
             statement_completion: None,
             this: Value::undefined(),
-            this_binding: Cell::mutable(Value::undefined()),
+            // Inline 形态零 GC 分配；真实 this 由调用方覆盖（arrow 捕获
+            // 点 class_ops::function_value 负责 ensure_shared 提升）。
+            this_binding: Cell::inline_mutable(Value::undefined()),
             captured_this: None,
             stack: OperandStack::with_capacity(16),
             span,
@@ -259,7 +257,7 @@ impl CallFrame {
         locals: Vec<Cell>,
         span: Span,
     ) -> CallFrame {
-        let mut frame = Self::for_module(graph_slot, func_index, 0, span);
+        let mut frame = Self::for_module(graph_slot, func_index, span);
         frame.locals = locals;
         frame
     }
@@ -290,9 +288,4 @@ impl CallFrame {
     pub fn set_stored_code(&mut self, code: CodeId, module: Rc<BytecodeModule>) {
         self.code_source = FrameCodeSource::Stored { code, module };
     }
-}
-
-/// Construct a fresh cell wrapping `v`.
-pub fn new_cell(v: Value) -> Cell {
-    Cell::mutable(v)
 }

@@ -1664,23 +1664,27 @@ impl Interpreter {
                 // `super()` throws before fields run again, while field
                 // initializers and arrows invoked from them already observe
                 // the initialized derived-constructor `this` binding.
-                let this_binding = {
+                // BindThisValue 必须写穿帧上的原 cell。不能 clone：阶段 3a
+                // 起 this_binding 可能是 Inline 形态，clone 是分离副本，
+                // 写副本会让帧上的绑定永远留在 TDZ（`new` 派生构造器必炸）。
+                // Shared 形态下 clone 恰好共享同一 Gc 单元，掩盖了这个写穿
+                // 依赖 —— Inline 化后必须就地借用初始化。
+                {
                     let frame = self.frames.last().unwrap();
-                    frame
+                    let this_binding = frame
                         .captured_this
                         .as_ref()
-                        .unwrap_or(&frame.this_binding)
-                        .clone()
-                };
-                this_binding
-                    .initialize(effective_this.clone())
-                    .map_err(|_| {
-                        InterpError::Throw(crate::builtins::error_ctor(
-                            &Value::undefined(),
-                            &[Value::string("this binding is already initialized")],
-                            "ReferenceError",
-                        ))
-                    })?;
+                        .unwrap_or(&frame.this_binding);
+                    this_binding
+                        .initialize(effective_this.clone())
+                        .map_err(|_| {
+                            InterpError::Throw(crate::builtins::error_ctor(
+                                &Value::undefined(),
+                                &[Value::string("this binding is already initialized")],
+                                "ReferenceError",
+                            ))
+                        })?;
+                }
                 {
                     let frame = self.frames.last_mut().unwrap();
                     frame.super_base = Some(super_base);

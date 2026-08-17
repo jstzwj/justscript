@@ -1782,7 +1782,7 @@ mod tests {
         let mut interp = Interpreter::fresh();
         interp
             .frames
-            .push(CallFrame::new(0, 0, js_syntax::Span::DUMMY));
+            .push(CallFrame::new(0, js_syntax::Span::DUMMY));
         match interp.get_import_meta_value() {
             Err(InterpError::Internal(msg)) => assert!(
                 msg.contains("module"),

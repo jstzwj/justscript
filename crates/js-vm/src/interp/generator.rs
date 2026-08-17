@@ -1334,7 +1334,7 @@ impl Interpreter {
         // resume never makes — would error rather than alias slot 0.
         let graph_slot = module_instance.and_then(|id| self.slot_for(id));
         let mut frame =
-            CallFrame::for_module(graph_slot, func_index as usize, 0, js_syntax::Span::DUMMY);
+            CallFrame::for_module(graph_slot, func_index as usize, js_syntax::Span::DUMMY);
         frame.realm_id = Some(realm_id);
         frame.module_instance = module_instance;
         if !code.is_null() {
@@ -1351,7 +1351,7 @@ impl Interpreter {
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;
         frame.this = this.clone();
-        frame.this_binding = js_runtime::value::Cell::mutable(this);
+        frame.this_binding = js_runtime::value::Cell::inline_mutable(this);
         frame.captured_this = captured_this;
         frame.home_object = home_object;
         frame.reject_eval_arguments = reject_eval_arguments;
@@ -1583,7 +1583,7 @@ impl Interpreter {
         // host-graph op would error rather than alias slot 0.
         let graph_slot = module_instance.and_then(|id| self.slot_for(id));
         let mut frame =
-            CallFrame::for_module(graph_slot, func_index as usize, 0, js_syntax::Span::DUMMY);
+            CallFrame::for_module(graph_slot, func_index as usize, js_syntax::Span::DUMMY);
         frame.realm_id = Some(realm_id);
         frame.module_instance = module_instance;
         if !code.is_null() {
@@ -1600,7 +1600,7 @@ impl Interpreter {
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;
         frame.this = this.clone();
-        frame.this_binding = js_runtime::value::Cell::mutable(this);
+        frame.this_binding = js_runtime::value::Cell::inline_mutable(this);
         frame.captured_this = captured_this;
         frame.home_object = home_object;
         frame.reject_eval_arguments = reject_eval_arguments;

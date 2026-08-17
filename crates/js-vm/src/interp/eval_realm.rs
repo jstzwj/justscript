@@ -954,12 +954,7 @@ impl Interpreter {
             InterpError::Internal(format!("invalid eval bytecode: {}", errors[0]))
         })?;
         let caller_depth = self.frames.len();
-        let mut frame = CallFrame::for_module(
-            None,
-            0,
-            eval_bytecode.main.locals.slot_count(),
-            eval_bytecode.main.span,
-        );
+        let mut frame = CallFrame::for_module(None, 0, eval_bytecode.main.span);
         frame.realm_id = Some(self.realm_id);
         frame.set_stored_code(eval_code_id, eval_bytecode.clone());
         // An eval body runs in the global scope only when its declarations
@@ -972,7 +967,7 @@ impl Interpreter {
         // eval starts in the TDZ, matching direct eval's lexical behavior.
         frame.locals = build_locals(&eval_bytecode.main, &[]);
         frame.this = this_value.clone();
-        frame.this_binding = js_runtime::value::Cell::mutable(this_value);
+        frame.this_binding = js_runtime::value::Cell::inline_mutable(this_value);
         frame.private_brands = private_brands;
         frame.superclass = superclass;
         frame.home_object = home_object;

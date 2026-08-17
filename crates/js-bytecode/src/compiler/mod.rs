@@ -538,6 +538,16 @@ fn compile_function_value(
         .collect();
     nested.annotate_since(0, span);
 
+    // 阶段 3b：整个函数（含嵌套函数体、参数初始化器、direct eval 位
+    // 点）编译完毕且从未观察到 `arguments` 引用 → 撤销 exotic 对象的
+    // 构造标记（slot 保留，恒 undefined 且无人读）。
+    if !ctx
+        .scopes
+        .last()
+        .is_some_and(|scope| scope.arguments_observed)
+    {
+        nested.arguments_object_slot = None;
+    }
     ctx.scopes.pop();
     ctx.strict_stack.pop();
     ctx.function_with_bases.pop();
@@ -592,6 +602,19 @@ fn compile_direct_function_initializers(
         let slot = ctx.declare_local(function, name);
         function.emit(Instruction::new(Opcode::LdaFunction, id as u16));
         function.emit(Instruction::new(Opcode::StaLocal, slot));
+    }
+}
+
+/// 标记一次对 `arguments` 的可观察引用：向外找第一个声明了该 binding
+/// 的函数帧（箭头帧与被参数名遮蔽的非箭头帧没有它，继续向外 —— 这正
+/// 是词法解析的落点链）。块帧跳过（块级 `let arguments` 遮蔽时本标记
+/// 只是保守多构造一个对象，方向安全）。
+fn note_arguments_observation(ctx: &mut CompilerCtx) {
+    for scope in ctx.scopes.iter_mut().rev() {
+        if scope.is_function && scope.locals.contains_key("arguments") {
+            scope.arguments_observed = true;
+            return;
+        }
     }
 }
 
@@ -688,6 +711,12 @@ fn preallocate_function_body_bindings(
                 function.emit(Instruction::new(Opcode::StaLocal, body_slot));
             }
         } else {
+            // `var arguments` 的声明名按 spec ContainsArguments 计入
+            //（BoundName 也是引用）—— hoist intern 与隐式 binding 同
+            // slot，必须保留 exotic 对象构造。
+            if name == "arguments" {
+                note_arguments_observation(ctx);
+            }
             ctx.declare_local(function, &name);
         }
     }
@@ -1355,6 +1384,9 @@ fn collect_for_lexical_slots(
 }
 
 fn load_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    if name == "arguments" {
+        note_arguments_observation(ctx);
+    }
     if name == "undefined" {
         func.emit_bare(Opcode::LdaUndefined);
         return;
@@ -1646,6 +1678,9 @@ fn expr_contains_direct_eval(expr: &Expr) -> bool {
 }
 
 fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    if name == "arguments" {
+        note_arguments_observation(ctx);
+    }
     let reference = ctx.resolve_var(name);
     if ctx.uses_dynamic_name(&reference) {
         let idx = ctx.constants.intern_str(name);
@@ -1690,6 +1725,9 @@ fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
 /// a TDZ slot exactly once — this is the path that finalizes a `let`/`const`
 /// initializer and a destructuring binding pattern.
 fn store_binding_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    if name == "arguments" {
+        note_arguments_observation(ctx);
+    }
     match ctx.resolve_var(name) {
         VarRef::Local { slot, .. } => {
             let kind = func
@@ -1923,6 +1961,13 @@ struct Scope {
     /// VariableEnvironment can gain bindings at runtime, so unresolved and
     /// upvalue names must consult that record before the outer environment.
     has_direct_eval: bool,
+    /// 阶段 3b：本函数的 `arguments` binding 是否被可观察地引用（标识符
+    /// 读/写、var-hoist 声明名、或任意层 direct eval 可达）。函数编译结
+    /// 束时为 false 则 VM 跳过 Arguments exotic 对象的构造（slot 保留、
+    /// 恒为 undefined 且无人读取 —— 与 spec "未被 ContainsArguments 引
+    /// 用则不创建" 一致）。漏标 = 引用静默落到 globalThis.arguments，
+    /// 故一切可疑点宁可误标。
+    arguments_observed: bool,
     locals: std::collections::HashMap<String, u16>,
     lexical_names: std::collections::HashSet<String>,
     parameter_names: std::collections::HashSet<String>,
@@ -2016,6 +2061,9 @@ fn capture_visible_environment(ctx: &mut CompilerCtx) {
 /// This is source-position-sensitive: a function-wide final name table cannot
 /// distinguish an inner block's `x` from the enclosing `x` after that block.
 fn record_direct_eval_environment(func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    // direct eval 的代码可按环境链引用任意层函数的 `arguments` —— 与
+    // 标识符引用同链标记（箭头内的 eval 穿透到外层函数帧）。
+    note_arguments_observation(ctx);
     let mut names = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for scope in ctx.scopes.iter().rev() {

@@ -600,7 +600,7 @@ impl Interpreter {
         if !module.is_module {
             let global_this = Value::object(self.ctx.realm.borrow().global_object.clone());
             frame.this = global_this.clone();
-            frame.this_binding = js_runtime::value::Cell::mutable(global_this);
+            frame.this_binding = js_runtime::value::Cell::inline_mutable(global_this);
         }
         self.frames.push(frame);
         self.dispatch_module(modules, module_index)

@@ -82,14 +82,16 @@ impl Interpreter {
             };
             upvalues.push(cell);
         }
-        // Arrows capture `this` lexically from the enclosing frame.
+        // Arrows capture `this` lexically from the enclosing frame. The
+        // enclosing frame's own this_binding may still be Inline（阶段 3a）—
+        // the capture takes it out of the frame, so promote first.
         let this_cell = if is_arrow {
-            let frame = self.frames.last().unwrap();
+            let frame = self.frames.last_mut().unwrap();
             Some(
                 frame
                     .captured_this
                     .clone()
-                    .unwrap_or_else(|| frame.this_binding.clone()),
+                    .unwrap_or_else(|| frame.this_binding.ensure_shared()),
             )
         } else {
             None

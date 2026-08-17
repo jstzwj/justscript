@@ -532,7 +532,7 @@ impl Interpreter {
                     None,
                 ),
             };
-            let mut frame = CallFrame::for_module(graph_slot, 0, 0, span);
+            let mut frame = CallFrame::for_module(graph_slot, 0, span);
             frame.realm_id = Some(self.realm_id);
             frame.module_instance = instance;
             if let Some(module) = retained {
@@ -950,8 +950,8 @@ impl Interpreter {
             }
             return Ok(());
         }
-        let (slot_count, _param_count, span) = func_meta(module, id);
-        let mut nf = CallFrame::for_module(module_index, id, slot_count, span);
+        let (_slot_count, _param_count, span) = func_meta(module, id);
+        let mut nf = CallFrame::for_module(module_index, id, span);
         nf.realm_id = Some(callee_realm);
         // Inherit the callee's Module Record identity: a function declared in a
         // module body always runs in that module's instance, regardless of where
@@ -960,14 +960,16 @@ impl Interpreter {
         if let Some(rc) = &callee_retained {
             nf.set_stored_code(f.code, rc.clone());
         }
-        nf.arguments = args.clone();
         // Instantiate locals honoring per-slot BindingKind (TDZ for let/const,
         // argument for parameters, undefined for var/scratch). This is what
         // gives a `let`/`const` binding its Temporal Dead Zone before the
-        // declarator's `InitLocal` runs.
+        // declarator's `InitLocal` runs. 阶段 3a：args 之后的消费端
+        //（install_arguments_object）改读 nf.arguments，args 在这里整体
+        // move 进帧 —— 消除一次 N×64B 的深拷贝与 Vec 重分配。
         nf.locals = build_locals(func, &args);
         promote_eval_site_locals(func, &mut nf.locals);
         initialize_function_name_binding(func, &callee, &nf.locals)?;
+        nf.arguments = args;
         nf.upvalues = f.upvalues.clone();
         nf.outer_dynamic_environments = f.dynamic_environments.clone();
         nf.with_environments = f.with_environments.clone();
@@ -978,10 +980,12 @@ impl Interpreter {
             nf.captured_this = f.this_cell.clone();
         } else {
             nf.this = this.clone();
+            // Inline 形态：普通调用的 this 绑定极少被捕获（箭头函数捕获
+            // 时 class_ops::function_value 的捕获点负责 ensure_shared）。
             nf.this_binding = if is_construct && f.superclass.is_some() {
-                js_runtime::value::Cell::uninitialized(true)
+                js_runtime::value::Cell::inline_uninitialized(true)
             } else {
-                js_runtime::value::Cell::mutable(this)
+                js_runtime::value::Cell::inline_mutable(this)
             };
         }
         nf.is_construct = is_construct;
@@ -1009,7 +1013,7 @@ impl Interpreter {
         // Non-arrow functions get an Arguments exotic object bound to the
         // `arguments` local slot. Arrows resolve `arguments` lexically.
         if !func.is_arrow {
-            self.install_arguments_object(func, &callee, &args, &mut nf.locals);
+            self.install_arguments_object(func, &callee, &nf.arguments, &mut nf.locals);
         }
         self.frames.push(nf);
         Ok(())

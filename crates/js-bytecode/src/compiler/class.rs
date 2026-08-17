@@ -196,6 +196,15 @@ pub(crate) fn compile_class_value(
         .iter()
         .map(|binding| binding.name.clone())
         .collect();
+    // 阶段 3b：同 compile_function_value —— 未观察到 `arguments` 引用
+    // 的构造器跳过 exotic 对象构造。
+    if !ctx
+        .scopes
+        .last()
+        .is_some_and(|scope| scope.arguments_observed)
+    {
+        ctor.arguments_object_slot = None;
+    }
     ctx.scopes.pop();
     ctx.function_dispose_bases.pop();
     ctx.functions[id as usize - 1] = ctor;
