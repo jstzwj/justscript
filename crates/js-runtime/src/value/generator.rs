@@ -13,6 +13,11 @@ pub struct GeneratorState {
     /// different realm or a later execution, so the suspended execution
     /// context retains this independently of graph/code identity.
     pub realm_id: crate::code::RealmId,
+    /// 阶段 6:生成器的普通对象身份(own properties + [[Prototype]]),
+    /// 从 Value 变体的第二句柄移入此处。初始化时写入
+    /// (`Value::generator_with_object`),此后冻结 —— `obj_as_object` 经
+    /// `as_immutable()` 逃逸读取。
+    pub object: JsObject,
     /// The Module Record instance this generator was born in (`None` for a
     /// generator created from Script/eval code, which has no Module Record).
     /// Stable identity for the instance — NOT a graph slot (the graph is gone

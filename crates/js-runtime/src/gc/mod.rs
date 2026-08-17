@@ -81,20 +81,13 @@ pub trait Visitor {
         use crate::value::ValueData;
         match v.data() {
             ValueData::Object(o) => self.visit_gc(o.header_ptr()),
-            ValueData::Function(f, _) => self.visit_gc(f.header_ptr()),
-            ValueData::Generator(g, o) => {
-                self.visit_gc(g.header_ptr());
-                // Generator 的身份对象不被 GeneratorState 持有,需单独标记。
-                self.visit_gc(o.header_ptr());
-            }
-            // 阶段 4:字符串与 Symbol 描述改为 GC 共享指针,trace 只标记
-            // header —— JsStr 无 GC 子引用,不再递归。
+            ValueData::BigInt(b) => self.visit_gc(b.header_ptr()),
+            ValueData::Function(f) => self.visit_gc(f.header_ptr()),
+            // 阶段 6:身份对象移入 GeneratorState.object,由其 trace 标记。
+            ValueData::Generator(g) => self.visit_gc(g.header_ptr()),
+            // 阶段 4 起 String 是 GC 共享指针;阶段 6 起 Symbol 描述移入
+            // 进程级 String 表,Symbol 变体无 GC 子引用。
             ValueData::String(s) => self.visit_js_string(s),
-            ValueData::Symbol(sym) => {
-                if let Some(s) = sym.description_ref() {
-                    self.visit_js_string(s);
-                }
-            }
             _ => {}
         }
     }

@@ -139,14 +139,14 @@ fn weak_ref_target_cleared_when_target_dead() {
         let target = ObjectData::new_handle();
         let mut w = wrapper.borrow_mut();
         w.class = "WeakRef";
-        w.weak_ref_target = Some(Value::object(target));
+        w.set_weak_ref_target(Some(Value::object(target)));
     }
     // 直接构造弱槽须同步登记(引擎侧由 weak_ref_create 完成)。
     crate::gc::heap::register_weak_container(wrapper.header_ptr());
     push_root(Value::object(wrapper.clone()));
     gc();
     // wrapper 活着,但弱目标已被回收、弱边被清空。
-    assert!(wrapper.borrow().weak_ref_target.is_none());
+    assert!(wrapper.borrow().weak_ref_target().is_none());
     pop_root();
 }
 
@@ -157,12 +157,12 @@ fn weak_ref_target_kept_when_target_alive() {
     let target = ObjectData::new_handle();
     target.borrow_mut().class = "Alive";
     wrapper.borrow_mut().class = "WeakRef";
-    wrapper.borrow_mut().weak_ref_target = Some(Value::object(target.clone()));
+    wrapper.borrow_mut().set_weak_ref_target(Some(Value::object(target.clone())));
     crate::gc::heap::register_weak_container(wrapper.header_ptr());
     push_root(Value::object(wrapper.clone()));
     push_root(Value::object(target));
     gc();
-    let t = wrapper.borrow().weak_ref_target.clone();
+    let t = wrapper.borrow().weak_ref_target().cloned();
     assert!(t.is_some());
     pop_root();
     pop_root();
@@ -175,10 +175,10 @@ fn weak_map_entry_dropped_when_key_dead() {
     {
         let key = ObjectData::new_handle();
         let val = ObjectData::new_handle();
-        map.borrow_mut().collection = Some(CollectionData::WeakMap(vec![Some((
+        map.borrow_mut().set_collection(Some(CollectionData::WeakMap(vec![Some((
             Value::object(key),
             Value::object(val),
-        ))]));
+        ))])));
         crate::gc::heap::register_weak_container(map.header_ptr());
     }
     let before = GcHeap::allocation_count();
@@ -190,7 +190,7 @@ fn weak_map_entry_dropped_when_key_dead() {
     gc();
     // value 随条目删除失去可达性,下一轮回收。
     assert_eq!(GcHeap::allocation_count(), before - 2);
-    match map.borrow().collection.as_ref() {
+    match map.borrow().collection().as_ref() {
         Some(CollectionData::WeakMap(entries)) => assert!(entries.iter().all(|e| e.is_none())),
         other => panic!("unexpected collection: {other:?}"),
     }
@@ -203,14 +203,14 @@ fn weak_set_entry_dropped_when_element_dead() {
     let set = ObjectData::new_handle();
     {
         let element = ObjectData::new_handle();
-        set.borrow_mut().collection = Some(CollectionData::WeakSet(vec![Some(Value::object(
+        set.borrow_mut().set_collection(Some(CollectionData::WeakSet(vec![Some(Value::object(
             element,
-        ))]));
+        ))])));
         crate::gc::heap::register_weak_container(set.header_ptr());
     }
     push_root(Value::object(set.clone()));
     gc();
-    match set.borrow().collection.as_ref() {
+    match set.borrow().collection().as_ref() {
         Some(CollectionData::WeakSet(entries)) => assert!(entries.iter().all(|e| e.is_none())),
         other => panic!("unexpected collection: {other:?}"),
     }
@@ -228,7 +228,7 @@ fn finalization_registry_cells_are_collected() {
         let live_target = ObjectData::new_handle();
         let dead_token = ObjectData::new_handle();
         crate::gc::heap::register_weak_container(registry.header_ptr());
-        registry.borrow_mut().finalization_registry = Some(FinalizationRegistryData {
+        registry.borrow_mut().set_finalization_registry(Some(FinalizationRegistryData {
             cleanup_callback: callback.clone(),
             registrations: vec![
                 FinalizationRegistration {
@@ -242,14 +242,14 @@ fn finalization_registry_cells_are_collected() {
                     unregister_token: Some(Value::object(dead_token)),
                 },
             ],
-        });
+        }));
         push_root(Value::object(live_target));
     }
     push_root(Value::object(registry.clone()));
     gc();
     {
         let data = registry.borrow();
-        let fr = data.finalization_registry.as_ref().unwrap();
+        let fr = data.finalization_registry().unwrap();
         // live cell 保留,target 死亡的 cell 被移除。
         assert_eq!(fr.registrations.len(), 1);
         assert!(matches!(
@@ -334,12 +334,17 @@ fn write_barrier_keeps_young_referenced_by_old() {
         let young = ObjectData::new_handle();
         young.borrow_mut().class = "Kept";
         // old → young 写入:粗粒度写屏障把 holder 记入 remembered set。
-        holder.borrow_mut().slots.push(Value::object(young));
+        holder
+            .borrow_mut()
+            .elements
+            .get_or_insert_with(Vec::new)
+            .push(Value::object(young));
     }
     gc_minor();
     let slots = holder.borrow();
-    assert_eq!(slots.slots.len(), 1);
-    match slots.slots[0].data() {
+    let elements = slots.elements.as_deref().unwrap_or(&[]);
+    assert_eq!(elements.len(), 1);
+    match elements[0].data() {
         crate::value::ValueData::Object(o) => {
             assert_eq!(o.borrow().class, "Kept");
         }
@@ -377,11 +382,11 @@ fn minor_clears_weak_edges_to_young_targets() {
     {
         let target = ObjectData::new_handle();
         let mut w = wrapper.borrow_mut(); // 写屏障:old 容器写 young 弱目标。
-        w.weak_ref_brand = true;
-        w.weak_ref_target = Some(Value::object(target));
+        w.set_weak_ref_brand(true);
+        w.set_weak_ref_target(Some(Value::object(target)));
     }
     gc_minor();
-    assert!(wrapper.borrow().weak_ref_target.is_none());
+    assert!(wrapper.borrow().weak_ref_target().is_none());
     pop_root();
 }
 
@@ -402,15 +407,15 @@ fn minor_clears_weak_edges_of_undirty_old_containers() {
         let target = ObjectData::new_handle();
         push_root(Value::object(target.clone())); // 目标先保活一轮。
         let mut w = wrapper.borrow_mut(); // 写屏障:dirty。
-        w.weak_ref_brand = true;
-        w.weak_ref_target = Some(Value::object(target));
+        w.set_weak_ref_brand(true);
+        w.set_weak_ref_target(Some(Value::object(target)));
     }
     gc_minor(); // 消费 remembered、清 dirty;目标有根仍活,弱边保持。
-    assert!(wrapper.borrow().weak_ref_target.is_some());
+    assert!(wrapper.borrow().weak_ref_target().is_some());
     pop_root(); // 目标失去全部强根。
     gc_minor(); // wrapper 非 dirty 且未标记 —— 弱边仍必须被处理。
     assert!(
-        wrapper.borrow().weak_ref_target.is_none(),
+        wrapper.borrow().weak_ref_target().is_none(),
         "old 非 dirty 弱容器的 young 死目标必须在本轮 minor 清理"
     );
     pop_root();
@@ -428,14 +433,14 @@ fn minor_fires_finalization_for_young_target_of_old_registry() {
     {
         let target = ObjectData::new_handle();
         push_root(Value::object(target.clone()));
-        registry.borrow_mut().finalization_registry = Some(FinalizationRegistryData {
+        registry.borrow_mut().set_finalization_registry(Some(FinalizationRegistryData {
             cleanup_callback: Value::undefined(),
             registrations: vec![FinalizationRegistration {
                 target: Value::object(target),
                 held_value: Value::string("gone"),
                 unregister_token: None,
             }],
-        });
+        }));
     }
     gc_minor(); // 消费 dirty;target 有根仍活。
     let _ = crate::gc::heap::take_pending_finalizations(); // 清空队列基线。
@@ -450,7 +455,7 @@ fn minor_fires_finalization_for_young_target_of_old_registry() {
     assert!(
         registry
             .borrow()
-            .finalization_registry
+            .finalization_registry()
             .as_ref()
             .unwrap()
             .registrations

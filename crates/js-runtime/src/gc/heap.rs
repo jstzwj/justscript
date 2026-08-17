@@ -884,6 +884,57 @@ impl GcHeap {
     // ===== major GC =====
 
     /// 全堆回收:两代 mark-sweep + 弱处理;nursery 幸存者全部晋升。
+    /// 诊断:遍历全堆,对强标记对象按 trace_fn 指针分组计数,打印
+    /// top 条目。仅 JUSTSCRIPT_GC_HISTO=1 时由 collect_major 调用。
+    fn debug_live_histogram(&self) {
+        // 已知类型的 trace_fn 指针 → 可读名(同 crate 内可直接比较)。
+        let known: [(usize, &str); 7] = [
+            (trace_gcbox::<crate::object::ObjectData> as usize, "ObjectData"),
+            (trace_gcbox::<crate::value::JsFunction> as usize, "JsFunction"),
+            (
+                trace_gcbox::<crate::value::JsBigInt> as usize,
+                "JsBigInt",
+            ),
+            (trace_gcbox::<crate::value::JsStr> as usize, "JsStr"),
+            (
+                trace_gcbox::<crate::value::GeneratorState> as usize,
+                "GeneratorState",
+            ),
+            (
+                trace_gcbox::<std::collections::HashMap<String, crate::value::DynamicBinding>>
+                    as usize,
+                "DynamicEnvironment",
+            ),
+            (0, "?"),
+        ];
+        let mut histo: std::collections::HashMap<usize, (usize, usize)> =
+            std::collections::HashMap::new();
+        let mut record = |hdr: &GcHeader| {
+            if hdr.is_strongly_marked() {
+                let e = histo.entry(hdr.trace_fn as usize).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += hdr.stride();
+            }
+        };
+        for p in self.pages.iter().chain(self.old_pages.iter()) {
+            p.for_each(|h| record(h));
+        }
+        for h in &self.old_allocations {
+            record(unsafe { h.as_ref() });
+        }
+        let mut rows: Vec<_> = histo.into_iter().collect();
+        rows.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        eprintln!("[gc:histo] strong-live by type (top 12):");
+        for (i, (fptr, (n, bytes))) in rows.iter().take(12).enumerate() {
+            let name = known
+                .iter()
+                .find(|(f, _)| *f == *fptr)
+                .map(|(_, n)| *n)
+                .unwrap_or("unknown");
+            eprintln!("[gc:histo]  #{i} {name} count={n} bytes={bytes}");
+        }
+    }
+
     pub fn collect_major(&mut self) {
         let started = std::time::Instant::now();
         let allocated = self.allocated_since_minor;
@@ -930,6 +981,11 @@ impl GcHeap {
             w.borrow_mut()
                 .retain(|hdr| unsafe { hdr.as_ref() }.is_marked());
         });
+        // 2.7 诊断(SPLAY 泄漏调查):按 trace_fn(类型擦除入口,每类型唯一)
+        // 统计强可达对象。fn 地址经 addr2line/nm 反解类型名。
+        if std::env::var_os("JUSTSCRIPT_GC_HISTO").is_some() {
+            self.debug_live_histogram();
+        }
         // 3. sweep。
         let collected_before = self.collected_count;
         let promoted_before = self.promoted_count;
@@ -1317,8 +1373,9 @@ fn weak_target_header(v: &crate::value::Value) -> Option<NonNull<GcHeader>> {
     use crate::value::ValueData;
     match v.data() {
         ValueData::Object(o) => Some(o.header_ptr()),
-        ValueData::Function(f, _) => Some(f.header_ptr()),
-        ValueData::Generator(g, _) => Some(g.header_ptr()),
+        ValueData::BigInt(b) => Some(b.header_ptr()),
+        ValueData::Function(f) => Some(f.header_ptr()),
+        ValueData::Generator(g) => Some(g.header_ptr()),
         _ => None,
     }
 }

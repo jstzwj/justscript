@@ -74,7 +74,7 @@ impl Interpreter {
             function.param_count,
             function.function_length,
         );
-        value.object.borrow_mut().function_realm = Some(self.realm_id);
+        value.object.borrow_mut().set_function_realm(Some(self.realm_id));
         value.module_instance = module_instance;
         value.code = code_id;
         value.upvalues = upvalues;
@@ -242,7 +242,7 @@ impl Interpreter {
             let can_declare = {
                 let data = global_handle.borrow();
                 match data.properties.get(name) {
-                    None => !data.non_extensible,
+                    None => !data.non_extensible(),
                     Some(PropertyDescriptor::Data { attr, .. }) => {
                         attr.configurable || (attr.writable && attr.enumerable)
                     }
@@ -268,7 +268,7 @@ impl Interpreter {
         for name in &decls.var_names {
             let can_declare = {
                 let data = global_handle.borrow();
-                data.properties.contains_key(name) || !data.non_extensible
+                data.properties.contains_key(name) || !data.non_extensible()
             };
             if !can_declare {
                 return Err(InterpError::Throw(crate::builtins::error_ctor(
@@ -1017,7 +1017,7 @@ impl Interpreter {
                         request.kind,
                         request.value.clone(),
                     )?;
-                    self.top().async_generator_promise = Some(request.promise);
+                    self.top().async_generator_promise = Some(request.promise.clone());
                     if request.kind == GeneratorResumeKind::Return {
                         self.suspend_async_generator_return_request(modules, request.value)?;
                     }
@@ -1052,7 +1052,7 @@ impl Interpreter {
         value: &Value,
     ) -> Result<(), InterpError> {
         let module_index = match value.data() {
-            ValueData::Object(object) => object.borrow().deferred_module,
+            ValueData::Object(object) => object.borrow().deferred_module().copied(),
             _ => None,
         };
         let Some(module_index) = module_index else {
@@ -1107,7 +1107,7 @@ impl Interpreter {
         key: &Value,
     ) -> Result<(), InterpError> {
         let is_deferred =
-            obj_as_object(value).is_some_and(|object| object.borrow().deferred_module.is_some());
+            obj_as_object(value).is_some_and(|object| object.borrow().deferred_module().is_some());
         if !is_deferred
             || matches!(key.data(), ValueData::Symbol(_))
             || matches!(key.data(), ValueData::String(name) if name.as_str() == "then")

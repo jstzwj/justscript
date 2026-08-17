@@ -8,13 +8,13 @@ pub fn collection_object(class: &'static str) -> Value {
     {
         let mut data = object.borrow_mut();
         data.class = class;
-        data.collection = Some(match class {
+        data.set_collection(Some(match class {
             "Map" => CollectionData::Map(Vec::new()),
             "Set" => CollectionData::Set(Vec::new()),
             "WeakMap" => CollectionData::WeakMap(Vec::new()),
             "WeakSet" => CollectionData::WeakSet(Vec::new()),
             _ => unreachable!("unknown collection class"),
-        });
+        }));
     }
     // 弱集合进入 GC 弱容器登记表(弱处理阶段只扫这张表)。
     if matches!(class, "WeakMap" | "WeakSet") {
@@ -50,7 +50,7 @@ pub fn map_get_or_insert(
     let key = canonical_collection_key(args.first().cloned().unwrap_or_else(Value::undefined));
     let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let mut data = object.borrow_mut();
-    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::Map(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some((_, existing)) = entries
@@ -83,7 +83,7 @@ pub fn map_get_or_insert_computed(
     // Drop the borrow before the user callback runs.
     let existing = {
         let data = object.borrow();
-        let Some(CollectionData::Map(entries)) = data.collection.as_ref() else {
+        let Some(CollectionData::Map(entries)) = data.collection() else {
             unreachable!()
         };
         entries
@@ -97,7 +97,7 @@ pub fn map_get_or_insert_computed(
     }
     let value = interp.call_value(module, callback, vec![key.clone()], Value::undefined())?;
     let mut data = object.borrow_mut();
-    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::Map(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some((_, existing)) = entries
@@ -198,17 +198,12 @@ pub fn group_by(
             if let Some(proto) = interp.map_prototype() {
                 data.proto = Some(proto);
             }
-            data.collection = Some(CollectionData::Map(
+            data.set_collection(Some(CollectionData::Map(
                 groups
                     .into_iter()
-                    .map(|(key, list)| {
-                        Some((
-                            key,
-                            make_array(list, interp.array_prototype()),
-                        ))
-                    })
+                    .map(|(key, list)| Some((key, make_array(list, interp.array_prototype()))))
                     .collect(),
-            ));
+            )));
         }
         Ok(NativeResult::Value(Value::object(handle)))
     } else {
@@ -217,7 +212,7 @@ pub fn group_by(
             let mut data = handle.borrow_mut();
             // OrdinaryObjectCreate(null): mark the explicit null prototype so
             // inherited Object.prototype members do NOT resolve (§20.4.1.9).
-            data.explicit_null_prototype = true;
+            data.set_explicit_null_prototype(true);
             for (key, list) in groups {
                 let array = make_array(list, interp.array_prototype());
                 match &key.data() {
@@ -308,7 +303,7 @@ pub fn get_set_record(
 
 /// Snapshot a Set's [[SetData]] as the spec List of optional values.
 pub fn set_data_entries(object: &JsObject) -> Vec<Option<Value>> {
-    match &object.borrow().collection {
+    match &object.borrow().collection() {
         Some(CollectionData::Set(entries)) => entries.clone(),
         _ => Vec::new(),
     }
@@ -339,7 +334,7 @@ pub fn make_set_from_entries(
     {
         let mut data = handle.borrow_mut();
         data.class = "Set";
-        data.collection = Some(CollectionData::Set(entries));
+        data.set_collection(Some(CollectionData::Set(entries)));
     }
     if let Some(proto) = interp.set_prototype() {
         handle.borrow_mut().proto = Some(proto);
@@ -604,7 +599,7 @@ pub fn collection_receiver(this: &Value, map: bool) -> Result<JsObject, InterpEr
         .cloned()
         .ok_or_else(|| InterpError::Throw(type_error_value("incompatible collection receiver")))?;
     let valid = matches!(
-        (&object.borrow().collection, map),
+        (&object.borrow().collection(), map),
         (Some(CollectionData::Map(_)), true) | (Some(CollectionData::Set(_)), false)
     );
     if valid {
@@ -646,7 +641,7 @@ pub fn weak_collection_receiver(this: &Value, map: bool) -> Result<JsObject, Int
         InterpError::Throw(type_error_value("incompatible weak collection receiver"))
     })?;
     let valid = matches!(
-        (&object.borrow().collection, map),
+        (&object.borrow().collection(), map),
         (Some(CollectionData::WeakMap(_)), true) | (Some(CollectionData::WeakSet(_)), false)
     );
     if valid {
@@ -672,7 +667,7 @@ pub fn weak_map_set(
     }
     let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let mut data = object.borrow_mut();
-    let Some(CollectionData::WeakMap(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::WeakMap(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some((_, existing)) = entries
@@ -698,7 +693,7 @@ pub fn weak_map_get(
         return Ok(NativeResult::Value(Value::undefined()));
     }
     let data = object.borrow();
-    let Some(CollectionData::WeakMap(entries)) = data.collection.as_ref() else {
+    let Some(CollectionData::WeakMap(entries)) = data.collection() else {
         unreachable!()
     };
     Ok(NativeResult::Value(
@@ -722,7 +717,7 @@ pub fn weak_map_has(
         return Ok(NativeResult::Value(Value::boolean(false)));
     }
     let data = object.borrow();
-    let Some(CollectionData::WeakMap(entries)) = data.collection.as_ref() else {
+    let Some(CollectionData::WeakMap(entries)) = data.collection() else {
         unreachable!()
     };
     Ok(NativeResult::Value(Value::boolean(entries.iter().any(
@@ -745,7 +740,7 @@ pub fn weak_map_delete(
         return Ok(NativeResult::Value(Value::boolean(false)));
     }
     let mut data = object.borrow_mut();
-    let Some(CollectionData::WeakMap(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::WeakMap(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some(entry) = entries.iter_mut().find(|entry| {
@@ -774,7 +769,7 @@ pub fn weak_map_get_or_insert(
     }
     let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let mut data = object.borrow_mut();
-    let Some(CollectionData::WeakMap(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::WeakMap(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some((_, existing)) = entries
@@ -810,7 +805,7 @@ pub fn weak_map_get_or_insert_computed(
 
     {
         let data = object.borrow();
-        let Some(CollectionData::WeakMap(entries)) = data.collection.as_ref() else {
+        let Some(CollectionData::WeakMap(entries)) = data.collection() else {
             unreachable!()
         };
         if let Some((_, existing)) = entries
@@ -826,7 +821,7 @@ pub fn weak_map_get_or_insert_computed(
     // mutates the same key, the returned value replaces that mutation below.
     let value = interp.call_value(module, callback, vec![key.clone()], Value::undefined())?;
     let mut data = object.borrow_mut();
-    let Some(CollectionData::WeakMap(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::WeakMap(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some((_, existing)) = entries
@@ -854,7 +849,7 @@ pub fn weak_set_add(
         )));
     }
     let mut data = object.borrow_mut();
-    let Some(CollectionData::WeakSet(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::WeakSet(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if !entries
@@ -878,7 +873,7 @@ pub fn weak_set_has(
         return Ok(NativeResult::Value(Value::boolean(false)));
     }
     let data = object.borrow();
-    let Some(CollectionData::WeakSet(entries)) = data.collection.as_ref() else {
+    let Some(CollectionData::WeakSet(entries)) = data.collection() else {
         unreachable!()
     };
     Ok(NativeResult::Value(Value::boolean(
@@ -900,7 +895,7 @@ pub fn weak_set_delete(
         return Ok(NativeResult::Value(Value::boolean(false)));
     }
     let mut data = object.borrow_mut();
-    let Some(CollectionData::WeakSet(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::WeakSet(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some(entry) = entries.iter_mut().find(|entry| {
@@ -920,7 +915,7 @@ pub fn map_set(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpErr
     let key = canonical_collection_key(args.first().cloned().unwrap_or_else(Value::undefined));
     let value = args.get(1).cloned().unwrap_or_else(Value::undefined);
     let mut data = object.borrow_mut();
-    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::Map(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some((_, existing)) = entries
@@ -939,7 +934,7 @@ pub fn map_get(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpErr
     let object = collection_receiver(this, true)?;
     let key = args.first().cloned().unwrap_or_else(Value::undefined);
     let data = object.borrow();
-    let Some(CollectionData::Map(entries)) = data.collection.as_ref() else {
+    let Some(CollectionData::Map(entries)) = data.collection() else {
         unreachable!()
     };
     let value = entries
@@ -955,7 +950,7 @@ pub fn map_has(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpErr
     let object = collection_receiver(this, true)?;
     let key = args.first().cloned().unwrap_or_else(Value::undefined);
     let data = object.borrow();
-    let Some(CollectionData::Map(entries)) = data.collection.as_ref() else {
+    let Some(CollectionData::Map(entries)) = data.collection() else {
         unreachable!()
     };
     Ok(NativeResult::Value(Value::boolean(entries.iter().any(
@@ -971,7 +966,7 @@ pub fn map_delete(this: &Value, args: Vec<Value>) -> Result<NativeResult, Interp
     let object = collection_receiver(this, true)?;
     let key = args.first().cloned().unwrap_or_else(Value::undefined);
     let mut data = object.borrow_mut();
-    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::Map(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some(entry) = entries.iter_mut().find(|entry| {
@@ -989,7 +984,7 @@ pub fn map_delete(this: &Value, args: Vec<Value>) -> Result<NativeResult, Interp
 pub fn map_clear(this: &Value) -> Result<NativeResult, InterpError> {
     let object = collection_receiver(this, true)?;
     let mut data = object.borrow_mut();
-    let Some(CollectionData::Map(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::Map(entries)) = data.collection_mut() else {
         unreachable!()
     };
     entries.iter_mut().for_each(|entry| *entry = None);
@@ -1000,7 +995,7 @@ pub fn set_add(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpErr
     let object = collection_receiver(this, false)?;
     let value = canonical_collection_key(args.first().cloned().unwrap_or_else(Value::undefined));
     let mut data = object.borrow_mut();
-    let Some(CollectionData::Set(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::Set(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if !entries
@@ -1017,7 +1012,7 @@ pub fn set_has(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpErr
     let object = collection_receiver(this, false)?;
     let value = args.first().cloned().unwrap_or_else(Value::undefined);
     let data = object.borrow();
-    let Some(CollectionData::Set(entries)) = data.collection.as_ref() else {
+    let Some(CollectionData::Set(entries)) = data.collection() else {
         unreachable!()
     };
     Ok(NativeResult::Value(Value::boolean(
@@ -1032,7 +1027,7 @@ pub fn set_delete(this: &Value, args: Vec<Value>) -> Result<NativeResult, Interp
     let object = collection_receiver(this, false)?;
     let value = args.first().cloned().unwrap_or_else(Value::undefined);
     let mut data = object.borrow_mut();
-    let Some(CollectionData::Set(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::Set(entries)) = data.collection_mut() else {
         unreachable!()
     };
     if let Some(entry) = entries.iter_mut().find(|entry| {
@@ -1050,7 +1045,7 @@ pub fn set_delete(this: &Value, args: Vec<Value>) -> Result<NativeResult, Interp
 pub fn set_clear(this: &Value) -> Result<NativeResult, InterpError> {
     let object = collection_receiver(this, false)?;
     let mut data = object.borrow_mut();
-    let Some(CollectionData::Set(entries)) = data.collection.as_mut() else {
+    let Some(CollectionData::Set(entries)) = data.collection_mut() else {
         unreachable!()
     };
     entries.iter_mut().for_each(|entry| *entry = None);
@@ -1060,7 +1055,7 @@ pub fn set_clear(this: &Value) -> Result<NativeResult, InterpError> {
 pub fn collection_size(this: &Value, map: bool) -> Result<NativeResult, InterpError> {
     let object = collection_receiver(this, map)?;
     let data = object.borrow();
-    let size = match data.collection.as_ref() {
+    let size = match data.collection() {
         Some(CollectionData::Map(entries)) => entries.iter().flatten().count(),
         Some(CollectionData::Set(entries)) => entries.iter().flatten().count(),
         _ => unreachable!(),
@@ -1109,7 +1104,7 @@ pub fn collection_for_each(
     loop {
         let entry = {
             let data = object.borrow();
-            match data.collection.as_ref() {
+            match data.collection() {
                 Some(CollectionData::Map(entries)) if map => {
                     if index >= entries.len() {
                         None
@@ -1154,8 +1149,8 @@ pub fn weak_ref_create(target: Value, prototype: Option<Value>) -> Value {
         let mut data = object.borrow_mut();
         data.class = "WeakRef";
         data.proto = prototype;
-        data.weak_ref_brand = true;
-        data.weak_ref_target = Some(target);
+        data.set_weak_ref_brand(true);
+        data.set_weak_ref_target(Some(target));
     }
     js_runtime::gc::heap::register_weak_container(object.header_ptr());
     Value::object(object)
@@ -1165,14 +1160,14 @@ pub fn weak_ref_deref(this: &Value) -> Result<Value, InterpError> {
     // Brand 检查靠独立 brand 位(`class` 不行 —— %WeakRefPrototype% 自身
     // 也带 class "WeakRef")。
     let object = obj_as_object_value(this)
-        .filter(|o| o.borrow().weak_ref_brand)
+        .filter(|o| o.borrow().weak_ref_brand())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "WeakRef.prototype.deref receiver has no [[WeakRefTarget]]",
             ))
         })?;
     // [[Target]] 被回收(GC 清空)后 deref 返回 undefined(ECMA-262 20.27.3.3)。
-    let target = object.borrow().weak_ref_target.clone();
+    let target = object.borrow().weak_ref_target().cloned();
     Ok(target.unwrap_or_else(Value::undefined))
 }
 
@@ -1185,10 +1180,10 @@ pub fn finalization_registry_create(
         let mut data = object.borrow_mut();
         data.class = "FinalizationRegistry";
         data.proto = prototype;
-        data.finalization_registry = Some(js_runtime::object::FinalizationRegistryData {
+        data.set_finalization_registry(Some(js_runtime::object::FinalizationRegistryData {
             cleanup_callback,
             registrations: Vec::new(),
-        });
+        }));
     }
     js_runtime::gc::heap::register_weak_container(object.header_ptr());
     Value::object(object)
@@ -1200,7 +1195,7 @@ pub fn finalization_registry_object(this: &Value) -> Result<JsObject, InterpErro
             "FinalizationRegistry method receiver is not an object",
         ))
     })?;
-    if object.borrow().finalization_registry.is_none() {
+    if object.borrow().finalization_registry().is_none() {
         return Err(InterpError::Throw(type_error_value(
             "FinalizationRegistry method receiver has no [[Cells]]",
         )));
@@ -1237,8 +1232,7 @@ pub fn finalization_registry_register(
     }
     object
         .borrow_mut()
-        .finalization_registry
-        .as_mut()
+        .finalization_registry_mut()
         .expect("brand checked above")
         .registrations
         .push(js_runtime::object::FinalizationRegistration {
@@ -1263,8 +1257,7 @@ pub fn finalization_registry_unregister(
     }
     let mut data = object.borrow_mut();
     let registrations = &mut data
-        .finalization_registry
-        .as_mut()
+        .finalization_registry_mut()
         .expect("brand checked above")
         .registrations;
     let old_len = registrations.len();
@@ -1303,11 +1296,11 @@ pub fn make_collection_iterator(
         let mut b = handle.borrow_mut();
         b.class = class;
         b.proto = proto;
-        b.iterator = Some(IteratorData {
+        b.set_iterator(Some(IteratorData {
             source: Some(source),
             next_index: 0,
             kind,
-        });
+        }));
     }
     Value::object(handle)
 }

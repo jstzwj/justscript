@@ -5,7 +5,7 @@ use super::*;
 
 pub fn array_buffer_storage(this: &Value) -> Result<js_runtime::object::ArrayBufferStore, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().array_buffer.clone())
+        .and_then(|object| object.borrow().array_buffer().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "ArrayBuffer accessor receiver has no ArrayBuffer internal slots",
@@ -572,14 +572,14 @@ pub fn array_buffer_object(
             "ArrayBuffer"
         };
         data.proto = prototype;
-        data.array_buffer = Some(storage.clone());
+        data.set_array_buffer(Some(storage.clone()));
     }
     Ok((Value::object(object), storage))
 }
 
 pub fn data_view_data(this: &Value) -> Result<js_runtime::object::DataViewData, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().data_view.clone())
+        .and_then(|object| object.borrow().data_view().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "DataView receiver has no DataView internal slots",

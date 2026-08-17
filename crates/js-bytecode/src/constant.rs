@@ -79,7 +79,10 @@ impl ConstantPool {
             return index;
         }
         let key = bigint.0.clone();
-        let index = self.push(Value::bigint(bigint));
+        // 阶段 6:BigInt 常量是 GC 堆对象,常量池(图外 Rc)必须经全局
+        // 保活表持根 —— 否则首个 minor 就会回收字面量(UAF)。
+        let handle = js_runtime::value::intern_bigint_const(key.clone(), bigint);
+        let index = self.push(Value::bigint_handle(handle));
         self.by_bigint.insert(key, index);
         index
     }

@@ -641,7 +641,7 @@ impl Interpreter {
             ValueData::Null | ValueData::Undefined => {
                 Ok(Value::object(self.ctx.realm.borrow().global_object.clone()))
             }
-            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _) => Ok(this),
+            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..) => Ok(this),
             _ => self.to_object(&this),
         }
     }
@@ -709,7 +709,7 @@ impl Interpreter {
         if is_construct && !f.is_constructor {
             return Err(InterpError::Throw(type_error("value is not a constructor")));
         }
-        let callee_realm = f.object.borrow().function_realm.unwrap_or(self.realm_id);
+        let callee_realm = f.object.borrow().function_realm().copied().unwrap_or(self.realm_id);
         self.activate_realm(callee_realm)?;
         let mut args = args;
         if !f.bound_args.is_empty() {
@@ -991,7 +991,7 @@ impl Interpreter {
         // argument for parameters, undefined for var/scratch). This is what
         // gives a `let`/`const` binding its Temporal Dead Zone before the
         // declarator's `InitLocal` runs. 阶段 3a：args 之后的消费端
-        //（install_arguments_object）改读 nf.arguments，args 在这里整体
+        //（install_arguments_object）改读 nf.arguments()，args 在这里整体
         // move 进帧 —— 消除一次 N×64B 的深拷贝与 Vec 重分配。
         nf.locals = build_locals(func, &args);
         promote_eval_site_locals(func, &mut nf.locals);
@@ -1221,7 +1221,7 @@ impl Interpreter {
                 data.insert_string_property("callee".to_string(), thrower_accessor);
                 Some(thrower)
             };
-            data.arguments = Some(Rc::new(js_runtime::object::ArgumentsData {
+            data.set_arguments(Some(Rc::new(js_runtime::object::ArgumentsData {
                 parameter_cells: mapped_cells,
                 length: args.len(),
                 mapped,
@@ -1229,7 +1229,7 @@ impl Interpreter {
                 strict: func.is_strict,
                 thrower,
                 deleted: vec![false; if mapped { param_count } else { 0 }],
-            }));
+            })));
         }
         // The slot is a `Var` initialised to undefined by build_locals; use
         // set_mutable (InitializeBinding-or-assign for an already-initialised
@@ -1313,15 +1313,16 @@ pub(crate) fn stamp_value_callables(
     seen: &mut std::collections::HashSet<usize>,
 ) {
     let object = match value.data() {
-        ValueData::Function(_, object) => {
-            let object = object.clone();
-            let unstamped = object.borrow().function_realm.is_none();
+        ValueData::Function(f) => {
+            let object = unsafe { f.as_immutable() }.object.clone();
+            let unstamped = object.borrow().function_realm().is_none();
             if unstamped {
-                object.borrow_mut().function_realm = Some(realm_id);
+                object.borrow_mut().set_function_realm(Some(realm_id));
             }
             object
         }
-        ValueData::Object(object) | ValueData::Generator(_, object) => object.clone(),
+        ValueData::Object(object) => object.clone(),
+        ValueData::Generator(g) => unsafe { g.as_immutable() }.object.clone(),
         _ => return,
     };
     let identity = object.addr();

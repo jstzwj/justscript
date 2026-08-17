@@ -53,7 +53,6 @@ impl Trace for PropertyDescriptor {
 
 impl Trace for ObjectData {
     fn trace(&self, v: &mut dyn Visitor) {
-        v.visit_value_slice(&self.slots);
         if let Some(elements) = &self.elements {
             v.visit_value_slice(elements);
         }
@@ -70,79 +69,81 @@ impl Trace for ObjectData {
             d.trace(v);
         }
         v.visit_opt_value(&self.proto);
-        if let Some(ns) = &self.module_namespace {
+        // 冷槽整体 absent(普通对象的主形态)时一步跳过全部 exotic 边。
+        let Some(cold) = &self.cold else { return };
+        if let Some(ns) = &cold.module_namespace {
             for c in ns.values() {
                 v.visit_cell(c);
             }
         }
-        if let Some(p) = &self.promise {
+        if let Some(p) = &cold.promise {
             p.trace(v);
         }
-        if let Some(px) = &self.proxy {
+        if let Some(px) = &cold.proxy {
             v.visit_value(&px.target);
             v.visit_value(&px.handler);
         }
-        if let Some(a) = &self.arguments {
+        if let Some(a) = &cold.arguments {
             for c in a.parameter_cells.iter().flatten() {
                 v.visit_cell(c);
             }
             v.visit_value(&a.callee);
             v.visit_opt_value(&a.thrower);
         }
-        if let Some(ir) = &self.iterator_record {
+        if let Some(ir) = &cold.iterator_record {
             ir.trace(v);
         }
-        if let Some(ps) = &self.primitive_slot {
+        if let Some(ps) = &cold.primitive_slot {
             v.visit_value(&ps.value);
         }
         // 弱边不参与 trace:`weak_ref_target`(WeakRef 目标)、
         // `FinalizationRegistration.target` / `unregister_token` 由
         // `process_weak` 在 mark 后清理。cleanup_callback 与 held_value
         // 是强持有(spec:held value 保活直到回调运行)。
-        if let Some(fr) = &self.finalization_registry {
+        if let Some(fr) = &cold.finalization_registry {
             v.visit_value(&fr.cleanup_callback);
             for r in &fr.registrations {
                 v.visit_value(&r.held_value);
             }
         }
-        if let Some(c) = &self.collection {
+        if let Some(c) = &cold.collection {
             c.trace(v);
         }
-        if let Some(it) = &self.iterator {
+        if let Some(it) = &cold.iterator {
             it.trace(v);
         }
-        if let Some(rsi) = &self.regexp_string_iterator {
+        if let Some(rsi) = &cold.regexp_string_iterator {
             v.visit_value(&rsi.regexp);
         }
-        if let Some(ih) = &self.iterator_helper {
+        if let Some(ih) = &cold.iterator_helper {
             ih.trace(v);
         }
-        if let Some(wi) = &self.wrapped_iterator {
+        if let Some(wi) = &cold.wrapped_iterator {
             v.visit_value(&wi.iterator);
             v.visit_value(&wi.next_method);
         }
-        if let Some(ta) = &self.typed_array {
+        if let Some(ta) = &cold.typed_array {
             v.visit_object(&ta.viewed_buffer);
         }
-        if let Some(dv) = &self.data_view {
+        if let Some(dv) = &cold.data_view {
             v.visit_object(&dv.viewed_buffer);
         }
-        if let Some(afs) = &self.async_from_sync {
+        if let Some(afs) = &cold.async_from_sync {
             afs.trace(v);
         }
-        if let Some(ds) = &self.disposable_stack {
+        if let Some(ds) = &cold.disposable_stack {
             ds.trace(v);
         }
-        if let Some(ds) = &self.async_disposable_stack {
+        if let Some(ds) = &cold.async_disposable_stack {
             ds.trace(v);
         }
-        if let Some(sr) = &self.shadow_realm {
+        if let Some(sr) = &cold.shadow_realm {
             // Realm 本身经 PersistentVmState.realms 持久根可达;这里遍历
             // 保证即使注册顺序变化,子 realm 的全局对象也不会被误回收。
             sr.realm.realm.borrow().trace(v);
         }
         // 阶段 4:正则槽的 pattern 是 GC 共享字符串,需标记。
-        if let Some(re) = &self.regexp {
+        if let Some(re) = &cold.regexp {
             v.visit_js_string(&re.pattern);
         }
     }
@@ -156,12 +157,12 @@ impl Trace for ObjectData {
         is_dead: &dyn Fn(&Value) -> bool,
     ) -> Vec<crate::gc::PendingCleanup> {
         // WeakRef:[[Target]] 被回收后置空(deref 返回 undefined)。
-        if self.weak_ref_target.as_ref().is_some_and(is_dead) {
-            self.weak_ref_target = None;
+        if self.weak_ref_target().is_some_and(is_dead) {
+            self.set_weak_ref_target(None);
         }
         // WeakMap:key 死亡删除整条条目(value 一并放弃,spec 语义)。
         // WeakSet:element 死亡删除条目。tombstone(None)保留。
-        if let Some(c) = &mut self.collection {
+        if let Some(c) = self.cold.as_mut().and_then(|cold| cold.collection.as_mut()) {
             match c {
                 CollectionData::WeakMap(entries) => {
                     entries.retain(|e| !matches!(e, Some((k, _)) if is_dead(k)));
@@ -176,7 +177,11 @@ impl Trace for ObjectData {
         // 队列;unregister token 死 → 置 None(失去 unregister 能力,cell
         // 仍存活待 target 死亡时正常收集)。
         let mut pending = Vec::new();
-        if let Some(fr) = &mut self.finalization_registry {
+        if let Some(fr) = self
+            .cold
+            .as_mut()
+            .and_then(|cold| cold.finalization_registry.as_mut())
+        {
             let mut collected: Vec<Value> = Vec::new();
             fr.registrations.retain_mut(|r| {
                 if r.unregister_token.as_ref().is_some_and(is_dead) {
@@ -474,6 +479,7 @@ impl GcObject for JsFunction {}
 
 impl Trace for GeneratorState {
     fn trace(&self, v: &mut dyn Visitor) {
+        v.visit_object(&self.object);
         for c in &self.locals {
             v.visit_cell(c);
         }

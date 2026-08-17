@@ -32,13 +32,18 @@ pub fn value_eq_strict(a: &Value, b: &Value) -> bool {
         (ValueData::Number(x), ValueData::Integer(y)) => *x == (*y as f64),
         (ValueData::String(x), ValueData::String(y)) => x == y,
         (ValueData::Boolean(x), ValueData::Boolean(y)) => x == y,
-        (ValueData::BigInt(x), ValueData::BigInt(y)) => x == y,
+        (ValueData::BigInt(x), ValueData::BigInt(y)) => {
+            js_runtime::value::bigint_ref(x) == js_runtime::value::bigint_ref(y)
+        }
         (ValueData::Symbol(x), ValueData::Symbol(y)) => x.id == y.id,
         (ValueData::Object(x), ValueData::Object(y)) => Gc::ptr_eq(x, y),
-        (ValueData::Function(x, _), ValueData::Function(y, _)) => {
-            Gc::ptr_eq(&x.borrow().object, &y.borrow().object)
+        (ValueData::Function(x), ValueData::Function(y)) => {
+            Gc::ptr_eq(
+                &unsafe { x.as_immutable() }.object,
+                &unsafe { y.as_immutable() }.object,
+            )
         }
-        (ValueData::Generator(_, x), ValueData::Generator(_, y)) => Gc::ptr_eq(x, y),
+        (ValueData::Generator(x), ValueData::Generator(y)) => Gc::ptr_eq(x, y),
         (ValueData::Undefined, ValueData::Undefined) | (ValueData::Null, ValueData::Null) => true,
         _ => false,
     }
@@ -70,7 +75,7 @@ pub fn is_truthy(v: &Value) -> bool {
 pub fn is_primitive(value: &Value) -> bool {
     !matches!(
         value.data(),
-        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..)
     )
 }
 
@@ -120,7 +125,7 @@ pub fn string_coerce(
     if let ValueData::Symbol(sym) = value.data() {
         return Ok(Value::string(format!(
             "Symbol({})",
-            sym.description.as_deref().unwrap_or_default()
+            sym.description_text().as_deref().unwrap_or_default().to_string()
         )));
     }
     let prim = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
@@ -155,7 +160,7 @@ pub fn this_wrapper_value(
     match this.data() {
         ValueData::Object(o) => {
             let b = o.borrow();
-            match &b.primitive_slot {
+            match &b.primitive_slot() {
                 Some(slot) if slot.brand == brand => Ok(slot.value.clone()),
                 _ => Err(InterpError::Throw(type_error_value(
                     "Xxx.prototype method requires a compatible receiver",
@@ -188,7 +193,7 @@ pub fn number_coerce(
 ) -> Result<Value, InterpError> {
     let numeric = interp.to_numeric(module, value)?;
     match numeric.data() {
-        ValueData::BigInt(b) => Ok(Value::number(b.to_f64())),
+        ValueData::BigInt(b) => Ok(Value::number(js_runtime::value::bigint_ref(b).to_f64())),
         _ => Ok(numeric),
     }
 }
@@ -205,7 +210,7 @@ pub fn bigint_coerce(
     let value = value.unwrap_or_else(Value::undefined);
     let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
     let bigint = match primitive.data() {
-        ValueData::BigInt(value) => value.clone(),
+        ValueData::BigInt(value) => js_runtime::value::bigint_ref(value).clone(),
         ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
         ValueData::Integer(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
         ValueData::Number(value) if value.is_finite() && value.fract() == 0.0 => {
@@ -275,7 +280,7 @@ pub fn freeze_throw_type_error(thrower: &Value, function_proto: Option<&Value>) 
         .object
         .clone();
     let mut data = object.borrow_mut();
-    data.non_extensible = true;
+    data.set_non_extensible(true);
     if let Some(proto) = function_proto {
         data.proto = Some(proto.clone());
     }

@@ -359,7 +359,7 @@ pub(crate) fn materialize_namespaces_from(graph: &mut ModuleGraph, first: usize)
         let built = build_module_namespace(graph, index, None).map_err(EngineError::Module)?;
         let exports = match built.data() {
             js_runtime::value::ValueData::Object(object) => {
-                object.borrow().module_namespace.clone().unwrap_or_default()
+                object.borrow().module_namespace_slot().cloned().unwrap_or_default()
             }
             _ => unreachable!(),
         };
@@ -371,7 +371,7 @@ pub(crate) fn materialize_namespaces_from(graph: &mut ModuleGraph, first: usize)
         .flatten()
         {
             if let js_runtime::value::ValueData::Object(object) = namespace.data() {
-                object.borrow_mut().module_namespace = Some(exports.clone());
+                object.borrow_mut().set_module_namespace(Some(exports.clone()));
             }
         }
     }

@@ -1457,6 +1457,9 @@ impl Interpreter {
         }
         Ok(GeneratorState {
             realm_id: self.realm_id,
+            // object 身份随后由 `Value::generator_with_object` 写入;
+            // 这里先占位(never observed before that call)。
+            object: js_runtime::object::ObjectData::new_handle(),
             // Copy the JsFunction's Module Record identity into the suspended
             // generator state so the generator resumes in its declaring module
             // even after the active graph is rebuilt. Script/eval functions
@@ -1715,7 +1718,7 @@ pub(crate) fn async_generator_await_return(
     };
     let state = {
         let mut object = target.borrow_mut();
-        let data = object.promise.as_mut().unwrap();
+        let data = object.promise_slot_mut().unwrap();
         match &data.state {
             js_runtime::object::PromiseState::Pending => {
                 data.reactions.push(reaction.clone());

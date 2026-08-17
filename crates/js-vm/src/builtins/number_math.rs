@@ -502,10 +502,11 @@ pub fn bigint_as_uint_n(
         )));
     }
     // Fast path: |value| < 2^bits already.
+    let bigint = js_runtime::value::bigint_ref(&bigint);
     let magnitude_bits = bigint.magnitude_str().len() as f64 * 3.33;
     if magnitude_bits < bits as f64 - 1.0 {
         if !bigint.is_negative() {
-            return Ok(NativeResult::Value(Value::bigint(bigint)));
+            return Ok(NativeResult::Value(Value::bigint(bigint.clone())));
         }
     }
     let modulus = bigint_pow_two(bits as u64);
@@ -559,7 +560,7 @@ pub fn bigint_as_int_n(
         this,
         vec![
             Value::number(bits as f64),
-            Value::bigint(bigint),
+            Value::bigint(js_runtime::value::bigint_ref(&bigint).clone()),
         ],
     )? {
         NativeResult::Value(v) => match v.data() {
@@ -570,6 +571,7 @@ pub fn bigint_as_int_n(
     };
     if bits == 1 {
         // The signed range is exactly {0n, -1n}.
+        let unsigned = js_runtime::value::bigint_ref(&unsigned);
         let result = if unsigned.is_zero() {
             js_runtime::value::JsBigInt::zero()
         } else {
@@ -579,7 +581,7 @@ pub fn bigint_as_int_n(
     }
     let half = bigint_pow_two(bits as u64 - 1);
     if unsigned.cmp_signed(&half) == std::cmp::Ordering::Less {
-        Ok(NativeResult::Value(Value::bigint(unsigned)))
+        Ok(NativeResult::Value(Value::bigint(js_runtime::value::bigint_ref(&unsigned).clone())))
     } else {
         let modulus = bigint_pow_two(bits as u64);
         Ok(NativeResult::Value(Value::bigint(unsigned.sub(&modulus))))

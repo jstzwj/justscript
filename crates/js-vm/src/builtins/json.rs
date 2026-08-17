@@ -50,9 +50,9 @@ pub fn json_raw_json(
     let object = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = object.borrow_mut();
-        data.is_raw_json = true;
+        data.set_is_raw_json(true);
         // OrdinaryObjectCreate(null) — no inherited members.
-        data.explicit_null_prototype = true;
+        data.set_explicit_null_prototype(true);
         // OrdinaryObjectCreate(null) + CreateDataPropertyOrThrow +
         // SetIntegrityLevel(frozen): writable/configurable false.
         data.insert_string_property(
@@ -101,7 +101,7 @@ pub fn json_stringify(
         // Step 7: ONLY String/Number wrapper objects unwrap, OBSERVABLY
         // (ToNumber / ToString run the user's valueOf / toString); any other
         // object leaves the gap empty WITHOUT running user conversion.
-        let slot = object.borrow().primitive_slot.clone();
+        let slot = object.borrow().primitive_slot().cloned();
         match slot {
             Some(slot) if slot.brand == js_runtime::object::PrimitiveBrand::Number => {
                 space = to_number_observable(interp, module, space.clone())?
@@ -191,7 +191,7 @@ pub fn json_replacer_property_list(
                 Some(crate::interp::to_string_of_primitive(&item)?)
             }
             ValueData::Object(object) => {
-                let brand = object.borrow().primitive_slot.as_ref().map(|slot| slot.brand);
+                let brand = object.borrow().primitive_slot().map(|slot| slot.brand);
                 match brand {
                     Some(js_runtime::object::PrimitiveBrand::String)
                     | Some(js_runtime::object::PrimitiveBrand::Number) => {
@@ -282,7 +282,7 @@ impl JsonStringifyContext<'_, '_> {
         // ToNumber (valueOf first), [[StringData]] runs ToString (toString
         // first); a plain Boolean wrapper keeps its slot value unconverted.
         let value = if let ValueData::Object(object) = value.data() {
-            let slot = object.borrow().primitive_slot.clone();
+            let slot = object.borrow().primitive_slot().cloned();
             match slot {
                 Some(slot) if slot.brand == js_runtime::object::PrimitiveBrand::Number => {
                     crate::builtins::to_number_observable(
@@ -309,7 +309,7 @@ impl JsonStringifyContext<'_, '_> {
         // verbatim as its `rawJSON` string (the only way a BigInt can appear
         // in JSON.stringify output).
         if let ValueData::Object(handle) = value.data() {
-            if handle.borrow().is_raw_json {
+            if handle.borrow().is_raw_json() {
                 let raw = self.interp.get_property_value(
                     self.module,
                     &value,
@@ -340,7 +340,7 @@ impl JsonStringifyContext<'_, '_> {
                 )));
             }
             ValueData::Undefined | ValueData::Function(..) | ValueData::Symbol(_) => None,
-            ValueData::Generator(_, _) => None,
+            ValueData::Generator(..) => None,
             ValueData::Object(_) => {
                 let object = crate::interp::obj_as_object(&value)
                     .expect("Object branch holds an object")

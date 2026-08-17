@@ -99,7 +99,7 @@ impl Interpreter {
                 if let Some(next) = function.bound_target.as_deref() {
                     return Some((None, Some(next.clone())));
                 }
-                let realm = function.object.borrow().function_realm;
+                let realm = function.object.borrow().function_realm().copied();
                 realm.map(|realm| (Some(realm), None))
             });
             match next_or_realm {

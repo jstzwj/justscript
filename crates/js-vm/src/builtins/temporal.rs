@@ -1126,7 +1126,7 @@ pub fn temporal_error_value(error: temporal_rs::TemporalError) -> Value {
 
 pub fn temporal_plain_date_value(this: &Value) -> Result<temporal_rs::PlainDate, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| match &object.borrow().temporal {
+        .and_then(|object| match &object.borrow().temporal() {
             Some(js_runtime::object::TemporalValue::PlainDate(date)) => Some(date.clone()),
             _ => None,
         })
@@ -1149,14 +1149,14 @@ pub fn temporal_plain_date_object(
         let mut data = object.borrow_mut();
         data.class = "Temporal.PlainDate";
         data.proto = Some(prototype);
-        data.temporal = Some(js_runtime::object::TemporalValue::PlainDate(date));
+        data.set_temporal(Some(js_runtime::object::TemporalValue::PlainDate(date)));
     }
     Ok(Value::object(object))
 }
 
 pub fn temporal_plain_month_day_value(this: &Value) -> Result<temporal_rs::PlainMonthDay, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| match &object.borrow().temporal {
+        .and_then(|object| match &object.borrow().temporal() {
             Some(js_runtime::object::TemporalValue::PlainMonthDay(month_day)) => {
                 Some(month_day.clone())
             }
@@ -1181,7 +1181,7 @@ pub fn temporal_plain_month_day_object(
         let mut data = object.borrow_mut();
         data.class = "Temporal.PlainMonthDay";
         data.proto = Some(prototype);
-        data.temporal = Some(js_runtime::object::TemporalValue::PlainMonthDay(month_day));
+        data.set_temporal(Some(js_runtime::object::TemporalValue::PlainMonthDay(month_day)));
     }
     Ok(Value::object(object))
 }
@@ -1190,7 +1190,7 @@ pub fn temporal_plain_year_month_value(
     this: &Value,
 ) -> Result<temporal_rs::PlainYearMonth, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| match &object.borrow().temporal {
+        .and_then(|object| match &object.borrow().temporal() {
             Some(js_runtime::object::TemporalValue::PlainYearMonth(year_month)) => {
                 Some(year_month.clone())
             }
@@ -1217,9 +1217,9 @@ pub fn temporal_plain_year_month_object(
         let mut data = object.borrow_mut();
         data.class = "Temporal.PlainYearMonth";
         data.proto = Some(prototype);
-        data.temporal = Some(js_runtime::object::TemporalValue::PlainYearMonth(
+        data.set_temporal(Some(js_runtime::object::TemporalValue::PlainYearMonth(
             year_month,
-        ));
+        )));
     }
     Ok(Value::object(object))
 }
@@ -1254,7 +1254,7 @@ pub fn temporal_plain_year_month_getter(this: &Value, native: u16) -> Result<Val
 
 pub fn temporal_plain_date_time_value(this: &Value) -> Result<temporal_rs::PlainDateTime, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| match &object.borrow().temporal {
+        .and_then(|object| match &object.borrow().temporal() {
             Some(js_runtime::object::TemporalValue::PlainDateTime(date_time)) => {
                 Some(date_time.clone())
             }
@@ -1279,14 +1279,14 @@ pub fn temporal_plain_date_time_object(
         let mut data = object.borrow_mut();
         data.class = "Temporal.PlainDateTime";
         data.proto = Some(prototype);
-        data.temporal = Some(js_runtime::object::TemporalValue::PlainDateTime(date_time));
+        data.set_temporal(Some(js_runtime::object::TemporalValue::PlainDateTime(date_time)));
     }
     Ok(Value::object(object))
 }
 
 pub fn temporal_plain_time_value(this: &Value) -> Result<temporal_rs::PlainTime, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| match &object.borrow().temporal {
+        .and_then(|object| match &object.borrow().temporal() {
             Some(js_runtime::object::TemporalValue::PlainTime(time)) => Some(*time),
             _ => None,
         })
@@ -1309,14 +1309,14 @@ pub fn temporal_plain_time_object(
         let mut data = object.borrow_mut();
         data.class = "Temporal.PlainTime";
         data.proto = Some(prototype);
-        data.temporal = Some(js_runtime::object::TemporalValue::PlainTime(time));
+        data.set_temporal(Some(js_runtime::object::TemporalValue::PlainTime(time)));
     }
     Ok(Value::object(object))
 }
 
 pub fn temporal_instant_value(this: &Value) -> Result<temporal_rs::Instant, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| match &object.borrow().temporal {
+        .and_then(|object| match &object.borrow().temporal() {
             Some(js_runtime::object::TemporalValue::Instant(instant)) => Some(*instant),
             _ => None,
         })
@@ -1388,7 +1388,7 @@ pub fn temporal_instant_object(
         let mut data = object.borrow_mut();
         data.class = "Temporal.Instant";
         data.proto = Some(prototype);
-        data.temporal = Some(js_runtime::object::TemporalValue::Instant(instant));
+        data.set_temporal(Some(js_runtime::object::TemporalValue::Instant(instant)));
     }
     Ok(Value::object(object))
 }
@@ -1816,7 +1816,7 @@ pub fn temporal_plain_date_getter(this: &Value, native: u16) -> Result<Value, In
 
 pub fn temporal_duration_value(this: &Value) -> Result<temporal_rs::Duration, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| match &object.borrow().temporal {
+        .and_then(|object| match &object.borrow().temporal() {
             Some(js_runtime::object::TemporalValue::Duration(duration)) => Some(*duration),
             _ => None,
         })
@@ -1857,7 +1857,7 @@ pub fn temporal_duration_object(
         let mut data = object.borrow_mut();
         data.class = "Temporal.Duration";
         data.proto = Some(prototype);
-        data.temporal = Some(js_runtime::object::TemporalValue::Duration(duration));
+        data.set_temporal(Some(js_runtime::object::TemporalValue::Duration(duration)));
     }
     Ok(Value::object(object))
 }
@@ -2246,7 +2246,7 @@ pub fn temporal_duration_getter(this: &Value, native: u16) -> Result<Value, Inte
 
 pub fn temporal_zoned_date_time_value(this: &Value) -> Result<temporal_rs::ZonedDateTime, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| match &object.borrow().temporal {
+        .and_then(|object| match &object.borrow().temporal() {
             Some(js_runtime::object::TemporalValue::ZonedDateTime(zoned)) => Some(zoned.clone()),
             _ => None,
         })
@@ -2269,7 +2269,7 @@ pub fn temporal_zoned_date_time_object(
         let mut data = object.borrow_mut();
         data.class = "Temporal.ZonedDateTime";
         data.proto = Some(prototype);
-        data.temporal = Some(js_runtime::object::TemporalValue::ZonedDateTime(zoned));
+        data.set_temporal(Some(js_runtime::object::TemporalValue::ZonedDateTime(zoned)));
     }
     Ok(Value::object(object))
 }
@@ -2281,7 +2281,7 @@ pub fn temporal_to_bigint_i128(
 ) -> Result<i128, InterpError> {
     let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
     let bigint = match primitive.data() {
-        ValueData::BigInt(value) => value.clone(),
+        ValueData::BigInt(value) => js_runtime::value::bigint_ref(value).clone(),
         ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
         ValueData::String(value) => {
             js_runtime::value::JsBigInt::parse(value.as_str()).ok_or_else(|| {
@@ -2754,7 +2754,7 @@ pub fn temporal_reject_calendar_or_time_zone(
             "Temporal fields must be an object",
         )));
     }
-    if crate::interp::obj_as_object(fields).is_some_and(|object| object.borrow().temporal.is_some())
+    if crate::interp::obj_as_object(fields).is_some_and(|object| object.borrow().temporal().is_some())
     {
         return Err(InterpError::Throw(type_error_value(
             "Temporal fields must be a partial property bag",

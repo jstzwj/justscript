@@ -289,7 +289,7 @@ pub fn from_hex(units: &[u16], max_length: usize) -> FromBytesRecord {
 /// after the side-effects, per the base64/hex algorithms.
 pub fn require_uint8_array(this: &Value) -> Result<TypedArrayData, InterpError> {
     let view = crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().typed_array.clone())
+        .and_then(|object| object.borrow().typed_array().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "Receiver must be a Uint8Array instance",
@@ -462,7 +462,7 @@ pub fn uint8_array_from_bytes(
         Vec::new(),
     )?;
     if let Some(view) = crate::interp::obj_as_object(&target)
-        .and_then(|object| object.borrow().typed_array.clone())
+        .and_then(|object| object.borrow().typed_array().cloned())
     {
         set_uint8_array_bytes(&view, &bytes);
     }

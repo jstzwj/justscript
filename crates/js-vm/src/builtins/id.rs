@@ -144,7 +144,7 @@ pub const ABSTRACT_MODULE_SOURCE_CTOR: u16 = 134;
 pub const ARRAY_PROTO_ITERATOR: u16 = 135;
 pub const STRING_PROTO_ITERATOR: u16 = 136;
 /// Shared `next` implementation for Array/String/Map/Set iterators. State
-/// lives in ObjectData.iterator, never in reflectable properties.
+/// lives in ObjectData.iterator(), never in reflectable properties.
 pub const INDEX_ITERATOR_NEXT: u16 = 137;
 /// Legacy generic `valueOf`/`toString` ids (no longer installed on any
 /// prototype — superseded by the per-family `*_PROTO_VALUE_OF` /

@@ -81,7 +81,7 @@ pub fn error_proto_to_string(
 ) -> Result<Value, InterpError> {
     if !matches!(
         this.data(),
-        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..)
     ) {
         return Err(InterpError::Throw(type_error_value(
             "Error.prototype.toString requires an object receiver",
@@ -563,8 +563,8 @@ mod suppressed_error_tests {
     /// A realm whose vm-level globals (incl. `%SuppressedError%` and the
     /// name→prototype cache) are installed, matching what `Interpreter::new`
     /// does on first use.
-    fn install_vm_globals() -> std::collections::HashMap<String, Value> {
-        let mut globals = std::collections::HashMap::new();
+    fn install_vm_globals() -> rustc_hash::FxHashMap<String, Value> {
+        let mut globals = rustc_hash::FxHashMap::default();
         install_globals(&mut globals);
         globals
     }

@@ -14,9 +14,9 @@ pub fn disposable_stack_data(
         .and_then(|object| {
             let object = object.borrow();
             if async_family {
-                object.async_disposable_stack.clone()
+                object.async_disposable_stack().cloned()
             } else {
-                object.disposable_stack.clone()
+                object.disposable_stack().cloned()
             }
         })
         .ok_or_else(|| {
@@ -115,7 +115,7 @@ pub fn async_iterator_async_dispose(
     };
     let state = {
         let mut object = target_promise.borrow_mut();
-        let data = object.promise.as_mut().unwrap();
+        let data = object.promise_slot_mut().unwrap();
         match &data.state {
             PromiseState::Pending => {
                 data.reactions.push(reaction.clone());
@@ -208,7 +208,7 @@ pub fn disposable_stack_ctor(
         let mut object = instance.borrow_mut();
         object.class = "DisposableStack";
         object.proto = prototype;
-        object.disposable_stack = Some(js_runtime::object::DisposableStackData::default());
+        object.set_disposable_stack(Some(js_runtime::object::DisposableStackData::default()));
     }
     Ok(NativeResult::Value(Value::object(instance)))
 }
@@ -237,7 +237,7 @@ pub fn async_disposable_stack_ctor(
         let mut object = instance.borrow_mut();
         object.class = "AsyncDisposableStack";
         object.proto = prototype;
-        object.async_disposable_stack = Some(js_runtime::object::DisposableStackData::default());
+        object.set_async_disposable_stack(Some(js_runtime::object::DisposableStackData::default()));
     }
     Ok(NativeResult::Value(Value::object(instance)))
 }
@@ -303,9 +303,9 @@ pub fn disposable_stack_use(
     let obj = crate::interp::obj_as_object(this).expect("use receiver");
     let mut obj = obj.borrow_mut();
     if async_family {
-        obj.async_disposable_stack = Some(data);
+        obj.set_async_disposable_stack(Some(data));
     } else {
-        obj.disposable_stack = Some(data);
+        obj.set_disposable_stack(Some(data));
     }
     Ok(NativeResult::Value(value))
 }
@@ -345,9 +345,9 @@ pub fn disposable_stack_adopt(
     let obj = crate::interp::obj_as_object(this).expect("adopt receiver");
     let mut obj = obj.borrow_mut();
     if async_family {
-        obj.async_disposable_stack = Some(data);
+        obj.set_async_disposable_stack(Some(data));
     } else {
-        obj.disposable_stack = Some(data);
+        obj.set_disposable_stack(Some(data));
     }
     Ok(NativeResult::Value(value))
 }
@@ -381,9 +381,9 @@ pub fn disposable_stack_defer(
     let obj = crate::interp::obj_as_object(this).expect("defer receiver");
     let mut obj = obj.borrow_mut();
     if async_family {
-        obj.async_disposable_stack = Some(data);
+        obj.set_async_disposable_stack(Some(data));
     } else {
-        obj.disposable_stack = Some(data);
+        obj.set_disposable_stack(Some(data));
     }
     Ok(NativeResult::Value(Value::undefined()))
 }
@@ -410,15 +410,15 @@ pub fn disposable_stack_move(
         obj.proto = prototype;
         let resources = std::mem::take(&mut data.clone().resources);
         if async_family {
-            obj.async_disposable_stack = Some(js_runtime::object::DisposableStackData {
+            obj.set_async_disposable_stack(Some(js_runtime::object::DisposableStackData {
                 state: js_runtime::object::DisposableState::Pending,
                 resources,
-            });
+            }));
         } else {
-            obj.disposable_stack = Some(js_runtime::object::DisposableStackData {
+            obj.set_disposable_stack(Some(js_runtime::object::DisposableStackData {
                 state: js_runtime::object::DisposableState::Pending,
                 resources,
-            });
+            }));
         }
     }
     let instance = Value::object(instance);
@@ -428,15 +428,15 @@ pub fn disposable_stack_move(
             .expect("move source receiver")
             .borrow_mut();
         if async_family {
-            obj.async_disposable_stack = Some(js_runtime::object::DisposableStackData {
+            obj.set_async_disposable_stack(Some(js_runtime::object::DisposableStackData {
                 state: js_runtime::object::DisposableState::Disposed,
                 resources: Vec::new(),
-            });
+            }));
         } else {
-            obj.disposable_stack = Some(js_runtime::object::DisposableStackData {
+            obj.set_disposable_stack(Some(js_runtime::object::DisposableStackData {
                 state: js_runtime::object::DisposableState::Disposed,
                 resources: Vec::new(),
-            });
+            }));
         }
     }
     Ok(NativeResult::Value(instance))
@@ -494,15 +494,15 @@ pub fn disposable_stack_dispose(
     {
         let mut obj = obj.borrow_mut();
         if async_family {
-            obj.async_disposable_stack = Some(js_runtime::object::DisposableStackData {
+            obj.set_async_disposable_stack(Some(js_runtime::object::DisposableStackData {
                 state: js_runtime::object::DisposableState::Disposed,
                 resources: Vec::new(),
-            });
+            }));
         } else {
-            obj.disposable_stack = Some(js_runtime::object::DisposableStackData {
+            obj.set_disposable_stack(Some(js_runtime::object::DisposableStackData {
                 state: js_runtime::object::DisposableState::Disposed,
                 resources: Vec::new(),
-            });
+            }));
         }
     }
     let resources = data.resources;
@@ -776,7 +776,7 @@ pub fn async_disposable_stack_dispose_async(
 ) -> Result<NativeResult, InterpError> {
     // Receivers without the slot (including non-objects) reject the promise.
     let data = match crate::interp::obj_as_object(this)
-        .map(|o| o.borrow().async_disposable_stack.clone())
+        .map(|o| o.borrow().async_disposable_stack().cloned())
     {
         Some(Some(data)) => data,
         _ => {
@@ -799,10 +799,10 @@ pub fn async_disposable_stack_dispose_async(
     crate::interp::obj_as_object(this)
         .expect("valid async stack receiver")
         .borrow_mut()
-        .async_disposable_stack = Some(js_runtime::object::DisposableStackData {
+        .set_async_disposable_stack(Some(js_runtime::object::DisposableStackData {
         state: js_runtime::object::DisposableState::Disposed,
         resources: Vec::new(),
-    });
+    }));
     let resources = data.resources;
     // Run the LIFO loop. Each async disposer's result is awaited: a rejected
     // promise (or synchronous throw) aggregates into the `%SuppressedError%`

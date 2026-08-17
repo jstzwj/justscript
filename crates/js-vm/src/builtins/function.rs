@@ -184,7 +184,7 @@ pub fn wire_function_constructor(realm: &mut js_runtime::Realm) {
     let mut generator_function_constructor =
         native_fn_with_length("GeneratorFunction", id::GENERATOR_FUNCTION_CTOR, 1);
     if let Some(function) = generator_function_constructor.as_function_mut() {
-        function.object.borrow_mut().function_realm = Some(realm.realm_id);
+        function.object.borrow_mut().set_function_realm(Some(realm.realm_id));
         // `%GeneratorFunction%` is a subclassable constructor whose
         // `[[Prototype]]` is `%Function%`, NOT `%FunctionPrototype%`
         // (is-subclass.js: Object.getPrototypeOf(GeneratorFunction) ===
@@ -266,7 +266,7 @@ pub fn install_async_function_intrinsics(realm: &mut js_runtime::Realm) {
     let async_function_constructor =
         native_fn_with_length("AsyncFunction", id::ASYNC_FUNCTION_CTOR, 1);
     if let Some(function) = async_function_constructor.as_function() {
-        function.object.borrow_mut().function_realm = Some(realm.realm_id);
+        function.object.borrow_mut().set_function_realm(Some(realm.realm_id));
         // `%AsyncFunction%` is a subclassable constructor whose `[[Prototype]]`
         // is `%Function%`, NOT `%FunctionPrototype%` (AsyncFunction-is-subclass:
         // Object.getPrototypeOf(AsyncFunction) === Function). The

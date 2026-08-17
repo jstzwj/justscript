@@ -98,17 +98,17 @@ pub fn shadow_realm_ctor(
         let mut object = instance.borrow_mut();
         object.class = "ShadowRealm";
         object.proto = prototype;
-        object.shadow_realm = Some(js_runtime::object::ShadowRealmData {
+        object.set_shadow_realm(Some(js_runtime::object::ShadowRealmData {
             realm: context,
             ctor_realm_id,
-        });
+        }));
     }
     Ok(NativeResult::Value(Value::object(instance)))
 }
 
 pub fn shadow_realm_data(this: &Value) -> Result<js_runtime::object::ShadowRealmData, InterpError> {
     crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().shadow_realm.clone())
+        .and_then(|object| object.borrow().shadow_realm().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "ShadowRealm method called on incompatible receiver",
@@ -175,7 +175,7 @@ pub fn wrapped_function_create_in(
     let function_proto = interp.function_prototype();
     {
         let mut object = function.object.borrow_mut();
-        object.function_realm = Some(realm_id);
+        object.set_function_realm(Some(realm_id));
         object.proto = function_proto.or(object.proto.clone());
     }
     // CopyNameAndLength: Get(Target, "name") then HasOwnProperty+Get of
@@ -287,13 +287,14 @@ pub fn wrapped_function_call(
     let wrapper_realm = function
         .object
         .borrow()
-        .function_realm
+        .function_realm()
+        .copied()
         .unwrap_or_else(|| interp.current_realm_id());
     // GetFunctionRealm(target) determines the target realm whose intrinsics
     // wrap arguments (ES §10.3.5: for a function, its [[Realm]]).
     let target_realm = target
         .as_function()
-        .and_then(|f| f.object.borrow().function_realm)
+        .and_then(|f| f.object.borrow().function_realm().copied())
         .unwrap_or_else(|| interp.current_realm_id());
     // Convert each argument via GetWrappedValue(targetRealm, arg): callables
     // wrapped into target-realm wrappers; other objects rejected with a

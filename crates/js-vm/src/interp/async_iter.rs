@@ -22,7 +22,7 @@ impl Interpreter {
         // Realm bootstrap installs `%ArrayPrototype%[@@iterator]` /
         // `%StringPrototype%[@@iterator]` so ordinary arrays and strings remain
         // iterable; deleting that builtin makes them correctly non-iterable.
-        if let ValueData::Generator(inner, _) = iterable.data() {
+        if let ValueData::Generator(inner) = iterable.data() {
             let inner_is_async = inner.borrow().is_async;
             if !is_async && inner_is_async {
                 return Err(InterpError::Throw(type_error(
@@ -57,7 +57,7 @@ impl Interpreter {
             return Err(InterpError::Throw(type_error("value is not iterable")));
         }
         let iterable = match iterable.data() {
-            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _) => iterable,
+            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..) => iterable,
             ValueData::String(_) => {
                 // `to_object` boxes the string and links it to
                 // `%StringPrototype%` (its wrapper `[[Prototype]]`).
@@ -1117,7 +1117,7 @@ impl Interpreter {
     // The bytecode iterator opcodes (`IterStep`, `IterValue`, `IterCollect`,
     // `IterClose`) and the legacy `IterNext` share these helpers. They operate
     // on an *opaque* `IteratorRecord` Value: an object whose
-    // `data.iterator_record` slot holds the canonical record. Mutations to the
+    // `data.iterator_record()` slot holds the canonical record. Mutations to the
     // record's `done` flag are visible to every holder of the same Value,
     // because the underlying `JsObject` is a shared `Rc<RefCell<ObjectData>>`.
     //
@@ -1137,7 +1137,7 @@ impl Interpreter {
         let b = handle
             .try_borrow()
             .map_err(|_| InterpError::Internal("iterRecord borrowed recursively".into()))?;
-        b.iterator_record.clone().ok_or_else(|| {
+        b.iterator_record().cloned().ok_or_else(|| {
             InterpError::Internal("iterRecord value has no Iterator Record slot".into())
         })
     }
@@ -1161,7 +1161,7 @@ impl Interpreter {
         self.get_property_value(modules, result, &Value::string("value"), result)
     }
 
-    /// Drive `record.nextMethod(record.iterator)` and validate the result is an
+    /// Drive `record.nextMethod(record.iterator())` and validate the result is an
     /// object (IteratorNext). On a non-object result the record is marked done
     /// (so no further `next` is issued) and a TypeError is raised, matching the
     /// spec's IfAbruptCloseIterator-ish handling baked into IteratorStep.
@@ -1215,7 +1215,7 @@ impl Interpreter {
     /// the abrupt paths where the spec forbids any further `next` call.
     pub(crate) fn mark_iter_done(&self, record_value: &Value) {
         if let Some(handle) = obj_as_object(record_value) {
-            if let Some(record) = handle.borrow_mut().iterator_record.as_mut() {
+            if let Some(record) = handle.borrow_mut().iterator_record_mut() {
                 record.done = true;
             }
         }
@@ -1709,7 +1709,7 @@ pub(crate) fn iterator_record_value(record: IteratorRecord) -> Value {
     {
         let mut data = object.borrow_mut();
         data.class = "IteratorRecord";
-        data.iterator_record = Some(record);
+        data.set_iterator_record(Some(record));
     }
     Value::object(object)
 }

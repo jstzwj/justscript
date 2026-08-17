@@ -17,6 +17,57 @@ use std::rc::Rc;
 
 mod bigint;
 pub use bigint::*;
+
+/// 阶段 6:`ValueData::BigInt(Gc<JsBigInt>)` 的载荷读取(冷路径)。
+/// `JsBigInt` 是逻辑不可变的 String 包装,as_immutable 逃逸安全。
+pub fn bigint_ref(b: &Gc<JsBigInt>) -> &JsBigInt {
+    unsafe { b.as_immutable() }
+}
+
+thread_local! {
+    /// 常量池 BigInt 字面量的保活表。BytecodeModule 是 GC 图外的 Rc,
+    /// 其 `items: Vec<Value>` 里的 `Gc<JsBigInt>` 不被任何根扫描 ——
+    /// 必须经此表注册为 GC 根(与字符串常量的 INTERN 表同构;BigInt
+    /// Gc 化引入的持有形态,阶段 4 同型教训)。
+    static BIGINT_CONSTS: RefCell<rustc_hash::FxHashMap<String, Gc<JsBigInt>>> =
+        RefCell::new(rustc_hash::FxHashMap::default());
+    /// 注册标志必须 thread-local:测试 harness 每测试一线程,全局
+    /// once 会让后续线程的表永远没有 root(阶段 4 实证)。
+    static BIGINT_ROOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 登记一个常量 BigInt(按十进制串查重,命中零分配),返回共享句柄。
+pub fn intern_bigint_const(digits: String, value: JsBigInt) -> Gc<JsBigInt> {
+    BIGINT_CONSTS.with(|table| {
+        if let Some(existing) = table.borrow().get(&digits) {
+            return existing.clone();
+        }
+        let handle = Gc::new(value);
+        BIGINT_ROOTED.with(|r| {
+            if !r.get() {
+                r.set(true);
+                crate::gc::heap::add_extra_root_tracer(|visitor| {
+                    BIGINT_CONSTS.with(|table| {
+                        for handle in table.borrow().values() {
+                            visitor.visit_gc(handle.header_ptr());
+                        }
+                    });
+                });
+            }
+        });
+        table.borrow_mut().insert(digits, handle.clone());
+        handle
+    })
+}
+
+// 方法调用直接走自动 deref(`bigint.add(...)` 无需显式 bigint_ref);
+// `.clone()` 仍解析到 Gc 的指针拷贝 —— 需要值的拷贝处用 bigint_ref。
+impl std::ops::Deref for Gc<JsBigInt> {
+    type Target = JsBigInt;
+    fn deref(&self) -> &JsBigInt {
+        unsafe { self.as_immutable() }
+    }
+}
 mod binding;
 pub use binding::*;
 mod generator;
@@ -70,7 +121,6 @@ impl Value {
     pub fn array_hole() -> Value {
         Value::new(ValueData::Symbol(JsSymbol {
             id: JsSymbol::ARRAY_HOLE_ID,
-            description: None,
         }))
     }
     pub fn is_array_hole(&self) -> bool {
@@ -80,22 +130,26 @@ impl Value {
         )
     }
     pub fn bigint(value: JsBigInt) -> Value {
-        Value::new(ValueData::BigInt(value))
+        Value::new(ValueData::BigInt(Gc::new(value)))
+    }
+    /// 复用一个已保活的 BigInt 句柄(常量池驻留路径)。
+    pub fn bigint_handle(handle: Gc<JsBigInt>) -> Value {
+        Value::new(ValueData::BigInt(handle))
     }
     pub fn object(o: JsObject) -> Value {
         Value::new(ValueData::Object(o))
     }
     pub fn function(f: JsFunction) -> Value {
-        // 冗余 object 句柄:在包装前从 JsFunction 取出最终值(proxy/bind 已
-        // 先于此处完成对 object 的改写)。
-        let object = f.object.clone();
-        Value::new(ValueData::Function(Gc::new(f), object))
+        Value::new(ValueData::Function(Gc::new(f)))
     }
     pub fn generator(g: Gc<GeneratorState>) -> Value {
         Value::generator_with_object(g, ObjectData::new_handle())
     }
+    /// 装配生成器值:object 身份写入 `GeneratorState.object`(此后冻结,
+    /// 见 `ValueData::Generator` 的契约注释)。
     pub fn generator_with_object(g: Gc<GeneratorState>, object: JsObject) -> Value {
-        Value::new(ValueData::Generator(g, object))
+        g.borrow_mut().object = object;
+        Value::new(ValueData::Generator(g))
     }
 
     // --- type tests ------------------------------------------------------
@@ -111,7 +165,7 @@ impl Value {
     pub fn is_object(&self) -> bool {
         matches!(
             self.data,
-            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
+            ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..)
         )
     }
     /// ECMAScript `ToBoolean`. This conversion never invokes user code.
@@ -122,11 +176,11 @@ impl Value {
             ValueData::Integer(value) => *value != 0,
             ValueData::Number(value) => *value != 0.0 && !value.is_nan(),
             ValueData::String(value) => !value.is_empty(),
-            ValueData::BigInt(value) => value.0 != "0",
+            ValueData::BigInt(value) => unsafe { value.as_immutable() }.0 != "0",
             ValueData::Symbol(_)
             | ValueData::Object(_)
             | ValueData::Function(..)
-            | ValueData::Generator(_, _) => true,
+            | ValueData::Generator(..) => true,
         }
     }
     pub fn is_function(&self) -> bool {
@@ -134,7 +188,7 @@ impl Value {
     }
     pub fn as_function(&self) -> Option<crate::gc::GcRef<'_, JsFunction>> {
         match &self.data {
-            ValueData::Function(f, _) => Some(f.borrow()),
+            ValueData::Function(f) => Some(f.borrow()),
             _ => None,
         }
     }
@@ -143,18 +197,18 @@ impl Value {
     /// 时检查兜底 —— 该方法只在函数创建/初始化路径使用)。
     pub fn as_function_mut(&self) -> Option<crate::gc::GcRefMut<'_, JsFunction>> {
         match &self.data {
-            ValueData::Function(f, _) => Some(f.borrow_mut()),
+            ValueData::Function(f) => Some(f.borrow_mut()),
             _ => None,
         }
     }
 
     pub fn is_generator(&self) -> bool {
-        matches!(self.data, ValueData::Generator(_, _))
+        matches!(self.data, ValueData::Generator(..))
     }
 
     pub fn as_generator(&self) -> Option<&Gc<GeneratorState>> {
         match &self.data {
-            ValueData::Generator(g, _) => Some(g),
+            ValueData::Generator(g) => Some(g),
             _ => None,
         }
     }
@@ -197,11 +251,11 @@ impl std::fmt::Debug for Value {
                 .debug_struct("Object")
                 .field("class", &object.borrow().class)
                 .finish_non_exhaustive(),
-            ValueData::Function(function, _) => f
+            ValueData::Function(function) => f
                 .debug_struct("Function")
                 .field("name", &function.borrow().name)
                 .finish_non_exhaustive(),
-            ValueData::Generator(generator, _) => {
+            ValueData::Generator(generator) => {
                 let generator = generator.borrow();
                 f.debug_struct("Generator")
                     .field("done", &generator.done)
@@ -232,20 +286,24 @@ pub enum ValueData {
     Number(f64),
     String(JsString),
     Symbol(JsSymbol),
-    BigInt(JsBigInt),
+    /// 阶段 6:BigInt 本体移入 GC 堆(`JsBigInt` 是纯 String,无 GC 子引用),
+    /// 变体缩至单指针 —— 否则 24B 的 String 载荷会把 Value 撑在 24B。
+    /// 访问经 `bigint_ref`(as_immutable 逃逸:String 逻辑不可变)。
+    BigInt(Gc<JsBigInt>),
     Object(JsObject),
     /// A callable function. For bytecode functions, [`JsFunction::id`] is the
     /// index used by the VM's function table (0 = top-level `<main>`).
-    /// 注意:object 句柄与 `JsFunction.object` **冗余镜像**。两者指向同一个
-    /// `GcBox<ObjectData>`,使 `obj_as_object` 能在无 Ref guard 的情况下返回
-    /// `&JsObject`(供 ~185 处调用点零摩擦)。安全前提:`JsFunction.object`
-    /// 仅在 `Value::function` 包装**之前**可能被改写(proxy / bind 路径),
-    /// 之后冻结 —— 见 value.rs `Value::function`。
-    Function(Gc<JsFunction>, JsObject),
-    /// A generator object. The first field is its suspended execution state;
-    /// the second is its ordinary object identity, which owns properties and
-    /// `[[Prototype]]` independently of the resumable frame.
-    Generator(Gc<GeneratorState>, JsObject),
+    ///
+    /// 阶段 6:去掉与 `JsFunction.object` 冗余的第二句柄(单指针化 16B
+    /// Value 的一半)。`obj_as_object` 改从 `Gc<JsFunction>` 经
+    /// `as_immutable()` 逃逸读取 object 字段 —— 契约(阶段 4 起成立):
+    /// `JsFunction.object` 仅在 `Value::function` 包装**之前**可能被改写
+    /// (proxy / bind 路径),包装后该字段句柄冻结。
+    Function(Gc<JsFunction>),
+    /// A generator object: its suspended execution state. The ordinary
+    /// object identity lives on `GeneratorState.object`(初始化时写入,
+    /// 之后冻结),拥有属性与 `[[Prototype]]`,独立于可恢复帧。
+    Generator(Gc<GeneratorState>),
 }
 
 /// A JavaScript function value.
@@ -368,7 +426,7 @@ impl JsFunction {
         {
             let mut data = object.borrow_mut();
             data.class = "Function";
-            data.callable = true;
+            data.set_callable(true);
             data.insert_string_property(
                 "length".into(),
                 PropertyDescriptor::Data {
@@ -446,43 +504,55 @@ impl JsFunction {
 mod string;
 pub use string::{intern_str, intern_units, JsString, JsStr};
 
-/// A unique Symbol value. Identity is by address (the `Arc` pointer), matching
-/// the spec's "distinct symbol" semantics.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+/// A unique Symbol value. Identity is the `id`.
+///
+/// 阶段 6:Value 24B→16B 的瘦身之一 —— description 移入进程级 String 表
+///（仅显示用,冷路径）,`JsSymbol` 本体缩至 8B,使 `ValueData::Symbol`
+/// 不再撑大 Value。id 单调分配永不回收,表条目随 id 终生存在(单次
+/// 执行内 Symbol 创建量有限;cargo-test 每测试一线程,表随线程消亡)。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct JsSymbol {
     pub id: u64,
-    /// 阶段 4:描述改为 GC 共享字符串(well-known 构造走驻留,for-of 每
-    /// 次迭代的 `Symbol.iterator()` 不再分配)。
-    pub description: Option<JsString>,
+}
+
+thread_local! {
+    /// Symbol id → description(仅 `Symbol.prototype.toString/description`
+    /// 等显示路径读取;普通 `Rc<str>` 存储,无 GC 牵连)。
+    static SYMBOL_DESCRIPTIONS: RefCell<rustc_hash::FxHashMap<u64, String>> =
+        RefCell::new(rustc_hash::FxHashMap::default());
 }
 
 impl JsSymbol {
     pub fn new(description: Option<String>) -> JsSymbol {
-        Self::new_shared(description.map(JsString::new))
-    }
-
-    pub fn new_shared(description: Option<JsString>) -> JsSymbol {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Keep dynamically allocated identities disjoint from the fixed
         // well-known-symbol range below.
         static NEXT_ID: AtomicU64 = AtomicU64::new(1 << 16);
-        JsSymbol {
+        let symbol = JsSymbol {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            description,
+        };
+        if let Some(description) = description {
+            SYMBOL_DESCRIPTIONS.with(|table| {
+                table.borrow_mut().insert(symbol.id, description);
+            });
         }
+        symbol
     }
 
-    /// GC trace 辅助:描述字符串的 GC 句柄(无描述为 None)。
-    pub fn description_ref(&self) -> Option<&JsString> {
-        self.description.as_ref()
+    /// The symbol's description (a fresh clone; display-only cold path).
+    pub fn description_text(&self) -> Option<String> {
+        SYMBOL_DESCRIPTIONS.with(|table| table.borrow().get(&self.id).cloned())
     }
 
-    /// well-known symbol 的驻留描述构造(命中共享实例,零分配)。
+    /// well-known symbol:固定 id + 登记固定描述。
     fn well_known(id: u64, description: &'static str) -> JsSymbol {
-        JsSymbol {
-            id,
-            description: Some(intern_str(description)),
-        }
+        SYMBOL_DESCRIPTIONS.with(|table| {
+            table
+                .borrow_mut()
+                .entry(id)
+                .or_insert_with(|| description.to_string());
+        });
+        JsSymbol { id }
     }
 
     pub fn registered(description: String) -> JsSymbol {
@@ -729,10 +799,11 @@ mod tests {
         // made every Value roughly 300 bytes and turned stack traffic into a
         // dominant memmove cost. Leave headroom for enum layout changes while
         // pinning the handle-sized architecture.
-        assert!(std::mem::size_of::<Value>() <= 64);
+        // 阶段 6:全部变体单指针化后 24B → 16B。
+        assert!(std::mem::size_of::<Value>() <= 16);
         let function = Value::function(JsFunction::new("f", 1, 0));
         let clone = function.clone();
-        let (ValueData::Function(left, _), ValueData::Function(right, _)) =
+        let (ValueData::Function(left), ValueData::Function(right)) =
             (function.data(), clone.data())
         else {
             panic!("function values must retain their function payload");

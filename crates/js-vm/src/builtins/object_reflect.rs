@@ -128,7 +128,7 @@ pub fn object_to_string_tag_value(
             return Ok("Object".to_string());
         };
         // Primitive wrappers: the boxed [[XxxData]] slot, not the class.
-        if let Some(slot) = &data.primitive_slot {
+        if let Some(slot) = &data.primitive_slot() {
             match slot.brand {
                 js_runtime::object::PrimitiveBrand::Number => "Number".to_string(),
                 js_runtime::object::PrimitiveBrand::String => "String".to_string(),
@@ -140,7 +140,7 @@ pub fn object_to_string_tag_value(
                 js_runtime::object::PrimitiveBrand::Symbol
                 | js_runtime::object::PrimitiveBrand::BigInt => "Object".to_string(),
             }
-        } else if data.arguments.is_some() {
+        } else if data.arguments().is_some() {
             "Arguments".to_string()
         } else if data.class.ends_with("Error") {
             // §20.1.3.6 step 8: `if O has an [[ErrorData]] internal slot, set
@@ -152,9 +152,9 @@ pub fn object_to_string_tag_value(
             // ("TypeError", "RangeError", ...) which all carry the [[ErrorData]]
             // slot; the builtin tag is "Error" regardless of the subtype.
             "Error".to_string()
-        } else if data.date_value.is_some() {
+        } else if data.date_value().is_some() {
             "Date".to_string()
-        } else if data.regexp.is_some() {
+        } else if data.regexp().is_some() {
             "RegExp".to_string()
         } else {
             "Object".to_string()
@@ -455,7 +455,7 @@ pub fn object_create(
     {
         let mut data = object.borrow_mut();
         if matches!(prototype.data(), ValueData::Null) {
-            data.explicit_null_prototype = true;
+            data.set_explicit_null_prototype(true);
         } else {
             data.proto = Some(prototype);
         }
@@ -711,11 +711,11 @@ pub fn object_define_property_record(
         )));
     }
 
-    if obj.borrow().module_namespace.is_some() {
+    if obj.borrow().module_namespace_slot().is_some() {
         return define_property_namespace(&obj, target, &key, &record, reflect);
     }
 
-    if let (Some(view), PropertyKey::String(name)) = (obj.borrow().typed_array.clone(), &key) {
+    if let (Some(view), PropertyKey::String(name)) = (obj.borrow().typed_array().cloned(), &key) {
         let index = crate::interp::typed_array_index(&view, name);
         if !matches!(index, crate::interp::TypedArrayIndex::Ordinary) {
             return define_typed_array_property(
@@ -724,7 +724,7 @@ pub fn object_define_property_record(
         }
     }
 
-    let accepted = if obj.borrow().is_exotic_array {
+    let accepted = if obj.borrow().is_exotic_array() {
         array_define_own_property(interp, module, &obj, key, record)?
     } else {
         ordinary_define_own_property(&obj, key, record)?
@@ -749,7 +749,7 @@ pub fn ordinary_define_own_property(
     key: PropertyKey,
     record: DescriptorRecord,
 ) -> Result<bool, InterpError> {
-    let extensible = !object.borrow().non_extensible;
+    let extensible = !object.borrow().non_extensible();
     match validate_and_apply_property_descriptor(
         object,
         key,
@@ -1213,7 +1213,7 @@ pub fn set_integrity_level(
     if crate::interp::obj_as_object(target).is_some_and(|object| {
         object
             .borrow()
-            .module_namespace
+            .module_namespace_slot()
             .as_ref()
             .is_some_and(|namespace| !namespace.is_empty())
     }) {
@@ -1229,7 +1229,7 @@ pub fn set_integrity_level(
     // length) — Object.freeze observes a TypeError.
     if freeze {
         if let Some(view) = crate::interp::obj_as_object(target)
-            .and_then(|object| object.borrow().typed_array.clone())
+            .and_then(|object| object.borrow().typed_array().cloned())
         {
             if view.storage.borrow().max_byte_length.is_some() {
                 return Ok(false);
@@ -1450,8 +1450,9 @@ pub fn object_assign(
 pub fn obj_as_object_value(v: &Value) -> Option<&js_runtime::object::JsObject> {
     match v.data() {
         ValueData::Object(o) => Some(o),
-        ValueData::Function(_, object) => Some(object),
-        ValueData::Generator(_, object) => Some(object),
+        // 阶段 6:object 身份经 as_immutable 逃逸(包装后句柄冻结)。
+        ValueData::Function(f) => Some(&unsafe { f.as_immutable() }.object),
+        ValueData::Generator(g) => Some(&unsafe { g.as_immutable() }.object),
         _ => None,
     }
 }
@@ -1683,7 +1684,7 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
             // non-reflectable and brand-checked, so a plain `{}` receiver (no
             // slot) does NOT inherit a value — its `valueOf()` throws.
             if let Some(zero) = proto_zero {
-                b.primitive_slot = Some(js_runtime::object::PrimitiveSlot { brand, value: zero });
+                b.set_primitive_slot(Some(js_runtime::object::PrimitiveSlot { brand, value: zero }));
             }
             match brand {
                 PrimitiveBrand::Number => {
@@ -1947,7 +1948,7 @@ pub fn validate_and_apply_property_descriptor(
     // objects-defineownproperty-p-desc): determine whether `P` is a mapped
     // index BEFORE the ordinary define, and apply the post-define mapping
     // effects after it.
-    let arg_index = match (&key, obj.borrow().arguments.as_ref()) {
+    let arg_index = match (&key, obj.borrow().arguments()) {
         (PropertyKey::String(name), Some(args)) => crate::interp::array_index(name).and_then(|i| {
             if args.mapped
                 && i < args.parameter_cells.len()
@@ -2096,7 +2097,7 @@ pub fn validate_and_apply_property_descriptor(
     //       property via the merge above, so the property keeps it).
     if let Some(i) = arg_index {
         let mut data = obj.borrow_mut();
-        if let Some(args_rc) = data.arguments.as_mut() {
+        if let Some(args_rc) = data.arguments_mut() {
             let args_mut = std::rc::Rc::make_mut(args_rc);
             if i < args_mut.deleted.len() {
                 if let Some(v) = arg_forward_value {
@@ -2125,7 +2126,7 @@ pub fn read_own_descriptor(obj: &JsObject, key: &PropertyKey) -> Option<Property
     // define). A non-exported string key has no own property, so a define is
     // rejected (the namespace is non-extensible). Symbol keys fall through to
     // the ordinary `symbol_properties` table (e.g. `Symbol.toStringTag`).
-    if let (Some(namespace), PropertyKey::String(name)) = (&borrowed.module_namespace, key) {
+    if let (Some(namespace), PropertyKey::String(name)) = (&borrowed.module_namespace_slot(), key) {
         if namespace.contains_key(name.as_str()) {
             return Some(PropertyDescriptor::Data {
                 value: Value::undefined(),
@@ -2158,7 +2159,7 @@ pub fn read_own_descriptor(obj: &JsObject, key: &PropertyKey) -> Option<Property
             // `current` through this path, so a `defineProperty(arguments, i,
             // {value: v})`-style no-change check against a non-writable property
             // must compare against the live value.
-            if let Some(args) = &borrowed.arguments {
+            if let Some(args) = &borrowed.arguments() {
                 if let Some(index) = crate::interp::array_index(name) {
                     if args.mapped
                         && index < args.parameter_cells.len()
@@ -2191,7 +2192,7 @@ pub fn write_own_descriptor(obj: &JsObject, key: &PropertyKey, descriptor: Prope
     // exported bindings and `Symbol.toStringTag` never change.
     // `validate_and_apply_property_descriptor` still validates a descriptor
     // against the current one, but applying it here is a no-op.
-    if obj.borrow().module_namespace.is_some() {
+    if obj.borrow().module_namespace_slot().is_some() {
         let _ = (key, descriptor);
         return;
     }
@@ -2389,7 +2390,7 @@ pub fn is_compatible_property_descriptor(
     current: Option<PropertyDescriptor>,
 ) -> bool {
     let object = js_runtime::object::ObjectData::new_handle();
-    object.borrow_mut().non_extensible = !extensible;
+    object.borrow_mut().set_non_extensible(!extensible);
     let key = PropertyKey::String("proxy compatibility".into());
     if let Some(current) = current {
         write_own_descriptor(&object, &key, current);
@@ -2457,7 +2458,7 @@ mod validate_and_apply_tests {
     #[test]
     fn define_new_on_non_extensible_throws() {
         let obj = fresh_obj();
-        obj.borrow_mut().non_extensible = true;
+        obj.borrow_mut().set_non_extensible(true);
         let desc = PropertyDescriptor::data(Value::integer(1));
         let res = validate_and_apply_property_descriptor(
             &obj,

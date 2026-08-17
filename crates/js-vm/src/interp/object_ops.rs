@@ -26,7 +26,7 @@ impl Interpreter {
         &self,
         value: &Value,
     ) -> Result<Option<js_runtime::object::ProxyData>, InterpError> {
-        let proxy = obj_as_object(value).and_then(|object| object.borrow().proxy.clone());
+        let proxy = obj_as_object(value).and_then(|object| object.borrow().proxy().cloned());
         match proxy {
             Some(proxy) if proxy.revoked => Err(InterpError::Throw(type_error(
                 "operation on a revoked Proxy",
@@ -47,7 +47,7 @@ impl Interpreter {
             // actually attempted. IsArray differs and intentionally routes
             // through active_proxy below because its algorithm checks the
             // revoked slot immediately.
-            let proxy = obj_as_object(&current).and_then(|object| object.borrow().proxy.clone());
+            let proxy = obj_as_object(&current).and_then(|object| object.borrow().proxy().cloned());
             let Some(proxy) = proxy else {
                 return Ok(current.is_function());
             };
@@ -62,7 +62,7 @@ impl Interpreter {
         loop {
             let Some(proxy) = self.active_proxy(&current)? else {
                 return Ok(
-                    obj_as_object(&current).is_some_and(|object| object.borrow().is_exotic_array)
+                    obj_as_object(&current).is_some_and(|object| object.borrow().is_exotic_array())
                 );
             };
             current = proxy.target;
@@ -105,7 +105,7 @@ impl Interpreter {
         }
         let object = obj_as_object(value)
             .ok_or_else(|| InterpError::Throw(type_error("IsExtensible on a non-object")))?;
-        Ok(!object.borrow().non_extensible)
+        Ok(!object.borrow().non_extensible())
     }
 
     /// ECMAScript object `[[GetPrototypeOf]]`, including the Proxy invariant
@@ -206,7 +206,7 @@ impl Interpreter {
         if same_value_runtime(&current, &prototype) {
             return Ok(true);
         }
-        if object.borrow().module_namespace.is_some() || object.borrow().non_extensible {
+        if object.borrow().module_namespace_slot().is_some() || object.borrow().non_extensible() {
             return Ok(false);
         }
         // §19.1.3 invariant: the [[Prototype]] of %ObjectPrototype% is null
@@ -275,7 +275,7 @@ impl Interpreter {
         }
         let object = obj_as_object(value)
             .ok_or_else(|| InterpError::Throw(type_error("PreventExtensions on a non-object")))?;
-        object.borrow_mut().non_extensible = true;
+        object.borrow_mut().set_non_extensible(true);
         Ok(true)
     }
 
@@ -294,9 +294,9 @@ impl Interpreter {
             if *index >= 0 {
                 if let Some(handle) = obj_as_object(object) {
                     let data = handle.borrow();
-                    if data.proxy.is_none()
-                        && data.arguments.is_none()
-                        && data.typed_array.is_none()
+                    if data.proxy().is_none()
+                        && data.arguments().is_none()
+                        && data.typed_array().is_none()
                     {
                         if let Some(elements) = data.elements.as_deref() {
                             if let Some(slot) = elements.get(*index as usize) {
@@ -318,11 +318,11 @@ impl Interpreter {
         if let ValueData::String(name) = key.data() {
             if let Some(handle) = obj_as_object(object) {
                 let data = handle.borrow();
-                if data.proxy.is_none()
-                    && data.arguments.is_none()
-                    && data.typed_array.is_none()
-                    && data.module_namespace.is_none()
-                    && data.deferred_module.is_none()
+                if data.proxy().is_none()
+                    && data.arguments().is_none()
+                    && data.typed_array().is_none()
+                    && data.module_namespace_slot().is_none()
+                    && data.deferred_module().is_none()
                 {
                     if let Some(elements) = data.elements.as_deref() {
                         if let Some(index) = array_index(name.as_str()) {
@@ -383,7 +383,7 @@ impl Interpreter {
         // getters (e.g. `%ThrowTypeError%`) with the receiver.
         if obj_as_object(object).is_some_and(|h| {
             let d = h.borrow();
-            d.arguments.as_ref().is_some_and(|args| {
+            d.arguments().is_some_and(|args| {
                 let index = match key.data() {
                     ValueData::String(name) => crate::interp::array_index(name.as_str()),
                     ValueData::Integer(i) => Some(*i as usize),
@@ -448,7 +448,7 @@ impl Interpreter {
         };
         let typed_array = {
             let data = handle.borrow();
-            data.typed_array.clone()
+            data.typed_array().cloned()
         };
         if let Some(view) = typed_array {
             if !matches!(key.data(), ValueData::Symbol(_)) {
@@ -493,9 +493,9 @@ impl Interpreter {
             // pass out as markers and run after this guard drops).
             let outcome = {
                 let data = candidate.borrow();
-                if data.proxy.is_some() {
+                if data.proxy().is_some() {
                     WalkOutcome::Proxy
-                } else if data.deferred_module.is_some() {
+                } else if data.deferred_module().is_some() {
                     WalkOutcome::Deferred
                 } else if let ValueData::Symbol(symbol) = key.data() {
                     match data.symbol_properties.get(&symbol.id) {
@@ -521,7 +521,7 @@ impl Interpreter {
                             }
                         }
                     }
-                    if let Some(namespace) = &data.module_namespace {
+                    if let Some(namespace) = &data.module_namespace_slot() {
                         return namespace
                             .get(name)
                             .map_or_else(|| Ok(Value::undefined()), |cell| cell.get())
@@ -570,7 +570,7 @@ impl Interpreter {
                                 data.symbol_properties.get(&symbol.id).cloned(),
                                 data.proto.clone(),
                             )
-                        } else if let Some(namespace) = &data.module_namespace {
+                        } else if let Some(namespace) = &data.module_namespace_slot() {
                             return namespace
                                 .get(name_opt.unwrap_or(""))
                                 .map_or_else(|| Ok(Value::undefined()), |cell| cell.get())
@@ -625,7 +625,7 @@ impl Interpreter {
         // is exempt: it has no inherited properties, so its ToPrimitive must
         // throw rather than find `Object.prototype.valueOf`/`toString` here.
         let exempt_null_proto =
-            obj_as_object(object).is_some_and(|o| o.borrow().explicit_null_prototype);
+            obj_as_object(object).is_some_and(|o| o.borrow().explicit_null_prototype());
         if !exempt_null_proto {
             if let Some(op) = self
                 .object_prototype()
@@ -789,7 +789,7 @@ impl Interpreter {
             let keys =
                 {
                     let mut borrowed = handle.borrow_mut();
-                    if let Some(namespace) = &borrowed.module_namespace {
+                    if let Some(namespace) = &borrowed.module_namespace_slot() {
                         let mut keys: Vec<_> = namespace
                             .keys()
                             .cloned()
@@ -893,7 +893,7 @@ impl Interpreter {
             let borrowed = handle.borrow();
             Ok(match key {
                 js_runtime::object::PropertyKey::String(name) => {
-                    if let Some(namespace) = &borrowed.module_namespace {
+                    if let Some(namespace) = &borrowed.module_namespace_slot() {
                         namespace
                             .get(name)
                             .map(|binding| {
@@ -908,7 +908,7 @@ impl Interpreter {
                             })
                             .transpose()
                             .map_err(binding_error_value)?
-                    } else if let Some(view) = &borrowed.typed_array {
+                    } else if let Some(view) = &borrowed.typed_array() {
                         match typed_array_index(view, name) {
                             TypedArrayIndex::Valid(index) => {
                                 view.get(index).map(|value| PropertyDescriptor::Data {
@@ -938,7 +938,7 @@ impl Interpreter {
                         }
                         let descriptor = borrowed.properties.get(name).cloned();
                         if let (Some(descriptor), Some(arguments), Some(index)) =
-                            (&descriptor, &borrowed.arguments, array_index(name))
+                            (&descriptor, &borrowed.arguments(), array_index(name))
                         {
                             if arguments.mapped
                                 && index < arguments.parameter_cells.len()
@@ -1048,7 +1048,7 @@ impl Interpreter {
         // successful definition of an index at or beyond the current length
         // grows `length`; a non-writable length rejects the definition before
         // mutating the indexed property.
-        let array_length_after = if handle.borrow().is_exotic_array {
+        let array_length_after = if handle.borrow().is_exotic_array() {
             let index = match key {
                 js_runtime::object::PropertyKey::String(name) => array_index(name),
                 js_runtime::object::PropertyKey::Symbol(_) => None,
@@ -1088,7 +1088,7 @@ impl Interpreter {
         } else {
             None
         };
-        let extensible = !handle.borrow().non_extensible;
+        let extensible = !handle.borrow().non_extensible();
         let descriptor = PropertyDescriptor::Data {
             value,
             attr: js_runtime::object::Attribute::writable(),
@@ -1331,7 +1331,7 @@ impl Interpreter {
                 ValueData::Symbol(symbol) => data.symbol_properties.contains_key(&symbol.id),
                 _ => {
                     let name = prop_name(key);
-                    if let Some(view) = &data.typed_array {
+                    if let Some(view) = &data.typed_array() {
                         match typed_array_index(view, &name) {
                             TypedArrayIndex::Valid(_) => return Ok(true),
                             TypedArrayIndex::Invalid => return Ok(false),
@@ -1348,7 +1348,7 @@ impl Interpreter {
                             }
                         }
                     }
-                    data.module_namespace
+                    data.module_namespace_slot()
                         .as_ref()
                         .is_some_and(|namespace| namespace.contains_key(&name))
                         || data.properties.contains_key(&name)
@@ -1382,9 +1382,9 @@ impl Interpreter {
                 if let Some(handle) = obj_as_object(object) {
                     if obj_as_object(receiver).is_some_and(|r| Gc::ptr_eq(r, handle)) {
                         let mut data = handle.borrow_mut();
-                        if data.proxy.is_none()
-                            && data.arguments.is_none()
-                            && data.typed_array.is_none()
+                        if data.proxy().is_none()
+                            && data.arguments().is_none()
+                            && data.typed_array().is_none()
                         {
                             if let Some(elements) = data.elements.as_deref_mut() {
                                 if let Some(slot) = elements.get_mut(*index as usize) {
@@ -1411,13 +1411,13 @@ impl Interpreter {
             if let Some(handle) = obj_as_object(object) {
                 if obj_as_object(receiver).is_some_and(|r| Gc::ptr_eq(r, handle)) {
                     let mut data = handle.borrow_mut();
-                    if data.proxy.is_none()
-                        && data.arguments.is_none()
-                        && data.typed_array.is_none()
-                        && data.module_namespace.is_none()
-                        && data.deferred_module.is_none()
+                    if data.proxy().is_none()
+                        && data.arguments().is_none()
+                        && data.typed_array().is_none()
+                        && data.module_namespace_slot().is_none()
+                        && data.deferred_module().is_none()
                     {
-                        if data.is_exotic_array {
+                        if data.is_exotic_array() {
                             if let Some(index) = array_index(name.as_str()) {
                                 if let Some(elements) = data.elements.as_deref_mut() {
                                     if let Some(slot) = elements.get_mut(index) {
@@ -1518,7 +1518,7 @@ impl Interpreter {
         let Some(handle) = obj_as_object(object).cloned() else {
             return self.set_receiver_data_property(modules, receiver, key, value);
         };
-        if let Some(view) = handle.borrow().typed_array.clone() {
+        if let Some(view) = handle.borrow().typed_array().cloned() {
             if !matches!(key.data(), ValueData::Symbol(_)) {
                 let name = prop_name(key);
                 let index = typed_array_index(&view, &name);
@@ -1556,7 +1556,7 @@ impl Interpreter {
             if self.active_proxy(&candidate_value)?.is_some() {
                 return self.set_property_value(modules, &candidate_value, key, value, receiver);
             }
-            if let Some(view) = candidate.borrow().typed_array.clone() {
+            if let Some(view) = candidate.borrow().typed_array().cloned() {
                 let index = typed_array_index(&view, &name);
                 if !matches!(index, TypedArrayIndex::Ordinary) {
                     return self.set_typed_array_target_property(
@@ -1600,7 +1600,7 @@ impl Interpreter {
                 (
                     descriptor,
                     data.proto.clone(),
-                    data.module_namespace.is_some(),
+                    data.module_namespace_slot().is_some(),
                 )
             };
             if namespace {
@@ -1747,7 +1747,7 @@ impl Interpreter {
             return self.define_proxy_receiver_property(modules, proxy, key, value, true);
         }
         if let Some(view) =
-            obj_as_object(receiver).and_then(|object| object.borrow().typed_array.clone())
+            obj_as_object(receiver).and_then(|object| object.borrow().typed_array().cloned())
         {
             if !matches!(key.data(), ValueData::Symbol(_)) {
                 let name = prop_name(key);
@@ -1759,7 +1759,7 @@ impl Interpreter {
             }
         }
         if let Some(namespace) =
-            obj_as_object(receiver).and_then(|object| object.borrow().module_namespace.clone())
+            obj_as_object(receiver).and_then(|object| object.borrow().module_namespace_slot().cloned())
         {
             self.ensure_deferred_namespace_for_key(modules, receiver, key)?;
             let ValueData::String(name) = key.data() else {
@@ -1772,7 +1772,7 @@ impl Interpreter {
         }
         if !matches!(key.data(), ValueData::Symbol(_))
             && prop_name(key) == "length"
-            && obj_as_object(receiver).is_some_and(|object| object.borrow().is_exotic_array)
+            && obj_as_object(receiver).is_some_and(|object| object.borrow().is_exotic_array())
         {
             let primitive = self.to_primitive(modules, value, ToPrimitiveHint::Number)?;
             let number = to_number_of_primitive(&primitive)?;
@@ -2048,7 +2048,7 @@ impl Interpreter {
             self.active_proxy(new_target)?;
         }
         if let Some(view) =
-            obj_as_object(&value).and_then(|object| object.borrow().data_view.clone())
+            obj_as_object(&value).and_then(|object| object.borrow().data_view().cloned())
         {
             let storage = view.storage.borrow();
             if storage.detached {
@@ -2069,7 +2069,7 @@ impl Interpreter {
             }
         }
         let pending_buffer_allocation = obj_as_object(&value)
-            .and_then(|object| object.borrow().array_buffer.clone())
+            .and_then(|object| object.borrow().array_buffer().cloned())
             .is_some_and(|storage| storage.borrow().pending_allocation_error);
         if pending_buffer_allocation {
             return Err(InterpError::Throw(crate::builtins::error_ctor(
@@ -2118,7 +2118,7 @@ impl Interpreter {
     ) -> Result<Value, InterpError> {
         let target_realm = target
             .as_function()
-            .and_then(|function| function.object.borrow().function_realm)
+            .and_then(|function| function.object.borrow().function_realm().copied())
             .unwrap_or(self.realm_id);
         self.activate_realm(target_realm)?;
         let target_function = target
@@ -2418,7 +2418,8 @@ impl Interpreter {
         let realm_id = function
             .object
             .borrow()
-            .function_realm
+            .function_realm()
+            .copied()
             .unwrap_or(self.realm_id);
         if realm_id == self.realm_id {
             return Ok(false);
@@ -2632,7 +2633,7 @@ pub(crate) fn get_property_string_checked(
     let Some(handle) = obj_as_object(obj) else {
         return Ok(None);
     };
-    if let Some(view) = handle.borrow().typed_array.clone() {
+    if let Some(view) = handle.borrow().typed_array().cloned() {
         match typed_array_index(&view, &name) {
             TypedArrayIndex::Valid(index) => {
                 return Ok(Some(view.get(index).unwrap_or_else(Value::undefined)));
@@ -2646,7 +2647,7 @@ pub(crate) fn get_property_string_checked(
     // canonical array indices map; "00"/"01"/"1.0" are ordinary properties.
     // `length`/`callee`/`caller` are REAL own properties installed at call
     // entry, so they fall through to the ordinary walk below.
-    if let Some(args) = handle.borrow().arguments.clone() {
+    if let Some(args) = handle.borrow().arguments().cloned() {
         if let Some(index) = array_index(&name) {
             if args.mapped
                 && index < args.parameter_cells.len()
@@ -2661,7 +2662,7 @@ pub(crate) fn get_property_string_checked(
     let mut cur = Some(handle.clone());
     while let Some(h) = cur {
         let b = h.borrow();
-        if let Some(namespace) = &b.module_namespace {
+        if let Some(namespace) = &b.module_namespace_slot() {
             return match namespace.get(name) {
                 Some(cell) => cell.get().map(Some),
                 None => Ok(None),
@@ -2694,7 +2695,7 @@ pub(crate) fn get_property_string_checked(
 pub(crate) fn is_object_value(value: &Value) -> bool {
     matches!(
         value.data(),
-        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..)
     )
 }
 
@@ -2729,7 +2730,7 @@ pub(crate) fn has_property(obj: &Value, key: &Value) -> bool {
     let mut current = Some(handle.clone());
     while let Some(object) = current {
         let data = object.borrow();
-        if let Some(view) = &data.typed_array {
+        if let Some(view) = &data.typed_array() {
             match typed_array_index(view, &name) {
                 TypedArrayIndex::Valid(_) => return true,
                 TypedArrayIndex::Invalid => return false,
@@ -2737,7 +2738,7 @@ pub(crate) fn has_property(obj: &Value, key: &Value) -> bool {
             }
         }
         if data
-            .module_namespace
+            .module_namespace_slot()
             .as_ref()
             .is_some_and(|namespace| namespace.contains_key(&name))
             || data.properties.contains_key(&name)
@@ -2796,7 +2797,7 @@ pub(crate) fn delete_property_strict(
         return Ok(false);
     }
     let name = prop_name(key);
-    if let Some(view) = handle.borrow().typed_array.clone() {
+    if let Some(view) = handle.borrow().typed_array().cloned() {
         match typed_array_index(&view, &name) {
             TypedArrayIndex::Valid(_) => {
                 if strict {
@@ -2818,7 +2819,7 @@ pub(crate) fn delete_property_strict(
     // `defineProperty(arguments, i, {configurable:false})`) returns false (or
     // throws in strict mode) and keeps the mapping live.
     let breaks_mapping = if let Some(index) = crate::interp::array_index(&name) {
-        handle.borrow().arguments.as_ref().is_some_and(|args| {
+        handle.borrow().arguments().is_some_and(|args| {
             args.mapped
                 && index < args.parameter_cells.len()
                 && !args.deleted.get(index).copied().unwrap_or(true)
@@ -2828,7 +2829,7 @@ pub(crate) fn delete_property_strict(
     };
     let configurable = {
         let data = handle.borrow();
-        if let Some(namespace) = &data.module_namespace {
+        if let Some(namespace) = &data.module_namespace_slot() {
             // Module namespace exotic [[Delete]]: deleting an exported binding
             // returns false (strict mode: throws TypeError — module code is
             // always strict). A non-exported key deletes successfully.
@@ -2866,7 +2867,7 @@ pub(crate) fn delete_property_strict(
     // object holds the Rc).
     if breaks_mapping {
         let mut data = handle.borrow_mut();
-        if let Some(args_rc) = data.arguments.as_mut() {
+        if let Some(args_rc) = data.arguments_mut() {
             let args_mut = std::rc::Rc::make_mut(args_rc);
             if let Some(index) = crate::interp::array_index(&name) {
                 if index < args_mut.deleted.len() {
@@ -2887,11 +2888,11 @@ pub(crate) fn set_property_checked(obj: &Value, key: &Value, value: Value) -> bo
     let Some(handle) = obj_as_object(obj) else {
         return true; // silently ignore writes to primitives.
     };
-    if handle.borrow().module_namespace.is_some() {
+    if handle.borrow().module_namespace_slot().is_some() {
         return false;
     }
     if let ValueData::Symbol(symbol) = key.data() {
-        if handle.borrow().non_extensible
+        if handle.borrow().non_extensible()
             && !handle.borrow().symbol_properties.contains_key(&symbol.id)
         {
             return false;
@@ -2923,7 +2924,7 @@ pub(crate) fn set_property_string_checked(obj: &Value, name: &str, value: Value)
     let Some(handle) = obj_as_object(obj) else {
         return true;
     };
-    if handle.borrow().module_namespace.is_some() {
+    if handle.borrow().module_namespace_slot().is_some() {
         return false;
     }
     // Arguments Exotic Object: writing a mapped numeric index forwards to
@@ -2933,7 +2934,7 @@ pub(crate) fn set_property_string_checked(obj: &Value, name: &str, value: Value)
     // formal) and the write falls through to an ordinary own-property
     // assignment. Once deleted, the write is an ordinary own-property
     // assignment too.
-    if let Some(args) = handle.borrow().arguments.clone() {
+    if let Some(args) = handle.borrow().arguments().cloned() {
         if let Some(index) = crate::interp::array_index(name) {
             if args.mapped
                 && index < args.parameter_cells.len()
@@ -2946,7 +2947,7 @@ pub(crate) fn set_property_string_checked(obj: &Value, name: &str, value: Value)
             }
         }
     }
-    let is_array = handle.borrow().is_exotic_array;
+    let is_array = handle.borrow().is_exotic_array();
     if is_array && name == "length" {
         let length = match value.data() {
             ValueData::Integer(value) if *value >= 0 => Some(*value as u32),
@@ -2979,7 +2980,7 @@ pub(crate) fn set_property_string_checked(obj: &Value, name: &str, value: Value)
                     }
                 }
             }
-            if !b.non_extensible && !b.properties.contains_key(name) {
+            if !b.non_extensible() && !b.properties.contains_key(name) {
                 if b.set_dense_element(index, value.clone()) {
                     return true;
                 }
@@ -2991,7 +2992,7 @@ pub(crate) fn set_property_string_checked(obj: &Value, name: &str, value: Value)
     }
     let new_len = if is_array { array_index(name) } else { None };
     let mut b = handle.borrow_mut();
-    if b.non_extensible && !b.properties.contains_key(name) {
+    if b.non_extensible() && !b.properties.contains_key(name) {
         return false;
     }
     if let Some(descriptor) = b.properties.get_mut(name) {
@@ -3103,7 +3104,7 @@ pub(crate) fn define_own_property(
         ValueData::Symbol(symbol) => data.symbol_properties.get(&symbol.id),
         _ => data.properties.get(&prop_name(key)),
     };
-    if current.is_none() && data.non_extensible {
+    if current.is_none() && data.non_extensible() {
         return false;
     }
     if let Some(current) = current {
@@ -3218,7 +3219,7 @@ pub(crate) fn make_array(vals: Vec<Value>, array_proto: Option<Value>) -> Value 
     {
         let mut b = o.borrow_mut();
         b.class = "Array";
-        b.is_exotic_array = true;
+        b.set_is_exotic_array(true);
         b.proto = array_proto;
         // Insert through `insert_string_property` so `property_order` stays in
         // lockstep (a raw HashMap insert desynchronizes the two and forces the
@@ -3262,7 +3263,7 @@ pub(crate) fn array_len(arr: &Value) -> usize {
     match arr.data() {
         ValueData::Object(o) => {
             let b = o.borrow();
-            if let Some(view) = &b.typed_array {
+            if let Some(view) = &b.typed_array() {
                 return view.current_length().unwrap_or(0);
             }
             // The `length` property is the logical truth: dense `elements`
@@ -3337,8 +3338,9 @@ pub(crate) fn array_append(arr: &Value, v: Value) {
 pub(crate) fn obj_as_object(v: &Value) -> Option<&js_runtime::object::JsObject> {
     match v.data() {
         ValueData::Object(o) => Some(o),
-        ValueData::Function(_, object) => Some(object),
-        ValueData::Generator(_, object) => Some(object),
+        // 阶段 6:object 身份经 as_immutable 逃逸(包装后句柄冻结)。
+        ValueData::Function(f) => Some(&unsafe { f.as_immutable() }.object),
+        ValueData::Generator(g) => Some(&unsafe { g.as_immutable() }.object),
         _ => None,
     }
 }

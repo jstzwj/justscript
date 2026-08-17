@@ -537,7 +537,7 @@ impl Interpreter {
                 {
                     let mut prototype = array_proto.borrow_mut();
                     prototype.class = "Array";
-                    prototype.is_exotic_array = true;
+                    prototype.set_is_exotic_array(true);
                     prototype.proto = object_proto.clone().map(Value::object);
                     prototype.insert_string_property(
                         "length".into(),
@@ -1018,7 +1018,7 @@ impl Interpreter {
             Some(value) => value,
             None => {
                 let object = js_runtime::object::ObjectData::new_handle();
-                object.borrow_mut().explicit_null_prototype = true;
+                object.borrow_mut().set_explicit_null_prototype(true);
                 let created = Value::object(object);
                 self.persistent
                     .borrow_mut()
@@ -2384,7 +2384,7 @@ mod async_from_sync_native_tests {
         };
         let state = o
             .borrow()
-            .promise
+            .promise_slot()
             .as_ref()
             .expect("value carries a Promise slot")
             .state

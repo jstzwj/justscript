@@ -23,7 +23,7 @@ pub fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
 
 pub fn typed_array_slot_getter(this: &Value, slot: &str) -> Result<NativeResult, InterpError> {
     let view = crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().typed_array.clone())
+        .and_then(|object| object.borrow().typed_array().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "TypedArray accessor receiver has no TypedArray internal slots",
@@ -46,7 +46,7 @@ pub fn typed_array_slot_getter(this: &Value, slot: &str) -> Result<NativeResult,
 
 pub fn validate_typed_array(this: &Value) -> Result<(TypedArrayData, usize), InterpError> {
     let view = crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().typed_array.clone())
+        .and_then(|object| object.borrow().typed_array().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "TypedArray method called on incompatible receiver",
@@ -576,7 +576,7 @@ pub fn stable_sort_typed_array_default(mut values: Vec<Value>) -> Vec<Value> {
 pub fn typed_array_default_order(left: &Value, right: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (left.data(), right.data()) {
-        (ValueData::BigInt(left), ValueData::BigInt(right)) => left.cmp_signed(right),
+        (ValueData::BigInt(left), ValueData::BigInt(right)) => js_runtime::value::bigint_ref(left).cmp_signed(js_runtime::value::bigint_ref(right)),
         _ => {
             let number = |value: &Value| match value.data() {
                 ValueData::Integer(value) => *value as f64,
@@ -700,7 +700,7 @@ pub fn typed_array_join(
 
 pub fn typed_array_to_string_tag(this: &Value) -> Result<NativeResult, InterpError> {
     let Some(view) =
-        crate::interp::obj_as_object(this).and_then(|object| object.borrow().typed_array.clone())
+        crate::interp::obj_as_object(this).and_then(|object| object.borrow().typed_array().cloned())
     else {
         return Ok(NativeResult::Value(Value::undefined()));
     };
@@ -714,7 +714,7 @@ pub fn typed_array_subarray(
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
     let view = crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().typed_array.clone())
+        .and_then(|object| object.borrow().typed_array().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "TypedArray.prototype.subarray called on incompatible receiver",
@@ -783,7 +783,7 @@ pub fn typed_array_slice(
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
     let view = crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().typed_array.clone())
+        .and_then(|object| object.borrow().typed_array().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "TypedArray.prototype.slice called on incompatible receiver",
@@ -913,7 +913,7 @@ pub fn typed_array_set(
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
     let target = crate::interp::obj_as_object(this)
-        .and_then(|object| object.borrow().typed_array.clone())
+        .and_then(|object| object.borrow().typed_array().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "TypedArray.prototype.set called on incompatible receiver",
@@ -951,7 +951,7 @@ pub fn typed_array_set(
     }
 
     let typed_source = crate::interp::obj_as_object(&source)
-        .and_then(|object| object.borrow().typed_array.clone());
+        .and_then(|object| object.borrow().typed_array().cloned());
     if let Some(source_view) = typed_source {
         let source_length = source_view.current_length().ok_or_else(|| {
             InterpError::Throw(type_error_value("source TypedArray is out of bounds"))
@@ -1015,7 +1015,7 @@ pub fn validate_typed_array_create(
     writable: bool,
 ) -> Result<(Value, TypedArrayData), InterpError> {
     let view = crate::interp::obj_as_object(&target)
-        .and_then(|object| object.borrow().typed_array.clone())
+        .and_then(|object| object.borrow().typed_array().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "TypedArray constructor did not return a TypedArray",
@@ -1167,7 +1167,7 @@ pub fn coerce_typed_array_element(
         let primitive =
             interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
         let bigint = match primitive.data() {
-            ValueData::BigInt(value) => value.clone(),
+            ValueData::BigInt(value) => js_runtime::value::bigint_ref(value).clone(),
             ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
             ValueData::String(value) => js_runtime::value::JsBigInt::parse(value.as_str())
                 .ok_or_else(|| {
@@ -1262,7 +1262,7 @@ pub fn typed_array_object(
 ) -> Result<Value, InterpError> {
     let first = args.first().cloned().unwrap_or_else(Value::undefined);
     if let Some(buffer_object) = crate::interp::obj_as_object(&first)
-        .filter(|object| object.borrow().array_buffer.is_some())
+        .filter(|object| object.borrow().array_buffer().is_some())
         .cloned()
     {
         return typed_array_from_buffer(interp, module, kind, args, first, buffer_object);
@@ -1284,10 +1284,9 @@ pub fn typed_array_from_buffer(
     let bpe = kind.bytes_per_element();
     let storage = buffer_object
         .borrow()
-        .array_buffer
-        .as_ref()
-        .unwrap()
-        .clone();
+        .array_buffer()
+        .cloned()
+        .unwrap();
     let byte_offset = interp.to_index_value(
         module,
         args.get(1).cloned().unwrap_or_else(Value::undefined),
@@ -1450,7 +1449,7 @@ pub fn finish_typed_array_object(
         let mut data = object.borrow_mut();
         data.class = kind.class_name();
         data.proto = interp.typed_array_instance_prototype(kind);
-        data.typed_array = Some(view.clone());
+        data.set_typed_array(Some(view.clone()));
     }
     if !initial_values.is_empty() {
         for (index, value) in initial_values.into_iter().enumerate() {

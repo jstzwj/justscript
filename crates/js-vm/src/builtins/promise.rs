@@ -11,7 +11,7 @@ pub enum AwaitedPromise {
 
 pub fn promise_object(value: &Value) -> Option<JsObject> {
     match value.data() {
-        ValueData::Object(object) if object.borrow().promise.is_some() => Some(object.clone()),
+        ValueData::Object(object) if object.borrow().promise_slot().is_some() => Some(object.clone()),
         _ => None,
     }
 }
@@ -27,7 +27,7 @@ pub fn new_promise(interp: &Interpreter) -> JsObject {
         let mut object = promise.borrow_mut();
         object.proto = Some(interp.promise_prototype_value());
         object
-            .constructor_chain
+            .constructor_chain_mut()
             .push(js_runtime::object::ConstructorIdentity {
                 module_instance: None,
                 code: js_runtime::code::CodeId::NULL,
@@ -174,7 +174,7 @@ pub fn perform_promise_then_internal(
     };
     let state = {
         let mut object = promise.borrow_mut();
-        let data = object.promise.as_mut().unwrap();
+        let data = object.promise_slot_mut().unwrap();
         match &data.state {
             PromiseState::Pending => {
                 data.reactions.push(reaction.clone());
@@ -204,7 +204,7 @@ pub fn promise_pending(interp: &Interpreter) -> JsObject {
 
 pub fn promise_rejected(interp: &Interpreter, value: Value) -> Value {
     let promise = new_promise(interp);
-    promise.borrow_mut().promise.as_mut().unwrap().state = PromiseState::Rejected(value);
+    promise.borrow_mut().promise_slot_mut().unwrap().state = PromiseState::Rejected(value);
     Value::object(promise)
 }
 
@@ -212,7 +212,7 @@ pub fn promise_rejected(interp: &Interpreter, value: Value) -> Value {
 
 pub fn promise_result(value: &Value) -> Option<AwaitedPromise> {
     let promise = promise_object(value)?;
-    let state = promise.borrow().promise.as_ref().unwrap().state.clone();
+    let state = promise.borrow().promise_slot().unwrap().state.clone();
     Some(match state {
         PromiseState::Pending => AwaitedPromise::Pending,
         PromiseState::Fulfilled(value) => AwaitedPromise::Fulfilled(value),
@@ -223,7 +223,7 @@ pub fn promise_result(value: &Value) -> Option<AwaitedPromise> {
 pub fn settle_promise(interp: &mut Interpreter, promise: JsObject, rejected: bool, value: Value) {
     let reactions = {
         let mut object = promise.borrow_mut();
-        let data = object.promise.as_mut().expect("Promise object data");
+        let data = object.promise_slot_mut().expect("Promise object data");
         if !matches!(data.state, PromiseState::Pending) {
             return;
         }
@@ -290,7 +290,7 @@ pub fn resolve_promise(
         };
         let state = {
             let mut source = source.borrow_mut();
-            let data = source.promise.as_mut().unwrap();
+            let data = source.promise_slot_mut().unwrap();
             match &data.state {
                 PromiseState::Pending => {
                     data.reactions.push(reaction.clone());
@@ -452,10 +452,10 @@ pub fn promise_constructor(
     {
         let mut object_data = object.borrow_mut();
         object_data.class = "Promise";
-        object_data.promise = Some(PromiseData {
+        object_data.set_promise(Some(PromiseData {
             state: PromiseState::Pending,
             reactions: Vec::new(),
-        });
+        }));
     }
     let (fulfill, reject) = resolving_functions(interp, &object);
     if let Err(error) = interp.call_value(
@@ -552,7 +552,7 @@ pub fn promise_then(
     };
     let state = {
         let mut object = promise.borrow_mut();
-        let data = object.promise.as_mut().unwrap();
+        let data = object.promise_slot_mut().unwrap();
         match &data.state {
             PromiseState::Pending => {
                 data.reactions.push(reaction.clone());
@@ -1132,7 +1132,7 @@ pub fn register_await_reaction(
     };
     let state = {
         let mut object = promise.borrow_mut();
-        let data = object.promise.as_mut().unwrap();
+        let data = object.promise_slot_mut().unwrap();
         match &data.state {
             PromiseState::Pending => {
                 data.reactions.push(reaction.clone());

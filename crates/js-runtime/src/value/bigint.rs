@@ -659,3 +659,10 @@ impl JsBigInt {
         Some(Self::from_twos_complement(&out))
     }
 }
+
+// 阶段 6:BigInt 本体进入 GC 堆(Value 变体单指针化)。String 载荷无
+// GC 子引用,Trace 为空。
+impl crate::gc::Trace for JsBigInt {
+    fn trace(&self, _visitor: &mut dyn crate::gc::Visitor) {}
+}
+impl crate::gc::GcObject for JsBigInt {}

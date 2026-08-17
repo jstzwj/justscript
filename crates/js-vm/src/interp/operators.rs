@@ -49,7 +49,7 @@ impl Interpreter {
         // `%ObjectPrototype%` methods. Their only primitive conversion is the
         // `Object.prototype.toString` tag they would inherit ("[object
         // Generator]" / "[object AsyncGenerator]").
-        if let ValueData::Generator(g, _) = input.data() {
+        if let ValueData::Generator(g) = input.data() {
             let tag = if g.borrow().is_async {
                 "AsyncGenerator"
             } else {
@@ -603,7 +603,7 @@ pub(crate) enum ToPrimitiveHint {
 pub(crate) fn is_object_like(v: &ValueData) -> bool {
     matches!(
         v,
-        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _)
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..)
     )
 }
 
@@ -912,7 +912,7 @@ pub(crate) fn typeof_(a: Value) -> Value {
         ValueData::Symbol(_) => "symbol",
         ValueData::BigInt(_) => "bigint",
         ValueData::Object(_) => "object",
-        ValueData::Generator(_, _) => "object",
+        ValueData::Generator(..) => "object",
     };
     Value::string(s)
 }
@@ -928,10 +928,12 @@ pub(crate) fn eq_strict(a: Value, b: Value) -> bool {
         (Boolean(x), Boolean(y)) => x == y,
         (Null, Null) | (Undefined, Undefined) => true,
         (Object(x), Object(y)) => Gc::ptr_eq(x, y),
-        (Function(_, xo), Function(_, yo)) => Gc::ptr_eq(xo, yo),
-        (Generator(x, _), Generator(y, _)) => Gc::ptr_eq(x, y),
+        (Function(xo), Function(yo)) => {
+            Gc::ptr_eq(&unsafe { xo.as_immutable() }.object, &unsafe { yo.as_immutable() }.object)
+        }
+        (Generator(x), Generator(y)) => Gc::ptr_eq(x, y),
         (Symbol(x), Symbol(y)) => x.id == y.id,
-        (BigInt(x), BigInt(y)) => x == y,
+        (BigInt(x), BigInt(y)) => **x == **y,
         (Symbol(_), _) | (_, Symbol(_)) => false,
         _ => false,
     }
@@ -971,7 +973,7 @@ pub(crate) fn type_tag(v: &ValueData) -> TypeTag {
         String(_) => TypeTag::String,
         Symbol(_) => TypeTag::Symbol,
         BigInt(_) => TypeTag::BigInt,
-        Object(_) | Function(..) | Generator(_, _) => TypeTag::Object,
+        Object(_) | Function(..) | Generator(..) => TypeTag::Object,
     }
 }
 
@@ -1062,7 +1064,7 @@ pub(crate) fn bigint_eq_number(bigint_value: &Value, y: f64) -> bool {
     if y == 0.0 {
         return b.is_zero();
     }
-    b == &integer_f64_to_bigint(y)
+    **b == integer_f64_to_bigint(y)
 }
 
 /// Reduce a finite, integer-valued f64 to its EXACT BigInt value by decomposing
@@ -1137,7 +1139,7 @@ pub(crate) enum CmpNum {
 /// ToNumber; a Symbol throws (it is never a valid numeric operand).
 pub(crate) fn cmp_num(v: &Value, big_mode: bool) -> Result<CmpNum, InterpError> {
     Ok(match v.data() {
-        ValueData::BigInt(b) => CmpNum::Big(b.clone()),
+        ValueData::BigInt(b) => CmpNum::Big(js_runtime::value::bigint_ref(b).clone()),
         ValueData::Number(n) => CmpNum::Num(*n),
         ValueData::Integer(i) => CmpNum::Num(*i as f64),
         ValueData::String(s) => {
@@ -1226,10 +1228,10 @@ pub(crate) fn to_string(v: &Value) -> String {
         ValueData::String(s) => s.as_str().to_string(),
         ValueData::Symbol(symbol) => format!(
             "Symbol({})",
-            symbol.description.as_deref().unwrap_or_default()
+            symbol.description_text().as_deref().unwrap_or_default().to_string()
         ),
         ValueData::BigInt(b) => b.0.clone(),
-        ValueData::Generator(g, _) => {
+        ValueData::Generator(g) => {
             let tag = if g.borrow().is_async {
                 "AsyncGenerator"
             } else {
@@ -1239,7 +1241,7 @@ pub(crate) fn to_string(v: &Value) -> String {
         }
         ValueData::Object(o) => {
             let b = o.borrow();
-            if b.is_exotic_array {
+            if b.is_exotic_array() {
                 // Array.prototype.toString === join(",") of elements. Dense
                 // arrays read straight from the element vector; dictionary
                 // arrays walk `properties` (holes/absent join as "").

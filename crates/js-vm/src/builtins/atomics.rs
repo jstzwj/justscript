@@ -15,7 +15,7 @@ pub fn atomics_validate_typed_array(
     let _ = interp;
     let _ = modules;
     let data = crate::interp::obj_as_object(typed_array)
-        .and_then(|o| o.borrow().typed_array.clone())
+        .and_then(|o| o.borrow().typed_array().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value("Atomics operand is not a typed array"))
         })?;
@@ -175,7 +175,7 @@ pub fn atomics_to_bigint_u64(
 ) -> Result<u64, InterpError> {
     let primitive = interp.to_primitive(modules, value, crate::interp::ToPrimitiveHint::Number)?;
     let bigint = match primitive.data() {
-        ValueData::BigInt(value) => value.clone(),
+        ValueData::BigInt(value) => js_runtime::value::bigint_ref(value).clone(),
         ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
         ValueData::Integer(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
         ValueData::Number(value) if value.is_finite() && value.fract() == 0.0 => {
@@ -202,7 +202,7 @@ pub fn atomics_to_bigint_u64(
 /// The signed 64-bit payload of a BigInt64 value read from a typed array.
 pub fn bigint_value_u64(value: &Value) -> u64 {
     match value.data() {
-        ValueData::BigInt(value) => value.low_u64(),
+        ValueData::BigInt(value) => js_runtime::value::bigint_ref(value).low_u64(),
         _ => 0,
     }
 }
@@ -784,7 +784,7 @@ impl AtomicsWaitAsyncResult {
                 Some(p) => p,
                 None => {
                     let p = new_promise(interp);
-                    p.borrow_mut().promise.as_mut().unwrap().state =
+                    p.borrow_mut().promise_slot_mut().unwrap().state =
                         PromiseState::Fulfilled(Value::string(status));
                     p
                 }

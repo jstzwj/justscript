@@ -430,7 +430,7 @@ pub fn regexp_slot_getter(
         )));
     }
     if let ValueData::Object(object) = this.data() {
-        if let Some(regexp) = &object.borrow().regexp {
+        if let Some(regexp) = &object.borrow().regexp() {
             let flags = &regexp.flags;
             return Ok(match field {
                 RegExpSlotField::Source => Value::string(if regexp.pattern.is_empty() {
@@ -502,7 +502,7 @@ pub fn regexp_flags_getter(
 /// Read a boolean flag property off a RegExp object.
 pub fn regex_flag(obj: &Value, name: &str) -> bool {
     if let ValueData::Object(object) = obj.data() {
-        if let Some(regexp) = &object.borrow().regexp {
+        if let Some(regexp) = &object.borrow().regexp() {
             return match name {
                 "global" => regexp.flags.contains('g'),
                 "hasIndices" => regexp.flags.contains('d'),
@@ -762,7 +762,7 @@ pub fn regexp_object(
         let mut data = object.borrow_mut();
         data.class = "RegExp";
         data.proto = prototype;
-        data.regexp = Some(js_runtime::object::RegExpData { pattern, flags });
+        data.set_regexp(Some(js_runtime::object::RegExpData { pattern, flags }));
         data.insert_string_property(
             "lastIndex".into(),
             PropertyDescriptor::Data {
@@ -781,7 +781,7 @@ pub fn regexp_object(
 /// Extract source+flags from a RegExp object and compile.
 pub fn compile_regex_obj(obj: &Value) -> Option<crate::regex::RegexProgram> {
     if let ValueData::Object(object) = obj.data() {
-        if let Some(regexp) = &object.borrow().regexp {
+        if let Some(regexp) = &object.borrow().regexp() {
             return crate::regex::compile_js_string(&regexp.pattern, &regexp.flags).ok();
         }
     }
@@ -835,7 +835,7 @@ pub fn regexp_builtin_exec(
     )>,
     InterpError,
 > {
-    let has_matcher = obj_as_object(this).is_some_and(|object| object.borrow().regexp.is_some());
+    let has_matcher = obj_as_object(this).is_some_and(|object| object.borrow().regexp().is_some());
     if !has_matcher {
         return Err(InterpError::Throw(type_error_value(
             "RegExp.prototype.exec requires a RegExp receiver",
@@ -1056,7 +1056,7 @@ pub fn regexp_groups(
     let object = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = object.borrow_mut();
-        data.explicit_null_prototype = true;
+        data.set_explicit_null_prototype(true);
         for name in program.capture_names() {
             let value = program
                 .matched_named_group(matched, name)
@@ -1097,7 +1097,7 @@ pub fn regexp_indices(
         let object = js_runtime::object::ObjectData::new_handle();
         {
             let mut data = object.borrow_mut();
-            data.explicit_null_prototype = true;
+            data.set_explicit_null_prototype(true);
             for name in program.capture_names() {
                 let value = program
                     .matched_named_group(matched, name)
@@ -1328,13 +1328,13 @@ pub fn regexp_symbol_match_all(
         let mut data = iterator.borrow_mut();
         data.class = "RegExp String Iterator";
         data.proto = interp.regexp_string_iterator_prototype();
-        data.regexp_string_iterator = Some(js_runtime::object::RegExpStringIteratorData {
+        data.set_regexp_string_iterator(Some(js_runtime::object::RegExpStringIteratorData {
             regexp: matcher,
             string: input,
             global,
             unicode,
             done: false,
-        });
+        }));
     }
     Ok(NativeResult::Value(Value::object(iterator)))
 }
@@ -1349,8 +1349,8 @@ pub fn regexp_string_iterator_next(
         .ok_or_else(|| InterpError::Throw(type_error_value("invalid RegExp string iterator")))?;
     let state = iterator
         .borrow()
-        .regexp_string_iterator
-        .clone()
+        .regexp_string_iterator()
+        .cloned()
         .ok_or_else(|| InterpError::Throw(type_error_value("invalid RegExp string iterator")))?;
     if state.done {
         return Ok(NativeResult::Value(crate::interp::iter_result(
@@ -1363,8 +1363,7 @@ pub fn regexp_string_iterator_next(
     if result.is_null() {
         iterator
             .borrow_mut()
-            .regexp_string_iterator
-            .as_mut()
+            .regexp_string_iterator_mut()
             .unwrap()
             .done = true;
         return Ok(NativeResult::Value(crate::interp::iter_result(
@@ -1380,8 +1379,7 @@ pub fn regexp_string_iterator_next(
     if !state.global {
         iterator
             .borrow_mut()
-            .regexp_string_iterator
-            .as_mut()
+            .regexp_string_iterator_mut()
             .unwrap()
             .done = true;
         return Ok(NativeResult::Value(crate::interp::iter_result(

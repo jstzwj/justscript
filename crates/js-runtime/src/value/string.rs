@@ -327,9 +327,10 @@ mod tests {
 
     #[test]
     fn value_size_after_string_gc() {
-        // 阶段 4 验收点:Value 从 64B 缩到 32B(String/Symbol 指针化后,
-        // 最大变体 BigInt(String)=24B + tag)。
-        assert_eq!(std::mem::size_of::<crate::value::Value>(), 24);
+        // 阶段 4:64B→24B(String/Symbol 指针化)。阶段 6:24B→16B
+        // (Function/Generator 去冗余句柄、Symbol 描述移表、BigInt Gc 化,
+        // 全部变体单指针化)。
+        assert_eq!(std::mem::size_of::<crate::value::Value>(), 16);
     }
 
     #[test]

@@ -215,7 +215,7 @@ impl Builtin {
             JSON_IS_RAW_JSON => {
                 return Ok(NativeResult::Value(Value::boolean(
                     crate::interp::obj_as_object(args.first().unwrap_or(&Value::undefined()))
-                        .is_some_and(|object| object.borrow().is_raw_json),
+                        .is_some_and(|object| object.borrow().is_raw_json()),
                 )))
             }
             REGEXP_LEGACY_GETTER => return regexp_legacy_getter(interp, &this, _f),
@@ -228,7 +228,7 @@ impl Builtin {
                     .and_then(crate::interp::obj_as_object)
                     .is_some_and(|object| {
                         let object = object.borrow();
-                        object.typed_array.is_some() || object.data_view.is_some()
+                        object.typed_array().is_some() || object.data_view().is_some()
                     }),
             ),
             ARRAY_BUFFER_SPECIES => this,
@@ -559,7 +559,7 @@ impl Builtin {
                 let receiver = interp.to_object(&this)?;
                 let v = match receiver.data() {
                     ValueData::Object(o) => {
-                        o.borrow().primitive_slot.as_ref().map(|s| s.value.clone())
+                        o.borrow().primitive_slot().map(|s| s.value.clone())
                     }
                     _ => None,
                 };
@@ -599,7 +599,7 @@ impl Builtin {
                 let prim = match receiver.data() {
                     ValueData::Object(o) => o
                         .borrow()
-                        .primitive_slot
+                        .primitive_slot()
                         .as_ref()
                         .map(|s| s.value.clone())
                         .unwrap_or(receiver.clone()),
@@ -627,9 +627,9 @@ impl Builtin {
                     // Base 10 is the stored canonical signed decimal; any other
                     // base is pure-integer radix conversion (never via f64).
                     if radix == 10 {
-                        bi.0.clone()
+                        js_runtime::value::bigint_ref(bi).0.clone()
                     } else {
-                        bi.to_radix(radix as u32)
+                        js_runtime::value::bigint_ref(bi).to_radix(radix as u32)
                     }
                 } else {
                     unreachable!("this_wrapper_value(BigInt) yielded a non-BigInt")
@@ -648,8 +648,8 @@ impl Builtin {
                 let ValueData::Symbol(symbol) = s.data() else {
                     unreachable!("ThisSymbolValue yielded a non-Symbol")
                 };
-                match &symbol.description {
-                    Some(description) => Value::string(description.as_str()),
+                match symbol.description_text() {
+                    Some(description) => Value::string(description),
                     None => Value::undefined(),
                 }
             }

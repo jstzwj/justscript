@@ -181,7 +181,7 @@ pub fn builtin_method_id(this: &Value, name: &str) -> Option<u16> {
             "valueOf" => SYMBOL_PROTO_VALUE_OF,
             _ => return None,
         }),
-        ValueData::Object(o) if o.borrow().is_exotic_array => Some(match name {
+        ValueData::Object(o) if o.borrow().is_exotic_array() => Some(match name {
             "push" => ARR_PUSH,
             "pop" => ARR_POP,
             "shift" => ARR_SHIFT,
@@ -748,12 +748,12 @@ pub(crate) fn construct_builtin(
     if native == DATA_VIEW_CTOR {
         let buffer = args.first().cloned().unwrap_or_else(Value::undefined);
         let buffer_object = crate::interp::obj_as_object(&buffer)
-            .filter(|object| object.borrow().array_buffer.is_some())
+            .filter(|object| object.borrow().array_buffer().is_some())
             .cloned()
             .ok_or_else(|| {
                 InterpError::Throw(type_error_value("DataView buffer is not an ArrayBuffer"))
             })?;
-        let storage = buffer_object.borrow().array_buffer.clone().unwrap();
+        let storage = buffer_object.borrow().array_buffer().cloned().unwrap();
         let byte_offset = match args.get(1) {
             Some(value) => interp.to_index_value(modules, value.clone())?,
             None => 0,
@@ -782,12 +782,12 @@ pub(crate) fn construct_builtin(
             let mut data = object.borrow_mut();
             data.class = "DataView";
             data.proto = interp.data_view_prototype();
-            data.data_view = Some(js_runtime::object::DataViewData {
+            data.set_data_view(Some(js_runtime::object::DataViewData {
                 viewed_buffer: buffer_object,
                 storage,
                 byte_offset,
                 fixed_byte_length,
-            });
+            }));
         }
         return Ok(Some(Value::object(object)));
     }
@@ -797,7 +797,7 @@ pub(crate) fn construct_builtin(
         {
             let mut data = object.borrow_mut();
             data.class = "Date";
-            data.date_value = Some(value);
+            data.set_date_value(Some(value));
             let prototype = crate::interp::get_property(callee, &Value::string("prototype"));
             data.proto = obj_as_object(&prototype).cloned().map(Value::object);
         }
@@ -1116,10 +1116,10 @@ pub(crate) fn construct_builtin(
         b.proto = proto;
         // The [[XxxData]] internal slot — non-reflectable, family-branded.
         let primitive = primitive.unwrap();
-        b.primitive_slot = Some(js_runtime::object::PrimitiveSlot {
+        b.set_primitive_slot(Some(js_runtime::object::PrimitiveSlot {
             brand: brand_for_class(class).expect("construct_builtin: known family"),
             value: primitive.clone(),
-        });
+        }));
         if let ValueData::String(string) = primitive.data() {
             for (index, code_unit) in string.code_units().iter().enumerate() {
                 b.insert_string_property(
@@ -2319,7 +2319,7 @@ pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Valu
         ValueData::Null | ValueData::Undefined => Err(InterpError::Throw(type_error_value(
             "Cannot convert undefined or null to object",
         ))),
-        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(_, _) => {
+        ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..) => {
             Ok(value.clone())
         }
         ValueData::Integer(i) => Ok(box_primitive(
@@ -2348,7 +2348,7 @@ pub fn to_object(value: &Value, realm: &js_runtime::realm::Realm) -> Result<Valu
         )),
         ValueData::BigInt(b) => Ok(box_primitive(
             "BigInt",
-            Value::bigint(b.clone()),
+            Value::bigint(js_runtime::value::bigint_ref(b).clone()),
             Vec::new(),
             wrapper_proto(realm, "BigInt"),
         )),
@@ -2407,10 +2407,10 @@ fn box_primitive(
         b.class = class;
         b.proto = proto;
         // The [[XxxData]] internal slot — non-reflectable, family-branded.
-        b.primitive_slot = Some(js_runtime::object::PrimitiveSlot {
+        b.set_primitive_slot(Some(js_runtime::object::PrimitiveSlot {
             brand: brand_for_class(class).expect("box_primitive: known family"),
             value: primitive,
-        });
+        }));
         for (name, descriptor) in indexed {
             b.insert_string_property(name, descriptor);
         }
@@ -2534,7 +2534,7 @@ mod to_object_tests {
         assert_eq!(b.class, "Number");
         // The [[NumberData]] internal slot is NON-reflectable: not a property.
         assert!(b.properties.get("[[PrimitiveValue]]").is_none());
-        let pv_int = b.primitive_slot.as_ref().map(|slot| {
+        let pv_int = b.primitive_slot().map(|slot| {
             assert_eq!(slot.brand, js_runtime::object::PrimitiveBrand::Number);
             match slot.value.data() {
                 ValueData::Integer(i) => Some(*i),

@@ -1,20 +1,12 @@
-//! Objects: the heap representation + property storage + hidden classes.
+//! Objects: the heap representation + property storage.
 //!
-//! The design follows V8's *hidden class* (a.k.a. *shape*) approach:
-//! - a [`Shape`] describes which property names map to which slots,
-//! - objects with the same property-layout sequence share the same shape,
-//! - [`ObjectData`] stores the actual values in a flat slot vector, falling
-//!   back to a by-name dictionary when the shape chain would grow unboundedly
-//!   (the "dictionary mode").
-//!
-//! **Skeleton state:** shapes and slots are defined but only the dictionary
-//! path is wired up; the shape-transition tree and inline caches are TODO.
+//! 属性存储是 by-name 字典(`properties`)。曾计划的 hidden-class(shape)
+//! 路线未接线即移除(阶段 6 冷热拆分时清理死骨架);引擎实测的收益来自
+//! 属性访问快路径(见 js-vm object_ops)而非 shape 共享。
 
 pub mod property;
-pub mod shape;
 
 pub use property::{Attribute, PropertyDescriptor, PropertyKey};
-pub use shape::{Shape, ShapeProperty, ShapeTransition};
 
 mod promise;
 pub use promise::*;
@@ -255,36 +247,25 @@ pub struct RegExpData {
     pub flags: String,
 }
 
-/// The concrete object payload.
+/// 热布局位段:高频读的布尔标志(快路径每属性访问都查
+/// is_exotic_array,合并进一个 u8 避免散布的 bool 字段)。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ObjectFlags(u8);
+impl ObjectFlags {
+    const EXOTIC_ARRAY: u8 = 1 << 0;
+    const CALLABLE: u8 = 1 << 1;
+    const NON_EXTENSIBLE: u8 = 1 << 2;
+    const EXPLICIT_NULL_PROTO: u8 = 1 << 3;
+    const WEAK_REF_BRAND: u8 = 1 << 4;
+    const IS_RAW_JSON: u8 = 1 << 5;
+}
+
+/// 冷槽:全部 exotic 数据槽(某一时刻普通对象一个都不带,而它们以
+/// `Option<T>` 内联形式把 ObjectData 撑到 1264B —— payload 密集负载
+/// (Splay 76 万活对象)的 major/带宽成本被放大 ~6×)。整体装进单个
+/// `Option<Box<..>>`(普通对象 8B,exotic 对象一次 Box 分配)。
 #[derive(Debug, Default)]
-pub struct ObjectData {
-    /// Hidden class / shape describing the fast-path property layout.
-    pub shape: Option<Shape>,
-    /// Fast-path values, indexed by the shape's slot order.
-    pub slots: Vec<Value>,
-    /// Dense array-element storage (fast path). `Some` only on Array exotic
-    /// objects in "dense mode": canonical indices `0..len` live here and are
-    /// NOT mirrored in `properties`; a deleted index keeps its slot as the
-    /// private [`crate::value::Value::array_hole`] sentinel. `elements.len()`
-    /// always equals the array `length`. Dictionary-mode arrays (`None`) keep
-    /// using `properties` exactly as before. The two modes compose: lookups
-    /// consult `elements` first, then fall back to `properties`, so legacy
-    /// direct-map mutations remain observable.
-    pub elements: Option<Vec<Value>>,
-    /// Slow-path / dictionary-mode properties, used when an object transitions
-    /// to "dictionary mode" or stores accessors / non-standard attributes.
-    pub properties: std::collections::HashMap<String, PropertyDescriptor>,
-    /// Insertion order of string property names, mirroring the spec's
-    /// `[[OwnPropertyKeys]]` ordering for ordinary objects (array indices first
-    /// in numeric order, then string keys in creation order, then symbols in
-    /// creation order). Populated on every `insert_string_property` call; for
-    /// legacy callers that mutate `properties` directly, readers fall back to a
-    /// best-effort deterministic ordering.
-    pub property_order: Vec<String>,
-    /// Insertion order of symbol ids, mirroring the spec's symbol-key ordering
-    /// (creation order). Mirrors `property_order` for symbol keys.
-    pub symbol_order: Vec<u64>,
-    pub symbol_properties: std::collections::HashMap<u64, PropertyDescriptor>,
+pub struct ExoticSlots {
     /// Private fields/methods/accessors, intentionally outside ordinary own
     /// property storage so reflection and string/symbol property operations
     /// cannot observe them.
@@ -292,24 +273,11 @@ pub struct ObjectData {
     /// Private methods/accessors created once during class evaluation and
     /// installed at that class's base/derived instance-initialization boundary.
     pub private_instance_elements: std::collections::HashMap<PrivateName, PropertyDescriptor>,
-    /// The internal prototype (`[[Prototype]]`), or `None` for the null proto.
-    pub proto: Option<Value>,
-    /// Distinguishes `Object.create(null)` from ordinary objects whose
-    /// intrinsic Object prototype is still represented by VM fallback logic.
-    pub explicit_null_prototype: bool,
-    /// The object's class name (`[[Class]]`), e.g. `"Object"`, `"Array"`.
-    pub class: &'static str,
-    /// True for exotic objects such as arrays, functions, etc.
-    pub is_exotic_array: bool,
-    /// True for callable objects.
-    pub callable: bool,
     /// The ECMAScript function object's `[[Realm]]`. Present only on callable
     /// objects and shared by every clone of the corresponding `JsFunction`
     /// through this stable object handle. Native and bytecode calls use it to
     /// select the callee's Realm Record rather than the caller's realm.
     pub function_realm: Option<crate::code::RealmId>,
-    /// Ordinary objects start extensible; namespace objects set this false.
-    pub non_extensible: bool,
     /// Sorted live bindings exposed by a Module Namespace Exotic Object.
     /// Presence identifies the exotic object; namespace objects have a null
     /// prototype and are non-extensible at the VM object-operation boundary.
@@ -328,30 +296,21 @@ pub struct ObjectData {
     pub iterator_record: Option<crate::value::IteratorRecord>,
     /// The non-reflectable primitive internal slot (`[[XxxData]]`) of a
     /// primitive wrapper object, tagged by [`PrimitiveBrand`]. Invisible to
-    /// property enumeration and `[]` access (so
-    /// `Object.getOwnPropertyNames(new Number(1))` is empty); read only by the
-    /// family's prototype methods (`Number.prototype.valueOf` etc.) via the
-    /// brand-checked `ThisXxxValue` abstraction.
+    /// property enumeration and `[]` access; read only by the family's
+    /// prototype methods via the brand-checked `ThisXxxValue` abstraction.
     pub primitive_slot: Option<PrimitiveSlot>,
-    /// `[[DateValue]]` in milliseconds since the ECMAScript epoch. This is a
-    /// true internal slot: `None` means the receiver is not a Date object;
-    /// `Some(NaN)` is the valid-but-invalid-time state carried by
-    /// `new Date(NaN)`. `%DatePrototype%` intentionally has no such slot.
+    /// `[[DateValue]]` in milliseconds since the ECMAScript epoch (`None` =
+    /// not a Date object; `Some(NaN)` = valid-but-invalid-time).
     pub date_value: Option<f64>,
     /// `[[OriginalSource]]` and `[[OriginalFlags]]` for RegExp instances.
     pub regexp: Option<RegExpData>,
     /// Temporal's specification values are backed by the maintained
-    /// `temporal_rs` algorithms, never by ordinary JS properties. Brand checks
-    /// inspect this slot so reflection cannot forge or observe Temporal state.
+    /// `temporal_rs` algorithms. Brand checks inspect this slot so reflection
+    /// cannot forge or observe Temporal state.
     pub temporal: Option<TemporalValue>,
     /// `[[WeakRefTarget]]`. `None` after the tracing GC clears the weak edge
     /// (target died) — `deref()` then returns `undefined`. Non-reflectable.
     pub weak_ref_target: Option<Value>,
-    /// Real WeakRef brand, independent of `weak_ref_target`: stays `true`
-    /// after the GC clears the target, so `deref` distinguishes "not a
-    /// WeakRef → TypeError" from "target collected → undefined" (`class`
-    /// cannot serve: the prototype object also carries class "WeakRef").
-    pub weak_ref_brand: bool,
     /// `[[CleanupCallback]]` plus `[[Cells]]` for FinalizationRegistry.
     pub finalization_registry: Option<FinalizationRegistryData>,
     /// Map/Set ordered data. This is a true internal slot, never an ordinary
@@ -376,29 +335,153 @@ pub struct ObjectData {
     /// Byte-oriented view state, present only on DataView instances.
     pub data_view: Option<DataViewData>,
     /// `%AsyncFromSyncIterator%` internal slot: the SYNCHRONOUS `IteratorRecord`
-    /// this async-from-sync iterator wrapper adapts (ECMA-262 25.1.4.2
-    /// `CreateAsyncFromSyncIterator`). Present only on wrapper objects whose
-    /// `[[Prototype]]` is `%AsyncFromSyncIteratorPrototype%`; the prototype's
-    /// `next`/`return`/`throw` read this slot off `this` to build the
-    /// `AsyncFromSyncIteratorContinuation` promise.
+    /// this async-from-sync iterator wrapper adapts. Present only on wrapper
+    /// objects whose `[[Prototype]]` is `%AsyncFromSyncIteratorPrototype%`.
     pub async_from_sync: Option<Box<crate::value::IteratorRecord>>,
     /// `[[DisposableResourceStack]]` + `[[Disposed]]` for DisposableStack
     /// instances (ECMA-262 §27.3.1). `None` on non-DisposableStack objects.
     pub disposable_stack: Option<DisposableStackData>,
-    /// `[[DisposableResourceStack]]` + `[[Disposed]]` for AsyncDisposableStack
-    /// instances (§27.4.1). A SEPARATE field from `disposable_stack` so the two
-    /// families brand-check independently (`use.call(asyncStack)` throws).
+    /// Same for AsyncDisposableStack instances (§27.4.1). A SEPARATE field
+    /// from `disposable_stack` so the two families brand-check independently.
     pub async_disposable_stack: Option<DisposableStackData>,
     /// `[[ShadowRealm]]` for ShadowRealm instances (§29.8.1): the captured
     /// child `RealmContext`. `None` on non-ShadowRealm objects.
     pub shadow_realm: Option<ShadowRealmData>,
     /// Constructor and inherited constructors used by `instanceof`.
     pub constructor_chain: Vec<ConstructorIdentity>,
-    /// `[[IsRawJSON]]` (ES2025 JSON.rawJSON): this (null-prototype, frozen)
-    /// object serializes verbatim as its `rawJSON` string — even inside
-    /// contexts where the raw text would otherwise be unreachable, such as a
-    /// BigInt embedded via a stringify replacer.
-    pub is_raw_json: bool,
+}
+
+/// The concrete object payload. 热字段只保留属性存储/原型/类名/标志位
+/// (普通对象 ≈216B);全部 exotic 数据槽在 [`ObjectData::cold`]
+/// (`Option<Box<ExoticSlots>>`)。
+#[derive(Debug, Default)]
+pub struct ObjectData {
+    /// Dense array-element storage (fast path). `Some` only on Array exotic
+    /// objects in "dense mode": canonical indices `0..len` live here and are
+    /// NOT mirrored in `properties`; a deleted index keeps its slot as the
+    /// private [`crate::value::Value::array_hole`] sentinel. `elements.len()`
+    /// always equals the array `length`. Dictionary-mode arrays (`None`) keep
+    /// using `properties` exactly as before.
+    pub elements: Option<Vec<Value>>,
+    /// Slow-path / dictionary-mode properties, used when an object transitions
+    /// to "dictionary mode" or stores accessors / non-standard attributes.
+    pub properties: std::collections::HashMap<String, PropertyDescriptor>,
+    /// Insertion order of string property names, mirroring the spec's
+    /// `[[OwnPropertyKeys]]` ordering for ordinary objects.
+    pub property_order: Vec<String>,
+    /// Insertion order of symbol ids, mirroring the spec's symbol-key ordering.
+    pub symbol_order: Vec<u64>,
+    pub symbol_properties: std::collections::HashMap<u64, PropertyDescriptor>,
+    /// Private fields/methods/accessors, intentionally outside ordinary own
+    /// property storage so reflection and string/symbol property operations
+    /// cannot observe them.
+    pub private_elements: std::collections::HashMap<PrivateName, PropertyDescriptor>,
+    /// Private methods/accessors created once during class evaluation and
+    /// installed at that class's base/derived instance-initialization boundary.
+    pub private_instance_elements: std::collections::HashMap<PrivateName, PropertyDescriptor>,
+    /// The internal prototype (`[[Prototype]]`), or `None` for the null proto.
+    pub proto: Option<Value>,
+    /// The object's class name (`[[Class]]`), e.g. `"Object"`, `"Array"`.
+    pub class: &'static str,
+    /// 热布尔标志位段(见 [`ObjectFlags`])。
+    pub flags: ObjectFlags,
+    /// 全部 exotic 数据槽(惰性物化:普通对象恒 None)。
+    pub cold: Option<Box<ExoticSlots>>,
+}
+
+/// 生成 ExoticSlots 槽访问器对(读 `f()` / 写 `set_f`),全部经
+/// `cold` 的 Option 链。读 None 冷槽返回 None/默认;写 None 冷槽先物化。
+macro_rules! cold_slot {
+    ($getter:ident, $mut_getter:ident, $setter:ident, $field:ident, $ty:ty) => {
+        pub fn $getter(&self) -> Option<&$ty> {
+            self.cold.as_ref()?.$field.as_ref()
+        }
+        pub fn $mut_getter(&mut self) -> Option<&mut $ty> {
+            self.cold.as_mut()?.$field.as_mut()
+        }
+        pub fn $setter(&mut self, value: Option<$ty>) {
+            self.cold_mut().$field = value;
+        }
+    };
+}
+
+impl ObjectData {
+    cold_slot!(function_realm, function_realm_mut, set_function_realm, function_realm, crate::code::RealmId);
+    cold_slot!(module_namespace_slot, module_namespace_slot_mut, set_module_namespace, module_namespace, BTreeMap<String, crate::value::Cell>);
+    cold_slot!(deferred_module, deferred_module_mut, set_deferred_module, deferred_module, usize);
+    cold_slot!(promise_slot, promise_slot_mut, set_promise, promise, PromiseData);
+    cold_slot!(proxy, proxy_mut, set_proxy, proxy, ProxyData);
+    cold_slot!(arguments, arguments_mut, set_arguments, arguments, Rc<ArgumentsData>);
+    cold_slot!(iterator_record, iterator_record_mut, set_iterator_record, iterator_record, crate::value::IteratorRecord);
+    cold_slot!(primitive_slot, primitive_slot_mut, set_primitive_slot, primitive_slot, PrimitiveSlot);
+    cold_slot!(date_value, date_value_mut, set_date_value, date_value, f64);
+    cold_slot!(regexp, regexp_mut, set_regexp, regexp, RegExpData);
+    cold_slot!(temporal, temporal_mut, set_temporal, temporal, TemporalValue);
+    cold_slot!(weak_ref_target, weak_ref_target_mut, set_weak_ref_target, weak_ref_target, Value);
+    cold_slot!(finalization_registry, finalization_registry_mut, set_finalization_registry, finalization_registry, FinalizationRegistryData);
+    cold_slot!(collection, collection_mut, set_collection, collection, CollectionData);
+    cold_slot!(iterator, iterator_mut, set_iterator, iterator, IteratorData);
+    cold_slot!(regexp_string_iterator, regexp_string_iterator_mut, set_regexp_string_iterator, regexp_string_iterator, RegExpStringIteratorData);
+    cold_slot!(iterator_helper, iterator_helper_mut, set_iterator_helper, iterator_helper, IteratorHelperData);
+    cold_slot!(wrapped_iterator, wrapped_iterator_mut, set_wrapped_iterator, wrapped_iterator, WrappedIteratorData);
+    cold_slot!(array_buffer, array_buffer_mut, set_array_buffer, array_buffer, ArrayBufferStore);
+    cold_slot!(typed_array, typed_array_mut, set_typed_array, typed_array, TypedArrayData);
+    cold_slot!(data_view, data_view_mut, set_data_view, data_view, DataViewData);
+    cold_slot!(async_from_sync, async_from_sync_mut, set_async_from_sync, async_from_sync, Box<crate::value::IteratorRecord>);
+    cold_slot!(disposable_stack, disposable_stack_mut, set_disposable_stack, disposable_stack, DisposableStackData);
+    cold_slot!(async_disposable_stack, async_disposable_stack_mut, set_async_disposable_stack, async_disposable_stack, DisposableStackData);
+    cold_slot!(shadow_realm, shadow_realm_mut, set_shadow_realm, shadow_realm, ShadowRealmData);
+
+    /// 冷槽可变引用(惰性物化)。
+    pub fn cold_mut(&mut self) -> &mut ExoticSlots {
+        self.cold.get_or_insert_with(Box::default)
+    }
+
+    /// Constructor chain(`instanceof` 用,Vec 而非 Option)。
+    pub fn constructor_chain(&self) -> &[ConstructorIdentity] {
+        self.cold.as_ref().map_or(&[], |c| c.constructor_chain.as_slice())
+    }
+    pub fn constructor_chain_mut(&mut self) -> &mut Vec<ConstructorIdentity> {
+        &mut self.cold_mut().constructor_chain
+    }
+
+    // ---- flags 位段访问 ----
+    pub fn is_exotic_array(&self) -> bool {
+        self.flags.0 & ObjectFlags::EXOTIC_ARRAY != 0
+    }
+    pub fn set_is_exotic_array(&mut self, v: bool) {
+        if v { self.flags.0 |= ObjectFlags::EXOTIC_ARRAY } else { self.flags.0 &= !ObjectFlags::EXOTIC_ARRAY }
+    }
+    pub fn callable(&self) -> bool {
+        self.flags.0 & ObjectFlags::CALLABLE != 0
+    }
+    pub fn set_callable(&mut self, v: bool) {
+        if v { self.flags.0 |= ObjectFlags::CALLABLE } else { self.flags.0 &= !ObjectFlags::CALLABLE }
+    }
+    pub fn non_extensible(&self) -> bool {
+        self.flags.0 & ObjectFlags::NON_EXTENSIBLE != 0
+    }
+    pub fn set_non_extensible(&mut self, v: bool) {
+        if v { self.flags.0 |= ObjectFlags::NON_EXTENSIBLE } else { self.flags.0 &= !ObjectFlags::NON_EXTENSIBLE }
+    }
+    pub fn explicit_null_prototype(&self) -> bool {
+        self.flags.0 & ObjectFlags::EXPLICIT_NULL_PROTO != 0
+    }
+    pub fn set_explicit_null_prototype(&mut self, v: bool) {
+        if v { self.flags.0 |= ObjectFlags::EXPLICIT_NULL_PROTO } else { self.flags.0 &= !ObjectFlags::EXPLICIT_NULL_PROTO }
+    }
+    pub fn weak_ref_brand(&self) -> bool {
+        self.flags.0 & ObjectFlags::WEAK_REF_BRAND != 0
+    }
+    pub fn set_weak_ref_brand(&mut self, v: bool) {
+        if v { self.flags.0 |= ObjectFlags::WEAK_REF_BRAND } else { self.flags.0 &= !ObjectFlags::WEAK_REF_BRAND }
+    }
+    pub fn is_raw_json(&self) -> bool {
+        self.flags.0 & ObjectFlags::IS_RAW_JSON != 0
+    }
+    pub fn set_is_raw_json(&mut self, v: bool) {
+        if v { self.flags.0 |= ObjectFlags::IS_RAW_JSON } else { self.flags.0 &= !ObjectFlags::IS_RAW_JSON }
+    }
 }
 
 impl ObjectData {
@@ -426,9 +509,9 @@ impl ObjectData {
     ) -> JsObject {
         let mut object = ObjectData::new();
         object.class = "Module";
-        object.module_namespace = Some(exports);
-        object.deferred_module = deferred_module;
-        object.non_extensible = true;
+        object.set_module_namespace(Some(exports));
+        object.set_deferred_module(deferred_module);
+        object.set_non_extensible(true);
         object.symbol_properties.insert(
             crate::value::JsSymbol::to_string_tag().id,
             PropertyDescriptor::Data {
@@ -446,10 +529,10 @@ impl ObjectData {
     pub fn promise() -> JsObject {
         let mut object = ObjectData::new();
         object.class = "Promise";
-        object.promise = Some(PromiseData {
+        object.set_promise(Some(PromiseData {
             state: PromiseState::Pending,
             reactions: Vec::new(),
-        });
+        }));
         Gc::new(object)
     }
 
@@ -473,7 +556,7 @@ impl ObjectData {
         // regenerates from the vector). Non-default attributes or accessors
         // degrade to dictionary mode first so the descriptor lands in
         // `properties` exactly as before.
-        if self.is_exotic_array {
+        if self.is_exotic_array() {
             if let Some(index) = canonical_array_index(&name) {
                 let default_data = matches!(
                     &descriptor,
@@ -578,7 +661,7 @@ impl ObjectData {
         if previous.is_some() {
             self.property_order.retain(|candidate| candidate != name);
         }
-        if self.is_exotic_array {
+        if self.is_exotic_array() {
             if let Some(index) = canonical_array_index(name) {
                 if let Some(elements) = &mut self.elements {
                     if let Some(slot) = elements.get_mut(index) {
@@ -663,8 +746,7 @@ impl ObjectData {
             self.rebuild_symbol_order();
         }
         let typed_length = self
-            .typed_array
-            .as_ref()
+            .typed_array()
             .and_then(TypedArrayData::current_length)
             .unwrap_or(0);
         let mut keys: Vec<PropertyKey> = (0..typed_length)
@@ -704,10 +786,7 @@ impl ObjectData {
                 .map(|name| PropertyKey::String(name.clone())),
         );
         for id in &self.symbol_order {
-            keys.push(PropertyKey::Symbol(crate::value::JsSymbol {
-                id: *id,
-                description: None,
-            }));
+            keys.push(PropertyKey::Symbol(crate::value::JsSymbol { id: *id }));
         }
         keys
     }

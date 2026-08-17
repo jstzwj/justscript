@@ -19,7 +19,6 @@ pub mod value;
 pub use context::{ExecutionContext, RealmContext};
 pub use object::{
     JsObject, Object, ObjectData, PromiseData, PromiseReaction, PromiseState, PropertyDescriptor,
-    Shape,
 };
 pub use realm::Realm;
 pub use value::{BindingError, Cell, JsBigInt, JsFunction, JsString, JsSymbol, Value, ValueData};

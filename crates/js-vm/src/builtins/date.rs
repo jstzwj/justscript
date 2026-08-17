@@ -256,7 +256,7 @@ pub fn date_value_from_args(
         return Ok(time_clip(current_time_millis()));
     }
     if args.len() == 1 {
-        if let Some(value) = obj_as_object(&args[0]).and_then(|object| object.borrow().date_value) {
+        if let Some(value) = obj_as_object(&args[0]).and_then(|object| object.borrow().date_value().copied()) {
             return Ok(value);
         }
         let primitive = interp.to_primitive(
@@ -322,7 +322,7 @@ pub fn date_this_value(this: &Value) -> Result<(JsObject, f64), InterpError> {
     let object = obj_as_object(this).cloned().ok_or_else(|| {
         InterpError::Throw(type_error_value("Date method receiver is not a Date"))
     })?;
-    let value = object.borrow().date_value.ok_or_else(|| {
+    let value = object.borrow().date_value().copied().ok_or_else(|| {
         InterpError::Throw(type_error_value("Date method receiver is not a Date"))
     })?;
     Ok((object, value))
@@ -564,7 +564,7 @@ pub fn date_setter(
     )?;
     if name == "setTime" {
         let value = time_clip(first);
-        object.borrow_mut().date_value = Some(value);
+        object.borrow_mut().set_date_value(Some(value));
         return Ok(Value::number(value));
     }
     let mut optional = Vec::with_capacity(args.len().saturating_sub(1));
@@ -631,7 +631,7 @@ pub fn date_setter(
         _ => unreachable!("unknown Date setter"),
     }
     let value = make_date_value(year, month, date, hour, minute, second, millisecond);
-    object.borrow_mut().date_value = Some(value);
+    object.borrow_mut().set_date_value(Some(value));
     Ok(Value::number(value))
 }
 
@@ -738,7 +738,7 @@ pub fn format_simple_value(args: &[Value]) -> Value {
     let value = args.first().cloned().unwrap_or_else(Value::undefined);
     let formatted = match value.data() {
         ValueData::String(string) => json_quote(string.as_str()),
-        ValueData::BigInt(bigint) => format!("{}n", bigint.0),
+        ValueData::BigInt(bigint) => format!("{}n", js_runtime::value::bigint_ref(bigint).0),
         ValueData::Number(number) if *number == 0.0 && number.is_sign_negative() => "-0".into(),
         _ => to_string(&value),
     };

@@ -15,12 +15,12 @@ pub fn create_proxy(target: Value, handler: Value) -> Result<Value, InterpError>
     {
         let mut data = object.borrow_mut();
         data.class = "Proxy";
-        data.callable = target.is_function();
-        data.proxy = Some(js_runtime::object::ProxyData {
+        data.set_callable(target.is_function());
+        data.set_proxy(Some(js_runtime::object::ProxyData {
             target: target.clone(),
             handler,
             revoked: false,
-        });
+        }));
     }
     if let Some(target_function) = target.as_function() {
         let mut proxy_function = target_function.clone();
@@ -73,7 +73,7 @@ pub fn proxy_revocable(interp: &Interpreter, args: &[Value]) -> Result<NativeRes
 
 pub fn proxy_revoke(function: &JsFunction) -> Result<NativeResult, InterpError> {
     if let Some(object) = &function.bound_object {
-        if let Some(proxy) = object.borrow_mut().proxy.as_mut() {
+        if let Some(proxy) = object.borrow_mut().proxy_mut() {
             proxy.revoked = true;
         }
     }

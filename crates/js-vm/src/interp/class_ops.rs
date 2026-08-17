@@ -102,7 +102,7 @@ impl Interpreter {
             func.param_count,
             func.function_length,
         );
-        f.object.borrow_mut().function_realm = Some(self.realm_id);
+        f.object.borrow_mut().set_function_realm(Some(self.realm_id));
         f.is_generator = func.is_generator;
         f.generator_default_proto = if func.is_generator {
             if func.is_async {
@@ -363,8 +363,8 @@ pub(crate) fn create_template_object(site: &js_bytecode::module::TemplateSite) -
     {
         let mut object = raw.borrow_mut();
         object.class = "Array";
-        object.is_exotic_array = true;
-        object.non_extensible = true;
+        object.set_is_exotic_array(true);
+        object.set_non_extensible(true);
         for (index, value) in site.raw.iter().enumerate() {
             object.insert_string_property(
                 index.to_string(),
@@ -385,8 +385,8 @@ pub(crate) fn create_template_object(site: &js_bytecode::module::TemplateSite) -
     {
         let mut object = cooked.borrow_mut();
         object.class = "Array";
-        object.is_exotic_array = true;
-        object.non_extensible = true;
+        object.set_is_exotic_array(true);
+        object.set_non_extensible(true);
         for (index, value) in site.cooked.iter().enumerate() {
             object.insert_string_property(
                 index.to_string(),
@@ -429,7 +429,7 @@ pub(crate) fn set_function_name_from_key(function: &mut Value, key: &Value) {
     };
     let name = match key.data() {
         ValueData::String(s) => s.as_str().to_string(),
-        ValueData::Symbol(symbol) => match symbol.description.as_deref() {
+        ValueData::Symbol(symbol) => match symbol.description_text().as_deref() {
             // A Symbol with no [[Description]] names the function with the
             // empty string, not "[]" (§9.2.10 SetFunctionName step 4).
             Some(desc) => format!("[{desc}]"),
@@ -465,7 +465,7 @@ pub(crate) fn set_class_element_name(function: &mut Value, key: &Value, prefix: 
     // with an underscripted Symbol yields the name "get ".
     let base = match key.data() {
         ValueData::String(s) => s.as_str().to_string(),
-        ValueData::Symbol(symbol) => match symbol.description.as_deref() {
+        ValueData::Symbol(symbol) => match symbol.description_text().as_deref() {
             Some(desc) => format!("[{desc}]"),
             None => String::new(),
         },
@@ -552,7 +552,7 @@ pub(crate) fn define_private_element(
             | Opcode::DefinePrivateGetterTemplate
             | Opcode::DefinePrivateSetterTemplate
     );
-    if !templates && data.non_extensible && !data.private_elements.contains_key(&name) {
+    if !templates && data.non_extensible() && !data.private_elements.contains_key(&name) {
         return Err(InterpError::Throw(type_error(
             "private element cannot be added to a non-extensible object",
         )));
@@ -634,7 +634,7 @@ pub(crate) fn install_private_elements(
     elements: &HashMap<js_runtime::object::PrivateName, PropertyDescriptor>,
 ) -> Result<(), InterpError> {
     let mut data = object.borrow_mut();
-    if data.non_extensible && !elements.is_empty() {
+    if data.non_extensible() && !elements.is_empty() {
         return Err(InterpError::Throw(type_error(
             "private elements cannot be added to a non-extensible object",
         )));
@@ -672,7 +672,7 @@ pub(crate) fn set_constructor_chain(object: &Value, constructor: &Value) {
     let ValueData::Object(object) = object.data() else {
         return;
     };
-    collect(constructor, &mut object.borrow_mut().constructor_chain);
+    collect(constructor, object.borrow_mut().constructor_chain_mut());
 }
 
 /// Keep a constructor's public `prototype.constructor` backlink aligned with

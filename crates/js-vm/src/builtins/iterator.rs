@@ -141,7 +141,7 @@ pub fn install_async_generator_intrinsics(realm: &mut js_runtime::Realm) {
         1,
     );
     if let Some(function) = constructor.as_function_mut() {
-        function.object.borrow_mut().function_realm = Some(realm.realm_id);
+        function.object.borrow_mut().set_function_realm(Some(realm.realm_id));
         // `%AsyncGeneratorFunction%`'s `[[Prototype]]` is `%Function%` (like
         // `%AsyncFunction%`/`%GeneratorFunction%`), not `%FunctionPrototype%`.
         // The `%AsyncGeneratorFunctionPrototype%` object above keeps
@@ -252,7 +252,7 @@ pub fn make_async_from_sync_iterator(
     {
         let mut w = wrapper.borrow_mut();
         w.proto = Some(proto);
-        w.async_from_sync = Some(Box::new(sync_record));
+        w.set_async_from_sync(Some(Box::new(sync_record)));
     }
     Value::object(wrapper)
 }
@@ -263,8 +263,7 @@ pub fn async_from_sync_record(this: &Value) -> Result<js_runtime::value::Iterato
     match this.data() {
         ValueData::Object(o) => o
             .borrow()
-            .async_from_sync
-            .as_ref()
+            .async_from_sync()
             .map(|r| (**r).clone())
             .ok_or_else(|| InterpError::Throw(type_error_value("not an Async-from-Sync iterator"))),
         _ => Err(InterpError::Throw(type_error_value(
@@ -585,8 +584,7 @@ pub fn index_iterator_next(
     let (source, index, kind) = {
         let data = iterator.borrow();
         let state = data
-            .iterator
-            .as_ref()
+            .iterator()
             .ok_or_else(|| InterpError::Throw(type_error_value("invalid iterator receiver")))?;
         (state.source.clone(), state.next_index, state.kind)
     };
@@ -600,7 +598,7 @@ pub fn index_iterator_next(
     let next = match source {
         IteratorSource::Indexed(source) => {
             if crate::interp::obj_as_object(&source)
-                .and_then(|object| object.borrow().typed_array.clone())
+                .and_then(|object| object.borrow().typed_array().cloned())
                 .is_some_and(|view| view.current_length().is_none())
             {
                 return Err(InterpError::Throw(type_error_value(
@@ -613,7 +611,7 @@ pub fn index_iterator_next(
             if index >= length {
                 None
             } else {
-                iterator.borrow_mut().iterator.as_mut().unwrap().next_index += 1;
+                iterator.borrow_mut().iterator_mut().unwrap().next_index += 1;
                 let key = if index <= i32::MAX as usize {
                     Value::integer(index as i32)
                 } else {
@@ -651,7 +649,7 @@ pub fn index_iterator_next(
                 } else {
                     1
                 };
-                iterator.borrow_mut().iterator.as_mut().unwrap().next_index += width;
+                iterator.borrow_mut().iterator_mut().unwrap().next_index += width;
                 Some(Value::string(JsString::from_code_units(
                     units[index..index + width].to_vec(),
                 )))
@@ -659,7 +657,7 @@ pub fn index_iterator_next(
         }
         IteratorSource::Map(collection) => {
             let data = collection.borrow();
-            let Some(CollectionData::Map(entries)) = data.collection.as_ref() else {
+            let Some(CollectionData::Map(entries)) = data.collection() else {
                 return Err(InterpError::Throw(type_error_value(
                     "iterator source is not a Map",
                 )));
@@ -680,12 +678,12 @@ pub fn index_iterator_next(
                     break;
                 }
             }
-            iterator.borrow_mut().iterator.as_mut().unwrap().next_index = cursor;
+            iterator.borrow_mut().iterator_mut().unwrap().next_index = cursor;
             found
         }
         IteratorSource::Set(collection) => {
             let data = collection.borrow();
-            let Some(CollectionData::Set(entries)) = data.collection.as_ref() else {
+            let Some(CollectionData::Set(entries)) = data.collection() else {
                 return Err(InterpError::Throw(type_error_value(
                     "iterator source is not a Set",
                 )));
@@ -705,7 +703,7 @@ pub fn index_iterator_next(
                     break;
                 }
             }
-            iterator.borrow_mut().iterator.as_mut().unwrap().next_index = cursor;
+            iterator.borrow_mut().iterator_mut().unwrap().next_index = cursor;
             found
         }
     };
@@ -714,7 +712,7 @@ pub fn index_iterator_next(
             value, false,
         )))
     } else {
-        iterator.borrow_mut().iterator.as_mut().unwrap().source = None;
+        iterator.borrow_mut().iterator_mut().unwrap().source = None;
         Ok(NativeResult::Value(crate::interp::iter_result(
             Value::undefined(),
             true,
@@ -752,7 +750,7 @@ pub fn iterator_prototype_setter(
         },
     };
     if native == id::ITERATOR_PROTO_CONSTRUCTOR_SET {
-        if data.non_extensible && !data.properties.contains_key("constructor") {
+        if data.non_extensible() && !data.properties.contains_key("constructor") {
             return Err(InterpError::Throw(type_error_value(
                 "Iterator prototype accessor receiver is not extensible",
             )));
@@ -760,7 +758,7 @@ pub fn iterator_prototype_setter(
         data.insert_string_property("constructor".into(), descriptor);
     } else {
         let symbol = js_runtime::value::JsSymbol::to_string_tag().id;
-        if data.non_extensible && !data.symbol_properties.contains_key(&symbol) {
+        if data.non_extensible() && !data.symbol_properties.contains_key(&symbol) {
             return Err(InterpError::Throw(type_error_value(
                 "Iterator prototype accessor receiver is not extensible",
             )));
@@ -1017,7 +1015,7 @@ pub fn iterator_prototype_map(
         let mut data = object.borrow_mut();
         data.class = "Iterator Helper";
         data.proto = Some(proto);
-        data.iterator_helper = Some(IteratorHelperData {
+        data.set_iterator_helper(Some(IteratorHelperData {
             iterated: Some(js_runtime::value::IteratorRecord {
                 iterator: this.clone(),
                 next_method,
@@ -1026,7 +1024,7 @@ pub fn iterator_prototype_map(
             }),
             state: IteratorHelperState::SuspendedStart,
             kind: IteratorHelperKind::Map { mapper, counter: 0 },
-        });
+        }));
     }
     Ok(NativeResult::Value(Value::object(object)))
 }
@@ -1047,7 +1045,7 @@ pub fn make_iterator_helper(
         let mut data = object.borrow_mut();
         data.class = "Iterator Helper";
         data.proto = Some(proto);
-        data.iterator_helper = Some(IteratorHelperData {
+        data.set_iterator_helper(Some(IteratorHelperData {
             iterated: Some(js_runtime::value::IteratorRecord {
                 iterator,
                 next_method,
@@ -1056,7 +1054,7 @@ pub fn make_iterator_helper(
             }),
             state: IteratorHelperState::SuspendedStart,
             kind,
-        });
+        }));
     }
     Ok(NativeResult::Value(Value::object(object)))
 }
@@ -1177,10 +1175,10 @@ pub fn iterator_from(
         let mut data = object.borrow_mut();
         data.class = "Iterator";
         data.proto = Some(proto);
-        data.wrapped_iterator = Some(WrappedIteratorData {
+        data.set_wrapped_iterator(Some(WrappedIteratorData {
             iterator,
             next_method,
-        });
+        }));
     }
     Ok(NativeResult::Value(Value::object(object)))
 }
@@ -1220,7 +1218,7 @@ pub fn iterator_concat(
         let mut data = object.borrow_mut();
         data.class = "Iterator Helper";
         data.proto = Some(proto);
-        data.iterator_helper = Some(IteratorHelperData {
+        data.set_iterator_helper(Some(IteratorHelperData {
             iterated: None,
             state: IteratorHelperState::SuspendedStart,
             kind: IteratorHelperKind::Concat {
@@ -1228,7 +1226,7 @@ pub fn iterator_concat(
                 index: 0,
                 inner: None,
             },
-        });
+        }));
     }
     Ok(NativeResult::Value(Value::object(object)))
 }
@@ -1554,7 +1552,7 @@ pub fn iterator_zip(
         let mut data = object.borrow_mut();
         data.class = "Iterator Helper";
         data.proto = Some(proto);
-        data.iterator_helper = Some(IteratorHelperData {
+        data.set_iterator_helper(Some(IteratorHelperData {
             iterated: None,
             state: IteratorHelperState::SuspendedStart,
             kind: IteratorHelperKind::Zip {
@@ -1563,14 +1561,14 @@ pub fn iterator_zip(
                 padding,
                 keys,
             },
-        });
+        }));
     }
     Ok(NativeResult::Value(Value::object(object)))
 }
 
 pub fn wrapped_iterator(this: &Value) -> Result<WrappedIteratorData, InterpError> {
     obj_as_object(this)
-        .and_then(|object| object.borrow().wrapped_iterator.clone())
+        .and_then(|object| object.borrow().wrapped_iterator().cloned())
         .ok_or_else(|| {
             InterpError::Throw(type_error_value(
                 "Iterator wrapper receiver has no [[Iterated]] slot",
@@ -1840,7 +1838,7 @@ pub fn iterator_helper_handle(this: &Value) -> Result<JsObject, InterpError> {
             "Iterator Helper receiver is not an object",
         ))
     })?;
-    if object.borrow().iterator_helper.is_none() {
+    if object.borrow().iterator_helper().is_none() {
         return Err(InterpError::Throw(type_error_value(
             "Iterator Helper receiver has no helper state",
         )));
@@ -1849,7 +1847,7 @@ pub fn iterator_helper_handle(this: &Value) -> Result<JsObject, InterpError> {
 }
 
 pub fn finish_iterator_helper(object: &JsObject) {
-    if let Some(helper) = object.borrow_mut().iterator_helper.as_mut() {
+    if let Some(helper) = object.borrow_mut().iterator_helper_mut() {
         helper.state = IteratorHelperState::Completed;
         if let Some(iterated) = helper.iterated.as_mut() {
             iterated.done = true;
@@ -1869,7 +1867,7 @@ pub fn iterator_concat_next(
                 iterables,
                 index,
                 inner,
-            } = &data.iterator_helper.as_ref().unwrap().kind
+            } = &data.iterator_helper().unwrap().kind
             else {
                 unreachable!()
             };
@@ -1879,7 +1877,7 @@ pub fn iterator_concat_next(
             match iterator_record_step_value(interp, modules, &mut inner)? {
                 Some(value) => {
                     let mut data = object.borrow_mut();
-                    let helper = data.iterator_helper.as_mut().unwrap();
+                    let helper = data.iterator_helper_mut().unwrap();
                     if let IteratorHelperKind::Concat { inner: slot, .. } = &mut helper.kind {
                         *slot = Some(inner);
                     }
@@ -1891,7 +1889,7 @@ pub fn iterator_concat_next(
                 None => {
                     let mut data = object.borrow_mut();
                     if let IteratorHelperKind::Concat { index, inner, .. } =
-                        &mut data.iterator_helper.as_mut().unwrap().kind
+                        &mut data.iterator_helper_mut().unwrap().kind
                     {
                         *index += 1;
                         *inner = None;
@@ -1917,7 +1915,7 @@ pub fn iterator_concat_next(
             interp.get_property_value(modules, &iterator, &Value::string("next"), &iterator)?;
         let mut data = object.borrow_mut();
         if let IteratorHelperKind::Concat { inner, .. } =
-            &mut data.iterator_helper.as_mut().unwrap().kind
+            &mut data.iterator_helper_mut().unwrap().kind
         {
             *inner = Some(js_runtime::value::IteratorRecord {
                 iterator,
@@ -1940,7 +1938,7 @@ pub fn zip_result(
     let object = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = object.borrow_mut();
-        data.explicit_null_prototype = true;
+        data.set_explicit_null_prototype(true);
         for (key, value) in keys.iter().zip(values) {
             match key {
                 PropertyKey::String(key) => {
@@ -1967,7 +1965,7 @@ pub fn iterator_zip_next(
             mode,
             padding,
             keys,
-        } = &data.iterator_helper.as_ref().unwrap().kind
+        } = &data.iterator_helper().unwrap().kind
         else {
             unreachable!()
         };
@@ -2058,7 +2056,7 @@ pub fn iterator_zip_next(
     let value = zip_result(values, keys.as_deref(), interp.array_prototype());
     {
         let mut data = object.borrow_mut();
-        let helper = data.iterator_helper.as_mut().unwrap();
+        let helper = data.iterator_helper_mut().unwrap();
         if let IteratorHelperKind::Zip {
             records: stored, ..
         } = &mut helper.kind
@@ -2091,7 +2089,7 @@ pub fn iterator_helper_next(
     let object = iterator_helper_handle(this)?;
     let (iterator, next_method) = {
         let mut data = object.borrow_mut();
-        let helper = data.iterator_helper.as_mut().unwrap();
+        let helper = data.iterator_helper_mut().unwrap();
         match helper.state {
             IteratorHelperState::Executing => {
                 return Err(InterpError::Throw(type_error_value(
@@ -2113,7 +2111,7 @@ pub fn iterator_helper_next(
             if outcome.is_err() {
                 let inner = {
                     let mut data = object.borrow_mut();
-                    helper_inner_record(data.iterator_helper.as_mut().unwrap())
+                    helper_inner_record(data.iterator_helper_mut().unwrap())
                 };
                 if let Some(inner) = inner.filter(|inner| !inner.done) {
                     close_iterator_preserving_throw(interp, modules, inner.iterator);
@@ -2141,7 +2139,7 @@ pub fn iterator_helper_next(
         loop {
             let inner = {
                 let data = object.borrow();
-                match &data.iterator_helper.as_ref().unwrap().kind {
+                match &data.iterator_helper().unwrap().kind {
                     IteratorHelperKind::FlatMap { inner, .. } => inner.clone(),
                     _ => None,
                 }
@@ -2150,7 +2148,7 @@ pub fn iterator_helper_next(
                 match iterator_record_step_value(interp, modules, &mut inner)? {
                     Some(value) => {
                         let mut data = object.borrow_mut();
-                        let helper = data.iterator_helper.as_mut().unwrap();
+                        let helper = data.iterator_helper_mut().unwrap();
                         if let IteratorHelperKind::FlatMap { inner: slot, .. } = &mut helper.kind {
                             *slot = Some(inner);
                         }
@@ -2162,7 +2160,7 @@ pub fn iterator_helper_next(
                     None => {
                         let mut data = object.borrow_mut();
                         if let IteratorHelperKind::FlatMap { inner: slot, .. } =
-                            &mut data.iterator_helper.as_mut().unwrap().kind
+                            &mut data.iterator_helper_mut().unwrap().kind
                         {
                             *slot = None;
                         }
@@ -2172,7 +2170,7 @@ pub fn iterator_helper_next(
             let should_close_take = {
                 let data = object.borrow();
                 matches!(
-                    data.iterator_helper.as_ref().unwrap().kind,
+                    data.iterator_helper().unwrap().kind,
                     IteratorHelperKind::Take { remaining } if remaining == 0.0
                 )
             };
@@ -2223,7 +2221,7 @@ pub fn iterator_helper_next(
                 interp.get_property_value(modules, &result, &Value::string("value"), &result)?;
             let action = {
                 let data = object.borrow();
-                data.iterator_helper.as_ref().unwrap().kind.clone()
+                data.iterator_helper().unwrap().kind.clone()
             };
             match action {
                 IteratorHelperKind::Map { mapper, counter } => {
@@ -2234,7 +2232,7 @@ pub fn iterator_helper_next(
                         Value::undefined(),
                     )?;
                     let mut data = object.borrow_mut();
-                    let helper = data.iterator_helper.as_mut().unwrap();
+                    let helper = data.iterator_helper_mut().unwrap();
                     if let IteratorHelperKind::Map { counter, .. } = &mut helper.kind {
                         *counter = counter.checked_add(1).ok_or_else(|| {
                             InterpError::Throw(range_error_value(
@@ -2255,7 +2253,7 @@ pub fn iterator_helper_next(
                         Value::undefined(),
                     )?;
                     let mut data = object.borrow_mut();
-                    let helper = data.iterator_helper.as_mut().unwrap();
+                    let helper = data.iterator_helper_mut().unwrap();
                     if let IteratorHelperKind::Filter { counter, .. } = &mut helper.kind {
                         *counter = counter.checked_add(1).ok_or_else(|| {
                             InterpError::Throw(range_error_value(
@@ -2272,7 +2270,7 @@ pub fn iterator_helper_next(
                 }
                 IteratorHelperKind::Take { remaining } => {
                     let mut data = object.borrow_mut();
-                    let helper = data.iterator_helper.as_mut().unwrap();
+                    let helper = data.iterator_helper_mut().unwrap();
                     if let IteratorHelperKind::Take { remaining } = &mut helper.kind {
                         if remaining.is_finite() {
                             *remaining -= 1.0;
@@ -2286,7 +2284,7 @@ pub fn iterator_helper_next(
                 }
                 IteratorHelperKind::Drop { remaining } => {
                     let mut data = object.borrow_mut();
-                    let helper = data.iterator_helper.as_mut().unwrap();
+                    let helper = data.iterator_helper_mut().unwrap();
                     if let IteratorHelperKind::Drop { remaining } = &mut helper.kind {
                         if *remaining > 0.0 {
                             if remaining.is_finite() {
@@ -2314,7 +2312,7 @@ pub fn iterator_helper_next(
                     )?;
                     let inner = flat_map_inner_record(interp, modules, mapped)?;
                     let mut data = object.borrow_mut();
-                    let helper = data.iterator_helper.as_mut().unwrap();
+                    let helper = data.iterator_helper_mut().unwrap();
                     if let IteratorHelperKind::FlatMap {
                         counter,
                         inner: slot,
@@ -2354,7 +2352,7 @@ pub fn iterator_helper_return(
     let object = iterator_helper_handle(this)?;
     let zip_records = {
         let mut data = object.borrow_mut();
-        let helper = data.iterator_helper.as_mut().unwrap();
+        let helper = data.iterator_helper_mut().unwrap();
         match helper.state {
             IteratorHelperState::Executing => {
                 return Err(InterpError::Throw(type_error_value(
@@ -2393,7 +2391,7 @@ pub fn iterator_helper_return(
     }
     let (iterator, inner) = {
         let mut data = object.borrow_mut();
-        let helper = data.iterator_helper.as_mut().unwrap();
+        let helper = data.iterator_helper_mut().unwrap();
         match helper.state {
             IteratorHelperState::Executing => {
                 return Err(InterpError::Throw(type_error_value(

@@ -577,7 +577,7 @@ impl Interpreter {
                 {
                     let mut obj = o.borrow_mut();
                     obj.class = "Array";
-                    obj.is_exotic_array = true;
+                    obj.set_is_exotic_array(true);
                     for (i, k) in keys.iter().enumerate() {
                         obj.properties.insert(
                             i.to_string(),
@@ -1818,7 +1818,7 @@ impl Interpreter {
                 {
                     let mut obj = o.borrow_mut();
                     obj.class = "Array";
-                    obj.is_exotic_array = true;
+                    obj.set_is_exotic_array(true);
                     obj.proto = self.array_prototype();
                     for (i, v) in args.iter().enumerate() {
                         obj.properties.insert(
