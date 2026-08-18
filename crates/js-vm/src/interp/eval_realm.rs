@@ -1008,7 +1008,7 @@ impl Interpreter {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.frames.push(frame);
+        self.push_frame(frame);
         // EvalDeclarationInstantiation hoists function declarations into the
         // caller's VariableEnvironment. Instantiate them only after the eval
         // frame is active so `function_value` captures the eval lexical cells

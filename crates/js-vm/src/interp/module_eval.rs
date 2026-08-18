@@ -561,7 +561,7 @@ impl Interpreter {
         }
         self.error_trace.clear();
         self.steps = 0;
-        self.frames.clear();
+        self.clear_frames();
         let mut frame = CallFrame::with_locals(
             module.is_module.then_some(module_index),
             0,
@@ -602,7 +602,7 @@ impl Interpreter {
             frame.this = global_this.clone();
             frame.this_binding = js_runtime::value::Cell::inline_mutable(global_this);
         }
-        self.frames.push(frame);
+        self.push_frame(frame);
         self.dispatch_module(modules, module_index)
     }
 
@@ -634,6 +634,7 @@ impl Interpreter {
                 return Ok(ModuleExecution::Suspended);
             }
             Some(crate::builtins::AwaitedPromise::Fulfilled(value)) => {
+                self.step_epoch = self.step_epoch.wrapping_add(1);
                 self.frames = suspended.frames;
                 // `push_result` (ordinary top-level `await`) pushes the resolved
                 // value back for the opcode to consume; a disposer / `for await`
@@ -645,6 +646,7 @@ impl Interpreter {
                 self.route_await_completion(modules, &site, push_result, value, false, 0)?;
             }
             Some(crate::builtins::AwaitedPromise::Rejected(value)) => {
+                self.step_epoch = self.step_epoch.wrapping_add(1);
                 self.frames = suspended.frames;
                 self.route_await_completion(modules, &site, push_result, value, true, 0)?;
             }
@@ -739,6 +741,7 @@ impl Interpreter {
         match self.dispatch(modules)? {
             Step::Done(value) => Ok(ModuleExecution::Completed(value)),
             Step::Suspend(suspend) => {
+                self.step_epoch = self.step_epoch.wrapping_add(1);
                 let frames = std::mem::take(&mut self.frames);
                 let instance = self.instance_at(module_index)?;
                 self.suspended_modules.insert(
@@ -1322,7 +1325,7 @@ impl Interpreter {
             ))
         })?;
         let target_depth = self.frames.len();
-        self.frames.push(CallFrame::with_locals(
+        self.push_frame(CallFrame::with_locals(
             Some(module_index),
             0,
             locals,

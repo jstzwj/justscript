@@ -1373,7 +1373,7 @@ impl Interpreter {
             })?;
         let await_id = self.next_async_continuation;
         self.next_async_continuation += 1;
-        let frame = self.frames.pop().expect("awaiting frame");
+        let frame = self.pop_frame().expect("awaiting frame");
         self.suspended_async.insert(
             await_id,
             AsyncContinuation {
@@ -1668,7 +1668,7 @@ impl Interpreter {
         // the frame so `dispose_scope` resumes it rather than starting fresh
         // (which would lose the already-disposed records).
         frame.dispose_continuation = continuation.dispose;
-        self.frames.push(frame);
+        self.push_frame(frame);
         // Route the settled result through the SAME completion router the
         // top-level module resume uses, so a `for await` close (AsyncIterClose)
         // obeys "original Throw wins" uniformly regardless of frame depth.

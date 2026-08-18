@@ -280,7 +280,7 @@ impl Interpreter {
                 // loop already advanced the pc past it), so the pushed-back
                 // remainder scope is disposed.
                 self.top().pc = self.top().pc.saturating_sub(1);
-                let mut frame = self.frames.pop().expect("async disposer frame");
+                let mut frame = self.pop_frame().expect("async disposer frame");
                 let pending = frame.pending_control.take();
                 self.suspended_async.insert(
                     await_id,
@@ -412,7 +412,7 @@ impl Interpreter {
             state.executing = false;
             state.delegate = None;
         }
-        self.frames.pop();
+        self.pop_frame();
         if let Some(promise) = promise {
             crate::builtins::fulfill_promise(self, promise.clone(), iter_result(value, true));
             self.take_active_request(&generator);
@@ -439,7 +439,7 @@ impl Interpreter {
     /// (there is no yield value) and leaves `started` false so the first
     /// `.next()` runs the body from `prologue_end`.
     pub(crate) fn checkin_generator_start(&mut self, gen: Gc<GeneratorState>, prologue_end: usize) {
-        let frame = self.frames.pop().expect("generator prologue frame");
+        let frame = self.pop_frame().expect("generator prologue frame");
         let mut state = gen.borrow_mut();
         state.pc = prologue_end;
         state.locals = frame.locals;
@@ -549,7 +549,7 @@ impl Interpreter {
             state.done = false;
             state.executing = false;
         }
-        self.frames.pop();
+        self.pop_frame();
         match suspend {
             SuspendYield::Sync => {
                 if self.frames.is_empty() {
@@ -1080,7 +1080,7 @@ impl Interpreter {
             }
             let mut frame = self.checkout_generator_frame(generator.clone())?;
             frame.async_generator_promise = request_promise;
-            self.frames.push(frame);
+            self.push_frame(frame);
             let _ = self.complete_generator_request(argument)?;
             return Ok(());
         }
@@ -1128,7 +1128,7 @@ impl Interpreter {
             let mut frame = self.checkout_generator_frame(generator.clone())?;
             frame.async_generator_promise = request_promise;
             frame.stack.push(argument.clone());
-            self.frames.push(frame);
+            self.push_frame(frame);
             // The body's try/catch (if any) catches it. If it escapes, the
             // generator frame's `async_generator_promise` makes
             // `handle_exception` reject the active request and finish.
@@ -1227,7 +1227,7 @@ impl Interpreter {
         let mut frame = self.checkout_generator_frame(generator.clone())?;
         frame.async_generator_promise = request_promise;
         frame.stack.push(argument.clone());
-        self.frames.push(frame);
+        self.push_frame(frame);
         while self.frames.len() > target_depth {
             match self.step(modules) {
                 Ok(Step::More) => {}
@@ -1624,7 +1624,7 @@ impl Interpreter {
         if started {
             frame.generator_resume = Some((kind, arg));
         }
-        self.frames.push(frame);
+        self.push_frame(frame);
         Ok(())
     }
 }

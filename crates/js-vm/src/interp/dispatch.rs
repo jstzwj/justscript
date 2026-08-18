@@ -162,7 +162,7 @@ impl Interpreter {
                         let active_promise = frame.async_generator_promise.clone();
                         if let Some(promise) = active_promise {
                             crate::builtins::reject_promise(self, promise.clone(), thrown);
-                            self.frames.pop();
+                            self.pop_frame();
                             self.take_active_request(&generator);
                             self.finish_async_generator_request(generator);
                             if let Some(caller) = self.frames.last_mut() {
@@ -173,7 +173,7 @@ impl Interpreter {
                         }
                     } else if let Some(promise) = frame.async_promise.clone() {
                         crate::builtins::reject_promise(self, promise.clone(), thrown);
-                        self.frames.pop();
+                        self.pop_frame();
                         if let Some(caller) = self.frames.last_mut() {
                             caller.stack.push(Value::object(promise));
                             return Ok(());
@@ -181,7 +181,7 @@ impl Interpreter {
                         return Ok(());
                     }
                     self.error_trace.push(runtime_frame(module, frame));
-                    self.frames.pop(); // no handler here → unwind to caller
+                    self.pop_frame(); // no handler here → unwind to caller
                 }
             }
         }
@@ -191,10 +191,67 @@ impl Interpreter {
     /// One-instruction outcome of [`Self::step`]: keep going, or the running
     /// frame returned `Value` (the top-level script, in [`Self::dispatch`]).
     pub(crate) fn step(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
-        let frame_realm = self
-            .frames
-            .last()
-            .and_then(|frame| frame.realm_id)
+        // 阶段7(step 热缓存):帧结构键 `(len, 基址)` 自验证 —— 任何
+        // push/pop/take 都改变二者之一,不匹配即重新解析(见字段注释的
+        // 安全性论证)。命中时序言全部经缓存的帧裸指针直访。
+        let frame_key = (self.frames.len(), self.frames.as_ptr() as usize);
+        // epoch 由 push_frame/pop_frame/clear_frames/take/替换统一维护:
+        // 封住 pop+push 序列下 (len,基址) 键不变而栈顶帧已换的洞。
+        if frame_key != self.step_frame_key || self.step_epoch != self.step_cached_epoch {
+            // 先在借用内取帧级常量;graph 解析需要 `&self`,释放借用后进行。
+            let (stored, graph_slot, func_index) = {
+                let Some(frame) = self.frames.last_mut() else {
+                    return Err(InterpError::Internal("step with no active frame".into()));
+                };
+                (
+                    frame.stored_module().map(|m| m as *const BytecodeModule),
+                    frame.graph_slot,
+                    frame.func_index,
+                )
+            };
+            // Script/eval frames carry their bytecode in `retained_module`
+            // (stable across executions); module-graph frames resolve via
+            // `graph_slot` against the active graph. 模块指针是帧级常量,
+            // 在缓存建立时解析一次。
+            let module_ptr: *const BytecodeModule = match stored {
+                // SAFETY: the Stored `Rc` lives in `frame.code_source`, which
+                // lives in `self.frames`; it outlives this borrow while the
+                // frame stays on the stack (frames only grow/shrink at call
+                // boundaries, which change the key).
+                Some(module) => module,
+                None => {
+                    let Some(slot) = graph_slot else {
+                        return Err(InterpError::Internal(
+                            "module-graph frame has no active graph slot".into(),
+                        ));
+                    };
+                    match self.module_ptr(modules, slot) {
+                        Some(p) => p,
+                        None => {
+                            return Err(InterpError::Internal(format!(
+                                "frame refers to missing bytecode module {slot}"
+                            )))
+                        }
+                    }
+                }
+            };
+            // SAFETY: 同上;`func_index` 帧内恒定,code 基址/长度随之缓存。
+            let func = func_ref(unsafe { &*module_ptr }, func_index);
+            // 二次借用取帧指针:期间无代码改动 frames,key 未变,非空已证。
+            self.step_frame = self.frames.last_mut().unwrap() as *mut CallFrame;
+            self.step_module = module_ptr;
+            self.step_code = func.code.as_ptr();
+            self.step_code_len = func.code.len();
+            self.step_frame_key = frame_key;
+            self.step_cached_epoch = self.step_epoch;
+        }
+        // SAFETY: 键匹配保证 `(len, 基址)` 未变,`buffer[len-1]` 就是当前
+        // 帧;缓存写回发生在设置键**之前**,中途失败不会留下半新半旧的
+        // 缓存(键不匹配 → 下次全量重建)。裸指针解引用不受 borrow
+        // checker 约束,序言内的 `&self`/`&mut self` 调用与本引用无冲突。
+        let frame: &mut CallFrame = unsafe { &mut *self.step_frame };
+        let frame_realm = frame
+            .realm_id
             .ok_or_else(|| InterpError::Internal("active frame has no realm identity".into()))?;
         // 同 realm 的常见情形是一次比较;把判断提到调用外,让
         // activate_realm 的 realm 切换主体(ResolveRealm + 原型重装)
@@ -216,79 +273,39 @@ impl Interpreter {
         // completion before fetching that instruction; delegated yields replay
         // `YieldStar`, which consumes the completion itself. The common case
         // (a plain frame with no pending resume) exits on one Option check.
-        let plain_resume = self.frames.last_mut().and_then(|frame| {
-            frame.generator_resume.is_some().then(|| {
-                let delegated = frame
-                    .generator
-                    .as_ref()
-                    .is_some_and(|generator| generator.borrow().delegate.is_some());
-                (!delegated).then(|| frame.generator_resume.take()).flatten()
-            }).flatten()
-        });
+        let plain_resume = if frame.generator.is_some() {
+            let delegated = frame
+                .generator
+                .as_ref()
+                .is_some_and(|generator| generator.borrow().delegate.is_some());
+            (!delegated)
+                .then(|| frame.generator_resume.take())
+                .flatten()
+        } else {
+            None
+        };
         if let Some((kind, value)) = plain_resume {
             match kind {
-                GeneratorResumeKind::Next => self.top().stack.push(value),
+                GeneratorResumeKind::Next => frame.stack.push(value),
                 GeneratorResumeKind::Throw => return Err(InterpError::Throw(value)),
                 GeneratorResumeKind::Return => return self.route_generator_return(value),
             }
         }
-        // Script/eval frames carry their bytecode in `retained_module` (stable
-        // across executions); module-graph frames resolve via `graph_slot`
-        // against the active graph. A `ModuleGraph`-sourced frame exists only
-        // while it runs inside its own graph, so its `graph_slot` is `Some`;
-        // `None` here means a module-graph frame lost its slot (an internal
-        // invariant violation) — never a reason to alias another graph's slot
-        // 0. The raw pointer does not borrow the frame, so the subsequent
-        // `last_mut` is sound.
-        let (module_index, module_ptr): (Option<usize>, *const BytecodeModule) = {
-            let frame = self.frames.last().unwrap();
-            let module_index = frame.graph_slot;
-            let ptr = match frame.stored_module() {
-                // SAFETY: the Stored `Rc` lives in `frame.code_source`, which
-                // lives in `self.frames`; it outlives this borrow while the
-                // frame stays on the stack. The raw pointer does not borrow the
-                // frame, so the subsequent `last_mut` is sound.
-                Some(module) => module as *const BytecodeModule,
-                None => {
-                    let Some(slot) = module_index else {
-                        return Err(InterpError::Internal(
-                            "module-graph frame has no active graph slot".into(),
-                        ));
-                    };
-                    match self.module_ptr(modules, slot) {
-                        Some(p) => p,
-                        None => {
-                            return Err(InterpError::Internal(format!(
-                                "frame refers to missing bytecode module {slot}"
-                            )))
-                        }
-                    }
-                }
-            };
-            (module_index, ptr)
-        };
-        let _ = module_index;
-        let module = unsafe { &*module_ptr };
         // Fetch + advance the PC without holding a long-lived borrow. The
         // per-instruction `frame.span` write is DELIBERATELY GONE: error and
         // diagnostics paths recover the span lazily from `pc - 1`
         // (`runtime_frame`), saving a source-map lookup per instruction.
-        let ins = {
-            let frame = self.frames.last_mut().unwrap();
-            let func = func_ref(module, frame.func_index);
-            let pc = frame.pc;
-            match func.code.get(pc) {
-                Some(ins) => {
-                    frame.pc += 1;
-                    *ins
-                }
-                None => {
-                    // Fell off the end of a function without an explicit
-                    // Return — treat as `return undefined`.
-                    return Ok(Step::Done(Value::undefined()));
-                }
-            }
-        };
+        let pc = frame.pc;
+        if pc >= self.step_code_len {
+            // Fell off the end of a function without an explicit
+            // Return — treat as `return undefined`.
+            return Ok(Step::Done(Value::undefined()));
+        }
+        let ins = unsafe { *self.step_code.add(pc) };
+        frame.pc = pc + 1;
+        // SAFETY: 帧级常量,缓存建立时已验证。
+        let module: &BytecodeModule = unsafe { &*self.step_module };
+        let module_index = frame.graph_slot;
 
         match ins.op {
             Opcode::Nop => {}
@@ -2371,6 +2388,30 @@ impl Interpreter {
         self.frames.last_mut().unwrap()
     }
 
+    /// frames 的结构性变化统一入口:push/pop/clear/take/整体替换都必须
+    /// 经此(或手动 bump `step_epoch`),使 step 热缓存失效。单次 push/pop
+    /// 本会改变 (len,基址) 键,但 **pop+push 序列下键不变而栈顶帧已换**
+    /// —— 新帧会带着旧帧缓存的 code 基址执行(错误字节码;实锤:
+    /// throwing-done-getter 的异常被吞)。epoch 计入缓存键封住该洞。
+    /// 新增 frames 结构操作时必须走这里。
+    #[inline]
+    pub(crate) fn push_frame(&mut self, frame: CallFrame) {
+        self.step_epoch = self.step_epoch.wrapping_add(1);
+        self.frames.push(frame);
+    }
+
+    #[inline]
+    pub(crate) fn pop_frame(&mut self) -> Option<CallFrame> {
+        self.step_epoch = self.step_epoch.wrapping_add(1);
+        self.frames.pop()
+    }
+
+    #[inline]
+    pub(crate) fn clear_frames(&mut self) {
+        self.step_epoch = self.step_epoch.wrapping_add(1);
+        self.frames.clear();
+    }
+
     /// Finish a `return ret;` whose value is already off the stack: pop the
     /// frame and route the result back to the caller. Handles every flavour of
     /// frame — generator body (wrap in `{value, done:true}`), async function
@@ -2442,7 +2483,7 @@ impl Interpreter {
                 state.done = true;
                 state.executing = false;
             }
-            self.frames.pop();
+            self.pop_frame();
             if let Some(promise) = async_generator_promise {
                 crate::builtins::fulfill_promise(self, promise.clone(), iter_result(ret, true));
                 self.take_active_request(&g);
@@ -2477,7 +2518,7 @@ impl Interpreter {
                 self.drain_jobs(modules)?;
             }
         }
-        self.frames.pop();
+        self.pop_frame();
         let ret = if was_derived_construct && !ret.is_object() {
             if ret.is_undefined() {
                 this_binding.get().map_err(binding_error_value)?

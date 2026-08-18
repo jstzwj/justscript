@@ -565,7 +565,7 @@ impl Interpreter {
             if let Some(module) = retained {
                 frame.set_stored_code(code, module);
             }
-            self.frames.push(frame);
+            self.push_frame(frame);
         }
         let target = self.frames.len();
         // `invoke` returns `Err` directly for a native throw, a non-callable
@@ -577,7 +577,7 @@ impl Interpreter {
         if let Err(e) = invoke_result {
             if let Err(e) = self.handle_exception(modules, e, target) {
                 if host_frame {
-                    self.frames.clear();
+                    self.clear_frames();
                 }
                 return Err(e);
             }
@@ -593,7 +593,7 @@ impl Interpreter {
                     Ok(()) => {} // caught inside the callee
                     Err(e) => {
                         if host_frame {
-                            self.frames.clear();
+                            self.clear_frames();
                         }
                         return Err(e);
                     } // escaped the callee → propagate
@@ -603,7 +603,7 @@ impl Interpreter {
         // The callee's return value now sits on top of the caller's stack.
         let value = self.top().stack.pop();
         if host_frame {
-            self.frames.pop();
+            self.pop_frame();
         }
         self.activate_realm(caller_realm)?;
         Ok(value)
@@ -1042,7 +1042,7 @@ impl Interpreter {
         if !func.is_arrow {
             self.install_arguments_object(func, &callee, &nf.arguments, &mut nf.locals);
         }
-        self.frames.push(nf);
+        self.push_frame(nf);
         Ok(())
     }
 

@@ -120,6 +120,15 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         value: Value,
     ) -> Result<Value, InterpError> {
+        // 数值恒等快路径:ToPrimitive 与 to_number_of_primitive 的
+        // Integer/Number arm 都是原值返回(阶段7:i++ 的 ToNumeric 每循环
+        // 一次,免掉两次函数调用 + Result 包装)。
+        if matches!(
+            value.data(),
+            ValueData::Integer(_) | ValueData::Number(_) | ValueData::BigInt(_)
+        ) {
+            return Ok(value);
+        }
         let prim = self.to_primitive(modules, value, ToPrimitiveHint::Number)?;
         match prim.data() {
             ValueData::BigInt(_) => Ok(prim),
@@ -401,21 +410,34 @@ impl Interpreter {
     pub(crate) fn op_compare(&mut self, modules: &BytecodeGraph<'_>, dir: OrdDir) -> Result<(), InterpError> {
         let b = self.top().stack.pop();
         let a = self.top().stack.pop();
-        let lp = self.to_primitive(modules, a, ToPrimitiveHint::Number)?;
-        let rp = self.to_primitive(modules, b, ToPrimitiveHint::Number)?;
-        let result = if matches!(lp.data(), ValueData::String(_))
-            && matches!(rp.data(), ValueData::String(_))
-        {
-            let (ValueData::String(left), ValueData::String(right)) = (lp.data(), rp.data()) else {
-                unreachable!("both relational operands were checked as strings")
-            };
-            ord_apply(js_string_cmp(left, right), dir)
-        } else {
-            let big_mode = matches!(lp.data(), ValueData::BigInt(_))
-                || matches!(rp.data(), ValueData::BigInt(_));
-            let nx = cmp_num(&lp, big_mode)?;
-            let ny = cmp_num(&rp, big_mode)?;
-            ord_cmp(&nx, &ny, dir)
+        // 数值快路径(阶段7):双方已是 Integer/Number 时,ToPrimitive 与
+        // cmp_num 的相应 arm 都是恒等,直接比较。i32→f64 全保真,NaN 语义
+        // 由 ord_apply_f64 保持(全部方向 false),与慢路径逐位等价。
+        let result = match (a.data(), b.data()) {
+            (ValueData::Integer(x), ValueData::Integer(y)) => {
+                ord_apply_f64(*x as f64, *y as f64, dir)
+            }
+            (ValueData::Integer(x), ValueData::Number(y)) => ord_apply_f64(*x as f64, *y, dir),
+            (ValueData::Number(x), ValueData::Integer(y)) => ord_apply_f64(*x, *y as f64, dir),
+            (ValueData::Number(x), ValueData::Number(y)) => ord_apply_f64(*x, *y, dir),
+            _ => {
+                let lp = self.to_primitive(modules, a, ToPrimitiveHint::Number)?;
+                let rp = self.to_primitive(modules, b, ToPrimitiveHint::Number)?;
+                if matches!(lp.data(), ValueData::String(_))
+                    && matches!(rp.data(), ValueData::String(_))
+                {
+                    let (ValueData::String(left), ValueData::String(right)) = (lp.data(), rp.data()) else {
+                        unreachable!("both relational operands were checked as strings")
+                    };
+                    ord_apply(js_string_cmp(left, right), dir)
+                } else {
+                    let big_mode = matches!(lp.data(), ValueData::BigInt(_))
+                        || matches!(rp.data(), ValueData::BigInt(_));
+                    let nx = cmp_num(&lp, big_mode)?;
+                    let ny = cmp_num(&rp, big_mode)?;
+                    ord_cmp(&nx, &ny, dir)
+                }
+            }
         };
         self.top().stack.push(Value::boolean(result));
         Ok(())

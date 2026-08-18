@@ -291,6 +291,23 @@ pub struct Interpreter {
     /// avoids a `RefCell` borrow of the realm on every `GetTemplateObject`.
     realm_id: js_runtime::code::RealmId,
     frames: Vec<CallFrame>,
+    /// 阶段7(step 热缓存):当前帧指针 + 帧结构键 `(frames.len(),
+    /// frames 基址)` + 帧级常量(模块指针、code 基址/长度)。键是**自验证**
+    /// 的:任何 push/pop/take 都改变 len 或基址(push 的 realloc 改基址,
+    /// 容量内 push 改 len),不匹配即重新解析 —— 无需散布失效点,安全性
+    /// 由构造保证。缓存命中时 step 的序言(realm/steps/resume/PC fetch)
+    /// 全部经裸指针直访,免掉每步 4 次 `frames.last*` 的 len 读 + Option
+    /// 包装 + `stored_module`/`func_ref` 两级查表。裸指针解引用不受
+    /// borrow checker 约束,序言内的 `activate_realm` 等 `&self` 调用
+    /// 不再有借用冲突。
+    step_frame: *mut CallFrame,
+    step_frame_key: (usize, usize),
+    step_epoch: u64,
+    /// 缓存建立时看到的 epoch(见 `push_frame` 的注释)。
+    step_cached_epoch: u64,
+    step_module: *const BytecodeModule,
+    step_code: *const js_bytecode::Instruction,
+    step_code_len: usize,
     /// Registered native (Rust) builtins, indexed by `JsFunction.native`.
     natives: Vec<Box<dyn NativeFn>>,
     /// Instructions executed so far. Bounded by `max_steps` so a runaway loop
@@ -409,6 +426,15 @@ impl Interpreter {
             ctx,
             realm_id,
             frames: Vec::new(),
+            step_frame: std::ptr::null_mut(),
+            // 空帧的 as_ptr 是对齐 dangling(非 MAX),len 0 —— (MAX,MAX)
+            // 不与任何真实键撞车,保证首步必重建。
+            step_frame_key: (usize::MAX, usize::MAX),
+            step_epoch: 0,
+            step_cached_epoch: 1,
+            step_module: std::ptr::null(),
+            step_code: std::ptr::null(),
+            step_code_len: 0,
             natives: default_natives(),
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
