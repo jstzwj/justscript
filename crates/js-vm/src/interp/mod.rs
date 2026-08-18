@@ -308,6 +308,11 @@ pub struct Interpreter {
     step_module: *const BytecodeModule,
     step_code: *const js_bytecode::Instruction,
     step_code_len: usize,
+    /// 缓存建立时解析的当前帧严格性（`func.is_strict || module.is_module`）。
+    /// `StaLocal`/`StaUpvalue`/`SetProp` 慢路径用它替代每次
+    /// `func_ref(module, func_index).is_strict` 的函数表查找。帧级常量,
+    /// 随 step 缓存一起在 `refresh_step_cache` 建立/失效。
+    step_strict: bool,
     /// Registered native (Rust) builtins, indexed by `JsFunction.native`.
     natives: Vec<Box<dyn NativeFn>>,
     /// Instructions executed so far. Bounded by `max_steps` so a runaway loop
@@ -435,6 +440,7 @@ impl Interpreter {
             step_module: std::ptr::null(),
             step_code: std::ptr::null(),
             step_code_len: 0,
+            step_strict: false,
             natives: default_natives(),
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,

@@ -256,6 +256,37 @@ impl Cell {
         }
     }
 
+    /// `LdaLocal` 快路径：Inline 且已初始化的 cell 直接克隆值，跳过
+    /// Shared/Indirect 分支与 Result 包装。`None` = 不满足快路径（TDZ、
+    /// 已捕获提升、间接 cell），调用方走 [`Self::get`] 的完整语义。
+    /// 无用户代码、无分配失败路径 —— 纯读取。
+    #[inline]
+    pub fn get_inline(&self) -> Option<Value> {
+        match &self.0 {
+            CellInner::Inline(state) => state.borrow().value.clone(),
+            CellInner::Shared(_) => None,
+        }
+    }
+
+    /// `StaLocal` 快路径：Inline、可变且已初始化的 cell 直接写入并返回
+    /// `true`。`false` = 走 [`Self::set_mutable_with_strict`] 的完整语义
+    /// （TDZ 报错、不可变绑定的 strict 判定、Shared 写屏障）。
+    #[inline]
+    pub fn set_inline_mutable(&self, value: Value) -> bool {
+        match &self.0 {
+            CellInner::Inline(state) => {
+                let mut state = state.borrow_mut();
+                if state.mutable && state.value.is_some() {
+                    state.value = Some(value);
+                    true
+                } else {
+                    false
+                }
+            }
+            CellInner::Shared(_) => false,
+        }
+    }
+
     /// InitializeBinding semantics: write the *first* value into a freshly
     /// created binding — the path that finalizes a `let`/`const` initializer,
     /// a destructuring binding pattern, a parameter, or an import.

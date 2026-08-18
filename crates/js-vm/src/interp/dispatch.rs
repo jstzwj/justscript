@@ -6,18 +6,303 @@ use super::*;
 
 
 
+/// 快解释器接受的 opcode 集合：纯栈/数据/属性操作,不改 frames 结构。
+/// 与 dispatch 快循环内的 match 臂保持同步(成员检查在 pc 前进之前,
+/// 冷 opcode 原样让位给 step())。
+#[inline]
+fn fast_opcode(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::LdaLocal
+            | Opcode::StaLocal
+            | Opcode::LdaConst
+            | Opcode::LdaUndefined
+            | Opcode::LdaNull
+            | Opcode::LdaTrue
+            | Opcode::LdaFalse
+            | Opcode::Jump
+            | Opcode::JumpIfTrue
+            | Opcode::JumpIfFalse
+            | Opcode::Pop
+            | Opcode::Dup
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Inc
+            | Opcode::Dec
+            | Opcode::ToNumeric
+            | Opcode::Eq
+            | Opcode::StrictEq
+            | Opcode::Lt
+            | Opcode::Le
+            | Opcode::Gt
+            | Opcode::Ge
+            | Opcode::GetProp
+            | Opcode::SetProp
+            | Opcode::SetPropStrict
+            | Opcode::GetMemberRef
+    )
+}
+
 impl Interpreter {
 
     /// Main dispatch loop: runs instructions until the top-level frame returns.
     /// Exceptions surface as `Err` from [`Self::step`]; [`Self::handle_exception`]
     /// either installs a catch/finally (continue) or propagates (pop frame).
+    ///
+    /// 阶段 8b：热 opcode 在本循环内的**快解释器**里执行 —— 不经 `step()`
+    /// 的 call/ret 与 3KB 栈帧建立。冷 opcode / 任何需要慢路径前导的情形
+    /// （生成器帧、realm 切换、GC 轮询到点、步数预算）退出快循环，单步走
+    /// `step()` 后重新进入。快 opcode 集合刻意只含**不改 frames 结构**的
+    /// 纯栈/数据操作 —— 帧热缓存在快循环内恒有效。
     pub(crate) fn dispatch(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
         // 嵌套 dispatch(native 回调里的 call_value → 新 dispatch)深度 +1:
         // 自动 GC 只允许在最外层(depth == 1)的 opcode 边界触发 —— 彼时任何
         // native 持值链已返回,frames/persistent/realm 是完备精确根。
         self.dispatch_depth += 1;
         let result = loop {
-            match self.step(modules) {
+            // ---- 快解释器：热 opcode 批量执行,零 per-instruction 调用 ----
+            // `Some(r)` = 快路径已产出终局(Done/Suspend/Err),`None` = 让位
+            // 给慢路径(未知 opcode 或需要慢前导)。
+            let fast: Option<Result<Step, InterpError>> = 'fast: {
+                loop {
+                    // 与 step() 相同的帧热缓存序言(缓存命中 = 3 次比较)。
+                    let frame_key = (self.frames.len(), self.frames.as_ptr() as usize);
+                    if frame_key != self.step_frame_key || self.step_epoch != self.step_cached_epoch
+                    {
+                        if let Err(e) = self.refresh_step_cache(modules) {
+                            break 'fast Some(Err(e));
+                        }
+                    }
+                    // SAFETY: 键匹配保证这是当前栈顶帧(论证见 step())。
+                    let frame: &mut CallFrame = unsafe { &mut *self.step_frame };
+                    // 生成器帧的 resume 路由只在慢前导里;直接让位。
+                    if frame.generator.is_some() {
+                        break 'fast None;
+                    }
+                    let Some(frame_realm) = frame.realm_id else {
+                        break 'fast None;
+                    };
+                    if self.realm_id != frame_realm {
+                        break 'fast None;
+                    }
+                    // 步数预算:与 step() 逐位一致(每条计数,每 1024 条抽查)。
+                    self.steps = self.steps.saturating_add(1);
+                    if self.steps & 0x3FF == 0 && self.steps > self.max_steps {
+                        break 'fast Some(Err(InterpError::Internal(
+                            "step budget exceeded (possible infinite loop)".into(),
+                        )));
+                    }
+                    // GC 轮询计数:仅最外层 dispatch 维护(与下方慢路径一致)。
+                    // 快循环自己递减;到 1 让位(慢路径的 `-1` 恰好触 0 收集,
+                    // 避免 u32 下溢)。
+                    if self.dispatch_depth == 1 {
+                        self.poll_countdown -= 1;
+                        if self.poll_countdown <= 1 {
+                            break 'fast None;
+                        }
+                    }
+                    let pc = frame.pc;
+                    if pc >= self.step_code_len {
+                        break 'fast Some(Ok(Step::Done(Value::undefined())));
+                    }
+                    let ins = unsafe { *self.step_code.add(pc) };
+                    // 冷 opcode 让位必须发生在 pc 前进之前 —— 否则 step()
+                    // 会执行下一条,本条被静默跳过(实锤:`print(f())` 的
+                    // GetGlobal 被吞,Call 拿到错位栈)。
+                    if !fast_opcode(ins.op) {
+                        break 'fast None;
+                    }
+                    frame.pc = pc + 1;
+                    // SAFETY: 帧级常量,缓存建立时已验证。
+                    let module: &BytecodeModule = unsafe { &*self.step_module };
+                    match ins.op {
+                        // ---- 纯帧数据操作:经缓存的裸帧直访 ----
+                        Opcode::LdaLocal => {
+                            let cell = &frame.locals[ins.operand as usize];
+                            if let Some(v) = cell.get_inline() {
+                                frame.stack.push(v);
+                            } else {
+                                // TDZ / Shared / Indirect:完整语义。注意不能用
+                                // `?` —— 那会直接从 dispatch 返回,绕过异常
+                                // 处理器(实锤:async 参数默认值 TDZ 逃逸)。
+                                let v = match cell.get() {
+                                    Ok(v) => v,
+                                    Err(e) => break 'fast Some(Err(binding_error_value(e))),
+                                };
+                                frame.stack.push(v);
+                            }
+                        }
+                        Opcode::StaLocal => {
+                            let v = frame.stack.pop();
+                            let cell = &frame.locals[ins.operand as usize];
+                            if !cell.set_inline_mutable(v.clone()) {
+                                if let Err(e) =
+                                    cell.set_mutable_with_strict(v, self.step_strict)
+                                {
+                                    break 'fast Some(Err(binding_error_value(e)));
+                                }
+                            }
+                        }
+                        Opcode::LdaConst => {
+                            let v = module.constants.get(ins.operand).clone();
+                            frame.stack.push(v);
+                        }
+                        Opcode::LdaUndefined => frame.stack.push(Value::undefined()),
+                        Opcode::LdaNull => frame.stack.push(Value::null()),
+                        Opcode::LdaTrue => frame.stack.push(Value::boolean(true)),
+                        Opcode::LdaFalse => frame.stack.push(Value::boolean(false)),
+                        Opcode::Jump => frame.pc = ins.operand as usize,
+                        Opcode::JumpIfTrue => {
+                            let v = frame.stack.pop();
+                            if is_truthy(&v) {
+                                frame.pc = ins.operand as usize;
+                            }
+                        }
+                        Opcode::JumpIfFalse => {
+                            let v = frame.stack.pop();
+                            if is_falsy(&v) {
+                                frame.pc = ins.operand as usize;
+                            }
+                        }
+                        Opcode::Pop => {
+                            frame.stack.pop();
+                        }
+                        Opcode::Dup => {
+                            let v = frame.stack.peek().clone();
+                            frame.stack.push(v);
+                        }
+                        // ---- 数值/比较/属性:helper 可能重入用户代码
+                        // (valueOf/getter/Proxy),其间的 frames 结构变化由
+                        // epoch 兜底;arm 体逐字对应 step() 的同名 arm
+                        // (经 self.top() 重取帧)。 ----
+                        Opcode::Add => match self.op_add(modules) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Sub => match self.op_numeric_binary(modules, NumericBinOp::Sub) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Mul => match self.op_numeric_binary(modules, NumericBinOp::Mul) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Inc => match self.op_update(modules, true) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Dec => match self.op_update(modules, false) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::ToNumeric => match self.op_to_numeric(modules) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Eq => match self.op_eq_loose(modules) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::StrictEq => self.cmp(eq_strict),
+                        Opcode::Lt => match self.op_compare(modules, OrdDir::Lt) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Le => match self.op_compare(modules, OrdDir::Le) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Gt => match self.op_compare(modules, OrdDir::Gt) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Ge => match self.op_compare(modules, OrdDir::Ge) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::GetProp => {
+                            let key = self.top().stack.pop();
+                            let obj = self.top().stack.pop();
+                            if obj.is_nullish() {
+                                break 'fast Some(Err(InterpError::Throw(type_error(
+                                    "Cannot read properties of null or undefined (reading property)",
+                                ))));
+                            }
+                            let key = match self.to_property_key_value(modules, key) {
+                                Ok(k) => k,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            let value = match self.get_property_value(modules, &obj, &key, &obj) {
+                                Ok(v) => v,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            self.top().stack.push(value);
+                        }
+                        Opcode::SetProp | Opcode::SetPropStrict => {
+                            let key = self.top().stack.pop();
+                            let obj = self.top().stack.pop();
+                            let value = self.top().stack.pop();
+                            if obj.is_nullish() {
+                                break 'fast Some(Err(InterpError::Throw(type_error(
+                                    "Cannot set properties of null or undefined (setting property)",
+                                ))));
+                            }
+                            let key = match self.to_property_key_value(modules, key) {
+                                Ok(k) => k,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            let strict = ins.op == Opcode::SetPropStrict || self.step_strict;
+                            let target = match self.to_object(&obj) {
+                                Ok(t) => t,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            let stored =
+                                match self.set_property_value(modules, &target, &key, value, &obj) {
+                                    Ok(v) => v,
+                                    Err(e) => break 'fast Some(Err(e)),
+                                };
+                            if !stored && strict {
+                                break 'fast Some(Err(InterpError::Throw(type_error(
+                                    "property assignment failed",
+                                ))));
+                            }
+                        }
+                        Opcode::GetMemberRef => {
+                            let key = self.top().stack.pop();
+                            let obj = self.top().stack.pop();
+                            if obj.is_nullish() {
+                                break 'fast Some(Err(InterpError::Throw(type_error(
+                                    "Cannot read properties of null or undefined (reading property)",
+                                ))));
+                            }
+                            let converted = match self.to_property_key_value(modules, key) {
+                                Ok(k) => k,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            let value = match self.get_property_value(modules, &obj, &converted, &obj)
+                            {
+                                Ok(v) => v,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            let slot = ins.operand as usize;
+                            if let Err(e) = self.top().locals[slot].set_mutable(converted) {
+                                // 已有副作用(用户 toString/getter 都跑过):
+                                // 不得让位重执行,必须传播错误。
+                                break 'fast Some(Err(binding_error_value(e)));
+                            }
+                            self.top().stack.push(value);
+                        }
+                        _ => break 'fast None,
+                    }
+                    // 执行了一条热指令:帧缓存仍有效(frames 未动),继续。
+                }
+            };
+            let step_result = match fast {
+                Some(r) => r,
+                None => self.step(modules),
+            };
+            match step_result {
                 Ok(Step::More) => {
                     if self.dispatch_depth == 1 {
                         // Poll GC / deferred requests / finalization every
@@ -58,6 +343,67 @@ impl Interpreter {
         };
         self.dispatch_depth -= 1;
         result
+    }
+
+    /// 帧热缓存是否命中（`(len, 基址)` 键 + epoch 双校验）。
+    #[inline]
+    fn step_cache_valid(&self) -> bool {
+        let frame_key = (self.frames.len(), self.frames.as_ptr() as usize);
+        frame_key == self.step_frame_key && self.step_epoch == self.step_cached_epoch
+    }
+
+    /// 帧热缓存的重建（原 step() 序言的缓存段，抽出供 step 与快解释器共用）：
+    /// 解析栈顶帧的模块指针 / code 基址 / 长度 / 帧级严格性。键在写回**之前**
+    /// 全部就位，中途失败不会留下半新半旧的缓存。
+    fn refresh_step_cache(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
+        // 先在借用内取帧级常量;graph 解析需要 `&self`,释放借用后进行。
+        let (stored, graph_slot, func_index) = {
+            let Some(frame) = self.frames.last_mut() else {
+                return Err(InterpError::Internal("step with no active frame".into()));
+            };
+            (
+                frame.stored_module().map(|m| m as *const BytecodeModule),
+                frame.graph_slot,
+                frame.func_index,
+            )
+        };
+        // Script/eval frames carry their bytecode in `retained_module`
+        // (stable across executions); module-graph frames resolve via
+        // `graph_slot` against the active graph. 模块指针是帧级常量,
+        // 在缓存建立时解析一次。
+        let module_ptr: *const BytecodeModule = match stored {
+            // SAFETY: the Stored `Rc` lives in `frame.code_source`, which
+            // lives in `self.frames`; it outlives this borrow while the
+            // frame stays on the stack (frames only grow/shrink at call
+            // boundaries, which change the key).
+            Some(module) => module,
+            None => {
+                let Some(slot) = graph_slot else {
+                    return Err(InterpError::Internal(
+                        "module-graph frame has no active graph slot".into(),
+                    ));
+                };
+                match self.module_ptr(modules, slot) {
+                    Some(p) => p,
+                    None => {
+                        return Err(InterpError::Internal(format!(
+                            "frame refers to missing bytecode module {slot}"
+                        )))
+                    }
+                }
+            }
+        };
+        // SAFETY: 同上;`func_index` 帧内恒定,code 基址/长度随之缓存。
+        let func = func_ref(unsafe { &*module_ptr }, func_index);
+        // 二次借用取帧指针:期间无代码改动 frames,key 未变,非空已证。
+        self.step_frame = self.frames.last_mut().unwrap() as *mut CallFrame;
+        self.step_module = module_ptr;
+        self.step_code = func.code.as_ptr();
+        self.step_code_len = func.code.len();
+        self.step_strict = func.is_strict || unsafe { &*module_ptr }.is_module;
+        self.step_frame_key = (self.frames.len(), self.frames.as_ptr() as usize);
+        self.step_cached_epoch = self.step_epoch;
+        Ok(())
     }
 
     /// 触发 GC 弱处理阶段积压的 FinalizationRegistry cleanup 回调
@@ -194,56 +540,10 @@ impl Interpreter {
         // 阶段7(step 热缓存):帧结构键 `(len, 基址)` 自验证 —— 任何
         // push/pop/take 都改变二者之一,不匹配即重新解析(见字段注释的
         // 安全性论证)。命中时序言全部经缓存的帧裸指针直访。
-        let frame_key = (self.frames.len(), self.frames.as_ptr() as usize);
-        // epoch 由 push_frame/pop_frame/clear_frames/take/替换统一维护:
-        // 封住 pop+push 序列下 (len,基址) 键不变而栈顶帧已换的洞。
-        if frame_key != self.step_frame_key || self.step_epoch != self.step_cached_epoch {
-            // 先在借用内取帧级常量;graph 解析需要 `&self`,释放借用后进行。
-            let (stored, graph_slot, func_index) = {
-                let Some(frame) = self.frames.last_mut() else {
-                    return Err(InterpError::Internal("step with no active frame".into()));
-                };
-                (
-                    frame.stored_module().map(|m| m as *const BytecodeModule),
-                    frame.graph_slot,
-                    frame.func_index,
-                )
-            };
-            // Script/eval frames carry their bytecode in `retained_module`
-            // (stable across executions); module-graph frames resolve via
-            // `graph_slot` against the active graph. 模块指针是帧级常量,
-            // 在缓存建立时解析一次。
-            let module_ptr: *const BytecodeModule = match stored {
-                // SAFETY: the Stored `Rc` lives in `frame.code_source`, which
-                // lives in `self.frames`; it outlives this borrow while the
-                // frame stays on the stack (frames only grow/shrink at call
-                // boundaries, which change the key).
-                Some(module) => module,
-                None => {
-                    let Some(slot) = graph_slot else {
-                        return Err(InterpError::Internal(
-                            "module-graph frame has no active graph slot".into(),
-                        ));
-                    };
-                    match self.module_ptr(modules, slot) {
-                        Some(p) => p,
-                        None => {
-                            return Err(InterpError::Internal(format!(
-                                "frame refers to missing bytecode module {slot}"
-                            )))
-                        }
-                    }
-                }
-            };
-            // SAFETY: 同上;`func_index` 帧内恒定,code 基址/长度随之缓存。
-            let func = func_ref(unsafe { &*module_ptr }, func_index);
-            // 二次借用取帧指针:期间无代码改动 frames,key 未变,非空已证。
-            self.step_frame = self.frames.last_mut().unwrap() as *mut CallFrame;
-            self.step_module = module_ptr;
-            self.step_code = func.code.as_ptr();
-            self.step_code_len = func.code.len();
-            self.step_frame_key = frame_key;
-            self.step_cached_epoch = self.step_epoch;
+        // 阶段8b:缓存段抽出为 `refresh_step_cache`,与 dispatch 内的快
+        // 解释器共用,杜绝两份序言漂移。
+        if !self.step_cache_valid() {
+            self.refresh_step_cache(modules)?;
         }
         // SAFETY: 键匹配保证 `(len, 基址)` 未变,`buffer[len-1]` 就是当前
         // 帧;缓存写回发生在设置键**之前**,中途失败不会留下半新半旧的
@@ -674,7 +974,7 @@ impl Interpreter {
             }
             Opcode::StaUpvalue => {
                 let v = self.top().stack.pop();
-                let strict = func_ref(module, self.top().func_index).is_strict || module.is_module;
+                let strict = self.step_strict;
                 self.top().upvalues[ins.operand as usize]
                     .set_mutable_with_strict(v, strict)
                     .map_err(binding_error_value)?;
@@ -686,10 +986,13 @@ impl Interpreter {
                     .map_err(binding_error_value)?;
             }
             Opcode::LdaLocal => {
-                let v = self.top().locals[ins.operand as usize]
-                    .get()
-                    .map_err(binding_error_value)?;
-                self.top().stack.push(v);
+                let cell = &self.top().locals[ins.operand as usize];
+                if let Some(v) = cell.get_inline() {
+                    self.top().stack.push(v);
+                } else {
+                    let v = cell.get().map_err(binding_error_value)?;
+                    self.top().stack.push(v);
+                }
             }
             Opcode::LdaRestArgs => {
                 let values = self
@@ -703,10 +1006,12 @@ impl Interpreter {
             }
             Opcode::StaLocal => {
                 let v = self.top().stack.pop();
-                let strict = func_ref(module, self.top().func_index).is_strict || module.is_module;
-                self.top().locals[ins.operand as usize]
-                    .set_mutable_with_strict(v, strict)
-                    .map_err(binding_error_value)?;
+                let strict = self.step_strict;
+                let cell = &self.top().locals[ins.operand as usize];
+                if !cell.set_inline_mutable(v.clone()) {
+                    cell.set_mutable_with_strict(v, strict)
+                        .map_err(binding_error_value)?;
+                }
             }
             Opcode::InitLocal => {
                 let v = self.top().stack.pop();
@@ -1937,13 +2242,7 @@ impl Interpreter {
                 // A failed property write throws TypeError ONLY in strict mode;
                 // sloppy assignment silently no-ops (ECMA-262 6.2.4.5 PutValue:
                 // strict → [[Set]] false throws, sloppy → returns false).
-                let strict = ins.op == Opcode::SetPropStrict
-                    || {
-                        let frame = self.top();
-                        let f = func_ref(module, frame.func_index);
-                        f.is_strict
-                    }
-                    || module.is_module;
+                let strict = ins.op == Opcode::SetPropStrict || self.step_strict;
                 // PutValue on a primitive-base Reference performs [[Set]] on
                 // ToObject(base), but preserves the original primitive as the
                 // receiver. This lets inherited setters / Proxy traps observe
