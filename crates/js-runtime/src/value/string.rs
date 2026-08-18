@@ -227,6 +227,57 @@ pub fn intern_str(text: &str) -> JsString {
     intern_units(&text.encode_utf16().collect::<Vec<u16>>())
 }
 
+// ===== 短字符串驻留(阶段7c) =====
+
+/// `From<&str>` 的驻留长度上限(UTF-8 字节)。内建属性 key 与常见
+/// 标识符都 ≤24;动态拼接的临时串大多更长(走原路径不驻留)。
+const SMALL_INTERN_MAX_LEN: usize = 24;
+/// 表容量上限:满后新串不再入表(已驻留的继续命中)。内建 key +
+/// 常见符号名 ≈ 数百,2048 留足余量且封顶 ~200KB 保活内存。
+const SMALL_INTERN_CAP: usize = 2048;
+
+thread_local! {
+    static SMALL_INTERN: RefCell<HashMap<(usize, u64), JsString>> =
+        RefCell::new(HashMap::new());
+    static SMALL_INTERN_ROOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn small_intern(value: &str) -> JsString {
+    use std::hash::{Hash, Hasher};
+    if SMALL_INTERN_ROOTED.replace(true) {
+        // 已注册(常见情形):一次标志读后直查。
+    } else {
+        // 驻留表是 GC 图外的 thread-local 结构,其字符串必须作为额外
+        // 根保活(与常量池 INTERN 同款;每线程独立注册,理由见
+        // INTERN_ROOTED 的注释)。
+        crate::gc::heap::add_extra_root_tracer(|visitor| {
+            SMALL_INTERN.with(|table| {
+                for s in table.borrow().values() {
+                    visitor.visit_gc(s.gc_handle().header_ptr());
+                }
+            })
+        });
+    }
+    let mut hasher = rustc_hash::FxHasher::default();
+    value.hash(&mut hasher);
+    let key = (value.len(), hasher.finish());
+    SMALL_INTERN.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(hit) = table.get(&key) {
+            if hit.as_str() == value {
+                return hit.clone();
+            }
+            // (len, hash) 碰撞:退化为新分配,不用该槽位。
+            return JsString::new(value);
+        }
+        let fresh = JsString::new(value);
+        if table.len() < SMALL_INTERN_CAP {
+            table.insert(key, fresh.clone());
+        }
+        fresh
+    })
+}
+
 // ===== trait =====
 
 impl Default for JsString {
@@ -283,6 +334,15 @@ impl From<String> for JsString {
 
 impl From<&str> for JsString {
     fn from(value: &str) -> Self {
+        // 阶段7c:短字符串驻留 —— `From<&str>` 的最热调用方是引擎内建
+        // 属性 key(`Value::string("length")`/`"valueOf"`/原型方法名等),
+        // 此前每次属性查找都新分配 JsStr + UTF-16 units Vec(EarleyBoyer
+        // 画像 malloc 主源)。命中零分配且省一次 GC 对象;表满后新串走
+        // 原分配路径。驻留只是指针短路优化(`PartialEq` 有内容兜底),
+        // 上限驱逐/未驻留都不影响语义。
+        if value.len() <= SMALL_INTERN_MAX_LEN {
+            return small_intern(value);
+        }
         JsString::new(value)
     }
 }
