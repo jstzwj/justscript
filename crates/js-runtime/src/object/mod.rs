@@ -5,6 +5,8 @@
 //! 属性访问快路径(见 js-vm object_ops)而非 shape 共享。
 
 pub mod property;
+mod properties;
+pub use properties::Properties;
 
 pub use property::{Attribute, PropertyDescriptor, PropertyKey};
 
@@ -370,9 +372,10 @@ pub struct ObjectData {
     pub elements: Option<Vec<Value>>,
     /// Slow-path / dictionary-mode properties, used when an object transitions
     /// to "dictionary mode" or stores accessors / non-standard attributes.
-    /// 阶段 6b:RandomState(SipHash,进程随机序)→FxHash。阶段 5 曾因
-    /// Splay 布局副作用回退 —— 冷热拆分(6a)消除该敏感性后重试。
-    pub properties: rustc_hash::FxHashMap<String, PropertyDescriptor>,
+    /// 阶段 7b:双形态容器 —— ≤8 项线性 Vec(小对象主形态,Splay 节点
+    /// 2-4 属性:无哈希、trace 连续扫描),超过升 FxHashMap(方法签名
+    /// 与 HashMap 兼容,113 处调用点零改动)。
+    pub properties: Properties,
     /// Insertion order of string property names, mirroring the spec's
     /// `[[OwnPropertyKeys]]` ordering for ordinary objects.
     pub property_order: Vec<String>,

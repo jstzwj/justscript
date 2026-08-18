@@ -188,6 +188,37 @@ fn freeze_active_page() {
     unsafe { (*used_ptr).set(top - base) };
 }
 
+/// 阶段7b:256KB 页池。nursery/old 页释放时进池(上限 32 页 = 8MB),
+/// `open_new_page` 优先复用 —— 免 malloc/dealloc 与内核清零
+/// (Splay 画像 `clear_page_erms` 6.2%)。正确性:重用页的旧对象尸体
+/// (含 DEAD 墓碑 header)无害 —— bump 分配顺序覆盖,`for_each` 只走
+/// `[base, used)` 且 DEAD 槽本来就跳过;析构在页释放前已完成。
+thread_local! {
+    static PAGE_POOL: RefCell<Vec<NonNull<u8>>> = const { RefCell::new(Vec::new()) };
+}
+const PAGE_POOL_CAP: usize = 32;
+
+fn page_from_pool() -> Option<usize> {
+    PAGE_POOL.with(|pool| pool.borrow_mut().pop()).map(|p| p.as_ptr() as usize)
+}
+
+fn page_to_pool(base: NonNull<u8>) {
+    PAGE_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < PAGE_POOL_CAP {
+            pool.push(base);
+        } else {
+            drop(pool);
+            unsafe {
+                std::alloc::dealloc(
+                    base.as_ptr(),
+                    Layout::from_size_align(PAGE_SIZE, GC_ALIGN).unwrap(),
+                );
+            }
+        }
+    });
+}
+
 /// 开一个新的 nursery 页并设为 active,返回新 top(0 = 无法容纳,调用方
 /// 应回退老年代路径)。
 fn open_new_page(stride: usize) -> usize {
@@ -195,17 +226,22 @@ fn open_new_page(stride: usize) -> usize {
         return 0;
     }
     freeze_active_page();
-    let layout = Layout::from_size_align(PAGE_SIZE, GC_ALIGN).expect("page layout");
-    let base = unsafe { std::alloc::alloc(layout) };
-    if base.is_null() {
-        std::alloc::handle_alloc_error(layout);
-    }
-    let base_addr = base as usize;
+    let base_addr = match page_from_pool() {
+        Some(base) => base,
+        None => {
+            let layout = Layout::from_size_align(PAGE_SIZE, GC_ALIGN).expect("page layout");
+            let base = unsafe { std::alloc::alloc(layout) };
+            if base.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            base as usize
+        }
+    };
     HEAP.with(|h| {
         let mut h = h.borrow_mut();
         h.allocated_since_minor += PAGE_SIZE;
         h.pages.push(Page {
-            base: unsafe { NonNull::new_unchecked(base) },
+            base: unsafe { NonNull::new_unchecked(base_addr as *mut u8) },
             used: StdCell::new(0),
             cap: PAGE_SIZE,
         });
@@ -245,11 +281,16 @@ impl Page {
     }
 
     fn dealloc(self) {
-        unsafe {
-            std::alloc::dealloc(
-                self.base.as_ptr(),
-                Layout::from_size_align(self.cap, GC_ALIGN).unwrap(),
-            );
+        // 阶段7b:优先回池复用(见 PAGE_POOL);池满走真实释放。
+        if self.cap == PAGE_SIZE {
+            page_to_pool(self.base);
+        } else {
+            unsafe {
+                std::alloc::dealloc(
+                    self.base.as_ptr(),
+                    Layout::from_size_align(self.cap, GC_ALIGN).unwrap(),
+                );
+            }
         }
     }
 }
