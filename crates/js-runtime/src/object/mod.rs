@@ -7,7 +7,7 @@
 pub mod property;
 mod properties;
 pub use properties::Properties;
-mod shape;
+pub mod shape;
 
 pub use property::{Attribute, PropertyDescriptor, PropertyKey};
 
@@ -497,6 +497,19 @@ impl ObjectData {
     #[inline]
     pub fn shape_addr(&self) -> Option<usize> {
         self.properties.shape_addr()
+    }
+
+    /// 属性 IC 的可缓存判定：无任何 exotic 冷槽（一次排除 Proxy /
+    /// typedArray / arguments / namespace / deferred / 包装对象…）、
+    /// 非数组 exotic、无稠密元素向量、可扩展。IC 只缓存 own 槽位
+    /// 读写，原型链无关。字面量与构造实例的 `class` 为空串（从不
+    /// 设置），故不做 class 判定而用结构判定。
+    #[inline]
+    pub fn plain_for_ic(&self) -> bool {
+        self.cold.is_none()
+            && self.elements.is_none()
+            && !self.is_exotic_array()
+            && !self.non_extensible()
     }
 
     pub fn weak_ref_brand(&self) -> bool {

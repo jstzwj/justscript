@@ -512,6 +512,10 @@ pub enum OperandKind {
     /// `AddDisposableResource`: `0` = sync (`using`), `1` = async
     /// (`await using`).
     DisposeKind,
+    /// `GetProp`/`SetProp`/`SetPropStrict`（阶段 9b）：属性 IC 槽位索引。
+    /// 编译期为每个属性访问站点分配（[`crate::module::BytecodeFunction`]
+    /// 的 `ic_slots` 计数与 `feedback` 向量）。
+    Ic,
 }
 
 impl Opcode {
@@ -575,6 +579,7 @@ impl Opcode {
             Opcode::GetTemplateObject => TemplateSite,
             Opcode::RenewLocal => RenewLocal,
             Opcode::AddDisposableResource => DisposeKind,
+            Opcode::GetProp | Opcode::SetProp | Opcode::SetPropStrict => Ic,
             _ => None,
         }
     }

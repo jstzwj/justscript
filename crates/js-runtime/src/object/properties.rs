@@ -17,9 +17,9 @@
 use rustc_hash::FxHashMap;
 
 use super::property::{Attribute, PropertyDescriptor};
-use super::shape::{root_shape, transition, SHAPE_MAX, ShapeRef};
+use super::shape::{root_shape, transition, transition_child, SHAPE_MAX, ShapeRef};
 use crate::gc::Gc;
-use crate::value::JsString;
+use crate::value::Value;
 
 /// 线性形态的容量上限;超过即升级哈希表。
 pub const SMALL_CAP: usize = 8;
@@ -87,7 +87,7 @@ impl<'a> Iterator for PropValues<'a> {
 /// 共享 shape 的驻留 `JsString`（迭代器无法持有 `Ref` 守卫的自引用），
 /// 只能物化；字典形态为统一签名一并 clone。`keys()` 仅枚举路径使用。
 pub enum PropKeys<'a> {
-    Shape(std::vec::IntoIter<JsString>),
+    Shape(std::vec::IntoIter<String>),
     Small(std::iter::Map<std::slice::Iter<'a, (String, PropertyDescriptor)>, fn(&'a (String, PropertyDescriptor)) -> String>),
     Large(std::iter::Map<std::collections::hash_map::Keys<'a, String, PropertyDescriptor>, fn(&'a String) -> String>),
 }
@@ -97,7 +97,7 @@ impl<'a> Iterator for PropKeys<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            PropKeys::Shape(iter) => iter.next().map(|key| key.as_str().to_string()),
+            PropKeys::Shape(iter) => iter.next(),
             PropKeys::Small(iter) => iter.next(),
             PropKeys::Large(iter) => iter.next(),
         }
@@ -302,15 +302,86 @@ impl Properties {
         }
     }
 
+    // ---- 属性 IC（阶段 9b）专用 ----
+
+    /// IC 命中读取：快形态下按槽位下标直取描述符（越界/字典形态
+    /// 返回 `None`，调用方回退慢路径）。
+    pub fn shape_slot(&self, slot: usize) -> Option<&PropertyDescriptor> {
+        match &self.inner {
+            PropInner::Shape { slots, .. } => slots.get(slot),
+            _ => None,
+        }
+    }
+
+    /// IC fill：快形态下 key 的 own 槽位下标（own miss / 字典形态
+    /// 返回 `None`——继承属性与 getter 场景一律不缓存）。
+    pub fn shape_key_slot(&self, key: &str) -> Option<usize> {
+        match &self.inner {
+            PropInner::Shape { shape, .. } => shape
+                .borrow()
+                .entries
+                .iter()
+                .position(|k| k.as_str() == key),
+            _ => None,
+        }
+    }
+
+    /// IC 命中写入：快形态槽位原地换值（shape 约定恒为可写 Data）。
+    /// 返回 `false` = 形态/槽位不符（调用方走慢路径）。
+    pub fn shape_slot_store(&mut self, slot: usize, value: Value) -> bool {
+        match &mut self.inner {
+            PropInner::Shape { slots, .. } => match slots.get_mut(slot) {
+                Some(PropertyDescriptor::Data { value: slot_value, .. }) => {
+                    *slot_value = value;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// StoreIC transition 命中（一）：当前 shape 沿 key 的既有转移边
+    ///（只查不建，见 `shape::transition_child`）。
+    pub fn shape_transition_child(&self, key: &str) -> Option<Gc<ShapeRef>> {
+        match &self.inner {
+            PropInner::Shape { shape, .. } => transition_child(shape, key),
+            _ => None,
+        }
+    }
+
+    /// StoreIC transition 命中（二）：换 shape + 追加槽位。槽位数与
+    /// 子 shape 的 entries 数一致性是防错位写的关键校验。
+    pub fn shape_transition_store(
+        &mut self,
+        child: Gc<ShapeRef>,
+        value: Value,
+    ) -> bool {
+        match &mut self.inner {
+            PropInner::Shape { shape, slots } => {
+                let expected = slots.len() + 1;
+                if child.borrow().entries.len() != expected {
+                    return false;
+                }
+                *shape = child;
+                slots.push(PropertyDescriptor::Data {
+                    value,
+                    attr: Attribute::writable(),
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// 快形态降级为字典（`< SMALL_CAP` 物化回 Small，保留插入序；
     /// 否则 Large）。`property_order` 的同步由 `ObjectData` 层负责。
     pub fn to_dict(&mut self) {
         if let PropInner::Shape { shape, slots } = &mut self.inner {
-            let entries: Vec<JsString> = shape.borrow().entries.clone();
+            let entries: Vec<String> = shape.borrow().entries.clone();
             let pairs: Vec<(String, PropertyDescriptor)> = entries
-                .iter()
+                .into_iter()
                 .zip(slots.drain(..))
-                .map(|(k, d)| (k.as_str().to_string(), d))
                 .collect();
             self.inner = if pairs.len() < SMALL_CAP {
                 PropInner::Small(pairs)

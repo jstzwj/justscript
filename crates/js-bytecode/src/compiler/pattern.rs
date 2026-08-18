@@ -451,7 +451,8 @@ pub(crate) fn lower_object_pattern(
 
                 func.emit(Instruction::new(Opcode::LdaLocal, source));
                 func.emit(Instruction::new(Opcode::LdaLocal, property_key));
-                func.emit_bare(Opcode::GetProp); // [value]
+                let ic = func.alloc_ic();
+                func.emit(Instruction::new(Opcode::GetProp, ic)); // [value]
 
                 if let Some(slot) = excluded_slot {
                     func.emit(Instruction::new(Opcode::LdaLocal, slot));

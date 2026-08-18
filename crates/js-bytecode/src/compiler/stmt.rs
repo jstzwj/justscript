@@ -1501,7 +1501,8 @@ pub(crate) fn compile_for_in(
     func.emit(Instruction::new(Opcode::LdaLocal, src));
     let k = ctx.constants.intern_str("length");
     func.emit(Instruction::new(Opcode::LdaConst, k));
-    func.emit_bare(Opcode::GetProp);
+    let ic = func.alloc_ic();
+    func.emit(Instruction::new(Opcode::GetProp, ic));
     func.emit(Instruction::new(Opcode::StaLocal, len));
     let zero = ctx.constants.intern_int(0);
     func.emit(Instruction::new(Opcode::LdaConst, zero));
@@ -1513,7 +1514,8 @@ pub(crate) fn compile_for_in(
     let jmp_end = emit_placeholder(func, Opcode::JumpIfTrue);
     func.emit(Instruction::new(Opcode::LdaLocal, src));
     func.emit(Instruction::new(Opcode::LdaLocal, idx));
-    func.emit_bare(Opcode::GetProp);
+    let ic = func.alloc_ic();
+    func.emit(Instruction::new(Opcode::GetProp, ic));
     func.emit(Instruction::new(Opcode::StaLocal, key));
     // EnumerateObjectProperties snapshots candidate keys, but a property
     // deleted before its turn must not be yielded. Recheck the live object

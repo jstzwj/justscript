@@ -141,6 +141,8 @@ fn verify_function(
             }
             // AddDisposableResource operand: 0 = sync, 1 = async.
             OperandKind::DisposeKind => instruction.operand <= 1,
+            // 属性 IC 槽位索引（阶段 9b）：编译期 `alloc_ic` 分配。
+            OperandKind::Ic => operand < function.ic_slots as usize,
         };
         if !valid {
             errors.push(VerifyError {

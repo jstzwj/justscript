@@ -6,6 +6,23 @@ use super::*;
 
 
 
+/// 属性 inline-cache 的接线开关（阶段 9b 实证结论：默认关闭）。
+///
+/// 三配置 bench（v8-timed.js，2026-08-18，基线 = 9a shape 核心 116.9）：
+/// - Load+Store 全开：113.9（Richards 82→77，Encrypt 505→479）
+/// - 只 Store（own+transition）：115.0
+/// - 全关：116.6（≈基线）
+///
+/// 逐指令 IC 在本架构上净负的根因：阶段 9a 已把小对象属性读写做成
+/// "单 borrow + 小表线性扫"（`get_property_value` String fast path），
+/// IC 命中只能省 2-5 次 memcmp，却要付 probe 的全部前置检查
+/// （Cell 读 + key 指针比较 + plain 四项 + shape 比较）与 miss 后的
+/// fill 税。V8 的 IC 收益建立在"基线是完整哈希查找"之上，此架构不
+/// 满足该前提。基础设施（shape 树 / IC 槽位 / probe / fill / 双态条目）
+/// 全部保留且编译期门控为死代码，待未来出现"热路径远厚于线性扫"的
+/// 属性形态（如 megamorphic proto 链、大属性对象）时可翻转复验。
+pub(crate) const IC_ENABLED: bool = false;
+
 /// 快解释器接受的 opcode 集合：纯栈/数据/属性操作,不改 frames 结构。
 /// 与 dispatch 快循环内的 match 臂保持同步(成员检查在 pc 前进之前,
 /// 冷 opcode 原样让位给 step())。
@@ -276,11 +293,45 @@ impl Interpreter {
                                 Ok(k) => k,
                                 Err(e) => break 'fast Some(Err(e)),
                             };
-                            let value = match self.get_property_value(modules, &obj, &key, &obj) {
-                                Ok(v) => v,
-                                Err(e) => break 'fast Some(Err(e)),
-                            };
-                            self.top().stack.push(value);
+                            // 属性 IC（阶段 9b）：plain + shape + key 指针
+                            // 匹配 → 槽位直读；miss 走原路径后 fill。
+                            if IC_ENABLED {
+                                // 属性 IC（阶段 9b，默认证伪关闭）：plain +
+                                // shape + key 指针匹配 → 槽位直读；miss 走原
+                                // 路径后 fill。
+                                if let Some(value) = ic_load_probe(
+                                    module,
+                                    frame.func_index,
+                                    ins.operand,
+                                    &obj,
+                                    &key,
+                                ) {
+                                    self.top().stack.push(value);
+                                } else {
+                                    let value = match self
+                                        .get_property_value(modules, &obj, &key, &obj)
+                                    {
+                                        Ok(v) => v,
+                                        Err(e) => break 'fast Some(Err(e)),
+                                    };
+                                    ic_fill(
+                                        module,
+                                        frame.func_index,
+                                        ins.operand,
+                                        &obj,
+                                        &key,
+                                        None,
+                                    );
+                                    self.top().stack.push(value);
+                                }
+                            } else {
+                                let value = match self.get_property_value(modules, &obj, &key, &obj)
+                                {
+                                    Ok(v) => v,
+                                    Err(e) => break 'fast Some(Err(e)),
+                                };
+                                self.top().stack.push(value);
+                            }
                         }
                         Opcode::SetProp | Opcode::SetPropStrict => {
                             let key = self.top().stack.pop();
@@ -295,20 +346,71 @@ impl Interpreter {
                                 Ok(k) => k,
                                 Err(e) => break 'fast Some(Err(e)),
                             };
-                            let strict = ins.op == Opcode::SetPropStrict || self.step_strict;
-                            let target = match self.to_object(&obj) {
-                                Ok(t) => t,
-                                Err(e) => break 'fast Some(Err(e)),
-                            };
-                            let stored =
-                                match self.set_property_value(modules, &target, &key, value, &obj) {
+                            // StoreIC：own 可写槽位命中 → 原地写（strict
+                            // 语义恒满足：shape 形态恒 TTT Data）。
+                            if IC_ENABLED {
+                                // StoreIC：态一 own 覆写槽位直写；态二
+                                // transition（属性新增）沿既有转移边 push +
+                                // 换 shape（构造路径主收益形态）。
+                                let before_shape = obj_shape_addr(&obj);
+                                if !ic_store_probe(
+                                    module,
+                                    frame.func_index,
+                                    ins.operand,
+                                    &obj,
+                                    &key,
+                                    &value,
+                                ) {
+                                    let strict = ins.op == Opcode::SetPropStrict || self.step_strict;
+                                    let target = match self.to_object(&obj) {
+                                        Ok(t) => t,
+                                        Err(e) => break 'fast Some(Err(e)),
+                                    };
+                                    let stored = match self.set_property_value(
+                                        modules,
+                                        &target,
+                                        &key,
+                                        value,
+                                        &obj,
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(e) => break 'fast Some(Err(e)),
+                                    };
+                                    if !stored && strict {
+                                        break 'fast Some(Err(InterpError::Throw(type_error(
+                                            "property assignment failed",
+                                        ))));
+                                    }
+                                    ic_fill(
+                                        module,
+                                        frame.func_index,
+                                        ins.operand,
+                                        &obj,
+                                        &key,
+                                        before_shape,
+                                    );
+                                }
+                            } else {
+                                let strict = ins.op == Opcode::SetPropStrict || self.step_strict;
+                                let target = match self.to_object(&obj) {
+                                    Ok(t) => t,
+                                    Err(e) => break 'fast Some(Err(e)),
+                                };
+                                let stored = match self.set_property_value(
+                                    modules,
+                                    &target,
+                                    &key,
+                                    value,
+                                    &obj,
+                                ) {
                                     Ok(v) => v,
                                     Err(e) => break 'fast Some(Err(e)),
                                 };
-                            if !stored && strict {
-                                break 'fast Some(Err(InterpError::Throw(type_error(
-                                    "property assignment failed",
-                                ))));
+                                if !stored && strict {
+                                    break 'fast Some(Err(InterpError::Throw(type_error(
+                                        "property assignment failed",
+                                    ))));
+                                }
                             }
                         }
                         Opcode::GetMemberRef => {

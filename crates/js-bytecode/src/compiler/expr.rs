@@ -132,7 +132,8 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                         func.emit(Instruction::new(Opcode::LdaLocal, arr_tmp));
                         let idx = ctx.constants.intern_int(i as i32);
                         func.emit(Instruction::new(Opcode::LdaConst, idx));
-                        func.emit_bare(Opcode::SetProp);
+                        let ic = func.alloc_ic();
+                        func.emit(Instruction::new(Opcode::SetProp, ic));
                     }
                 }
                 // Set `length` to the total slot count (SetProp stack order is
@@ -142,7 +143,8 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                 func.emit(Instruction::new(Opcode::LdaLocal, arr_tmp));
                 let len_key = ctx.constants.intern_str("length");
                 func.emit(Instruction::new(Opcode::LdaConst, len_key));
-                func.emit_bare(Opcode::SetProp);
+                let ic = func.alloc_ic();
+                func.emit(Instruction::new(Opcode::SetProp, ic));
                 func.emit(Instruction::new(Opcode::LdaLocal, arr_tmp));
                 func.annotate_since(start_pc, expr.span());
                 return;
@@ -312,7 +314,8 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                     func.emit(Instruction::new(Opcode::GetPrivate, private));
                 } else {
                     compile_member_key_push(&m.property, func, ctx);
-                    func.emit_bare(Opcode::GetProp);
+                    let ic = func.alloc_ic();
+                    func.emit(Instruction::new(Opcode::GetProp, ic));
                 }
             }
         }
@@ -520,7 +523,8 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                             func.emit(Instruction::new(Opcode::GetPrivate, private));
                         } else {
                             compile_member_key_push(&m.property, func, ctx); // [obj, obj, key]
-                            func.emit_bare(Opcode::GetProp); // [obj, method]
+                            let ic = func.alloc_ic();
+                            func.emit(Instruction::new(Opcode::GetProp, ic)); // [obj, method]
                         }
                     }
                     if call
@@ -869,7 +873,8 @@ pub(crate) fn compile_optional_chain_node(
                 func.emit(Instruction::new(Opcode::GetPrivate, private));
             } else {
                 compile_member_key_push(&member.property, func, ctx);
-                func.emit_bare(Opcode::GetProp);
+                let ic = func.alloc_ic();
+                func.emit(Instruction::new(Opcode::GetProp, ic));
             }
             OptionalChainStack::Reference
         }
@@ -1096,7 +1101,8 @@ pub(crate) fn compile_tagged_template(
                 func.emit(Instruction::new(Opcode::GetPrivate, private));
             } else {
                 compile_member_key_push(&member.property, func, ctx);
-                func.emit_bare(Opcode::GetProp);
+                let ic = func.alloc_ic();
+                func.emit(Instruction::new(Opcode::GetProp, ic));
             }
             true
         }
@@ -1380,11 +1386,15 @@ pub(crate) fn put_prepared_assignment(
             // the user conversion still runs exactly once.
             func.emit(Instruction::new(Opcode::LdaLocal, object));
             func.emit(Instruction::new(Opcode::LdaLocal, key));
-            func.emit_bare(if ctx.current_strict() {
-                Opcode::SetPropStrict
-            } else {
-                Opcode::SetProp
-            });
+            let ic = func.alloc_ic();
+            func.emit(Instruction::new(
+                if ctx.current_strict() {
+                    Opcode::SetPropStrict
+                } else {
+                    Opcode::SetProp
+                },
+                ic,
+            ));
         }
         PreparedAssignmentTarget::Super {
             base,

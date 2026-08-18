@@ -459,7 +459,8 @@ pub(crate) fn emit_instance_method_definition(
 
     let prototype = ctx.constants.intern_str("prototype");
     func.emit(Instruction::new(Opcode::LdaConst, prototype));
-    func.emit_bare(Opcode::GetProp);
+    let ic = func.alloc_ic();
+    func.emit(Instruction::new(Opcode::GetProp, ic));
     emit_class_element_key(member, computed_key, func, ctx);
     func.emit_bare(match member.kind {
         ClassMemberKind::Get => Opcode::DefineGetter,

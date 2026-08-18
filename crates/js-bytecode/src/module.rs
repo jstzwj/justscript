@@ -141,7 +141,50 @@ pub struct BytecodeFunction {
     /// binding. The VM initializes it to the callee before parameter
     /// initialization. Declarations and inferred names leave this as `None`.
     pub function_name_slot: Option<u16>,
+    /// 属性 IC 槽位数（阶段 9b）：编译器为每个 `GetProp`/`SetProp`
+    /// （含 `SetPropStrict`）站点分配的 [`Self::feedback`] 下标总数。
+    /// verify 以此校验 `OperandKind::Ic` 操作数。
+    pub ic_slots: u16,
+    /// 属性 inline-cache 反馈向量（per 函数字节码，全闭包共享——
+    /// 缓存内容只依赖对象 shape，与闭包状态无关）。`alloc_ic` 编译期
+    /// 同步增长（长度恒等于 `ic_slots`）；`Cell` 读是纯内存读，热路径
+    /// 探测无需 RefCell 借用计数。
+    pub feedback: Vec<std::cell::Cell<IcEntry>>,
 }
+
+/// 单个属性访问站点的 inline-cache 条目。纯 `Copy` 数据（无 GC 边，
+/// 挂在 GC 图外的 `BytecodeModule`）。
+///
+/// 命中条件（dispatch 快臂）：对象是 plain object、处于 hidden-class
+/// 快形态、`shape == 对象 shape 地址` 且 `key == 当前 key 的驻留
+/// 指针`。shape 永生 + non-moving ⇒ 地址即身份、条目永不失效；
+/// 动态 computed key（不驻留、每次新指针）天然退化为 miss →
+/// megamorphic。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IcEntry {
+    /// 缓存的 shape 堆地址。`0` = 空槽（未填）；`1` = megamorphic
+    /// （该站点见过 ≥3 个 shape，永久放弃，直接走慢路径）。
+    pub shape: usize,
+    /// 命中时 key 的驻留 `JsString` 指针地址（computed 动态串的
+    /// 身份不稳定，靠它挡住"同 shape 不同 key"的错位读写）。
+    pub key: usize,
+    /// key 在对象 shape entries 中的槽位下标（`slots` 下标）。
+    pub slot: u16,
+    /// 连续 miss 计数（填充/命中清零；到
+    /// [`MEGAMORPHIC_THRESHOLD`] 升 megamorphic）。
+    pub misses: u8,
+    /// transition 态（StoreIC 属性新增缓存）：写入前对象的 shape 地址
+    /// （"触发"shape）。命中 = 对象处于该 shape 且 key 指针匹配 →
+    /// 沿既有转移边 `slots.push` + 换 shape，跳过完整插入路径。
+    /// `0` = 无；`1` = 该态放弃。与 own 态（`shape`）并存——构造站点
+    /// 反复触发 transition，更新站点反复 own 命中。
+    pub trans_from: usize,
+    /// transition 态的 key 驻留指针（与 `key` 同源，但两态独立填充）。
+    pub trans_key: usize,
+}
+
+/// 连续 miss 次数达到该值即把站点标记 megamorphic。
+pub const MEGAMORPHIC_THRESHOLD: u8 = 3;
 
 #[derive(Debug, Clone, Default)]
 pub struct TemplateSite {
@@ -195,7 +238,19 @@ impl BytecodeFunction {
             prologue_end: 0,
             arguments_object_slot: None,
             function_name_slot: None,
+            ic_slots: 0,
+            feedback: Vec::new(),
         }
+    }
+
+    /// 为一个属性访问站点分配 IC 槽位下标（编译期，阶段 9b）。
+    /// 反馈槽同步物化（默认空条目），运行时只读写不增删。
+    pub fn alloc_ic(&mut self) -> u16 {
+        let slot = self.ic_slots;
+        self.ic_slots += 1;
+        self.feedback
+            .push(std::cell::Cell::new(IcEntry::default()));
+        slot
     }
 
     pub fn emit(&mut self, ins: Instruction) {

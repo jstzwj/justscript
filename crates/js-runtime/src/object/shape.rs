@@ -1,4 +1,4 @@
-//! Hidden class（shape 树）核心（阶段 9a）。
+//! Hidden class（shape 树）核心（阶段 9a；9b 重构 key 存储）。
 //!
 //! V8 风格：同一"属性名插入序列"的对象共享一条 shape 链。每个
 //! [`ShapeRef`] 持有**完整** key 表（append-only：转移 = 父表拷贝+追加
@@ -6,24 +6,29 @@
 //! 查找退化为"key 在 entries 中的下标 → 槽位下标"；IC（阶段 9b）再把它
 //! 退化为"shape 指针比较 + 槽位直读"。
 //!
+//! **key 存储不驻留**（9b 教训）：转移边键用 key 的 hash 指纹（`u64`），
+//! 命中后以 `entries.last()` 内容校验兜底——指纹碰撞时保守放弃转移
+//! （调用方降级字典），绝不错误共享。早期版本对每个转移 key 调
+//! `intern_str` 驻留，被动态 key（数值串字典对象）灌爆全局驻留表
+//! （`intern_units` + malloc + GC root 遍历一度占 Splay 画像 ~25%）。
+//!
 //! 内存管理：shape 是 `Gc<ShapeRef>` 且**永生**——thread-local 根单例 +
 //! `Trace` 沿 transitions 树遍历（extra root 只需标记根，工作队列驱动
 //! 的 trace 自动覆盖全树；与 INTERN 驻留表同构，注册必须每线程独立，
 //! 理由见 `value/string.rs` 的 `INTERN_ROOTED` 注释）。永生的直接动机：
 //! IC 以 [`Gc::addr`] 为键，non-moving + 永生 = 地址永不复用，IC 条目
-//! 无需任何失效逻辑。
+//! 无需任何失效逻辑。`entries` 是裸 `String`（无 GC 边，trace 只剩
+//! transitions）。
 //!
-//! [`SHAPE_CAP`] 封顶对抗病态程序（动态拼接的 key 序列造出无界 shape
-//! 树）：满后 [`transition`] 返回 `None`，新对象停留在字典形态；已存在
-//! 的 shape 不失效。
+//! [`SHAPE_CAP`]（全局节点数）与 [`TRANSITION_FANOUT_MAX`]（单节点出度）
+//! 封顶对抗病态程序（动态拼接的 key 序列）：满后 [`transition`] 返回
+//! `None`，新对象停留在字典形态；已存在的 shape 不失效。
 
 use std::cell::{Cell, RefCell};
 
 use rustc_hash::FxHashMap;
 
 use crate::gc::{Gc, GcObject, Trace, Visitor};
-use crate::value::JsString;
-use crate::value::intern_str;
 
 /// 单个 shape 允许的最大属性数：超过即降级字典形态（V8 fast mode
 /// ≈128；本实现的 entries 查找是线性扫描，取更小值）。
@@ -32,24 +37,27 @@ pub(crate) const SHAPE_MAX: usize = 32;
 /// transitions 树的全局节点数上限。满后 [`transition`] 返回 `None`。
 pub(crate) const SHAPE_CAP: usize = 8192;
 
+/// 单个 shape 的转移**出度**上限：同一前缀下出现过这么多不同后继
+/// key，说明这是字典用法（动态/数值 key，如 `ht[key]`、`conf_set[i]`），
+/// 不是 hidden class 场景。此后该前缀拒绝新的转移（调用方降级字典），
+/// 已有边继续命中。V8 的对应机制是 map deprecation/字典模式启发。
+pub(crate) const TRANSITION_FANOUT_MAX: usize = 16;
+
 /// 一个 hidden class：完整属性名表 + 转移边。构造后 `entries` 不变；
 /// `transitions` 仅增长（canonical 共享靠"先查边、miss 才建节点"）。
-pub(crate) struct ShapeRef {
+pub struct ShapeRef {
     /// 完整 key 表（插入序）。约定：shape 形态下全部属性均为默认
     /// data 属性（T,T,T），attr 不在 shape 里表达。
-    pub(crate) entries: Vec<JsString>,
-    /// 转移边：key 的驻留指针地址 → 子 shape。key 用驻留
-    /// [`JsString`] 的 `gc_addr` 索引（指针身份稳定，non-moving）。
-    transitions: RefCell<FxHashMap<usize, Gc<ShapeRef>>>,
+    pub entries: Vec<String>,
+    /// 转移边：key 的 64 位 hash 指纹 → 子 shape。指纹碰撞由
+    /// `entries.last()` 内容校验兜底（见 [`transition`]）。
+    transitions: RefCell<FxHashMap<u64, Gc<ShapeRef>>>,
 }
 
 impl Trace for ShapeRef {
     fn trace(&self, v: &mut dyn Visitor) {
-        for key in &self.entries {
-            v.visit_js_string(key);
-        }
-        // transitions 树即全局 shape 注册表：从这里沿树遍历，
-        // extra root 只需标记根节点。
+        // entries 是裸 String（无 GC 边）；transitions 树即全局 shape
+        // 注册表：从这里沿树遍历，extra root 只需标记根节点。
         for child in self.transitions.borrow().values() {
             v.visit_gc(child.header_ptr());
         }
@@ -69,7 +77,7 @@ fn ensure_shape_root() {
     }
     crate::gc::heap::add_extra_root_tracer(|visitor| {
         // 只标记根：mark 工作队列驱动 `ShapeRef::trace`，transitions
-        // 子节点（及其 entries 里的驻留 key）被递归覆盖。
+        // 子节点被递归覆盖。
         SHAPE_ROOT.with(|root| {
             if let Some(root) = root.borrow().as_ref() {
                 visitor.visit_gc(root.header_ptr());
@@ -94,26 +102,42 @@ pub(crate) fn root_shape() -> Gc<ShapeRef> {
     })
 }
 
+/// key 的 64 位指纹（FxHash）。碰撞由 [`transition`] 的内容校验兜底。
+fn key_fingerprint(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 沿 `key` 从 `parent` 转移：命中边则共享既有子 shape（canonical：
 /// 相同插入序列的对象共享同一条链），miss 则拷贝 entries + 追加、挂边。
-/// 返回 `None` = 树满（`SHAPE_CAP`）或链长到顶（`SHAPE_MAX`），调用方
-/// 应降级字典形态。
+/// 返回 `None` = 树满（`SHAPE_CAP`）/ 链长到顶（`SHAPE_MAX`）/ 出度饱和
+/// （`TRANSITION_FANOUT_MAX`，字典用法启发）/ 指纹碰撞（保守放弃），
+/// 调用方应降级字典形态。
 pub(crate) fn transition(parent: &Gc<ShapeRef>, key: &str) -> Option<Gc<ShapeRef>> {
+    // 数值串 key（`"0"`、`"15"`…）是字典用法的强信号（`ht[i]`、
+    // `conf_set[i+5]`）：一律不建/不查转移边，对象保持字典形态。
+    if super::canonical_array_index(key).is_some() {
+        return None;
+    }
     ensure_shape_root();
-    let interned = intern_str(key);
-    let key_addr = interned.gc_addr();
+    let fingerprint = key_fingerprint(key);
     {
         let existing = {
             let parent_ref = parent.borrow();
-            let hit = parent_ref
-                .transitions
-                .borrow()
-                .get(&key_addr)
-                .cloned();
+            let hit = parent_ref.transitions.borrow().get(&fingerprint).cloned();
             hit
         };
         if let Some(child) = existing {
-            return Some(child);
+            // 指纹命中后内容校验：碰撞（不同 key 同指纹）保守放弃，
+            // 宁可降级字典也不错误共享。
+            let genuine = child
+                .borrow()
+                .entries
+                .last()
+                .is_some_and(|last| last == key);
+            return if genuine { Some(child) } else { None };
         }
     }
     if SHAPE_COUNT.with(|count| count.get()) >= SHAPE_CAP {
@@ -124,9 +148,14 @@ pub(crate) fn transition(parent: &Gc<ShapeRef>, key: &str) -> Option<Gc<ShapeRef
         if parent_ref.entries.len() >= SHAPE_MAX {
             return None;
         }
+        // 出度饱和 = 字典用法（动态 key）：拒绝新转移，已 shape 化的
+        // 对象在此降级，后来的对象直接保持字典形态。
+        if parent_ref.transitions.borrow().len() >= TRANSITION_FANOUT_MAX {
+            return None;
+        }
         let mut entries = Vec::with_capacity(parent_ref.entries.len() + 1);
         entries.extend(parent_ref.entries.iter().cloned());
-        entries.push(interned);
+        entries.push(key.to_string());
         Gc::new(ShapeRef {
             entries,
             transitions: RefCell::new(FxHashMap::default()),
@@ -137,6 +166,24 @@ pub(crate) fn transition(parent: &Gc<ShapeRef>, key: &str) -> Option<Gc<ShapeRef
         .borrow()
         .transitions
         .borrow_mut()
-        .insert(key_addr, child.clone());
+        .insert(fingerprint, child.clone());
     Some(child)
+}
+
+/// 只查不建：`parent` 沿 `key` 的既有转移边（StoreIC transition 命中
+/// 用——命中时调用方直接 `slots.push` + 换 shape，跳过完整插入路径）。
+/// 数值串 key 与指纹碰撞同样保守拒绝。
+pub(crate) fn transition_child(parent: &Gc<ShapeRef>, key: &str) -> Option<Gc<ShapeRef>> {
+    if super::canonical_array_index(key).is_some() {
+        return None;
+    }
+    let fingerprint = key_fingerprint(key);
+    let child = parent.borrow().transitions.borrow().get(&fingerprint).cloned();
+    let child = child?;
+    let genuine = child
+        .borrow()
+        .entries
+        .last()
+        .is_some_and(|last| last == key);
+    if genuine { Some(child) } else { None }
 }
