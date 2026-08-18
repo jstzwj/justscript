@@ -1,12 +1,13 @@
 //! Objects: the heap representation + property storage.
 //!
-//! 属性存储是 by-name 字典(`properties`)。曾计划的 hidden-class(shape)
-//! 路线未接线即移除(阶段 6 冷热拆分时清理死骨架);引擎实测的收益来自
-//! 属性访问快路径(见 js-vm object_ops)而非 shape 共享。
+//! 属性存储分两路：普通赋值产生的默认属性走 hidden-class 快形态
+//! （`Properties` 内的 shape + 槽位表，见 `shape.rs`，阶段 9a）；非
+//! 默认属性/删除/冻结等降级为 by-name 字典（`Small`/`Large`）。
 
 pub mod property;
 mod properties;
 pub use properties::Properties;
+mod shape;
 
 pub use property::{Attribute, PropertyDescriptor, PropertyKey};
 
@@ -472,14 +473,32 @@ impl ObjectData {
         self.flags.0 & ObjectFlags::NON_EXTENSIBLE != 0
     }
     pub fn set_non_extensible(&mut self, v: bool) {
-        if v { self.flags.0 |= ObjectFlags::NON_EXTENSIBLE } else { self.flags.0 &= !ObjectFlags::NON_EXTENSIBLE }
+        if v {
+            self.flags.0 |= ObjectFlags::NON_EXTENSIBLE;
+            // seal/freeze 冻结属性集：freeze 随后改写全部 attr，shape 的
+            // "恒默认属性"假设不再成立。此处统一降级字典（物化插入序），
+            // 也为 StoreIC 的 extensibility 快速判定兜底。
+            if self.properties.is_shape() {
+                self.properties.to_dict();
+                self.materialize_property_order();
+            }
+        } else {
+            self.flags.0 &= !ObjectFlags::NON_EXTENSIBLE
+        }
     }
     pub fn explicit_null_prototype(&self) -> bool {
         self.flags.0 & ObjectFlags::EXPLICIT_NULL_PROTO != 0
-    }
-    pub fn set_explicit_null_prototype(&mut self, v: bool) {
+    }    pub fn set_explicit_null_prototype(&mut self, v: bool) {
         if v { self.flags.0 |= ObjectFlags::EXPLICIT_NULL_PROTO } else { self.flags.0 &= !ObjectFlags::EXPLICIT_NULL_PROTO }
     }
+    /// hidden-class 快形态的 shape 稳定堆地址（non-moving：地址即
+    /// 身份）。属性 IC（阶段 9b）以"对象 shape 地址 == 缓存 shape 地址"
+    /// 为命中条件；字典形态返回 `None`。
+    #[inline]
+    pub fn shape_addr(&self) -> Option<usize> {
+        self.properties.shape_addr()
+    }
+
     pub fn weak_ref_brand(&self) -> bool {
         self.flags.0 & ObjectFlags::WEAK_REF_BRAND != 0
     }
@@ -593,11 +612,28 @@ impl ObjectData {
         }
         // `property_order` mirrors the key set of `properties` (removal drops
         // from both; rebuilds derive from the map), so an O(1) map lookup is
-        // an exact substitute for the O(n) vector `contains`.
-        if !self.properties.contains_key(&name) {
+        // an exact substitute for the O(n) vector `contains`. The shape fast
+        // form skips the mirror entirely (order is the shared shape's
+        // entries); a shape→dict degrade inside `insert` materializes the
+        // insertion order back into the vector below.
+        let was_shape = self.properties.is_shape();
+        if !was_shape && !self.properties.contains_key(&name) {
             self.property_order.push(name.clone());
         }
         self.properties.insert(name, descriptor);
+        if was_shape && !self.properties.is_shape() {
+            self.materialize_property_order();
+        }
+    }
+
+    /// 快形态降级为字典后，把插入序（降级物化保留的顺序）填回
+    /// `property_order`，避免后续枚举触发 rebuild 的字典序降级。
+    fn materialize_property_order(&mut self) {
+        self.property_order = self
+            .properties
+            .keys()
+            .map(|key| key.to_string())
+            .collect();
     }
 
     /// Write a canonical index into the dense element vector, growing the
@@ -667,8 +703,13 @@ impl ObjectData {
     /// `length` is untouched) while a concurrently-present dictionary key at
     /// the same index is also dropped.
     pub fn remove_string_property(&mut self, name: &str) -> Option<PropertyDescriptor> {
+        // 快形态的命中删除会在 `properties.remove` 内降级字典：物化插入
+        // 序（已不含被删键）保住后续枚举顺序。
+        let was_shape = self.properties.is_shape();
         let mut previous = self.properties.remove(name);
-        if previous.is_some() {
+        if was_shape {
+            self.materialize_property_order();
+        } else if previous.is_some() {
             self.property_order.retain(|candidate| candidate != name);
         }
         if self.is_exotic_array() {
@@ -747,7 +788,12 @@ impl ObjectData {
     /// `properties`), it is rebuilt deterministically from the current map so
     /// the result is always stable.
     pub fn own_property_keys_ordered(&mut self) -> Vec<PropertyKey> {
-        if self.property_order.len() != self.properties.len() {
+        if self.properties.is_shape() {
+            // 快形态不维护 `property_order`：entries 即插入序，懒物化后
+            // 与字典形态统一走 normalize（index 数值分区排序）。
+            self.materialize_property_order();
+            self.normalize_property_order();
+        } else if self.property_order.len() != self.properties.len() {
             self.rebuild_property_order();
         } else {
             self.normalize_property_order();
@@ -802,7 +848,7 @@ impl ObjectData {
     }
 
     fn rebuild_property_order(&mut self) {
-        let names: Vec<String> = self.properties.keys().cloned().collect();
+        let names: Vec<String> = self.properties.keys().collect();
         self.property_order.clear();
         // First the canonical array indices ascending.
         let mut indices: Vec<String> = names
@@ -883,9 +929,120 @@ impl Object {
 mod tests {
     use super::*;
 
+    /// 测试断言辅助：Data 描述符的 Integer 值。
+    fn int_prop(properties: &Properties, name: &str) -> Option<i32> {
+        match properties.get(name)? {
+            PropertyDescriptor::Data { value, .. } => match value.data() {
+                crate::value::ValueData::Integer(i) => Some(*i),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     #[test]
     fn object_round_trip() {
         let o = ObjectData::new_handle();
         assert!(o.borrow().properties.is_empty());
+    }
+
+    fn data_desc(v: i32) -> PropertyDescriptor {
+        PropertyDescriptor::data(Value::integer(v))
+    }
+
+    /// 默认属性的插入序列进入快形态；同序列对象共享同一 shape 地址。
+    #[test]
+    fn shape_form_transition_and_sharing() {
+        let a = ObjectData::new_handle();
+        a.borrow_mut()
+            .insert_string_property("x".into(), data_desc(1));
+        a.borrow_mut()
+            .insert_string_property("y".into(), data_desc(2));
+        assert!(a.borrow().properties.is_shape());
+        assert_eq!(a.borrow().shape_addr(), a.borrow().shape_addr()); // 稳定
+        // 同插入序列的第二个对象共享同一条 shape 链（canonical）。
+        let b = ObjectData::new_handle();
+        b.borrow_mut()
+            .insert_string_property("x".into(), data_desc(9));
+        b.borrow_mut()
+            .insert_string_property("y".into(), data_desc(8));
+        assert_eq!(a.borrow().shape_addr(), b.borrow().shape_addr());
+        // 读回与覆写。
+        assert_eq!(
+            int_prop(&a.borrow().properties, "y"),
+            Some(2)
+        );
+        a.borrow_mut()
+            .insert_string_property("y".into(), data_desc(5));
+        assert_eq!(
+            int_prop(&a.borrow().properties, "y"),
+            Some(5)
+        );
+        assert!(a.borrow().properties.is_shape());
+        assert_eq!(a.borrow().shape_addr(), b.borrow().shape_addr()); // 覆写不转移
+    }
+
+    /// 删除与非默认属性降级为字典形态，插入序保留。
+    #[test]
+    fn shape_degrade_on_remove_and_non_default() {
+        let o = ObjectData::new_handle();
+        for (name, v) in [("a", 1), ("b", 2), ("c", 3)] {
+            o.borrow_mut()
+                .insert_string_property(name.into(), data_desc(v));
+        }
+        assert!(o.borrow().properties.is_shape());
+        // 删除 → 降级，物化插入序。
+        o.borrow_mut().remove_string_property("b");
+        assert!(!o.borrow().properties.is_shape());
+        let keys = o.borrow_mut().own_property_keys_ordered();
+        assert_eq!(keys.len(), 2);
+        // 非默认属性 defineProperty → 降级。
+        let p = ObjectData::new_handle();
+        p.borrow_mut()
+            .insert_string_property("k".into(), data_desc(1));
+        assert!(p.borrow().properties.is_shape());
+        p.borrow_mut().insert_string_property(
+            "frozen".into(),
+            PropertyDescriptor::Data {
+                value: Value::integer(0),
+                attr: Attribute {
+                    writable: false,
+                    enumerable: true,
+                    configurable: true,
+                },
+            },
+        );
+        assert!(!p.borrow().properties.is_shape());
+        assert!(p.borrow().properties.contains_key("frozen"));
+    }
+
+    /// 冻结（非可扩展）降级，避免 shape 的 append-only 假设被破坏。
+    #[test]
+    fn shape_degrade_on_non_extensible() {
+        let o = ObjectData::new_handle();
+        o.borrow_mut()
+            .insert_string_property("a".into(), data_desc(1));
+        assert!(o.borrow().properties.is_shape());
+        o.borrow_mut().set_non_extensible(true);
+        assert!(!o.borrow().properties.is_shape());
+        // 枚举顺序在降级后保持。
+        let keys = o.borrow_mut().own_property_keys_ordered();
+        assert_eq!(keys.len(), 1);
+    }
+
+    /// 超过 [`crate::object::shape` 上限] 的属性数降级字典，全部可读。
+    #[test]
+    fn shape_degrade_beyond_shape_max() {
+        let o = ObjectData::new_handle();
+        let mut data = o.borrow_mut();
+        for i in 0..(super::shape::SHAPE_MAX + 5) {
+            data.insert_string_property(format!("p{i}"), data_desc(i as i32));
+        }
+        assert!(!data.properties.is_shape());
+        assert_eq!(data.properties.len(), super::shape::SHAPE_MAX + 5);
+        assert_eq!(
+            int_prop(&data.properties, "p30"),
+            Some(30)
+        );
     }
 }

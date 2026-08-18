@@ -3067,7 +3067,7 @@ pub(crate) fn set_array_length(array: &Value, new_length: u32) -> bool {
         let mut indices: Vec<u32> = data
             .properties
             .keys()
-            .filter_map(|name| array_index(name).map(|index| index as u32))
+            .filter_map(|name| array_index(&name).map(|index| index as u32))
             .filter(|index| *index >= new_length)
             .collect();
         indices.sort_unstable_by(|a, b| b.cmp(a));

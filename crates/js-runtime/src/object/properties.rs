@@ -1,26 +1,64 @@
-//! 属性存储的双形态容器(阶段 7b)。
+//! 属性存储容器（阶段 7b 双形态字典 + 阶段 9a hidden-class 快形态）。
 //!
-//! 普通对象的属性数通常 ≤8(Splay 节点 2-4 个、字面量对象 3-6 个),
-//! 小形态用线性 `Vec<(String, PropertyDescriptor)>`:查找是 1-2 次长度
-//! +memcmp(无哈希计算),GC trace 是连续内存扫描,插入零 rehash。
-//! 超过 [`SMALL_CAP`] 升级 hashbrown 大形态(方法签名不变,调用点零改动)。
-//! 只升不降:属性数在阈值附近抖动的对象罕见,双向迁移的复杂度不值。
+//! 三种内部形态，公开方法签名全部稳定（调用点零改动）：
+//!
+//! - [`PropInner::Shape`]（快形态，阶段 9a）：对象的全部 own string
+//!   属性均为默认 data 属性（T,T,T），属性名表共享于 [`ShapeRef`]
+//!   （同插入序列的对象共享一条 shape 链），本对象只存值槽。属性
+//!   查找 = entries 下标 → 槽位下标；IC（阶段 9b）以 shape 指针为键
+//!   把它退化成"指针比较 + 直读"。`property_order` 在此形态下不维护
+//!   （懒派生，见 `ObjectData::own_property_keys_ordered`）。
+//! - [`PropInner::Small`]：≤[`SMALL_CAP`] 项线性表（字典形态）。
+//! - [`PropInner::Large`]：大属性数哈希表（字典形态）。
+//!
+//! 只升不降（字典形态间）；快形态在 remove / 非默认属性 / 冻结时降级
+//! 为字典（`to_dict`，物化保留插入序）。
 
 use rustc_hash::FxHashMap;
 
-use super::property::PropertyDescriptor;
+use super::property::{Attribute, PropertyDescriptor};
+use super::shape::{root_shape, transition, SHAPE_MAX, ShapeRef};
+use crate::gc::Gc;
+use crate::value::JsString;
 
 /// 线性形态的容量上限;超过即升级哈希表。
 pub const SMALL_CAP: usize = 8;
 
-#[derive(Debug, Default)]
 pub struct Properties {
-    small: Vec<(String, PropertyDescriptor)>,
-    large: Option<FxHashMap<String, PropertyDescriptor>>,
+    inner: PropInner,
 }
 
-/// `values()` 的双形态迭代器(小形态丢弃 key)。
+enum PropInner {
+    /// 快形态（hidden class）。`slots[i]` 与 `shape.entries[i]` 一一
+    /// 对应；descriptor 的 attr 字段是 shape 约定（T,T,T）的冗余镜像。
+    Shape {
+        shape: Gc<ShapeRef>,
+        slots: Vec<PropertyDescriptor>,
+    },
+    Small(Vec<(String, PropertyDescriptor)>),
+    Large(FxHashMap<String, PropertyDescriptor>),
+}
+
+impl Default for Properties {
+    fn default() -> Self {
+        // 空对象起步于空 Small：首个默认属性插入时提升为 Shape(root)。
+        Properties {
+            inner: PropInner::Small(Vec::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for Properties {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 诊断视图：属性数 + 形态标签（不展开共享 shape，避免大树倾倒）。
+        let form = if self.is_shape() { "shape" } else { "dict" };
+        write!(f, "Properties({form}, {} props)", self.len())
+    }
+}
+
+/// `values()` 的三形态迭代器。
 pub enum PropValues<'a> {
+    Shape(std::slice::Iter<'a, PropertyDescriptor>),
     Small(std::slice::Iter<'a, (String, PropertyDescriptor)>),
     Large(std::collections::hash_map::Values<'a, String, PropertyDescriptor>),
 }
@@ -30,6 +68,7 @@ impl<'a> Iterator for PropValues<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            PropValues::Shape(iter) => iter.next(),
             PropValues::Small(iter) => iter.next().map(|(_, d)| d),
             PropValues::Large(iter) => iter.next(),
         }
@@ -37,43 +76,77 @@ impl<'a> Iterator for PropValues<'a> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
+            PropValues::Shape(iter) => iter.size_hint(),
             PropValues::Small(iter) => iter.size_hint(),
             PropValues::Large(iter) => iter.size_hint(),
         }
     }
 }
 
-/// `keys()` 的双形态迭代器(克隆出 String,与 HashMap::keys 的消费者
-/// —— `rebuild_property_order` 的 `.cloned()` —— 兼容)。
+/// `keys()` 的三形态迭代器。Item 为 owned `String`：快形态的 key 存于
+/// 共享 shape 的驻留 `JsString`（迭代器无法持有 `Ref` 守卫的自引用），
+/// 只能物化；字典形态为统一签名一并 clone。`keys()` 仅枚举路径使用。
 pub enum PropKeys<'a> {
-    Small(std::slice::Iter<'a, (String, PropertyDescriptor)>),
-    Large(std::collections::hash_map::Keys<'a, String, PropertyDescriptor>),
+    Shape(std::vec::IntoIter<JsString>),
+    Small(std::iter::Map<std::slice::Iter<'a, (String, PropertyDescriptor)>, fn(&'a (String, PropertyDescriptor)) -> String>),
+    Large(std::iter::Map<std::collections::hash_map::Keys<'a, String, PropertyDescriptor>, fn(&'a String) -> String>),
 }
 
 impl<'a> Iterator for PropKeys<'a> {
-    type Item = &'a String;
+    type Item = String;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            PropKeys::Small(iter) => iter.next().map(|(k, _)| k),
+            PropKeys::Shape(iter) => iter.next().map(|key| key.as_str().to_string()),
+            PropKeys::Small(iter) => iter.next(),
             PropKeys::Large(iter) => iter.next(),
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            PropKeys::Shape(iter) => iter.size_hint(),
+            PropKeys::Small(iter) => iter.size_hint(),
+            PropKeys::Large(iter) => iter.size_hint(),
+        }
+    }
+}
+
+/// descriptor 是否为"默认数据属性"（writable/enumerable/configurable
+/// 全真）——快形态的唯一准入属性形态。
+fn is_default_data(descriptor: &PropertyDescriptor) -> bool {
+    matches!(
+        descriptor,
+        PropertyDescriptor::Data { attr, .. } if *attr == Attribute::writable()
+    )
 }
 
 impl Properties {
     pub fn get(&self, key: &str) -> Option<&PropertyDescriptor> {
-        match &self.large {
-            Some(map) => map.get(key),
-            None => self.small.iter().find(|(k, _)| k == key).map(|(_, d)| d),
+        match &self.inner {
+            PropInner::Shape { shape, slots } => shape
+                .borrow()
+                .entries
+                .iter()
+                .position(|k| k.as_str() == key)
+                .and_then(|slot| slots.get(slot)),
+            PropInner::Large(map) => map.get(key),
+            PropInner::Small(list) => list.iter().find(|(k, _)| k == key).map(|(_, d)| d),
         }
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut PropertyDescriptor> {
-        match &mut self.large {
-            Some(map) => map.get_mut(key),
-            None => self
-                .small
+        match &mut self.inner {
+            PropInner::Shape { shape, slots } => {
+                let slot = shape
+                    .borrow()
+                    .entries
+                    .iter()
+                    .position(|k| k.as_str() == key)?;
+                slots.get_mut(slot)
+            }
+            PropInner::Large(map) => map.get_mut(key),
+            PropInner::Small(list) => list
                 .iter_mut()
                 .find(|(k, _)| k == key)
                 .map(|(_, d)| d),
@@ -85,43 +158,108 @@ impl Properties {
         key: String,
         descriptor: PropertyDescriptor,
     ) -> Option<PropertyDescriptor> {
-        if let Some(map) = &mut self.large {
-            return map.insert(key, descriptor);
+        let default_data = is_default_data(&descriptor);
+        // 快形态：已有键的默认覆写原地换值；新键走转移；其余（非默认
+        // 属性 / 树满 / 链长到顶）降级字典。分支内的提前 return 都在
+        // `&mut self.inner` 借用结束点之后，NLL 允许。
+        let handled = match &mut self.inner {
+            PropInner::Shape { shape, slots } => {
+                let existing = shape
+                    .borrow()
+                    .entries
+                    .iter()
+                    .position(|k| k.as_str() == key);
+                match existing {
+                    Some(slot) if default_data => {
+                        return Some(std::mem::replace(&mut slots[slot], descriptor));
+                    }
+                    None if default_data && slots.len() < SHAPE_MAX => {
+                        match transition(shape, &key) {
+                            Some(child) => {
+                                *shape = child;
+                                slots.push(descriptor);
+                                return None;
+                            }
+                            // shape 树满：降级字典后按字典规则插入。
+                            None => false,
+                        }
+                    }
+                    // 非默认属性进入 shape 对象：降级。
+                    _ => false,
+                }
+            }
+            _ => true,
+        };
+        if !handled {
+            self.to_dict();
         }
-        if let Some(slot) = self.small.iter_mut().find(|(k, _)| *k == key) {
-            return Some(std::mem::replace(&mut slot.1, descriptor));
+        match &mut self.inner {
+            PropInner::Large(map) => map.insert(key, descriptor),
+            PropInner::Small(list) => {
+                // 空 Small 的首个默认属性：提升为 Shape(root) + 转移。
+                // （非默认属性或树满时保持字典。）
+                if list.is_empty() && default_data {
+                    if let Some(shape) = transition(&root_shape(), &key) {
+                        self.inner = PropInner::Shape {
+                            shape,
+                            slots: vec![descriptor],
+                        };
+                        return None;
+                    }
+                }
+                if let Some(slot) = list.iter_mut().find(|(k, _)| *k == key) {
+                    return Some(std::mem::replace(&mut slot.1, descriptor));
+                }
+                if list.len() >= SMALL_CAP {
+                    let mut map: FxHashMap<String, PropertyDescriptor> =
+                        list.drain(..).collect();
+                    let old = map.insert(key, descriptor);
+                    self.inner = PropInner::Large(map);
+                    return old;
+                }
+                list.push((key, descriptor));
+                None
+            }
+            PropInner::Shape { .. } => unreachable!("shape degrade leaves dictionary form"),
         }
-        if self.small.len() >= SMALL_CAP {
-            let mut map: FxHashMap<String, PropertyDescriptor> = self.small.drain(..).collect();
-            let old = map.insert(key, descriptor);
-            self.large = Some(map);
-            return old;
-        }
-        self.small.push((key, descriptor));
-        None
     }
 
     pub fn remove(&mut self, key: &str) -> Option<PropertyDescriptor> {
-        match &mut self.large {
-            Some(map) => map.remove(key),
-            None => {
-                let index = self.small.iter().position(|(k, _)| k == key)?;
-                Some(self.small.remove(index).1)
+        // shape 的 append-only 转移表无法表达删除：命中则降级字典再删
+        // （miss 不降级，保持快形态）。
+        if let PropInner::Shape { shape, .. } = &self.inner {
+            if !shape.borrow().entries.iter().any(|k| k.as_str() == key) {
+                return None;
             }
+            self.to_dict();
+        }
+        match &mut self.inner {
+            PropInner::Large(map) => map.remove(key),
+            PropInner::Small(list) => {
+                let index = list.iter().position(|(k, _)| k == key)?;
+                Some(list.remove(index).1)
+            }
+            PropInner::Shape { .. } => unreachable!(),
         }
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        match &self.large {
-            Some(map) => map.contains_key(key),
-            None => self.small.iter().any(|(k, _)| k == key),
+        match &self.inner {
+            PropInner::Shape { shape, .. } => shape
+                .borrow()
+                .entries
+                .iter()
+                .any(|k| k.as_str() == key),
+            PropInner::Large(map) => map.contains_key(key),
+            PropInner::Small(list) => list.iter().any(|(k, _)| k == key),
         }
     }
 
     pub fn len(&self) -> usize {
-        match &self.large {
-            Some(map) => map.len(),
-            None => self.small.len(),
+        match &self.inner {
+            PropInner::Shape { slots, .. } => slots.len(),
+            PropInner::Large(map) => map.len(),
+            PropInner::Small(list) => list.len(),
         }
     }
 
@@ -130,16 +268,55 @@ impl Properties {
     }
 
     pub fn values(&self) -> PropValues<'_> {
-        match &self.large {
-            Some(map) => PropValues::Large(map.values()),
-            None => PropValues::Small(self.small.iter()),
+        match &self.inner {
+            PropInner::Shape { slots, .. } => PropValues::Shape(slots.iter()),
+            PropInner::Large(map) => PropValues::Large(map.values()),
+            PropInner::Small(list) => PropValues::Small(list.iter()),
         }
     }
 
     pub fn keys(&self) -> PropKeys<'_> {
-        match &self.large {
-            Some(map) => PropKeys::Large(map.keys()),
-            None => PropKeys::Small(self.small.iter()),
+        match &self.inner {
+            PropInner::Shape { shape, .. } => {
+                PropKeys::Shape(shape.borrow().entries.clone().into_iter())
+            }
+            PropInner::Large(map) => PropKeys::Large(map.keys().map(String::clone)),
+            PropInner::Small(list) => PropKeys::Small(list.iter().map(|(k, _)| k.clone())),
+        }
+    }
+
+    // ---- 快形态专属接口 ----
+
+    /// 当前是否处于 hidden-class 快形态（IC 判定/`property_order` 维护
+    /// 决策用）。
+    pub fn is_shape(&self) -> bool {
+        matches!(self.inner, PropInner::Shape { .. })
+    }
+
+    /// shape 的稳定堆地址（non-moving：地址即身份）。IC（阶段 9b）
+    /// 以此为键；字典形态返回 `None`。
+    pub fn shape_addr(&self) -> Option<usize> {
+        match &self.inner {
+            PropInner::Shape { shape, .. } => Some(shape.addr()),
+            _ => None,
+        }
+    }
+
+    /// 快形态降级为字典（`< SMALL_CAP` 物化回 Small，保留插入序；
+    /// 否则 Large）。`property_order` 的同步由 `ObjectData` 层负责。
+    pub fn to_dict(&mut self) {
+        if let PropInner::Shape { shape, slots } = &mut self.inner {
+            let entries: Vec<JsString> = shape.borrow().entries.clone();
+            let pairs: Vec<(String, PropertyDescriptor)> = entries
+                .iter()
+                .zip(slots.drain(..))
+                .map(|(k, d)| (k.as_str().to_string(), d))
+                .collect();
+            self.inner = if pairs.len() < SMALL_CAP {
+                PropInner::Small(pairs)
+            } else {
+                PropInner::Large(pairs.into_iter().collect())
+            };
         }
     }
 }
