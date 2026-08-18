@@ -1668,3 +1668,128 @@ pub(crate) fn compile_update(
         }
     }
 }
+
+/// Compile an expression whose value is immediately discarded (an expression
+/// statement in a non-`<main>` body). For assignments and updates — the two
+/// shapes whose value-preserving form pays a `Dup` … `Pop` round-trip per
+/// evaluation — emit the side-effect-only form: the stored value goes straight
+/// to the target and nothing is left on the operand stack. Everything else
+/// falls back to the ordinary form plus `Pop`.
+pub(crate) fn compile_expr_discard(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+    let start_pc = func.code.len();
+    match expr {
+        Expr::Assign {
+            op, left, right, ..
+        } => match left {
+            // Annex B web-compat (`f() = g()`): identical evaluate-then-throw
+            // path, value irrelevant.
+            AssignTarget::Call(call_expr) => {
+                compile_expr(call_expr, func, ctx);
+                func.emit_bare(Opcode::Pop);
+                func.emit_bare(Opcode::ThrowCallTarget);
+            }
+            // Logical assignments short-circuit around the store; their
+            // value-preserving lowering is already minimal — keep it.
+            AssignTarget::Ident { name, parenthesized, .. }
+                if !matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) =>
+            {
+                let target = prepare_assign_target(left, func, ctx)
+                    .expect("identifier assignment target must prepare");
+                if *op == AssignOp::Assign {
+                    // NamedEvaluation still applies in discard position.
+                    if !*parenthesized {
+                        compile_named_evaluation(right, name, func, ctx);
+                    } else {
+                        compile_expr(right, func, ctx);
+                    }
+                } else {
+                    load_prepared_assignment(&target, func, ctx);
+                    compile_expr(right, func, ctx);
+                    emit_binop(compound_to_binop(*op), func);
+                }
+                put_prepared_assignment(target, func, ctx);
+            }
+            AssignTarget::Member(_)
+                if !matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) =>
+            {
+                let target = prepare_assign_target(left, func, ctx)
+                    .expect("member assignment target must prepare");
+                if *op == AssignOp::Assign {
+                    compile_expr(right, func, ctx);
+                } else {
+                    load_prepared_assignment(&target, func, ctx);
+                    compile_expr(right, func, ctx);
+                    emit_binop(compound_to_binop(*op), func);
+                }
+                put_prepared_assignment(target, func, ctx);
+            }
+            AssignTarget::Pat(pattern) if *op == AssignOp::Assign => {
+                compile_expr(right, func, ctx);
+                lower_pattern(pattern, PatternMode::PutValue, func, ctx);
+            }
+            _ => {
+                compile_expr(expr, func, ctx);
+                func.emit_bare(Opcode::Pop);
+            }
+        },
+        Expr::Update {
+            op, prefix, arg, ..
+        } => {
+            // Discard form is identical for prefix and postfix: the old value
+            // is what gets dropped, and ToNumeric-before-store still fires the
+            // operand's valueOf exactly once.
+            compile_update_discard(*op, arg, func, ctx, expr.span());
+        }
+        _ => {
+            compile_expr(expr, func, ctx);
+            func.emit_bare(Opcode::Pop);
+        }
+    }
+    func.annotate_since(start_pc, expr.span());
+}
+
+/// Side-effect-only `++`/`--`: load, ToNumeric (valueOf once), delta, store.
+fn compile_update_discard(
+    op: UpdateOp,
+    arg: &Expr,
+    func: &mut BytecodeFunction,
+    ctx: &mut CompilerCtx,
+    span: js_syntax::Span,
+) {
+    let arith = match op {
+        UpdateOp::Inc => Opcode::Inc,
+        UpdateOp::Dec => Opcode::Dec,
+    };
+    if expr_is_call_target(arg) {
+        compile_expr(arg, func, ctx);
+        func.emit_bare(Opcode::Pop);
+        func.emit_bare(Opcode::ThrowCallTarget);
+        return;
+    }
+    match arg {
+        Expr::Paren { expr, .. } => compile_update_discard(op, expr, func, ctx, span),
+        Expr::Ident { .. } => {
+            if let Expr::Ident { name, .. } = arg {
+                let target = prepare_identifier_target(name, func, ctx);
+                load_prepared_assignment(&target, func, ctx);
+                func.emit_bare(Opcode::ToNumeric);
+                func.emit_bare(arith);
+                put_prepared_assignment(target, func, ctx);
+            }
+        }
+        Expr::Member(m) => {
+            let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
+                .expect("member update target must prepare");
+            load_prepared_assignment(&target, func, ctx);
+            func.emit_bare(Opcode::ToNumeric);
+            func.emit_bare(arith);
+            put_prepared_assignment(target, func, ctx);
+        }
+        _ => {
+            ctx.errors
+                .push(Diagnostic::error(span, "invalid update target"));
+            func.emit_bare(Opcode::LdaUndefined);
+        }
+    }
+    let _ = span;
+}

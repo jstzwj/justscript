@@ -212,6 +212,11 @@ fn compile_program_inner(
     let mut main = BytecodeFunction::new(program.span, "<main>", 0);
     main.is_strict = main_is_strict;
     main.is_simple_params = true;
+    // Script/eval/module `<main>` bodies expose their final statement completion
+    // (script result, eval return value); keep completion bookkeeping on. A
+    // module body's completion is not observable, but leaving it on there is
+    // harmless (top-level statements are not hot).
+    main.is_script_main = true;
 
     // Pre-pass: hoist `var`/function bindings, then pre-allocate the function's
     // direct top-level lexical bindings. Both run BEFORE the body compiles so
@@ -1667,6 +1672,222 @@ fn expr_contains_direct_eval(expr: &Expr) -> bool {
                 || options.as_deref().is_some_and(expr_contains_direct_eval)
         }
         Expr::Function(_) | Expr::Arrow(_) => false,
+        Expr::This(_)
+        | Expr::Super(_)
+        | Expr::NewTarget(_)
+        | Expr::Ident { .. }
+        | Expr::Lit(_)
+        | Expr::Regex { .. }
+        | Expr::ImportMeta(_) => false,
+    }
+}
+
+// ---- capture-potential walker -------------------------------------------------
+//
+// A C-style `for (let i = ...; ...; ...)` renews the loop variable's binding
+// cell every iteration (`LdaLocal; RenewLocal; InitLocal`) so a closure created
+// in one iteration keeps ITS iteration's cell (CreatePerIterationEnvironment).
+// When nothing in the whole loop subtree can create a closure — no function /
+// arrow / class / method node, and no direct eval (which can fabricate closures
+// from strings at runtime) — cell identity is unobservable across the
+// back-edge, and the per-iteration renewal is dead weight: nothing but the
+// frame itself ever holds the cell, TDZ has no exposure window (the renewed
+// cell is re-initialized by the very next instruction), and GC treats slot
+// cells uniformly regardless of swapping. The walkers below detect that
+// condition conservatively: any closure-creation node or direct-eval call
+// anywhere in the subtree keeps the renewal.
+
+pub(crate) fn stmt_may_capture(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Block { body, .. } => body.iter().any(stmt_may_capture),
+        Stmt::Expr { expr, .. } | Stmt::Throw { arg: expr, .. } => expr_may_capture(expr),
+        Stmt::Decl(decl) => decl_may_capture(decl),
+        Stmt::If {
+            test, cons, alt, ..
+        } => {
+            expr_may_capture(test)
+                || stmt_may_capture(cons)
+                || alt.as_deref().is_some_and(stmt_may_capture)
+        }
+        Stmt::Switch { disc, cases, .. } => {
+            expr_may_capture(disc)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(expr_may_capture)
+                        || case.body.iter().any(stmt_may_capture)
+                })
+        }
+        Stmt::Return { arg, .. } => arg.as_deref().is_some_and(expr_may_capture),
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+            ..
+        } => {
+            block.body.iter().any(stmt_may_capture)
+                || handler.as_ref().is_some_and(|handler| {
+                    handler
+                        .param
+                        .as_ref()
+                        .is_some_and(pattern_may_capture)
+                        || handler.body.iter().any(stmt_may_capture)
+                })
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|body| body.iter().any(stmt_may_capture))
+        }
+        Stmt::While { test, body, .. } | Stmt::DoWhile { test, body, .. } => {
+            expr_may_capture(test) || stmt_may_capture(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+            ..
+        } => {
+            init.as_ref().is_some_and(|init| match init {
+                ForInit::Var(decl) => decl_may_capture(decl),
+                ForInit::Expr(expr) => expr_may_capture(expr),
+            }) || test.as_deref().is_some_and(expr_may_capture)
+                || update.as_deref().is_some_and(expr_may_capture)
+                || stmt_may_capture(body)
+        }
+        Stmt::ForIn {
+            left, right, body, ..
+        }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            let left_may = match left {
+                ForTarget::Var(decl) => decl_may_capture(decl),
+                ForTarget::Pat(pattern) => pattern_may_capture(pattern),
+                ForTarget::Call(expr) => expr_may_capture(expr),
+            };
+            left_may || expr_may_capture(right) || stmt_may_capture(body)
+        }
+        Stmt::Labeled { body, .. } => stmt_may_capture(body),
+        Stmt::With { obj, body, .. } => expr_may_capture(obj) || stmt_may_capture(body),
+        Stmt::Empty(_) | Stmt::Debugger(_) | Stmt::Break { .. } | Stmt::Continue { .. } => false,
+    }
+}
+
+pub(crate) fn decl_may_capture(decl: &Decl) -> bool {
+    match decl {
+        Decl::Var { declarations, .. } => declarations.iter().any(|declaration| {
+            pattern_may_capture(&declaration.name)
+                || declaration
+                    .init
+                    .as_ref()
+                    .is_some_and(expr_may_capture)
+        }),
+        // The declaration itself IS a closure-creation point.
+        Decl::Function(_) | Decl::Class(_) => true,
+        Decl::Import { .. } => false,
+        Decl::Export { spec, .. } => match spec {
+            ExportSpec::Default(expr) => expr_may_capture(expr),
+            ExportSpec::DefaultDecl(decl) | ExportSpec::Decl(decl) => decl_may_capture(decl),
+            ExportSpec::Named { .. } | ExportSpec::All { .. } | ExportSpec::ReExport { .. } => false,
+        },
+    }
+}
+
+fn prop_key_may_capture(key: &js_syntax::ast::pat::PropKey) -> bool {
+    matches!(key, js_syntax::ast::pat::PropKey::Computed(expr) if expr_may_capture(expr))
+}
+
+fn pattern_may_capture(pattern: &Pat) -> bool {
+    match pattern {
+        Pat::Ident { .. } => false,
+        Pat::Array { elements, .. } => elements.iter().flatten().any(|element| match element {
+            js_syntax::ast::pat::ArrayPatElement::Pat(pattern) => pattern_may_capture(pattern),
+            js_syntax::ast::pat::ArrayPatElement::Hole(_) => false,
+        }),
+        Pat::Object { properties, .. } => properties.iter().any(|property| match property {
+            js_syntax::ast::pat::ObjectPatProp::KeyValue { key, value, .. } => {
+                prop_key_may_capture(key) || pattern_may_capture(value)
+            }
+            js_syntax::ast::pat::ObjectPatProp::Rest { arg, .. } => pattern_may_capture(arg),
+        }),
+        Pat::Rest { arg, .. } => pattern_may_capture(arg),
+        Pat::Assignment { left, right, .. } => pattern_may_capture(left) || expr_may_capture(right),
+        Pat::Member(member) => member_may_capture(member),
+    }
+}
+
+fn member_may_capture(member: &MemberExpr) -> bool {
+    expr_may_capture(&member.object)
+        || matches!(&member.property, MemberProp::Computed(expr) if expr_may_capture(expr))
+}
+
+fn assign_target_may_capture(target: &AssignTarget) -> bool {
+    match target {
+        AssignTarget::Ident { .. } => false,
+        AssignTarget::Member(member) => member_may_capture(member),
+        AssignTarget::Pat(pattern) => pattern_may_capture(pattern),
+        AssignTarget::Call(expr) => expr_may_capture(expr),
+    }
+}
+
+pub(crate) fn expr_may_capture(expr: &Expr) -> bool {
+    match expr {
+        // Closure-creation points.
+        Expr::Function(_) | Expr::Arrow(_) | Expr::Class(_) => true,
+        // A direct eval can compile closures from strings that capture any
+        // lexically visible binding — conservative: any `eval(...)` call counts.
+        Expr::Call(call) => {
+            matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
+                || expr_may_capture(&call.callee)
+                || call.args.iter().any(|arg| match arg {
+                    CallArg::Expr(expr) | CallArg::Spread(expr) => expr_may_capture(expr),
+                })
+        }
+        Expr::Paren { expr, .. }
+        | Expr::Unary { arg: expr, .. }
+        | Expr::Update { arg: expr, .. }
+        | Expr::Spread { arg: expr, .. }
+        | Expr::Await { arg: expr, .. }
+        | Expr::PrivateIn { right: expr, .. } => expr_may_capture(expr),
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_may_capture),
+        Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
+            expr_may_capture(left) || expr_may_capture(right)
+        }
+        Expr::Conditional {
+            test, cons, alt, ..
+        } => expr_may_capture(test) || expr_may_capture(cons) || expr_may_capture(alt),
+        Expr::Assign { left, right, .. } => {
+            assign_target_may_capture(left) || expr_may_capture(right)
+        }
+        Expr::Sequence { exprs, .. } => exprs.iter().any(expr_may_capture),
+        Expr::Member(member) => member_may_capture(member),
+        Expr::New(new) => {
+            expr_may_capture(&new.callee)
+                || new.args.iter().any(|arg| match arg {
+                    CallArg::Expr(expr) | CallArg::Spread(expr) => expr_may_capture(expr),
+                })
+        }
+        Expr::TaggedTemplate { tag, template, .. } => {
+            expr_may_capture(tag) || expr_may_capture(template)
+        }
+        Expr::TemplateLit { expressions, .. } => expressions.iter().any(expr_may_capture),
+        Expr::Array { elements, .. } => elements.iter().flatten().any(|element| match element {
+            js_syntax::ast::expr::ArrayExprElement::Expr(expr)
+            | js_syntax::ast::expr::ArrayExprElement::Spread(expr) => expr_may_capture(expr),
+        }),
+        Expr::Object { props, .. } => props.iter().any(|property| {
+            prop_key_may_capture(&property.key)
+                || match &property.value {
+                    // Method shorthand (incl. get/set) is a closure-creation point.
+                    ObjectPropValue::Method(_) => true,
+                    ObjectPropValue::Expr(expr) | ObjectPropValue::Spread(expr) => {
+                        expr_may_capture(expr)
+                    }
+                }
+        }),
+        Expr::ImportCall {
+            source, options, ..
+        } => {
+            expr_may_capture(source) || options.as_deref().is_some_and(expr_may_capture)
+        }
         Expr::This(_)
         | Expr::Super(_)
         | Expr::NewTarget(_)

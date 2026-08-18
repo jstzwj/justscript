@@ -122,8 +122,16 @@ pub(crate) fn compile_stmt_with_labels(
             ctx.leave_block(func);
         }
         Stmt::Expr { expr, .. } => {
-            compile_expr(expr, func, ctx);
-            func.emit_bare(Opcode::SetCompletionValue);
+            // Script/eval `<main>` tracks the statement completion (observable
+            // at the host boundary). Ordinary function bodies never observe it
+            // — `Return` supplies the value — so the statement value is
+            // compiled in discard form there (no Dup/Pop value round-trip).
+            if func.is_script_main {
+                compile_expr(expr, func, ctx);
+                func.emit_bare(Opcode::SetCompletionValue);
+            } else {
+                compile_expr_discard(expr, func, ctx);
+            }
         }
         Stmt::Return { arg, .. } => {
             match arg {
@@ -145,7 +153,9 @@ pub(crate) fn compile_stmt_with_labels(
         Stmt::If {
             test, cons, alt, ..
         } => {
-            func.emit_bare(Opcode::SetCompletionUndefined);
+            if func.is_script_main {
+                func.emit_bare(Opcode::SetCompletionUndefined);
+            }
             compile_expr(test, func, ctx);
             let jmp_false = emit_placeholder(func, Opcode::JumpIfFalse);
             compile_stmt(cons, func, ctx, false);
@@ -163,7 +173,9 @@ pub(crate) fn compile_stmt_with_labels(
             }
         }
         Stmt::While { test, body, .. } => {
-            func.emit_bare(Opcode::SetCompletionUndefined);
+            if func.is_script_main {
+                func.emit_bare(Opcode::SetCompletionUndefined);
+            }
             let start = func.here();
             compile_expr(test, func, ctx);
             let jmp_end = emit_placeholder(func, Opcode::JumpIfFalse);
@@ -177,7 +189,9 @@ pub(crate) fn compile_stmt_with_labels(
             patch(func, jmp_end, end);
         }
         Stmt::DoWhile { body, test, .. } => {
-            func.emit_bare(Opcode::SetCompletionUndefined);
+            if func.is_script_main {
+                func.emit_bare(Opcode::SetCompletionUndefined);
+            }
             let start = func.here();
             ctx.push_loop(target_labels, true);
             compile_stmt(body, func, ctx, false);
@@ -194,7 +208,9 @@ pub(crate) fn compile_stmt_with_labels(
             body,
             ..
         } => {
-            func.emit_bare(Opcode::SetCompletionUndefined);
+            if func.is_script_main {
+                func.emit_bare(Opcode::SetCompletionUndefined);
+            }
             // The whole `for (let i = ...; ...; ...)` is one lexical block
             // (target + body share it), matching `compile_for_of/in`. Pre-
             // allocate the init's lexical loop-variable bindings into this
@@ -227,8 +243,9 @@ pub(crate) fn compile_stmt_with_labels(
             match init {
                 Some(ForInit::Var(d)) => compile_decl(d, func, ctx, false),
                 Some(ForInit::Expr(e)) => {
-                    compile_expr(e, func, ctx);
-                    func.emit_bare(Opcode::Pop);
+                    // The init expression's value is grammatically discarded
+                    // (even in `<main>`): compile in side-effect-only form.
+                    compile_expr_discard(e, func, ctx);
                 }
                 None => {}
             }
@@ -255,18 +272,36 @@ pub(crate) fn compile_stmt_with_labels(
                 Some(ForInit::Var(boxed)) => collect_for_lexical_slots(boxed.as_ref(), ctx),
                 _ => Vec::new(),
             };
+            // Per-iteration cell renewal is only observable through closures
+            // (or a direct eval fabricating one): if no closure-creation point
+            // exists anywhere in the loop subtree, the loop variable keeps one
+            // cell for the whole loop — indistinguishable to any observer, and
+            // three fewer instructions per iteration (plus one fewer per
+            // back-edge) in the hottest loop shape there is.
+            let renew_lexical = !lexical_slots.is_empty() && {
+                let init_may = init.as_ref().is_some_and(|i| match i {
+                    ForInit::Var(decl) => crate::compiler::decl_may_capture(decl),
+                    ForInit::Expr(expr) => crate::compiler::expr_may_capture(expr),
+                });
+                init_may
+                    || test.as_deref().is_some_and(crate::compiler::expr_may_capture)
+                    || update.as_deref().is_some_and(crate::compiler::expr_may_capture)
+                    || crate::compiler::stmt_may_capture(body)
+            };
             // ForBodyEvaluation performs CreatePerIterationEnvironment once
             // before the FIRST test/body evaluation. The initializer's cell
             // remains captured by closures created in the init; test/body use
             // a fresh cell initialized from its value. Subsequent iterations
             // repeat the same copy below before evaluating the update.
-            for &(slot, kind) in &lexical_slots {
-                func.emit(Instruction::new(Opcode::LdaLocal, slot));
-                func.emit(Instruction::new(
-                    Opcode::RenewLocal,
-                    crate::pack_renew_local(slot, kind),
-                ));
-                func.emit(Instruction::new(Opcode::InitLocal, slot));
+            if renew_lexical {
+                for &(slot, kind) in &lexical_slots {
+                    func.emit(Instruction::new(Opcode::LdaLocal, slot));
+                    func.emit(Instruction::new(
+                        Opcode::RenewLocal,
+                        crate::pack_renew_local(slot, kind),
+                    ));
+                    func.emit(Instruction::new(Opcode::InitLocal, slot));
+                }
             }
             // `start` is the loop-back target: test → body → perIter → update → here.
             // The per-iteration fresh binding (CreatePerIterationEnvironment) runs
@@ -292,17 +327,20 @@ pub(crate) fn compile_stmt_with_labels(
             // CreatePerIterationEnvironment: for each lexical loop binding, copy
             // the current cell's value into a fresh cell. The body's closures
             // captured the previous cell; the update below writes this new one.
-            for &(slot, kind) in &lexical_slots {
-                func.emit(Instruction::new(Opcode::LdaLocal, slot)); // [prev]
-                func.emit(Instruction::new(
-                    Opcode::RenewLocal,
-                    crate::pack_renew_local(slot, kind),
-                )); // [prev]
-                func.emit(Instruction::new(Opcode::InitLocal, slot)); // []
+            if renew_lexical {
+                for &(slot, kind) in &lexical_slots {
+                    func.emit(Instruction::new(Opcode::LdaLocal, slot)); // [prev]
+                    func.emit(Instruction::new(
+                        Opcode::RenewLocal,
+                        crate::pack_renew_local(slot, kind),
+                    )); // [prev]
+                    func.emit(Instruction::new(Opcode::InitLocal, slot)); // []
+                }
             }
             if let Some(u) = update {
-                compile_expr(u, func, ctx);
-                func.emit_bare(Opcode::Pop);
+                // The update expression's value is grammatically discarded
+                // (even in `<main>`): side-effect-only form, no Dup/Pop.
+                compile_expr_discard(u, func, ctx);
             }
             emit_jump(func, Opcode::Jump, start);
             let end = func.here();
@@ -330,7 +368,9 @@ pub(crate) fn compile_stmt_with_labels(
             ctx.leave_block(func);
         }
         Stmt::Switch { disc, cases, .. } => {
-            func.emit_bare(Opcode::SetCompletionUndefined);
+            if func.is_script_main {
+                func.emit_bare(Opcode::SetCompletionUndefined);
+            }
             // ECMA-262: a `switch` evaluates the discriminant in the OUTER
             // (lexically enclosing) environment, then creates ONE shared
             // CaseBlock environment for all case-clause lexical declarations,

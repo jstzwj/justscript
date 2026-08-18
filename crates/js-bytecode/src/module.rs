@@ -107,6 +107,12 @@ pub struct BytecodeFunction {
     /// True for object/class methods and accessors. Methods have [[Call]] but
     /// no [[Construct]], unlike ordinary function declarations/expressions.
     pub is_method: bool,
+    /// True only for a Script/eval `<main>` body, whose statement completion
+    /// value is observable (script result / eval return). Ordinary function
+    /// bodies never are — their `Return` supplies the value — so the compiler
+    /// downgrades completion bookkeeping there (`SetCompletionValue` → `Pop`,
+    /// elides `SetCompletionUndefined`).
+    pub is_script_main: bool,
     /// Exception-handler specs, indexed by `TryBegin`'s operand.
     pub handlers: Vec<HandlerSpec>,
     /// Abrupt break/continue targets, indexed by `AbruptJump`'s operand.
@@ -182,6 +188,7 @@ impl BytecodeFunction {
             is_simple_params: false,
             is_class_constructor: false,
             is_method: false,
+            is_script_main: false,
             handlers: Vec::new(),
             abrupt_jumps: Vec::new(),
             template_sites: Vec::new(),
