@@ -762,7 +762,11 @@ pub fn regexp_object(
         let mut data = object.borrow_mut();
         data.class = "RegExp";
         data.proto = prototype;
-        data.set_regexp(Some(js_runtime::object::RegExpData { pattern, flags }));
+        data.set_regexp(Some(js_runtime::object::RegExpData {
+            pattern,
+            flags,
+            cached_program: None,
+        }));
         data.insert_string_property(
             "lastIndex".into(),
             PropertyDescriptor::Data {
@@ -830,7 +834,7 @@ pub fn regexp_builtin_exec(
 ) -> Result<
     Option<(
         JsString,
-        crate::regex::RegexProgram,
+        std::rc::Rc<crate::regex::RegexProgram>,
         crate::regex::RegexMatch,
     )>,
     InterpError,
@@ -841,21 +845,51 @@ pub fn regexp_builtin_exec(
             "RegExp.prototype.exec requires a RegExp receiver",
         )));
     }
-    let prog = compile_regex_obj(this).expect("RegExp internal slot must compile");
     let global = regex_flag(this, "global");
     let sticky = regex_flag(this, "sticky");
     let stateful = global || sticky;
     let raw = interp.get_property_value(module, this, &Value::string("lastIndex"), this)?;
     let last_index = interp.to_length_value(module, raw)?;
     let start_utf16 = if stateful { last_index } else { 0 };
-    if start_utf16 > input.encode_utf16().count() {
+    if start_utf16 > input.len() {
         if stateful {
             set_regexp_last_index(interp, module, this, Value::integer(0))?;
         }
         return Ok(None);
     }
 
-    let matched = prog.run_js_string(&input, start_utf16);
+    // 阶段 6b(profile):编译产物缓存在 RegExpData 槽 —— 匹配是纯 Rust
+    // (不跑 JS、不再入对象借用),持普通借用跨 `run_js_string` 安全。
+    // 此前每次 exec 都 parse+compile 整个模式(百万次 exec 的循环 =
+    // 百万次全量编译)。借用分两段:先 borrow_mut 物化缓存,再 borrow 运行。
+    // `input.len()` 即 UTF-16 code-unit 数,免掉旧版每 exec 的
+    // `encode_utf16().count()` O(n) 扫描。
+    let (program, matched) = {
+        let object = obj_as_object(this).expect("checked above");
+        {
+            let mut data = object.borrow_mut();
+            let regexp = data.regexp_mut().expect("checked above");
+            if regexp.cached_program.is_none() {
+                let program = crate::regex::compile_js_string(&regexp.pattern, &regexp.flags)
+                    .map_err(|message| {
+                        InterpError::Throw(error_ctor(
+                            &Value::undefined(),
+                            &[Value::string(message)],
+                            "SyntaxError",
+                        ))
+                    })?;
+                regexp.cached_program = Some(std::rc::Rc::new(program));
+            }
+        }
+        let data = object.borrow();
+        let regexp = data.regexp().expect("checked above");
+        let any: std::rc::Rc<dyn std::any::Any> =
+            regexp.cached_program.clone().expect("just populated");
+        let program = any
+            .downcast::<crate::regex::RegexProgram>()
+            .expect("cached program has the declared type");
+        (program.clone(), program.run_js_string(&input, start_utf16))
+    };
     let matched = matched.filter(|result| {
         !sticky
             || result
@@ -905,7 +939,7 @@ pub fn regexp_builtin_exec(
             };
         });
     }
-    Ok(Some((input, prog, result)))
+    Ok(Some((input, program, result)))
 }
 
 /// The shared getter behind every legacy RegExp static accessor. The property

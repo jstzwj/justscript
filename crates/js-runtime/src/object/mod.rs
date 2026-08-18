@@ -245,6 +245,11 @@ pub enum TemporalValue {
 pub struct RegExpData {
     pub pattern: crate::value::JsString,
     pub flags: String,
+    /// 编译产物缓存(`Rc<js-vm RegexProgram>` 经 `Any` 擦除;js-runtime 不能
+    /// 依赖 js-vm 类型)。source/flags 按 spec 不可变,Annex B `compile()`
+    /// 整槽替换时缓存随之作废。`RegexProgram` 是纯数据(无 Gc 边),
+    /// `Rc` 持有不经 GC trace。
+    pub cached_program: Option<std::rc::Rc<dyn std::any::Any>>,
 }
 
 /// 热布局位段:高频读的布尔标志(快路径每属性访问都查
@@ -365,13 +370,15 @@ pub struct ObjectData {
     pub elements: Option<Vec<Value>>,
     /// Slow-path / dictionary-mode properties, used when an object transitions
     /// to "dictionary mode" or stores accessors / non-standard attributes.
-    pub properties: std::collections::HashMap<String, PropertyDescriptor>,
+    /// 阶段 6b:RandomState(SipHash,进程随机序)→FxHash。阶段 5 曾因
+    /// Splay 布局副作用回退 —— 冷热拆分(6a)消除该敏感性后重试。
+    pub properties: rustc_hash::FxHashMap<String, PropertyDescriptor>,
     /// Insertion order of string property names, mirroring the spec's
     /// `[[OwnPropertyKeys]]` ordering for ordinary objects.
     pub property_order: Vec<String>,
     /// Insertion order of symbol ids, mirroring the spec's symbol-key ordering.
     pub symbol_order: Vec<u64>,
-    pub symbol_properties: std::collections::HashMap<u64, PropertyDescriptor>,
+    pub symbol_properties: rustc_hash::FxHashMap<u64, PropertyDescriptor>,
     /// Private fields/methods/accessors, intentionally outside ordinary own
     /// property storage so reflection and string/symbol property operations
     /// cannot observe them.

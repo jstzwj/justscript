@@ -10,16 +10,14 @@ impl RegexProgram {
     /// Tries each position from `start` onward (unanchored leftmost match).
     pub fn run(&self, input: &str, start: usize) -> Option<RegexMatch> {
         let tape = regex_tape(input, self.unicode);
-        let (_, byte_of, _) = (&tape.chars, &tape.byte_of, &tape.utf16_of);
-        let start_idx = tape_index_for_offset(&byte_of, start);
+        let start_idx = tape.start_index_byte(start);
         self.run_from_tape(input, &tape, start_idx)
     }
 
     /// Run starting at an ECMAScript string index (UTF-16 code units).
     pub fn run_utf16(&self, input: &str, start: usize) -> Option<RegexMatch> {
         let tape = regex_tape(input, self.unicode);
-        let utf16_of = &tape.utf16_of;
-        let start_idx = tape_index_for_offset(&utf16_of, start);
+        let start_idx = tape.start_index_utf16(start);
         self.run_from_tape(input, &tape, start_idx)
     }
 
@@ -27,7 +25,7 @@ impl RegexProgram {
     /// surrogates with valid Unicode scalar values.
     pub fn run_js_string(&self, input: &JsString, start: usize) -> Option<RegexMatch> {
         let tape = regex_tape_js_string(input, self.unicode);
-        let start_idx = tape_index_for_offset(&tape.utf16_of, start);
+        let start_idx = tape.start_index_utf16(start);
         self.run_from_tape(input.as_str(), &tape, start_idx)
     }
 
@@ -42,25 +40,25 @@ impl RegexProgram {
     /// All non-overlapping matches in `input` from `start` onward (leftmost).
     /// Used by `String.prototype.replace` with the global flag.
     pub fn find_all(&self, input: &str, start: usize) -> Vec<RegexMatch> {
+        let tape = regex_tape(input, self.unicode);
         let mut out = Vec::new();
-        let mut cur = start;
+        let mut cur = tape.start_index_byte(start);
         let mut prev = usize::MAX;
-        while cur <= input.len() && cur != prev {
+        while cur <= tape.chars.len() && cur != prev {
             prev = cur;
-            match self.run(input, cur) {
+            match self.run_from_tape(input, &tape, cur) {
                 None => break,
                 Some(m) => {
                     let (s, e) = m.full_match().unwrap_or((cur, cur));
                     out.push(m);
                     cur = if e > s {
-                        e
+                        // byte offsets → tape indices for the next start
+                        tape.start_index_byte(e)
                     } else {
                         // zero-width match: step one char forward
-                        input[s..]
-                            .char_indices()
-                            .nth(1)
-                            .map(|(off, _)| s + off)
-                            .unwrap_or(input.len())
+                        (cur + 1..=tape.chars.len())
+                            .find(|&i| tape.byte_at(i) > tape.byte_at(cur))
+                            .unwrap_or(tape.chars.len())
                     };
                 }
             }
@@ -71,23 +69,23 @@ impl RegexProgram {
     // ---- Pike VM (linear path) ---------------------------------------------
 
     fn run_pike(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
-        let (chars, byte_of, utf16_of) = (&tape.chars, &tape.byte_of, &tape.utf16_of);
-        for s in start..=chars.len() {
-            if let Some(m) = self.pike_chars(&chars, &byte_of, &utf16_of, s, input) {
+        for s in start..=tape.chars.len() {
+            if let Some(m) = self.pike_chars(tape, s, input) {
                 return Some(m);
             }
         }
         None
     }
 
-    fn pike_chars(
-        &self,
-        chars: &[RegexChar],
-        byte_of: &[usize],
-        utf16_of: &[usize],
-        start: usize,
-        input: &str,
-    ) -> Option<RegexMatch> {
+    /// Pike VM 快路径。阶段 6b(profile)分配优化:
+    /// - `visited` 与 capture 缓冲从 thread-local 池复用(此前每次 exec 两个
+    ///   `vec![false; n]` calloc + 每输入位置每线程一次 `caps.clone()` 堆分配
+    ///   —— RegExp bench 的 malloc 风暴主源);匹配本身纯 Rust、无 JS 再入,
+    ///   池借用跨 `run` 安全。
+    /// - 输入 ASCII / 非 unicode JsString 时 byte_of/utf16_of 退化为恒等映射
+    ///   (`None`),省两条 O(n) Vec。
+    fn pike_chars(&self, tape: &RegexTape, start: usize, input: &str) -> Option<RegexMatch> {
+        let chars = &tape.chars[..];
         let n = chars.len();
         let num_slots = (self.num_groups + 1) * 2;
         let vm = VmCtx {
@@ -97,20 +95,25 @@ impl RegexProgram {
             unicode: self.unicode,
         };
 
+        let mut freelist = take_caps_freelist();
+        let mut cvisited = take_visited(true, self.insns.len());
+        let mut nvisited = take_visited(false, self.insns.len());
         let mut clist: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
         let mut nlist: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
-        let mut cvisited = vec![false; self.insns.len()];
-        let mut nvisited = vec![false; self.insns.len()];
         let mut accepted: Option<Vec<Option<usize>>> = None;
         let mut initial_match = None;
 
+        let mut initial_caps = freelist.pop().unwrap_or_default();
+        initial_caps.clear();
+        initial_caps.resize(num_slots, None);
         vm.add(
             0,
-            vec![None; num_slots],
+            initial_caps,
             &mut clist,
             &mut cvisited,
             start,
             &mut initial_match,
+            &mut freelist,
         );
         if initial_match.is_some() {
             accepted = initial_match;
@@ -120,41 +123,37 @@ impl RegexProgram {
             let c = chars[pos];
             let mut next_match = None;
             for &(pc, ref caps) in &clist {
+                // 从池里取缓冲做 caps 拷贝(替代每次 `caps.clone()` 的堆分配)。
+                macro_rules! transition {
+                    ($target:expr) => {{
+                        let mut buf = freelist.pop().unwrap_or_default();
+                        buf.clear();
+                        buf.extend_from_slice(caps);
+                        vm.add(
+                            $target,
+                            buf,
+                            &mut nlist,
+                            &mut nvisited,
+                            pos + 1,
+                            &mut next_match,
+                            &mut freelist,
+                        );
+                    }};
+                }
                 match &self.insns[pc] {
                     Insn::Char(ch, ignore_case) => {
                         if char_eq(c, *ch, *ignore_case, self.unicode) {
-                            vm.add(
-                                pc + 1,
-                                caps.clone(),
-                                &mut nlist,
-                                &mut nvisited,
-                                pos + 1,
-                                &mut next_match,
-                            );
+                            transition!(pc + 1);
                         }
                     }
                     Insn::Class(ranges, neg, ignore_case) => {
                         if class_matches(c, ranges, *neg, *ignore_case, self.unicode) {
-                            vm.add(
-                                pc + 1,
-                                caps.clone(),
-                                &mut nlist,
-                                &mut nvisited,
-                                pos + 1,
-                                &mut next_match,
-                            );
+                            transition!(pc + 1);
                         }
                     }
                     Insn::Dot(dotall) => {
                         if *dotall || !is_regex_line_terminator(c) {
-                            vm.add(
-                                pc + 1,
-                                caps.clone(),
-                                &mut nlist,
-                                &mut nvisited,
-                                pos + 1,
-                                &mut next_match,
-                            );
+                            transition!(pc + 1);
                         }
                     }
                     Insn::UnicodeProperty(ranges, negated, ignore_case, unicode_sets) => {
@@ -165,14 +164,7 @@ impl RegexProgram {
                             *ignore_case,
                             *unicode_sets,
                         ) {
-                            vm.add(
-                                pc + 1,
-                                caps.clone(),
-                                &mut nlist,
-                                &mut nvisited,
-                                pos + 1,
-                                &mut next_match,
-                            );
+                            transition!(pc + 1);
                         }
                     }
                     _ => {}
@@ -185,7 +177,10 @@ impl RegexProgram {
                 accepted = next_match;
             }
             std::mem::swap(&mut clist, &mut nlist);
-            nlist.clear();
+            // 回收死线程的 capture 缓冲(免掉下一轮的堆分配)。
+            for (_, dead) in nlist.drain(..) {
+                freelist.push(dead);
+            }
             std::mem::swap(&mut cvisited, &mut nvisited);
             nvisited.fill(false);
             if clist.is_empty() {
@@ -193,13 +188,21 @@ impl RegexProgram {
             }
         }
 
-        accepted.map(|caps| build_match(input, byte_of, utf16_of, &caps))
+        let result = accepted.map(|caps| build_match(input, tape, &caps));
+        return_visited(cvisited, true);
+        return_visited(nvisited, false);
+        // 剩余缓冲与活线程的缓冲都回池(上限截断防膨胀)。
+        for (_, live) in clist.drain(..) {
+            freelist.push(live);
+        }
+        return_caps_freelist(freelist);
+        result
     }
 
     // ---- Backtracking simulator (lookaround + backrefs) --------------------
 
     fn run_backtrack(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
-        let (chars, byte_of, utf16_of) = (&tape.chars, &tape.byte_of, &tape.utf16_of);
+        let chars = &tape.chars[..];
         let num_slots = (self.num_groups + 1) * 2;
         for s in start..=chars.len() {
             let mut caps: Vec<Option<usize>> = vec![None; num_slots];
@@ -210,8 +213,8 @@ impl RegexProgram {
                 c[1] = Some(p);
                 Some(p)
             };
-            if let Some(_) = self.match_at(&self.ast, &chars, s, &mut caps, &done) {
-                return Some(build_match(input, &byte_of, &utf16_of, &caps));
+            if let Some(_) = self.match_at(&self.ast, chars, s, &mut caps, &done) {
+                return Some(build_match(input, tape, &caps));
             }
         }
         None
@@ -730,30 +733,85 @@ fn reverse_for_lookbehind(ast: &Ast) -> Ast {
 }
 
 /// Convert a char-offset capture vector into a byte-offset `RegexMatch`.
-fn build_match(
-    input: &str,
-    byte_of: &[usize],
-    utf16_of: &[usize],
-    caps: &[Option<usize>],
-) -> RegexMatch {
-    let captures_for = |offsets: &[usize], end: usize| {
+/// 偏移表为 `None`(恒等映射)时索引即偏移,无需查表。
+fn build_match(input: &str, tape: &RegexTape, caps: &[Option<usize>]) -> RegexMatch {
+    let byte_end = tape
+        .byte_of
+        .as_ref()
+        .and_then(|v| v.last().copied())
+        .unwrap_or(input.len());
+    let utf16_end = tape
+        .utf16_of
+        .as_ref()
+        .and_then(|v| v.last().copied())
+        .unwrap_or(tape.chars.len());
+    let captures_for = |identity: bool, offsets: Option<&Vec<usize>>, end: usize| {
         caps.chunks(2)
             .map(|chunk| match (chunk[0], chunk[1]) {
                 (Some(s), Some(e)) => Some((
-                    offsets.get(s).copied().unwrap_or(end),
-                    offsets.get(e).copied().unwrap_or(end),
+                    if identity {
+                        s.min(end)
+                    } else {
+                        offsets.and_then(|v| v.get(s)).copied().unwrap_or(end)
+                    },
+                    if identity {
+                        e.min(end)
+                    } else {
+                        offsets.and_then(|v| v.get(e)).copied().unwrap_or(end)
+                    },
                 )),
                 _ => None,
             })
             .collect()
     };
     RegexMatch {
-        captures: captures_for(byte_of, input.len()),
-        captures_utf16: captures_for(utf16_of, utf16_of.last().copied().unwrap_or(0)),
+        captures: captures_for(tape.byte_of.is_none(), tape.byte_of.as_ref(), byte_end),
+        captures_utf16: captures_for(
+            tape.utf16_of.is_none(),
+            tape.utf16_of.as_ref(),
+            utf16_end,
+        ),
     }
 }
 
 // ---- Pike VM thread runner (follows non-consuming instructions) -----------
+
+/// Pike VM 的跨 exec 暂存池:capture 缓冲与 visited 位图。匹配是纯 Rust
+/// (不跑 JS、无再入),借用跨单次匹配安全;池跨 exec 复用以消掉每次
+/// exec 的 calloc/free 风暴(RegExp bench 画像:malloc 家族 35%+)。
+thread_local! {
+    static CAPS_FREELIST: std::cell::RefCell<Vec<Vec<Option<usize>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static VISITED_A: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    static VISITED_B: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 池中最多保留的 capture 缓冲数(防无界膨胀)。
+const CAPS_POOL_CAP: usize = 4096;
+
+fn take_caps_freelist() -> Vec<Vec<Option<usize>>> {
+    CAPS_FREELIST.with(|pool| std::mem::take(&mut *pool.borrow_mut()))
+}
+
+fn return_caps_freelist(mut pool: Vec<Vec<Option<usize>>>) {
+    pool.truncate(CAPS_POOL_CAP);
+    CAPS_FREELIST.with(|slot| *slot.borrow_mut() = pool);
+}
+
+fn take_visited(which: bool, len: usize) -> Vec<bool> {
+    let cell = if which { &VISITED_A } else { &VISITED_B };
+    cell.with(|slot| {
+        let mut buf = std::mem::take(&mut *slot.borrow_mut());
+        buf.resize(len, false);
+        buf.fill(false);
+        buf
+    })
+}
+
+fn return_visited(buf: Vec<bool>, which: bool) {
+    let cell = if which { &VISITED_A } else { &VISITED_B };
+    cell.with(|slot| *slot.borrow_mut() = buf);
+}
 
 struct VmCtx<'a> {
     insns: &'a [Insn],
@@ -771,6 +829,7 @@ impl<'a> VmCtx<'a> {
         visited: &mut [bool],
         pos: usize,
         matched: &mut Option<Vec<Option<usize>>>,
+        freelist: &mut Vec<Vec<Option<usize>>>,
     ) {
         loop {
             if matched.is_some() || pc >= self.insns.len() || visited[pc] {
@@ -782,9 +841,11 @@ impl<'a> VmCtx<'a> {
                     pc = *x;
                 }
                 Insn::Split(a, b) => {
-                    let caps_b = caps.clone();
-                    self.add(*a, caps, list, visited, pos, matched);
-                    self.add(*b, caps_b, list, visited, pos, matched);
+                    let mut caps_b = freelist.pop().unwrap_or_default();
+                    caps_b.clear();
+                    caps_b.extend_from_slice(&caps);
+                    self.add(*a, caps, list, visited, pos, matched, freelist);
+                    self.add(*b, caps_b, list, visited, pos, matched, freelist);
                     return;
                 }
                 Insn::Save(slot) => {
@@ -888,13 +949,47 @@ impl RegexChar {
     }
 }
 
+/// 输入的解码 tape。`byte_of`/`utf16_of` 为 `None` 时是恒等映射
+/// (tape 索引即偏移)—— 输入 ASCII(&str 路径)或非 unicode(JsString
+/// 路径,code-unit 索引本来就是两种偏移)时成立,省两条 O(n) Vec。
 struct RegexTape {
     chars: Vec<RegexChar>,
-    byte_of: Vec<usize>,
-    utf16_of: Vec<usize>,
+    byte_of: Option<Vec<usize>>,
+    utf16_of: Option<Vec<usize>>,
+}
+
+impl RegexTape {
+    fn byte_at(&self, index: usize) -> usize {
+        self.byte_of.as_ref().map_or(index, |v| v[index])
+    }
+
+    /// 第一个 tape 索引,其 UTF-16 偏移 >= `start`(恒等时即 min(start, len))。
+    fn start_index_utf16(&self, start: usize) -> usize {
+        match &self.utf16_of {
+            None => start.min(self.chars.len()),
+            Some(offsets) => tape_index_for_offset(offsets, start),
+        }
+    }
+
+    /// 第一个 tape 索引,其字节偏移 >= `start`(恒等时即 min(start, len))。
+    fn start_index_byte(&self, start: usize) -> usize {
+        match &self.byte_of {
+            None => start.min(self.chars.len()),
+            Some(offsets) => tape_index_for_offset(offsets, start),
+        }
+    }
 }
 
 fn regex_tape(input: &str, unicode: bool) -> RegexTape {
+    // ASCII 输入:字符/字节/UTF-16 单位一一对应,两表恒等,全部省略。
+    if input.is_ascii() {
+        let chars = input.chars().map(RegexChar::Scalar).collect();
+        return RegexTape {
+            chars,
+            byte_of: None,
+            utf16_of: None,
+        };
+    }
     if unicode {
         let mut chars = Vec::new();
         let mut byte_of = Vec::new();
@@ -910,8 +1005,8 @@ fn regex_tape(input: &str, unicode: bool) -> RegexTape {
         utf16_of.push(utf16);
         return RegexTape {
             chars,
-            byte_of,
-            utf16_of,
+            byte_of: Some(byte_of),
+            utf16_of: Some(utf16_of),
         };
     }
 
@@ -934,12 +1029,25 @@ fn regex_tape(input: &str, unicode: bool) -> RegexTape {
     utf16_of.push(utf16);
     RegexTape {
         chars,
-        byte_of,
-        utf16_of,
+        byte_of: Some(byte_of),
+        utf16_of: Some(utf16_of),
     }
 }
 
 fn regex_tape_js_string(input: &JsString, unicode: bool) -> RegexTape {
+    // 非 unicode:每 code unit 一个 tape 元素,两种偏移都恒等于索引。
+    if !unicode {
+        let chars = input
+            .code_units()
+            .iter()
+            .map(|&unit| regex_char_from_code_unit(unit))
+            .collect();
+        return RegexTape {
+            chars,
+            byte_of: None,
+            utf16_of: None,
+        };
+    }
     let mut chars = Vec::new();
     let mut byte_of = Vec::new();
     let mut utf16_of = Vec::new();
@@ -948,8 +1056,7 @@ fn regex_tape_js_string(input: &JsString, unicode: bool) -> RegexTape {
         byte_of.push(index);
         utf16_of.push(index);
         let unit = input.code_units()[index];
-        if unicode
-            && (0xd800..=0xdbff).contains(&unit)
+        if (0xd800..=0xdbff).contains(&unit)
             && input
                 .code_units()
                 .get(index + 1)
@@ -970,8 +1077,8 @@ fn regex_tape_js_string(input: &JsString, unicode: bool) -> RegexTape {
     utf16_of.push(input.len());
     RegexTape {
         chars,
-        byte_of,
-        utf16_of,
+        byte_of: Some(byte_of),
+        utf16_of: Some(utf16_of),
     }
 }
 
