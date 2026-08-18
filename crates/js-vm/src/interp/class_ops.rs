@@ -180,11 +180,20 @@ impl Interpreter {
             .map(|frame| frame.code_id())
             .unwrap_or(js_runtime::code::CodeId::NULL);
         f.upvalues = upvalues;
+        // 闭包创建必须**物化**本帧动态环境再捕获：sloppy eval 的 var
+        // 引入可以发生在捕获之后的任何时刻（本帧参数初始化器、或任何
+        // 嵌套调用里的 eval），写入必须对已创建的闭包可见 —— 共享同一
+        // Gc 记录是可观察语义（scope-param-elem-var-open 家族）。仅
+        // 创建闭包的帧付这次分配;纯调用帧保持懒。
         f.dynamic_environments = self
             .frames
-            .last()
+            .last_mut()
             .map(|frame| {
-                std::iter::once(frame.dynamic_environment.clone())
+                let own = frame
+                    .dynamic_environment
+                    .get_or_insert_with(js_runtime::value::new_dynamic_environment)
+                    .clone();
+                std::iter::once(own)
                     .chain(frame.outer_dynamic_environments.iter().cloned())
                     .collect()
             })

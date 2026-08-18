@@ -261,6 +261,7 @@ impl Interpreter {
         let frame = self.frames.last()?;
         frame
             .dynamic_environment
+            .as_ref()?
             .borrow()
             .get(name)
             .map(|binding| binding.cell.clone())
@@ -281,7 +282,10 @@ impl Interpreter {
 
     pub(crate) fn delete_dynamic_binding(&self, name: &str) -> Option<bool> {
         let frame = self.frames.last()?;
-        for environment in std::iter::once(&frame.dynamic_environment)
+        for environment in frame
+            .dynamic_environment
+            .as_ref()
+            .into_iter()
             .chain(frame.outer_dynamic_environments.iter())
         {
             let deletable = environment
@@ -1036,7 +1040,9 @@ impl Interpreter {
                 "<class-instance-initializer>" | "<class-static-initializer>"
             );
         nf.private_brands = f.private_brands;
-        nf.class_field_keys = f.class_field_keys;
+        // frame 侧懒化:None 直到有类字段 key 的函数被调用;Rc 引用计数
+        // 传递(与函数对象共享同一 Vec,class 后续 push 仍可见)。
+        nf.class_field_keys = Some(f.class_field_keys.clone());
         // Non-arrow functions get an Arguments exotic object bound to the
         // `arguments` local slot. Arrows resolve `arguments` lexically.
         if !func.is_arrow {
@@ -1401,14 +1407,15 @@ pub(crate) fn func_meta(module: &BytecodeModule, id: usize) -> (u16, u16, js_syn
 pub(crate) fn build_locals(func: &BytecodeFunction, args: &[Value]) -> Vec<js_runtime::value::Cell> {
     use js_runtime::value::Cell;
     let kinds = func.locals.kinds();
-    let mut locals: Vec<Cell> = (0..func.locals.slot_count())
-        .map(|_| Cell::inline_mutable(Value::undefined()))
-        .collect();
+    // 单趟构造（原实现先全量 undefined 再覆写 = 两趟 + 首趟全部丢弃）。
+    // kinds 短于 slot_count 的尾部（scratch 槽无 kind）按 Var 语义补齐。
+    let slot_count = func.locals.slot_count() as usize;
+    let mut locals: Vec<Cell> = Vec::with_capacity(slot_count);
     for (slot, kind) in kinds.iter().enumerate() {
-        if slot >= locals.len() {
+        if slot >= slot_count {
             break;
         }
-        let cell = match kind {
+        locals.push(match kind {
             BindingKind::Var => Cell::inline_mutable(Value::undefined()),
             BindingKind::Parameter => {
                 let arg = args.get(slot).cloned().unwrap_or_else(Value::undefined);
@@ -1417,8 +1424,10 @@ pub(crate) fn build_locals(func: &BytecodeFunction, args: &[Value]) -> Vec<js_ru
             BindingKind::Let => Cell::inline_uninitialized(true),
             BindingKind::Const => Cell::inline_uninitialized(false),
             BindingKind::FunctionName => Cell::inline_uninitialized_immutable(false),
-        };
-        locals[slot] = cell;
+        });
+    }
+    for _ in locals.len()..slot_count {
+        locals.push(Cell::inline_mutable(Value::undefined()));
     }
     locals
 }

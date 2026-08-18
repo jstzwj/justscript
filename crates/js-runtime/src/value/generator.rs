@@ -38,7 +38,8 @@ pub struct GeneratorState {
     pub upvalues: Vec<Cell>,
     /// This invocation's extensible VariableEnvironment plus the captured
     /// outer chain, innermost first. Sloppy direct eval adds bindings here.
-    pub dynamic_environment: DynamicEnvironment,
+    /// 懒分配：普通帧终生 None（见 CallFrame::dynamic_environment）。
+    pub dynamic_environment: Option<DynamicEnvironment>,
     pub outer_dynamic_environments: Vec<DynamicEnvironment>,
     /// Object Environment Records captured at generator creation.
     pub with_environments: Vec<Value>,

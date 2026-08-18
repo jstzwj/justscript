@@ -878,6 +878,7 @@ impl Interpreter {
                 outer_bindings.remove(&name);
                 frame
                     .dynamic_environment
+                    .get_or_insert_with(js_runtime::value::new_dynamic_environment)
                     .borrow_mut()
                     .entry(name)
                     .or_insert_with(|| js_runtime::value::DynamicBinding {
@@ -982,7 +983,10 @@ impl Interpreter {
             let caller = self.frames.last().ok_or_else(|| {
                 InterpError::Internal("direct eval lost its caller environment".into())
             })?;
-            frame.outer_dynamic_environments = std::iter::once(caller.dynamic_environment.clone())
+            frame.outer_dynamic_environments = caller
+                .dynamic_environment
+                .clone()
+                .into_iter()
                 .chain(caller.outer_dynamic_environments.iter().cloned())
                 .collect();
             frame.with_environments = caller.with_environments.clone();

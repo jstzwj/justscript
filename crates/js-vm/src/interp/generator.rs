@@ -1472,7 +1472,7 @@ impl Interpreter {
             stack: Vec::new(),
             arguments: args.clone(),
             upvalues: f.upvalues.clone(),
-            dynamic_environment: js_runtime::value::new_dynamic_environment(),
+            dynamic_environment: None,
             outer_dynamic_environments: f.dynamic_environments.clone(),
             with_environments: f.with_environments.clone(),
             binding_references: HashMap::new(),

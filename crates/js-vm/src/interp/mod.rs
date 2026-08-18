@@ -1679,7 +1679,9 @@ fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
     for c in &frame.upvalues {
         v.visit_cell(c);
     }
-    v.visit_dynamic_env(&frame.dynamic_environment);
+    if let Some(env) = &frame.dynamic_environment {
+        v.visit_dynamic_env(env);
+    }
     for e in &frame.outer_dynamic_environments {
         v.visit_dynamic_env(e);
     }
@@ -1708,8 +1710,10 @@ fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
     }
     v.visit_opt_value(&frame.superclass);
     v.visit_opt_value(&frame.home_object);
-    for val in frame.class_field_keys.borrow().iter() {
-        v.visit_value(val);
+    if let Some(keys) = &frame.class_field_keys {
+        for val in keys.borrow().iter() {
+            v.visit_value(val);
+        }
     }
     v.visit_opt_value(&frame.super_base);
     for s in &frame.disposable_scopes {

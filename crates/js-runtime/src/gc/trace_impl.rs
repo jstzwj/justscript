@@ -488,7 +488,9 @@ impl Trace for GeneratorState {
         for c in &self.upvalues {
             v.visit_cell(c);
         }
-        v.visit_dynamic_env(&self.dynamic_environment);
+        if let Some(env) = &self.dynamic_environment {
+            v.visit_dynamic_env(env);
+        }
         for e in &self.outer_dynamic_environments {
             v.visit_dynamic_env(e);
         }

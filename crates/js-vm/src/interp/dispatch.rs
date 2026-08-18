@@ -20,6 +20,7 @@ fn fast_opcode(op: Opcode) -> bool {
             | Opcode::LdaNull
             | Opcode::LdaTrue
             | Opcode::LdaFalse
+            | Opcode::LdaThis
             | Opcode::Jump
             | Opcode::JumpIfTrue
             | Opcode::JumpIfFalse
@@ -65,18 +66,23 @@ impl Interpreter {
             // `Some(r)` = 快路径已产出终局(Done/Suspend/Err),`None` = 让位
             // 给慢路径(未知 opcode 或需要慢前导)。
             let fast: Option<Result<Step, InterpError>> = 'fast: {
-                loop {
-                    // 与 step() 相同的帧热缓存序言(缓存命中 = 3 次比较)。
-                    let frame_key = (self.frames.len(), self.frames.as_ptr() as usize);
-                    if frame_key != self.step_frame_key || self.step_epoch != self.step_cached_epoch
-                    {
-                        if let Err(e) = self.refresh_step_cache(modules) {
-                            break 'fast Some(Err(e));
-                        }
+                // 与 step() 相同的帧热缓存序言 —— 以及三项**循环不变量**:
+                // 快 opcode 集不含任何改 frames 结构 / activate_realm /
+                // 生成器路由的操作,故 (len,基址) 键、frame.realm_id 的
+                // Option 解包、frame.generator 在整个快循环内恒定,一次
+                // 校验即可。epoch 与 realm 的比对**保留在循环内**(重入
+                // arm 的 push/pop/realloc/activate_realm 见下)。
+                let frame_realm_hoisted: js_runtime::code::RealmId;
+                let frame_key = (self.frames.len(), self.frames.as_ptr() as usize);
+                if frame_key != self.step_frame_key || self.step_epoch != self.step_cached_epoch
+                {
+                    if let Err(e) = self.refresh_step_cache(modules) {
+                        break 'fast Some(Err(e));
                     }
+                }
+                {
                     // SAFETY: 键匹配保证这是当前栈顶帧(论证见 step())。
                     let frame: &mut CallFrame = unsafe { &mut *self.step_frame };
-                    // 生成器帧的 resume 路由只在慢前导里;直接让位。
                     if frame.generator.is_some() {
                         break 'fast None;
                     }
@@ -86,6 +92,22 @@ impl Interpreter {
                     if self.realm_id != frame_realm {
                         break 'fast None;
                     }
+                    frame_realm_hoisted = frame_realm;
+                }
+                loop {
+                    // 重入防护(必须每条检查,不能随其它不变量一起提升):
+                    // 属性/数值 arm 可能跑用户代码(getter/valueOf →
+                    // call_value),其间 push/pop 会 bump epoch(frames Vec
+                    // realloc 亦使 step_frame 悬垂)、嵌套 dispatch 可能
+                    // activate_realm。epoch 与 realm 两次比较兜住全部
+                    // 重入路径,让位后由慢路径重建缓存。
+                    if self.step_epoch != self.step_cached_epoch
+                        || self.realm_id != frame_realm_hoisted
+                    {
+                        break 'fast None;
+                    }
+                    // SAFETY: 不变量成立期间裸帧指针恒指当前栈顶帧。
+                    let frame: &mut CallFrame = unsafe { &mut *self.step_frame };
                     // 步数预算:与 step() 逐位一致(每条计数,每 1024 条抽查)。
                     self.steps = self.steps.saturating_add(1);
                     if self.steps & 0x3FF == 0 && self.steps > self.max_steps {
@@ -152,6 +174,27 @@ impl Interpreter {
                         Opcode::LdaNull => frame.stack.push(Value::null()),
                         Opcode::LdaTrue => frame.stack.push(Value::boolean(true)),
                         Opcode::LdaFalse => frame.stack.push(Value::boolean(false)),
+                        Opcode::LdaThis => {
+                            // 镜像 current_this:箭头捕获 this 优先,普通
+                            // 帧走 this_binding。无用户代码,错误只能来自
+                            // TDZ this(显式传播,不走 `?`)。
+                            let v = if let Some(c) = &frame.captured_this {
+                                match c.get() {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        break 'fast Some(Err(binding_error_value(e)))
+                                    }
+                                }
+                            } else {
+                                match frame.this_binding.get() {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        break 'fast Some(Err(binding_error_value(e)))
+                                    }
+                                }
+                            };
+                            frame.stack.push(v);
+                        }
                         Opcode::Jump => frame.pc = ins.operand as usize,
                         Opcode::JumpIfTrue => {
                             let v = frame.stack.pop();
@@ -1191,9 +1234,8 @@ impl Interpreter {
                     .last()
                     .unwrap()
                     .class_field_keys
-                    .borrow()
-                    .get(ins.operand as usize)
-                    .cloned()
+                    .as_ref()
+                    .and_then(|keys| keys.borrow().get(ins.operand as usize).cloned())
                     .ok_or_else(|| {
                         InterpError::Internal(format!(
                             "computed class key {} was not initialized",

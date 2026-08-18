@@ -95,7 +95,11 @@ pub struct CallFrame {
     /// Cells captured from the enclosing environment (closures).
     pub upvalues: Vec<Cell>,
     /// Extensible VariableEnvironment for sloppy direct eval declarations.
-    pub dynamic_environment: DynamicEnvironment,
+    /// 本帧自己的动态环境（sloppy 直接 eval 写入的名字）。绝大多数帧
+    /// （无 eval/with 的普通调用）终生为空 —— 懒分配：`None` 直到
+    /// eval_realm 的首个动态绑定写入才物化，免掉每次调用的
+    /// `Gc<HashMap>` 分配与 GC 追踪（Richards 画像 ~5%）。
+    pub dynamic_environment: Option<DynamicEnvironment>,
     /// Captured outer declarative environments, innermost first.
     pub outer_dynamic_environments: Vec<DynamicEnvironment>,
     /// Active object Environment Records, outermost first.
@@ -154,7 +158,9 @@ pub struct CallFrame {
     /// Whether direct eval inherits a class-field ContainsArguments ban.
     pub reject_eval_arguments: bool,
     /// Definition-time computed keys shared with the active class initializer.
-    pub class_field_keys: Rc<RefCell<Vec<Value>>>,
+    /// 类字段 computed key 缓存（从所属函数的对应字段继承）。懒分配:
+    /// 无类字段初始化器的调用链全程 None,免每次调用的 Rc 分配。
+    pub class_field_keys: Option<Rc<RefCell<Vec<Value>>>>,
     /// Base object initialized by the most recent `super()` call.
     pub super_base: Option<Value>,
     /// Disposable-resource scopes (explicit resource management). One entry per
@@ -216,7 +222,7 @@ impl CallFrame {
             locals: Vec::new(),
             arguments: Vec::new(),
             upvalues: Vec::new(),
-            dynamic_environment: new_dynamic_environment(),
+            dynamic_environment: None,
             outer_dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
             binding_references: HashMap::new(),
@@ -242,7 +248,7 @@ impl CallFrame {
             private_brands: HashMap::new(),
             private_environment_stack: Vec::new(),
             reject_eval_arguments: false,
-            class_field_keys: Rc::new(RefCell::new(Vec::new())),
+            class_field_keys: None,
             super_base: None,
             disposable_scopes: Vec::new(),
             pending_control: None,
