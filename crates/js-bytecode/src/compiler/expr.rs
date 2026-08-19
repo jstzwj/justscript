@@ -2021,6 +2021,8 @@ pub(crate) fn compile_update(
                 func.e2(arith, nw, w); // new@w+1；旧值留 w 作表达式值
                 func.produced(nw);
                 put_prepared_assignment(target, func, ctx); // 存 w+1（freereg-1）
+                // 表达式值=旧值@w：压回 freereg-1=w（put 已消费新值）。
+                func.free_to(w + 1);
             }
         }
         Expr::Member(m) => {
@@ -2040,6 +2042,7 @@ pub(crate) fn compile_update(
                 func.e2(arith, nw, w);
                 func.produced(nw);
                 put_prepared_assignment(target, func, ctx);
+                func.free_to(w + 1); // 表达式值=旧值@w（见 Ident 分支注释）
             }
         }
         _ => {

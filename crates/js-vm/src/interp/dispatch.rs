@@ -2085,6 +2085,12 @@ impl Interpreter {
                     && self.is_current_realm_eval(&callee);
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
+                    if std::env::var_os("JST_DEBUG_EVAL").is_some() {
+                        eprintln!(
+                            "[DirectEvalList] argc={} input={:?} callee={:?}",
+                            ins.c, input, callee
+                        );
+                    }
                     let site_pc = self.top().pc.saturating_sub(1) as u32;
                     let value = self.eval_value(modules, input, true, Some(site_pc))?;
                     self.top().registers[ins.a as usize] = value;
