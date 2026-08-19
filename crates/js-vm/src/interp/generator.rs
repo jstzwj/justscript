@@ -8,6 +8,53 @@ use super::*;
 
 impl Interpreter {
 
+    /// 解析帧 `code[pc + delta]` 的 a/b 槽（resume 值注入/读取与
+    /// step_yield_star 的 iterable 读取协议）。
+    pub(crate) fn frame_slot_a(
+        modules: &BytecodeGraph<'_>,
+        frame: &CallFrame,
+        delta: isize,
+    ) -> u16 {
+        Self::frame_slot(modules, frame, delta, 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn frame_slot_b(
+        modules: &BytecodeGraph<'_>,
+        frame: &CallFrame,
+        delta: isize,
+    ) -> u16 {
+        Self::frame_slot(modules, frame, delta, 1)
+    }
+
+    fn frame_slot(
+        modules: &BytecodeGraph<'_>,
+        frame: &CallFrame,
+        delta: isize,
+        slot: usize,
+    ) -> u16 {
+        let target = frame.pc as isize + delta;
+        if target < 0 {
+            return 0;
+        }
+        let read = |module: &BytecodeModule| {
+            func_ref(module, frame.func_index)
+                .code
+                .get(target as usize)
+                .map(|ins| match slot {
+                    0 => ins.a,
+                    _ => ins.b,
+                })
+        };
+        match Self::frame_module_ref(modules, frame) {
+            Some(module) => read(module).unwrap_or(0),
+            None => frame
+                .stored_module()
+                .and_then(|m| read(m))
+                .unwrap_or(0),
+        }
+    }
+
     /// ECMA-262 9.1.4.3 AddDisposableResource. Records the value on top of the
     /// stack as a disposable resource in the innermost
     /// [`DisposableScope`](js_runtime::value::DisposableScope), reading its
@@ -298,9 +345,8 @@ impl Interpreter {
                     },
                 );
                 crate::builtins::register_await_reaction(self, &awaited, await_id)?;
-                if let Some(caller) = self.frames.last_mut() {
-                    caller.stack.push(Value::object(result_promise));
-                }
+                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
+                self.deliver_caller_value(dst, Value::object(result_promise));
                 return Ok(Step::More);
             }
             let Some(method) = record.method else {
@@ -421,13 +467,15 @@ impl Interpreter {
             if self.frames.is_empty() {
                 Ok(Step::Done(result))
             } else {
-                self.top().stack.push(result);
+                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
+                self.deliver_caller_value(dst, result);
                 Ok(Step::More)
             }
         } else if self.frames.is_empty() {
             Ok(Step::Done(Value::undefined()))
         } else {
-            self.top().stack.push(iter_result(value, true));
+            let dst = self.native_ret_dst.last().copied().unwrap_or(0);
+            self.deliver_caller_value(dst, iter_result(value, true));
             Ok(Step::More)
         }
     }
@@ -443,7 +491,7 @@ impl Interpreter {
         let mut state = gen.borrow_mut();
         state.pc = prologue_end;
         state.locals = frame.locals;
-        state.stack = Vec::new();
+        state.registers = frame.registers;
         state.upvalues = frame.upvalues;
         state.dynamic_environment = frame.dynamic_environment;
         state.outer_dynamic_environments = frame.outer_dynamic_environments;
@@ -475,7 +523,7 @@ impl Interpreter {
             promise,
             pc,
             locals,
-            stack,
+            registers,
             upvalues,
             dynamic_environment,
             outer_dynamic_environments,
@@ -496,15 +544,12 @@ impl Interpreter {
             if repeat_current_instruction {
                 frame.pc = frame.pc.saturating_sub(1);
             }
-            let depth = frame.stack.depth();
-            let mut stack: Vec<Value> = (0..depth).map(|_| frame.stack.pop()).collect();
-            stack.reverse();
             (
                 generator,
                 frame.async_generator_promise.clone(),
                 frame.pc,
                 std::mem::take(&mut frame.locals),
-                stack,
+                std::mem::take(&mut frame.registers),
                 std::mem::take(&mut frame.upvalues),
                 frame.dynamic_environment.clone(),
                 std::mem::take(&mut frame.outer_dynamic_environments),
@@ -521,11 +566,15 @@ impl Interpreter {
                 frame.pending_control.take(),
             )
         };
+        let gen_ret_dst = self.native_ret_dst.last().copied().unwrap_or_else(|| {
+            // 非 native 驱动（bytecode 直驱的生成器帧）用自身 ret_dst。
+            0
+        });
         {
             let mut state = generator.borrow_mut();
             state.pc = pc;
             state.locals = locals;
-            state.stack = stack;
+            state.registers = registers;
             state.upvalues = upvalues;
             state.dynamic_environment = dynamic_environment;
             state.outer_dynamic_environments = outer_dynamic_environments;
@@ -541,6 +590,7 @@ impl Interpreter {
                 .map(|handler| GeneratorTryState {
                     catch_pc: handler.catch_pc,
                     finally_pc: handler.finally_pc,
+                    catch_reg: handler.catch_reg,
                 })
                 .collect();
             state.pending_completion = pending_completion;
@@ -555,14 +605,14 @@ impl Interpreter {
                 if self.frames.is_empty() {
                     return Ok(Step::Done(Value::undefined()));
                 }
-                self.top().stack.push(iter_result(yielded, false));
+                self.deliver_caller_value(gen_ret_dst, iter_result(yielded, false));
                 Ok(Step::More)
             }
             SuspendYield::SyncDelegate => {
                 if self.frames.is_empty() {
                     return Ok(Step::Done(Value::undefined()));
                 }
-                self.top().stack.push(yielded);
+                self.deliver_caller_value(gen_ret_dst, yielded);
                 Ok(Step::More)
             }
             SuspendYield::AsyncForward => {
@@ -578,11 +628,12 @@ impl Interpreter {
                 );
                 self.take_active_request(&generator);
                 self.finish_async_generator_request(generator);
-                if let Some(caller) = self.frames.last_mut() {
-                    caller.stack.push(Value::object(promise));
-                    return Ok(Step::More);
+                if self.frames.is_empty() {
+                    return Ok(Step::Done(Value::object(promise)));
                 }
-                Ok(Step::Done(Value::object(promise)))
+                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
+                self.deliver_caller_value(dst, Value::object(promise));
+                Ok(Step::More)
             }
             SuspendYield::AsyncAwait(site) => {
                 let promise = promise.expect("async generator await without request promise");
@@ -632,9 +683,8 @@ impl Interpreter {
                 crate::builtins::register_await_reaction(self, &awaited, await_id)?;
                 // Leave the active request promise pending — the reaction
                 // completes it. Push the request promise to the caller.
-                if let Some(caller) = self.frames.last_mut() {
-                    caller.stack.push(Value::object(promise));
-                }
+                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
+                self.deliver_caller_value(dst, Value::object(promise));
                 Ok(Step::More)
             }
         }
@@ -653,7 +703,12 @@ impl Interpreter {
         let is_async = generator.borrow().is_async;
 
         if generator.borrow().delegate.is_none() {
-            let iterable = self.top().stack.pop();
+            // YieldStar b 槽 = iterable（dispatch 已推进 pc → delta=-1）。
+            let iterable = {
+                let frame = self.frames.last().expect("generator frame");
+                let src = Self::frame_slot_b(modules, frame, -1);
+                frame.registers[src as usize].clone()
+            };
             let delegate = self.get_iterator_record(modules, iterable, is_async)?;
             generator.borrow_mut().delegate = Some(delegate);
         }
@@ -800,7 +855,12 @@ impl Interpreter {
             if kind == GeneratorResumeKind::Return {
                 self.route_generator_return(value)
             } else {
-                self.top().stack.push(value);
+                // `yield*` 表达式的最终值落 YieldStar 的 dst（pc-1）。
+                let dst = {
+                    let frame = self.frames.last().expect("generator frame");
+                    Self::frame_slot_a(modules, frame, -1)
+                };
+                self.top().registers[dst as usize] = value;
                 Ok(Step::More)
             }
         } else {
@@ -895,7 +955,13 @@ impl Interpreter {
                 ))
             }
         };
-        let value = self.top().stack.pop();
+        // 挂起时 repeat 回退使 pc 指向 YieldStar 自身；注入值在 a 槽
+        //（continuation 注入端写同槽）。
+        let value = {
+            let frame = self.frames.last().expect("generator frame");
+            let dst = Self::frame_slot_a(modules, frame, 0);
+            frame.registers[dst as usize].clone()
+        };
         let is_async = generator.borrow().is_async;
         match site {
             js_runtime::value::AsyncGeneratorAwaitSite::DelegateResult { .. } => {
@@ -917,7 +983,11 @@ impl Interpreter {
                     if kind == GeneratorResumeKind::Return {
                         return self.complete_generator_request(val);
                     }
-                    self.top().stack.push(val);
+                    let dst = {
+                        let frame = self.frames.last().expect("generator frame");
+                        Self::frame_slot_a(modules, frame, 0)
+                    };
+                    self.top().registers[dst as usize] = val;
                     Ok(Step::More)
                 } else {
                     // Forward the value verbatim (no await).
@@ -952,7 +1022,11 @@ impl Interpreter {
                     if kind == GeneratorResumeKind::Return {
                         return self.complete_generator_request(value);
                     }
-                    self.top().stack.push(value);
+                    let dst = {
+                        let frame = self.frames.last().expect("generator frame");
+                        Self::frame_slot_a(modules, frame, 0)
+                    };
+                    self.top().registers[dst as usize] = value;
                     return Ok(Step::More);
                 }
                 if is_async {
@@ -1124,10 +1198,8 @@ impl Interpreter {
                 }
             }
             let target_depth = self.frames.len();
-            let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
             let mut frame = self.checkout_generator_frame(generator.clone())?;
             frame.async_generator_promise = request_promise;
-            frame.stack.push(argument.clone());
             self.push_frame(frame);
             // The body's try/catch (if any) catches it. If it escapes, the
             // generator frame's `async_generator_promise` makes
@@ -1156,11 +1228,6 @@ impl Interpreter {
                     }
                 }
             }
-            if let (Some(depth), Some(caller)) = (caller_stack_depth, self.frames.last_mut()) {
-                while caller.stack.depth() > depth {
-                    caller.stack.pop();
-                }
-            }
             return Ok(());
         }
 
@@ -1180,7 +1247,6 @@ impl Interpreter {
                 .unwrap()
                 .await_site = None;
             let target_depth = self.frames.len();
-            let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
             self.checkout_generator(generator.clone(), GeneratorResumeKind::Return, argument)?;
             self.top().async_generator_promise = request_promise;
             while self.frames.len() > target_depth {
@@ -1193,11 +1259,6 @@ impl Interpreter {
                         ));
                     }
                     Err(error) => self.handle_exception(modules, error, target_depth)?,
-                }
-            }
-            if let (Some(depth), Some(caller)) = (caller_stack_depth, self.frames.last_mut()) {
-                while caller.stack.depth() > depth {
-                    caller.stack.pop();
                 }
             }
             return Ok(());
@@ -1223,10 +1284,16 @@ impl Interpreter {
         // above and resumes at the following Return. The active request
         // promise stays pending until the body completes.
         let target_depth = self.frames.len();
-        let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
         let mut frame = self.checkout_generator_frame(generator.clone())?;
         frame.async_generator_promise = request_promise;
-        frame.stack.push(argument.clone());
+        // Await 的恢复值落 r[code[pc-1].a]（挂起时 pc 已前进一条）。
+        {
+            let dst = Self::frame_slot_a(modules, &frame, -1);
+            let idx = dst as usize;
+            if idx < frame.registers.len() {
+                frame.registers[idx] = argument.clone();
+            }
+        }
         self.push_frame(frame);
         while self.frames.len() > target_depth {
             match self.step(modules) {
@@ -1238,11 +1305,6 @@ impl Interpreter {
                     ))
                 }
                 Err(error) => self.handle_exception(modules, error, target_depth)?,
-            }
-        }
-        if let (Some(depth), Some(caller)) = (caller_stack_depth, self.frames.last_mut()) {
-            while caller.stack.depth() > depth {
-                caller.stack.pop();
             }
         }
         Ok(())
@@ -1286,7 +1348,7 @@ impl Interpreter {
             func_index,
             pc,
             locals,
-            stack,
+            registers,
             upvalues,
             dynamic_environment,
             outer_dynamic_environments,
@@ -1310,7 +1372,7 @@ impl Interpreter {
                 s.func_index,
                 s.pc,
                 std::mem::take(&mut s.locals),
-                std::mem::take(&mut s.stack),
+                std::mem::take(&mut s.registers),
                 std::mem::take(&mut s.upvalues),
                 s.dynamic_environment.clone(),
                 std::mem::take(&mut s.outer_dynamic_environments),
@@ -1361,12 +1423,11 @@ impl Interpreter {
             .map(|state| crate::frame::ActiveTry {
                 catch_pc: state.catch_pc,
                 finally_pc: state.finally_pc,
+                catch_reg: state.catch_reg,
             })
             .collect();
         frame.completion = pending_completion;
-        for v in stack {
-            frame.stack.push(v);
-        }
+        frame.registers = registers;
         Ok(frame)
     }
 
@@ -1469,7 +1530,7 @@ impl Interpreter {
             func_index: id as u32,
             pc: 0,
             locals,
-            stack: Vec::new(),
+            registers: vec![Value::undefined(); func.register_count as usize],
             arguments: args.clone(),
             upvalues: f.upvalues.clone(),
             dynamic_environment: None,
@@ -1518,7 +1579,7 @@ impl Interpreter {
             func_index,
             pc,
             locals,
-            stack,
+            registers,
             upvalues,
             dynamic_environment,
             outer_dynamic_environments,
@@ -1540,7 +1601,8 @@ impl Interpreter {
             if s.done {
                 // Already finished: return {undefined, true}.
                 drop(s);
-                self.top().stack.push(iter_result(Value::undefined(), true));
+                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
+                self.deliver_caller_value(dst, iter_result(Value::undefined(), true));
                 return Ok(());
             }
             if s.executing {
@@ -1560,7 +1622,7 @@ impl Interpreter {
                 s.func_index,
                 s.pc,
                 std::mem::take(&mut s.locals),
-                std::mem::take(&mut s.stack),
+                std::mem::take(&mut s.registers),
                 std::mem::take(&mut s.upvalues),
                 s.dynamic_environment.clone(),
                 std::mem::take(&mut s.outer_dynamic_environments),
@@ -1613,14 +1675,13 @@ impl Interpreter {
             .map(|state| crate::frame::ActiveTry {
                 catch_pc: state.catch_pc,
                 finally_pc: state.finally_pc,
+                catch_reg: state.catch_reg,
             })
             .collect();
         frame.completion = pending_completion;
         frame.disposable_scopes = disposable_scopes;
         frame.pending_control = pending_control;
-        for v in stack {
-            frame.stack.push(v);
-        }
+        frame.registers = registers;
         if started {
             frame.generator_resume = Some((kind, arg));
         }

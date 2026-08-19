@@ -1,12 +1,15 @@
 //! A single call frame: the function being executed, its program counter,
-//! locals and operand stack.
+//! locals and register file.
 //!
 //! Locals are binding cells rather than bare values so that
 //! closures can capture them by reference: an inner function holds the same
 //! cell as its enclosing function, and writes from either side are mutually
-//! visible. Operand-stack values remain plain `Value`s.
+//! visible. 阶段 10：operand stack 被**寄存器文件**取代 —— 编译期分配的
+//! `register_count` 个 `Value` 槽（入口填 undefined 保 GC 扫描安全），指令
+//! 显式携带寄存器号。`ret_dst` 是 Call 指令 a 槽带来的返回值落点：被调帧
+//! 弹出时把返回值写进 caller 的 `registers[ret_dst]`。生成器暂停/恢复
+//! 退化为整个 `registers` 的 `mem::take` 换手（定长，无逐值 pop/push）。
 
-use crate::stack::OperandStack;
 use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId, RealmId};
 use js_runtime::gc::Gc;
@@ -104,10 +107,14 @@ pub struct CallFrame {
     pub outer_dynamic_environments: Vec<DynamicEnvironment>,
     /// Active object Environment Records, outermost first.
     pub with_environments: Vec<Value>,
-    /// Prepared identifier References, keyed by compiler-allocated temporary
-    /// local. These are kept outside the JS operand stack so they cannot escape
-    /// into observable values.
+    /// Prepared identifier References, keyed by compiler-allocated ref id
+    ///（函数级计数器，与 [`Self::member_keys`] 共享 id 空间）. These are kept
+    /// outside the register file so they cannot escape into observable values.
     pub binding_references: HashMap<u16, BindingReference>,
+    /// PrepareMemberRef 的转换后属性 key（复合成员赋值：ToPropertyKey 恰
+    /// 一次跨 get+set）。索引 = ref id（与 binding_references 同一计数器
+    /// 空间，两表互不重叠）。GC 精确根之一。
+    pub member_keys: Vec<Value>,
     /// Most recent non-empty ECMAScript statement Completion value. `None`
     /// represents an empty completion.
     pub statement_completion: Option<Value>,
@@ -119,7 +126,12 @@ pub struct CallFrame {
     /// For arrow functions: the lexically captured `this` cell. `None` for
     /// ordinary functions, which use [`CallFrame::this`].
     pub captured_this: Option<Cell>,
-    pub stack: OperandStack,
+    /// 寄存器文件（阶段 10）：长度 = bytecode 的 `register_count`，入口由
+    /// 帧构造方填 undefined。GC 精确根扫描点之一。
+    pub registers: Vec<Value>,
+    /// 当前 Call 指令的返回值落点（caller 侧寄存器号）。弹帧写回用；
+    /// `<main>` 帧无 caller，值恒 0。
+    pub ret_dst: u16,
     /// Source span of the *currently executing* instruction, for backtraces.
     pub span: Span,
     /// True if this frame is a `new` invocation: on `return`, a non-object
@@ -192,11 +204,13 @@ pub struct CallFrame {
 }
 
 /// A live `try` handler: where to go on a caught exception, and the `finally`
-/// to run afterwards (each optional).
+/// to run afterwards (each optional). 阶段 10：`catch_reg` 是 thrown 值的
+/// 落点寄存器（编译期 try 入口水位），异常派发写它后跳 catch_pc。
 #[derive(Clone)]
 pub struct ActiveTry {
     pub catch_pc: Option<u16>,
     pub finally_pc: Option<u16>,
+    pub catch_reg: u16,
 }
 
 impl CallFrame {
@@ -226,13 +240,15 @@ impl CallFrame {
             outer_dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
             binding_references: HashMap::new(),
+            member_keys: Vec::new(),
             statement_completion: None,
             this: Value::undefined(),
             // Inline 形态零 GC 分配；真实 this 由调用方覆盖（arrow 捕获
             // 点 class_ops::function_value 负责 ensure_shared 提升）。
             this_binding: Cell::inline_mutable(Value::undefined()),
             captured_this: None,
-            stack: OperandStack::with_capacity(16),
+            registers: Vec::new(),
+            ret_dst: 0,
             span,
             is_construct: false,
             constructor: None,

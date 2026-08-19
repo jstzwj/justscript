@@ -49,10 +49,12 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
         Expr::Binary {
             op, left, right, ..
         } => {
-            let w = func.freereg();
-            compile_expr(left, func, ctx); // lhs@w
-            compile_expr(right, func, ctx); // rhs@w+1
-            emit_binop(*op, w, func); // dst 覆写 lhs 槽，free_to(w+1)
+            // lhs 的实际落槽不一定是进入时的 freereg（方法调用产 callee
+            // 槽 w+1），求值后快照；rhs 落其上一格，binop dst 覆写 lhs 槽。
+            compile_expr(left, func, ctx);
+            let lhs_w = func.freereg() - 1;
+            compile_expr(right, func, ctx); // rhs@lhs_w+1
+            emit_binop(*op, lhs_w, func);
         }
         Expr::PrivateIn {
             name, right, span, ..
@@ -371,7 +373,7 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
             } else {
                 let w = func.freereg();
                 compile_expr(&m.object, func, ctx); // obj@w
-                emit_member_read(w, &m.property, m.span, func, ctx); // 覆写 w
+                emit_member_read(w, w, &m.property, m.span, func, ctx); // 覆写 w
             }
         }
         Expr::New(n) => {
@@ -612,7 +614,7 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                         } else {
                             let base = func.freereg();
                             compile_expr(&m.object, func, ctx); // this=obj@base
-                            emit_member_read(base + 1, &m.property, m.span, func, ctx); // callee@base+1
+                            emit_member_read(base + 1, base, &m.property, m.span, func, ctx);
                             (base, base + 1)
                         };
                     if call
@@ -624,12 +626,12 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                         let list = func.freereg() - 1;
                         func.e4(
                             Opcode::CallMethodWithArgumentList,
-                            callee_reg,
+                            this_reg,
                             this_reg,
                             callee_reg,
                             list,
-                        ); // dst 覆写 callee 槽
-                        func.free_to(callee_reg + 1);
+                        ); // dst=this 槽
+                        func.free_to(this_reg + 1);
                         func.annotate_since(start_pc, expr.span());
                         return;
                     }
@@ -651,8 +653,10 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                     }
                     // staging [this, callee, args...]：args 已从 callee_reg+1
                     // 连续落位。
-                    func.e3(Opcode::CallMethod, callee_reg, this_reg, count); // dst 覆写 callee 槽
-                    func.free_to(callee_reg + 1);
+                    // dst=this 槽（调用后 this 已死）：表达式值单槽占位，参数
+                    // staging 连续性成立（方法调用作参数不再多占 callee 槽）。
+                    func.e3(Opcode::CallMethod, this_reg, this_reg, count);
+                    func.free_to(this_reg + 1);
                 }
                 _ => compile_value_call(call, func, ctx),
             }
@@ -819,28 +823,30 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
     func.annotate_since(start_pc, expr.span());
 }
 
-/// `obj.prop` 读：把 `r[obj_reg]` 处的对象替换为属性值（dst 覆写 obj 槽）。
-/// 静态 `.name` 走 GetNamedProp 融合（key 直取常量池，无 LdaConst）。
+/// `r[dst] ← r[obj][prop]`。静态 `.name` 走 GetNamedProp 融合（key 直取
+/// 常量池，无 LdaConst）。dst 覆写 obj 槽或独立 callee 槽均可。
 pub(crate) fn emit_member_read(
-    obj_reg: u16,
+    dst: u16,
+    obj: u16,
     prop: &MemberProp,
     span: js_syntax::Span,
     func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
+    func.produced(dst); // 值落位（high_water 收敛 register_count）
     match prop {
         MemberProp::Private(name) => {
             let private = ctx.private_name_constant(name, span);
-            func.e3(Opcode::GetPrivate, obj_reg, obj_reg, private);
+            func.e3(Opcode::GetPrivate, dst, obj, private);
         }
         MemberProp::Ident(name) => {
             let k = ctx.constants.intern_str(name);
-            func.e3(Opcode::GetNamedProp, obj_reg, obj_reg, k);
+            func.e3(Opcode::GetNamedProp, dst, obj, k);
         }
         MemberProp::Computed(e) => {
             let k = func.freereg();
             compile_expr(e, func, ctx); // key@k
-            func.e3(Opcode::GetProp, obj_reg, obj_reg, k);
+            func.e3(Opcode::GetProp, dst, obj, k);
             func.free_to(k);
         }
     }
@@ -918,7 +924,7 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut FuncEmitter, ctx: &
             record_direct_eval_environment(func, ctx);
         }
         match opcode {
-            // [this, callee] 连续于 [base, base+1]，list@base+2。
+            // [this, callee] 连续于 [base, base+1]，list@base+2；dst=this 槽。
             Opcode::CallMethodWithArgumentList => {
                 func.e4(opcode, base, base, base + 1, list)
             }
@@ -1150,19 +1156,24 @@ pub(crate) fn compile_optional_chain_node(
                     Opcode::CallWithArgumentList
                 };
                 match opcode {
-                    // [this@callee_reg-1, callee@callee_reg] 连续。
+                    // [this@callee_reg-1, callee@callee_reg] 连续；dst 覆写
+                    // this 槽（值单槽占位）。
                     Opcode::CallMethodWithArgumentList => func.e4(
                         opcode,
-                        callee_reg,
+                        callee_reg - 1,
                         callee_reg - 1,
                         callee_reg,
                         list,
                     ),
                     _ => func.e3(opcode, callee_reg, callee_reg, list),
                 }
-                func.free_to(callee_reg + 1);
-                // 结果覆写 callee 槽：保持「值@callee_reg」不变式。
-                return ChainTail { value_reg: callee_reg };
+                func.free_to(callee_reg);
+                return ChainTail {
+                    value_reg: match opcode {
+                        Opcode::CallMethodWithArgumentList => callee_reg - 1,
+                        _ => callee_reg,
+                    },
+                };
             }
             let argc = call.args.len() as u16;
             for argument in &call.args {
@@ -1182,14 +1193,21 @@ pub(crate) fn compile_optional_chain_node(
                 Opcode::Call
             };
             match opcode {
-                // staging [this, callee, args...]：this=callee_reg-1。
+                // staging [this, callee, args...]：this=callee_reg-1；dst 覆写
+                // this 槽（值单槽占位——Member 尾的值槽协议对齐为 v+1，Call
+                // 尾为 v，见 ChainTail 注释）。
                 Opcode::CallMethod | Opcode::CallDirectEval => {
-                    func.e3(opcode, callee_reg, callee_reg - 1, argc);
+                    func.e3(opcode, callee_reg - 1, callee_reg - 1, argc);
                 }
                 _ => func.e3(opcode, callee_reg, callee_reg, argc),
             }
-            func.free_to(callee_reg + 1);
-            ChainTail { value_reg: callee_reg }
+            func.free_to(callee_reg);
+            ChainTail {
+                value_reg: match opcode {
+                    Opcode::CallMethod | Opcode::CallDirectEval => callee_reg - 1,
+                    _ => callee_reg,
+                },
+            }
         }
         _ => {
             compile_expr(expression, func, ctx); // 值@base
@@ -1377,7 +1395,7 @@ pub(crate) fn compile_tagged_template(
         Expr::Member(member) => {
             let base = func.freereg();
             compile_expr(&member.object, func, ctx); // this@base
-            emit_member_read(base + 1, &member.property, member.span, func, ctx); // callee@base+1
+            emit_member_read(base + 1, base, &member.property, member.span, func, ctx);
             true
         }
         _ => {
@@ -1422,8 +1440,8 @@ pub(crate) fn compile_tagged_template(
     let argc = expressions.len() as u16 + 1;
     if method_call {
         // staging [this, callee, template_obj, ...exprs]：callee@w-1、this@w-2。
-        func.e3(Opcode::CallMethod, w - 1, w - 2, argc); // dst 覆写 callee
-        func.free_to(w - 1);
+        func.e3(Opcode::CallMethod, w - 2, w - 2, argc); // dst=this 槽
+        func.free_to(w - 2 + 1); // 值@w-2 单槽占位
     } else {
         // callee@w-1；args（template_obj 起）已从 w 连续落位。
         func.e3(Opcode::Call, w - 1, w - 1, argc); // dst 覆写 callee

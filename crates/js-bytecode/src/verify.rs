@@ -260,3 +260,26 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod disasm_probe {
+    #[test]
+    #[ignore]
+    fn dump() {
+        let src = std::env::var("PROBE_SRC").unwrap();
+        let program = js_parser::parse_script(&src).unwrap();
+        let module = crate::compile_program(&program).unwrap();
+        let mut out = String::new();
+        for (i, ins) in module.main.code.iter().enumerate() {
+            out.push_str(&format!("{:3}: {}\n", i, crate::disasm::instruction(ins)));
+        }
+        eprintln!("== <main> (register_count={})\n{}", module.main.register_count, out);
+        for (fi, f) in module.functions.iter().enumerate() {
+            let mut fo = String::new();
+            for (i, ins) in f.code.iter().enumerate() {
+                fo.push_str(&format!("{:3}: {}\n", i, crate::disasm::instruction(ins)));
+            }
+            eprintln!("== fn{} {} (register_count={})\n{}", fi + 1, f.name, f.register_count, fo);
+        }
+    }
+}

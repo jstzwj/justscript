@@ -551,6 +551,7 @@ dependencies = [
  "js-parser",
  "js-runtime",
  "js-syntax",
+ "js-vm",
 ]
 
 [[package]]

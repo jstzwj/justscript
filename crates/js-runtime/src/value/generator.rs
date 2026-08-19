@@ -30,7 +30,9 @@ pub struct GeneratorState {
     pub func_index: u32,
     pub pc: usize,
     pub locals: Vec<Cell>,
-    pub stack: Vec<Value>,
+    /// 阶段 10：挂起帧的寄存器文件（整个 mem::take 换手，定长，取代旧
+    /// 逐值 pop/push 的 operand-stack 快照）。
+    pub registers: Vec<Value>,
     /// Original call arguments, retained so the arguments exotic object can be
     /// rebuilt when a generator frame is checked out (the live object is not
     /// itself serialised across suspension).
@@ -279,4 +281,6 @@ pub struct IteratorRecord {
 pub struct GeneratorTryState {
     pub catch_pc: Option<u16>,
     pub finally_pc: Option<u16>,
+    /// thrown 值的落点寄存器（阶段 10 寄存器机）。
+    pub catch_reg: u16,
 }

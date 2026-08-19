@@ -568,6 +568,8 @@ impl Interpreter {
             locals,
             module.main.span,
         );
+        frame.registers =
+            vec![Value::undefined(); module.main.register_count as usize];
         frame.realm_id = Some(self.realm_id);
         // Set the top-level module frame's Module Record identity from the
         // current graph's forward mapping (`Some` for module frames; absent for
@@ -641,7 +643,8 @@ impl Interpreter {
                 // close never does (the replayed `DisposeResources` / the
                 // following finally reads no value here).
                 if push_result {
-                    self.top().stack.push(value.clone());
+                    let dst = self.frames.last().map(|f| f.ret_dst).unwrap_or(0);
+                    self.deliver_caller_value(dst, value.clone());
                 }
                 self.route_await_completion(modules, &site, push_result, value, false, 0)?;
             }
@@ -1014,7 +1017,6 @@ impl Interpreter {
                         continue;
                     }
                     let target_depth = self.frames.len();
-                    let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
                     self.checkout_generator(
                         generator.clone(),
                         request.kind,
@@ -1036,13 +1038,7 @@ impl Interpreter {
                             Err(error) => self.handle_exception(modules, error, target_depth)?,
                         }
                     }
-                    if let (Some(depth), Some(caller)) =
-                        (caller_stack_depth, self.frames.last_mut())
-                    {
-                        while caller.stack.depth() > depth {
-                            caller.stack.pop();
-                        }
-                    }
+
                 }
             }
         }
@@ -1325,12 +1321,15 @@ impl Interpreter {
             ))
         })?;
         let target_depth = self.frames.len();
-        self.push_frame(CallFrame::with_locals(
+        let mut frame = CallFrame::with_locals(
             Some(module_index),
             0,
             locals,
             module.main.span,
-        ));
+        );
+        frame.registers =
+            vec![Value::undefined(); module.main.register_count as usize];
+        self.push_frame(frame);
         // Carry the deferred module's instance identity, mirroring the top-level
         // module frame (`start_module_in_graph`): a deferred module runs inside
         // its own Module Record, so a function created in its body inherits the
@@ -1362,10 +1361,6 @@ impl Interpreter {
                     Err(error) => return Err(error),
                 },
             }
-        }
-        // A nested module completion is delivered to the observing frame.
-        if let Some(frame) = self.frames.last_mut() {
-            let _ = frame.stack.pop();
         }
         Ok(())
     }

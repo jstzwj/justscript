@@ -137,19 +137,21 @@ pub(crate) fn compile_stmt_with_labels(
             // — `Return` supplies the value — so the statement value is
             // compiled in discard form there (no value round-trip).
             if func.is_script_main {
-                let w = func.freereg();
+                let base = func.freereg();
                 compile_expr(expr, func, ctx);
-                func.e1(Opcode::SetCompletionValue, w);
-                func.free_to(w);
+                func.e1(Opcode::SetCompletionValue, func.freereg() - 1);
+                func.free_to(base);
             } else {
                 compile_expr_discard(expr, func, ctx);
             }
         }
         Stmt::Return { arg, .. } => {
-            let w = func.freereg();
+            let base = func.freereg();
+            let w;
             match arg {
                 Some(e) => {
                     compile_expr(e, func, ctx);
+                    w = func.freereg() - 1;
                     // AsyncGeneratorStart awaits the value of an explicit
                     // ReturnStatement expression. An absent expression (and
                     // implicit fall-through) returns undefined directly and
@@ -159,12 +161,13 @@ pub(crate) fn compile_stmt_with_labels(
                     }
                 }
                 None => {
+                    w = base;
                     func.e1(Opcode::LdaUndefined, w);
                     func.produced(w);
                 }
             }
             func.e1(Opcode::Return, w);
-            func.free_to(w);
+            func.free_to(base);
         }
         Stmt::Decl(d) => compile_decl(d, func, ctx, false),
         Stmt::If {
@@ -175,7 +178,8 @@ pub(crate) fn compile_stmt_with_labels(
             }
             let w = func.freereg();
             compile_expr(test, func, ctx);
-            let jmp_false = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
+            let jmp_false =
+                emit_jump_placeholder(func, Opcode::JumpIfFalse, func.freereg() - 1);
             // JumpIf* reads without consuming, but the condition value is dead
             // after the branch — release the register before the bodies so
             // they allocate from `w` upward.
@@ -201,7 +205,8 @@ pub(crate) fn compile_stmt_with_labels(
             let start = func.here();
             let w = func.freereg();
             compile_expr(test, func, ctx);
-            let jmp_end = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
+            let jmp_end =
+                emit_jump_placeholder(func, Opcode::JumpIfFalse, func.freereg() - 1);
             func.free_to(w);
             ctx.push_loop(target_labels, true);
             compile_stmt(body, func, ctx, false);
@@ -222,7 +227,7 @@ pub(crate) fn compile_stmt_with_labels(
             let test_target = func.here();
             let w = func.freereg();
             compile_expr(test, func, ctx);
-            func.e2(Opcode::JumpIfTrue, start, w);
+            func.e2(Opcode::JumpIfTrue, start, func.freereg() - 1);
             func.free_to(w);
             let end = func.here();
             ctx.pop_loop(func, end, test_target);
@@ -342,7 +347,8 @@ pub(crate) fn compile_stmt_with_labels(
                 Some(t) => {
                     let w = func.freereg();
                     compile_expr(t, func, ctx);
-                    let j = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
+                    let j =
+                        emit_jump_placeholder(func, Opcode::JumpIfFalse, func.freereg() - 1);
                     func.free_to(w);
                     Some(j)
                 }
@@ -439,7 +445,8 @@ pub(crate) fn compile_stmt_with_labels(
             for (i, c) in cases.iter().enumerate() {
                 if let Some(t) = &c.test {
                     let w = func.freereg();
-                    compile_expr(t, func, ctx); // t@w
+                    compile_expr(t, func, ctx); // t@freereg-1
+                    let w = func.freereg() - 1;
                     func.e3(Opcode::StrictEq, w, disc_base, w); // eq 覆写 t 槽
                     let j = emit_jump_placeholder(func, Opcode::JumpIfTrue, w);
                     func.free_to(w);
@@ -489,10 +496,10 @@ pub(crate) fn compile_stmt_with_labels(
             }
         }
         Stmt::Throw { arg, .. } => {
-            let w = func.freereg();
+            let base = func.freereg();
             compile_expr(arg, func, ctx);
-            func.e1(Opcode::Throw, w);
-            func.free_to(w);
+            func.e1(Opcode::Throw, func.freereg() - 1);
+            func.free_to(base);
         }
         Stmt::Try {
             block,
@@ -538,10 +545,10 @@ pub(crate) fn compile_stmt_with_labels(
             }
         }
         Stmt::With { obj, body, .. } => {
-            let w = func.freereg();
+            let base = func.freereg();
             compile_expr(obj, func, ctx);
-            func.e1(Opcode::EnterWith, w);
-            func.free_to(w);
+            func.e1(Opcode::EnterWith, func.freereg() - 1);
+            func.free_to(base);
             // WithStatement applies UpdateEmpty to the body's completion. An
             // empty body therefore produces undefined instead of inheriting a
             // preceding StatementList value.
@@ -669,12 +676,13 @@ pub(crate) fn compile_decl(
                         }
                         _ => None,
                     };
-                    let w = func.freereg();
+                    let base = func.freereg();
                     if let Pat::Ident { name, .. } = &d.name {
                         compile_named_evaluation(init, name, func, ctx);
                     } else {
                         compile_expr(init, func, ctx);
-                    } // value@r_w
+                    }
+                    let w = func.freereg() - 1; // value@r_w
                     if is_using {
                         func.e2(Opcode::AddDisposableResource, w, dispose_kind_operand);
                     }
@@ -1564,8 +1572,9 @@ pub(crate) fn compile_for_in(
         if let Decl::Var { declarations, .. } = boxed.as_ref() {
             for d in declarations {
                 if let Some(init) = &d.init {
-                    let w = func.freereg();
+                    let base = func.freereg();
                     compile_expr(init, func, ctx);
+                    let w = func.freereg() - 1;
                     let mut names = Vec::new();
                     collect_pat_bindings(&d.name, &mut names);
                     for name in names {

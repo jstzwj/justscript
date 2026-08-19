@@ -8,16 +8,17 @@ use super::*;
 
 impl Interpreter {
 
-    /// Pop `b`, then `a`, apply `f`, push a boolean.
-    pub(crate) fn cmp<F: Fn(Value, Value) -> bool>(&mut self, f: F) {
-        let b = self.top().stack.pop();
-        let a = self.top().stack.pop();
-        self.top().stack.push(Value::boolean(f(a, b)));
+    /// `registers[dst] ← f(r[a], r[b])`（比较类）。
+    pub(crate) fn cmp_reg<F: Fn(Value, Value) -> bool>(&mut self, dst: u16, a: u16, b: u16, f: F) {
+        let bv = self.top().registers[b as usize].clone();
+        let av = self.top().registers[a as usize].clone();
+        self.top().registers[dst as usize] = Value::boolean(f(av, bv));
     }
 
-    pub(crate) fn unary<F: Fn(Value) -> Value>(&mut self, f: F) {
-        let a = self.top().stack.pop();
-        self.top().stack.push(f(a));
+    /// `registers[dst] ← f(r[src])`（一元）。
+    pub(crate) fn unary_reg<F: Fn(Value) -> Value>(&mut self, dst: u16, src: u16, f: F) {
+        let a = self.top().registers[src as usize].clone();
+        self.top().registers[dst as usize] = f(a);
     }
 
     /// The `this` value for the current frame (ordinary frame `this`, or the
@@ -239,9 +240,15 @@ impl Interpreter {
     /// a BigInt/Number mix throws TypeError, otherwise ToNumber both and add.
     /// String-vs-numeric is decided AFTER both conversions, so the observable
     /// conversion order is strictly left→right.
-    pub(crate) fn op_add(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
-        let b = self.top().stack.pop();
-        let a = self.top().stack.pop();
+    pub(crate) fn op_add(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        dst: u16,
+        a_: u16,
+        b_: u16,
+    ) -> Result<(), InterpError> {
+        let b = self.top().registers[b_ as usize].clone();
+        let a = self.top().registers[a_ as usize].clone();
         // Primitive fast path: both operands already numeric (the dominant
         // loop-arithmetic shape) skips the ToPrimitive round-trips —
         // ToPrimitive of a primitive is an identity, so this is purely
@@ -259,7 +266,7 @@ impl Interpreter {
             }
             _ => self.add_slow(modules, a, b)?,
         };
-        self.top().stack.push(result);
+        self.top().registers[dst as usize] = result;
         Ok(())
     }
 
@@ -306,9 +313,12 @@ impl Interpreter {
         &mut self,
         modules: &BytecodeGraph<'_>,
         op: NumericBinOp,
+        dst: u16,
+        a_: u16,
+        b_: u16,
     ) -> Result<(), InterpError> {
-        let b = self.top().stack.pop();
-        let a = self.top().stack.pop();
+        let b = self.top().registers[b_ as usize].clone();
+        let a = self.top().registers[a_ as usize].clone();
         let an = self.to_numeric(modules, a)?;
         let bn = self.to_numeric(modules, b)?;
         let result = match (an.data(), bn.data()) {
@@ -320,7 +330,7 @@ impl Interpreter {
             }
             _ => op.leaf()(an, bn),
         };
-        self.top().stack.push(result);
+        self.top().registers[dst as usize] = result;
         Ok(())
     }
 
@@ -330,8 +340,10 @@ impl Interpreter {
         &mut self,
         modules: &BytecodeGraph<'_>,
         op: UnaryOp,
+        dst: u16,
+        src: u16,
     ) -> Result<(), InterpError> {
-        let a = self.top().stack.pop();
+        let a = self.top().registers[src as usize].clone();
         let n = self.to_numeric(modules, a)?;
         let result = match n.data() {
             ValueData::BigInt(b) => match op {
@@ -345,7 +357,7 @@ impl Interpreter {
             },
             _ => op.leaf()(n),
         };
-        self.top().stack.push(result);
+        self.top().registers[dst as usize] = result;
         Ok(())
     }
 
@@ -355,19 +367,28 @@ impl Interpreter {
     /// postfix `Dup` that follows copies the converted primitive (1n) rather
     /// than the raw object. `Inc`/`Dec` then delta the value without
     /// re-converting.
-    pub(crate) fn op_to_numeric(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
-        let a = self.top().stack.pop();
+    pub(crate) fn op_to_numeric(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        dst: u16,
+        src: u16,
+    ) -> Result<(), InterpError> {
+        let a = self.top().registers[src as usize].clone();
         let n = self.to_numeric(modules, a)?;
-        self.top().stack.push(n);
+        self.top().registers[dst as usize] = n;
         Ok(())
     }
 
-    pub(crate) fn op_to_string(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
-        let value = self.top().stack.pop();
+    pub(crate) fn op_to_string(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        dst: u16,
+        src: u16,
+    ) -> Result<(), InterpError> {
+        let value = self.top().registers[src as usize].clone();
         let primitive = self.to_primitive(modules, value, ToPrimitiveHint::String)?;
-        self.top()
-            .stack
-            .push(Value::string(to_string_of_primitive(&primitive)?));
+        self.top().registers[dst as usize] =
+            Value::string(to_string_of_primitive(&primitive)?);
         Ok(())
     }
 
@@ -379,8 +400,14 @@ impl Interpreter {
     /// `ToNumeric`) would call valueOf a *second* time. The BigInt unit is 1n;
     /// Number/Integer reuse `numeric_add`/`numeric_sub` so the Integer fast-path
     /// is identical to `n + 1`.
-    pub(crate) fn op_update(&mut self, _modules: &BytecodeGraph<'_>, inc: bool) -> Result<(), InterpError> {
-        let n = self.top().stack.pop();
+    pub(crate) fn op_update(
+        &mut self,
+        _modules: &BytecodeGraph<'_>,
+        inc: bool,
+        dst: u16,
+        src: u16,
+    ) -> Result<(), InterpError> {
+        let n = self.top().registers[src as usize].clone();
         let result = match n.data() {
             ValueData::BigInt(b) => {
                 let one = JsBigInt::from_i64(1);
@@ -394,7 +421,7 @@ impl Interpreter {
                 }
             }
         };
-        self.top().stack.push(result);
+        self.top().registers[dst as usize] = result;
         Ok(())
     }
 
@@ -407,9 +434,16 @@ impl Interpreter {
     /// `1n > "0e0"` is false), and a Number is compared by exact mathematical
     /// value (ℝ), so `1n < 2` is true. With no BigInt, both sides coerce to
     /// Number and compare as f64 (NaN → false).
-    pub(crate) fn op_compare(&mut self, modules: &BytecodeGraph<'_>, dir: OrdDir) -> Result<(), InterpError> {
-        let b = self.top().stack.pop();
-        let a = self.top().stack.pop();
+    pub(crate) fn op_compare(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        dir: OrdDir,
+        dst: u16,
+        a_: u16,
+        b_: u16,
+    ) -> Result<(), InterpError> {
+        let b = self.top().registers[b_ as usize].clone();
+        let a = self.top().registers[a_ as usize].clone();
         // 数值快路径(阶段7):双方已是 Integer/Number 时,ToPrimitive 与
         // cmp_num 的相应 arm 都是恒等,直接比较。i32→f64 全保真,NaN 语义
         // 由 ord_apply_f64 保持(全部方向 false),与慢路径逐位等价。
@@ -439,7 +473,7 @@ impl Interpreter {
                 }
             }
         };
-        self.top().stack.push(Value::boolean(result));
+        self.top().registers[dst as usize] = Value::boolean(result);
         Ok(())
     }
 
@@ -523,11 +557,32 @@ impl Interpreter {
     /// `==` — §7.2.14 Abstract Equality Comparison. Object-vs-primitive uses the
     /// `default` hint (so `Date` may differ from a plain number). Does NOT throw
     /// for Symbol-vs-other-type (→ false); throws only if a user conversion does.
-    pub(crate) fn op_eq_loose(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
-        let b = self.top().stack.pop();
-        let a = self.top().stack.pop();
+    pub(crate) fn op_eq_loose(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        dst: u16,
+        a_: u16,
+        b_: u16,
+    ) -> Result<(), InterpError> {
+        let b = self.top().registers[b_ as usize].clone();
+        let a = self.top().registers[a_ as usize].clone();
         let r = self.abstract_eq(modules, a, b)?;
-        self.top().stack.push(Value::boolean(r));
+        self.top().registers[dst as usize] = Value::boolean(r);
+        Ok(())
+    }
+
+    /// `??` 的非短路二元形态（两侧均已求值；短路语义由编译器的
+    /// JumpIfNullish 完成）。a=dst, b=lhs, c=rhs。
+    pub(crate) fn op_eq_nullish_coal(
+        &mut self,
+        dst: u16,
+        b_: u16,
+        c_: u16,
+    ) -> Result<(), InterpError> {
+        let rhs = self.top().registers[c_ as usize].clone();
+        let lhs = self.top().registers[b_ as usize].clone();
+        let v = if lhs.is_nullish() { rhs } else { lhs };
+        self.top().registers[dst as usize] = v;
         Ok(())
     }
 

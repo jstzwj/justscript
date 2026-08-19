@@ -576,7 +576,15 @@ impl Interpreter {
         // callee, the call-depth limit, or a missing module. Route it through
         // the same handler path as a step-time throw so an enclosing try/catch
         // catches it exactly once (no pending-error side channel).
-        let invoke_result = self.invoke(modules, callee, args, this, is_construct, new_target);
+        // native 回调语境（GenNext/concat 内部 call_value 等）下 caller 帧的
+        // ret_dst 是它自己上一次被调时的旧值——正确落点在 native_ret_dst 栈顶。
+        let ret_dst = self
+            .native_ret_dst
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.frames.last().map(|f| f.ret_dst).unwrap_or(0));
+        let invoke_result =
+            self.invoke(modules, callee, args, this, is_construct, new_target, ret_dst);
         self.activate_realm(caller_realm)?;
         if let Err(e) = invoke_result {
             if let Err(e) = self.handle_exception(modules, e, target) {
@@ -604,8 +612,16 @@ impl Interpreter {
                 },
             }
         }
-        // The callee's return value now sits on top of the caller's stack.
-        let value = self.top().stack.pop();
+        // The callee's return value was delivered into the caller's
+        // ret_dst register by complete_return.
+        let value = {
+            let frame = self.top();
+            frame
+                .registers
+                .get(frame.ret_dst as usize)
+                .cloned()
+                .unwrap_or_else(Value::undefined)
+        };
         if host_frame {
             self.pop_frame();
         }
@@ -661,6 +677,7 @@ impl Interpreter {
         this: Value,
         is_construct: bool,
         new_target: Option<Value>,
+        ret_dst: u16,
     ) -> Result<(), InterpError> {
         if let Some(proxy) = self.active_proxy(&callee)? {
             if !proxy.target.is_function() {
@@ -697,7 +714,11 @@ impl Interpreter {
                     proxy.handler,
                 )?
             };
-            self.top().stack.push(result);
+            let frame = self.top();
+            let idx = ret_dst as usize;
+            if idx < frame.registers.len() {
+                frame.registers[idx] = result;
+            }
             return Ok(());
         }
         let f = match callee.as_function() {
@@ -743,6 +764,7 @@ impl Interpreter {
                 is_construct,
                 new_target,
                 callee_realm,
+                ret_dst,
             );
         }
         self.invoke_bytecode_function(
@@ -754,6 +776,7 @@ impl Interpreter {
             is_construct,
             new_target,
             callee_realm,
+            ret_dst,
         )
     }
 
@@ -768,6 +791,7 @@ impl Interpreter {
         is_construct: bool,
         new_target: Option<Value>,
         callee_realm: js_runtime::code::RealmId,
+        ret_dst: u16,
     ) -> Result<(), InterpError> {
         // native 执行期间(含其 Rust 局部/Vec 持值跨 JS 回调)禁止自动 GC:
         // 那些值不在精确根也不在栈上,见 heap::NATIVE_DEPTH 文档。
@@ -786,6 +810,7 @@ impl Interpreter {
         // fixed after construction), so a `*const` borrow is stable for the
         // call's duration even though `self` is borrowed mutably inside it.
         let native_ptr: *const dyn NativeFn = self.natives[native_id as usize].as_ref();
+        self.native_ret_dst.push(ret_dst);
         let result = unsafe {
             (&*native_ptr).call(
                 self,
@@ -797,11 +822,16 @@ impl Interpreter {
                 new_target,
             )
         };
+        self.native_ret_dst.pop();
         self.activate_realm(caller_realm)?;
         match result {
             Ok(NativeResult::Value(value)) => {
                 self.error_trace = prior_trace;
-                self.top().stack.push(value)
+                let frame = self.top();
+                let idx = ret_dst as usize;
+                if idx < frame.registers.len() {
+                    frame.registers[idx] = value;
+                }
             }
             Ok(NativeResult::ResumeGenerator(generator, kind, argument)) => {
                 self.error_trace = prior_trace;
@@ -844,6 +874,7 @@ impl Interpreter {
         is_construct: bool,
         new_target: Option<Value>,
         callee_realm: js_runtime::code::RealmId,
+        ret_dst: u16,
     ) -> Result<(), InterpError> {
         // Resolve the callee's Module Record identity to the active graph's
         // slot, propagating `None`: a Script/eval function (no Module Record),
@@ -922,10 +953,9 @@ impl Interpreter {
                     this,
                 )?;
                 let object = self.generator_instance_object(&f, func.is_async);
-                self.top().stack.push(Value::generator_with_object(
-                    Gc::new(state),
-                    object,
-                ));
+                let frame = self.top();
+                frame.registers[ret_dst as usize] =
+                    Value::generator_with_object(Gc::new(state), object);
                 return Ok(());
             }
             // Non-simple parameters (destructuring / defaults / rest): run the
@@ -975,9 +1005,12 @@ impl Interpreter {
             if self.frames.len() >= target {
                 self.checkin_generator_start(gen.clone(), end);
                 let generator_object = self.generator_instance_object(&f, func.is_async);
-                self.top()
-                    .stack
-                    .push(Value::generator_with_object(gen, generator_object));
+                let frame = self.top();
+                let dst = frame.ret_dst as usize;
+                if dst < frame.registers.len() {
+                    frame.registers[dst] =
+                        Value::generator_with_object(gen, generator_object);
+                }
             }
             return Ok(());
         }
@@ -998,6 +1031,10 @@ impl Interpreter {
         //（install_arguments_object）改读 nf.arguments()，args 在这里整体
         // move 进帧 —— 消除一次 N×64B 的深拷贝与 Vec 重分配。
         nf.locals = build_locals(func, &args);
+        // 阶段 10：寄存器文件按 register_count 精确分配，入口填 undefined
+        //（GC 扫描安全 + verify 的索引上界成立）。
+        nf.registers = vec![Value::undefined(); func.register_count as usize];
+        nf.ret_dst = ret_dst;
         promote_eval_site_locals(func, &mut nf.locals);
         initialize_function_name_binding(func, &callee, &nf.locals)?;
         nf.arguments = args;
@@ -1248,12 +1285,21 @@ impl Interpreter {
 
 
 /// Pop `n` args and the callee from the current frame's operand stack.
-pub(crate) fn pop_args(interp: &mut Interpreter, n: u16) -> (Value, Vec<Value>) {
-    let frame = interp.frames.last_mut().unwrap();
-    let n = n as usize;
-    let mut args: Vec<Value> = (0..n).map(|_| frame.stack.pop()).collect();
-    args.reverse();
-    let callee = frame.stack.pop();
+/// 阶段 10：从调用者帧的连续寄存器 staging 区取参数。
+/// `base` 是 Call/CallMethod 的 b 槽；`skip` 是 callee 前的槽位数
+/// （Call=1 [callee,args]、CallMethod=2 [this,callee,args]）。
+/// 返回 (callee, args)——args 从寄存器区克隆（零反转；完全零分配的
+/// `&[Value]` 借用形态是 M3 优化点）。
+pub(crate) fn staging_args(
+    interp: &mut Interpreter,
+    base: u16,
+    skip: usize,
+    argc: u16,
+) -> (Value, Vec<Value>) {
+    let frame = interp.frames.last().unwrap();
+    let start = base as usize + skip;
+    let callee = frame.registers[start - 1].clone();
+    let args = frame.registers[start..start + argc as usize].to_vec();
     (callee, args)
 }
 

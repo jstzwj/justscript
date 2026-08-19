@@ -303,6 +303,10 @@ pub struct Interpreter {
     step_frame: *mut CallFrame,
     step_frame_key: (usize, usize),
     step_epoch: u64,
+    /// 阶段 10：native 调用（GenNext 等驱动生成器/续体的入口）的 ret_dst
+    /// 栈——invoke_native 压入、返回弹出；生成器完成/挂起交付与续体
+    /// checkout 帧从中继承返回落点（native 无帧，callee 侧无从读取）。
+    pub(crate) native_ret_dst: Vec<u16>,
     /// 缓存建立时看到的 epoch(见 `push_frame` 的注释)。
     step_cached_epoch: u64,
     step_module: *const BytecodeModule,
@@ -436,6 +440,7 @@ impl Interpreter {
             // 不与任何真实键撞车,保证首步必重建。
             step_frame_key: (usize::MAX, usize::MAX),
             step_epoch: 0,
+            native_ret_dst: Vec::new(),
             step_cached_epoch: 1,
             step_module: std::ptr::null(),
             step_code: std::ptr::null(),
@@ -1671,7 +1676,8 @@ impl Drop for GcRoots {
 /// 遍历一个 CallFrame 持有的全部 GC 指针(活跃或挂起)。
 fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
     use js_runtime::gc::Trace;
-    v.visit_value_slice(frame.stack.values());
+    v.visit_value_slice(&frame.registers);
+    v.visit_value_slice(&frame.member_keys);
     for c in &frame.locals {
         v.visit_cell(c);
     }

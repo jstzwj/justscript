@@ -41,8 +41,6 @@ fn fast_opcode(op: Opcode) -> bool {
             | Opcode::Jump
             | Opcode::JumpIfTrue
             | Opcode::JumpIfFalse
-            | Opcode::Pop
-            | Opcode::Dup
             | Opcode::Add
             | Opcode::Sub
             | Opcode::Mul
@@ -56,8 +54,11 @@ fn fast_opcode(op: Opcode) -> bool {
             | Opcode::Gt
             | Opcode::Ge
             | Opcode::GetProp
+            | Opcode::GetNamedProp
             | Opcode::SetProp
             | Opcode::SetPropStrict
+            | Opcode::SetNamedProp
+            | Opcode::SetNamedPropStrict
             | Opcode::GetMemberRef
     )
 }
@@ -158,9 +159,9 @@ impl Interpreter {
                     match ins.op {
                         // ---- 纯帧数据操作:经缓存的裸帧直访 ----
                         Opcode::LdaLocal => {
-                            let cell = &frame.locals[ins.operand as usize];
+                            let cell = &frame.locals[ins.b as usize];
                             if let Some(v) = cell.get_inline() {
-                                frame.stack.push(v);
+                                frame.registers[ins.a as usize] = v;
                             } else {
                                 // TDZ / Shared / Indirect:完整语义。注意不能用
                                 // `?` —— 那会直接从 dispatch 返回,绕过异常
@@ -169,12 +170,12 @@ impl Interpreter {
                                     Ok(v) => v,
                                     Err(e) => break 'fast Some(Err(binding_error_value(e))),
                                 };
-                                frame.stack.push(v);
+                                frame.registers[ins.a as usize] = v;
                             }
                         }
                         Opcode::StaLocal => {
-                            let v = frame.stack.pop();
-                            let cell = &frame.locals[ins.operand as usize];
+                            let v = frame.registers[ins.b as usize].clone();
+                            let cell = &frame.locals[ins.a as usize];
                             if !cell.set_inline_mutable(v.clone()) {
                                 if let Err(e) =
                                     cell.set_mutable_with_strict(v, self.step_strict)
@@ -184,13 +185,13 @@ impl Interpreter {
                             }
                         }
                         Opcode::LdaConst => {
-                            let v = module.constants.get(ins.operand).clone();
-                            frame.stack.push(v);
+                            let v = module.constants.get(ins.b).clone();
+                            frame.registers[ins.a as usize] = v;
                         }
-                        Opcode::LdaUndefined => frame.stack.push(Value::undefined()),
-                        Opcode::LdaNull => frame.stack.push(Value::null()),
-                        Opcode::LdaTrue => frame.stack.push(Value::boolean(true)),
-                        Opcode::LdaFalse => frame.stack.push(Value::boolean(false)),
+                        Opcode::LdaUndefined => frame.registers[ins.a as usize] = Value::undefined(),
+                        Opcode::LdaNull => frame.registers[ins.a as usize] = Value::null(),
+                        Opcode::LdaTrue => frame.registers[ins.a as usize] = Value::boolean(true),
+                        Opcode::LdaFalse => frame.registers[ins.a as usize] = Value::boolean(false),
                         Opcode::LdaThis => {
                             // 镜像 current_this:箭头捕获 this 优先,普通
                             // 帧走 this_binding。无用户代码,错误只能来自
@@ -210,80 +211,94 @@ impl Interpreter {
                                     }
                                 }
                             };
-                            frame.stack.push(v);
+                            frame.registers[ins.a as usize] = v;
                         }
-                        Opcode::Jump => frame.pc = ins.operand as usize,
+                        Opcode::Jump => frame.pc = ins.a as usize,
                         Opcode::JumpIfTrue => {
-                            let v = frame.stack.pop();
-                            if is_truthy(&v) {
-                                frame.pc = ins.operand as usize;
+                            let v = &frame.registers[ins.b as usize];
+                            if is_truthy(v) {
+                                frame.pc = ins.a as usize;
                             }
                         }
                         Opcode::JumpIfFalse => {
-                            let v = frame.stack.pop();
-                            if is_falsy(&v) {
-                                frame.pc = ins.operand as usize;
+                            let v = &frame.registers[ins.b as usize];
+                            if is_falsy(v) {
+                                frame.pc = ins.a as usize;
                             }
-                        }
-                        Opcode::Pop => {
-                            frame.stack.pop();
-                        }
-                        Opcode::Dup => {
-                            let v = frame.stack.peek().clone();
-                            frame.stack.push(v);
                         }
                         // ---- 数值/比较/属性:helper 可能重入用户代码
                         // (valueOf/getter/Proxy),其间的 frames 结构变化由
                         // epoch 兜底;arm 体逐字对应 step() 的同名 arm
                         // (经 self.top() 重取帧)。 ----
-                        Opcode::Add => match self.op_add(modules) {
+                        Opcode::Add => match self.op_add(modules, ins.a, ins.b, ins.c) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::Sub => match self.op_numeric_binary(modules, NumericBinOp::Sub) {
+                        Opcode::Sub => {
+                            match self.op_numeric_binary(modules, NumericBinOp::Sub, ins.a, ins.b, ins.c) {
+                                Ok(()) => {}
+                                Err(e) => break 'fast Some(Err(e)),
+                            }
+                        }
+                        Opcode::Mul => {
+                            match self.op_numeric_binary(modules, NumericBinOp::Mul, ins.a, ins.b, ins.c) {
+                                Ok(()) => {}
+                                Err(e) => break 'fast Some(Err(e)),
+                            }
+                        }
+                        Opcode::Inc => match self.op_update(modules, true, ins.a, ins.b) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::Mul => match self.op_numeric_binary(modules, NumericBinOp::Mul) {
+                        Opcode::Dec => match self.op_update(modules, false, ins.a, ins.b) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::Inc => match self.op_update(modules, true) {
+                        Opcode::ToNumeric => match self.op_to_numeric(modules, ins.a, ins.b) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::Dec => match self.op_update(modules, false) {
+                        Opcode::Eq => match self.op_eq_loose(modules, ins.a, ins.b, ins.c) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::ToNumeric => match self.op_to_numeric(modules) {
+                        Opcode::StrictEq => self.cmp_reg(ins.a, ins.b, ins.c, eq_strict),
+                        Opcode::Lt => match self.op_compare(modules, OrdDir::Lt, ins.a, ins.b, ins.c) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::Eq => match self.op_eq_loose(modules) {
+                        Opcode::Le => match self.op_compare(modules, OrdDir::Le, ins.a, ins.b, ins.c) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::StrictEq => self.cmp(eq_strict),
-                        Opcode::Lt => match self.op_compare(modules, OrdDir::Lt) {
+                        Opcode::Gt => match self.op_compare(modules, OrdDir::Gt, ins.a, ins.b, ins.c) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::Le => match self.op_compare(modules, OrdDir::Le) {
+                        Opcode::Ge => match self.op_compare(modules, OrdDir::Ge, ins.a, ins.b, ins.c) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
-                        Opcode::Gt => match self.op_compare(modules, OrdDir::Gt) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
-                        Opcode::Ge => match self.op_compare(modules, OrdDir::Ge) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
+                        Opcode::GetNamedProp => {
+                            let obj = self.top().registers[ins.b as usize].clone();
+                            let key = match module.constants.get(ins.c).data() {
+                                ValueData::String(k) => Value::string(k.as_str()),
+                                _ => Value::string(""),
+                            };
+                            if obj.is_nullish() {
+                                break 'fast Some(Err(InterpError::Throw(type_error(
+                                    "Cannot read properties of null or undefined (reading property)",
+                                ))));
+                            }
+                            let value = match self.get_property_value(modules, &obj, &key, &obj) {
+                                Ok(v) => v,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            self.top().registers[ins.a as usize] = value;
+                        }
                         Opcode::GetProp => {
-                            let key = self.top().stack.pop();
-                            let obj = self.top().stack.pop();
+                            let key = self.top().registers[ins.c as usize].clone();
+                            let obj = self.top().registers[ins.b as usize].clone();
                             if obj.is_nullish() {
                                 break 'fast Some(Err(InterpError::Throw(type_error(
                                     "Cannot read properties of null or undefined (reading property)",
@@ -293,50 +308,17 @@ impl Interpreter {
                                 Ok(k) => k,
                                 Err(e) => break 'fast Some(Err(e)),
                             };
-                            // 属性 IC（阶段 9b）：plain + shape + key 指针
-                            // 匹配 → 槽位直读；miss 走原路径后 fill。
-                            if IC_ENABLED {
-                                // 属性 IC（阶段 9b，默认证伪关闭）：plain +
-                                // shape + key 指针匹配 → 槽位直读；miss 走原
-                                // 路径后 fill。
-                                if let Some(value) = ic_load_probe(
-                                    module,
-                                    frame.func_index,
-                                    ins.operand,
-                                    &obj,
-                                    &key,
-                                ) {
-                                    self.top().stack.push(value);
-                                } else {
-                                    let value = match self
-                                        .get_property_value(modules, &obj, &key, &obj)
-                                    {
-                                        Ok(v) => v,
-                                        Err(e) => break 'fast Some(Err(e)),
-                                    };
-                                    ic_fill(
-                                        module,
-                                        frame.func_index,
-                                        ins.operand,
-                                        &obj,
-                                        &key,
-                                        None,
-                                    );
-                                    self.top().stack.push(value);
-                                }
-                            } else {
-                                let value = match self.get_property_value(modules, &obj, &key, &obj)
-                                {
-                                    Ok(v) => v,
-                                    Err(e) => break 'fast Some(Err(e)),
-                                };
-                                self.top().stack.push(value);
-                            }
+                            let value = match self.get_property_value(modules, &obj, &key, &obj) {
+                                Ok(v) => v,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            self.top().registers[ins.a as usize] = value;
                         }
                         Opcode::SetProp | Opcode::SetPropStrict => {
-                            let key = self.top().stack.pop();
-                            let obj = self.top().stack.pop();
-                            let value = self.top().stack.pop();
+                            // a=obj, b=key, c=value（值寄存器保持存活）。
+                            let obj = self.top().registers[ins.a as usize].clone();
+                            let key = self.top().registers[ins.b as usize].clone();
+                            let value = self.top().registers[ins.c as usize].clone();
                             if obj.is_nullish() {
                                 break 'fast Some(Err(InterpError::Throw(type_error(
                                     "Cannot set properties of null or undefined (setting property)",
@@ -346,97 +328,87 @@ impl Interpreter {
                                 Ok(k) => k,
                                 Err(e) => break 'fast Some(Err(e)),
                             };
-                            // StoreIC：own 可写槽位命中 → 原地写（strict
-                            // 语义恒满足：shape 形态恒 TTT Data）。
-                            if IC_ENABLED {
-                                // StoreIC：态一 own 覆写槽位直写；态二
-                                // transition（属性新增）沿既有转移边 push +
-                                // 换 shape（构造路径主收益形态）。
-                                let before_shape = obj_shape_addr(&obj);
-                                if !ic_store_probe(
-                                    module,
-                                    frame.func_index,
-                                    ins.operand,
-                                    &obj,
-                                    &key,
-                                    &value,
-                                ) {
-                                    let strict = ins.op == Opcode::SetPropStrict || self.step_strict;
-                                    let target = match self.to_object(&obj) {
-                                        Ok(t) => t,
-                                        Err(e) => break 'fast Some(Err(e)),
-                                    };
-                                    let stored = match self.set_property_value(
-                                        modules,
-                                        &target,
-                                        &key,
-                                        value,
-                                        &obj,
-                                    ) {
-                                        Ok(v) => v,
-                                        Err(e) => break 'fast Some(Err(e)),
-                                    };
-                                    if !stored && strict {
-                                        break 'fast Some(Err(InterpError::Throw(type_error(
-                                            "property assignment failed",
-                                        ))));
-                                    }
-                                    ic_fill(
-                                        module,
-                                        frame.func_index,
-                                        ins.operand,
-                                        &obj,
-                                        &key,
-                                        before_shape,
-                                    );
-                                }
-                            } else {
-                                let strict = ins.op == Opcode::SetPropStrict || self.step_strict;
-                                let target = match self.to_object(&obj) {
-                                    Ok(t) => t,
-                                    Err(e) => break 'fast Some(Err(e)),
-                                };
-                                let stored = match self.set_property_value(
-                                    modules,
-                                    &target,
-                                    &key,
-                                    value,
-                                    &obj,
-                                ) {
-                                    Ok(v) => v,
-                                    Err(e) => break 'fast Some(Err(e)),
-                                };
-                                if !stored && strict {
-                                    break 'fast Some(Err(InterpError::Throw(type_error(
-                                        "property assignment failed",
-                                    ))));
-                                }
+                            let strict = ins.op == Opcode::SetPropStrict || self.step_strict;
+                            let target = match self.to_object(&obj) {
+                                Ok(t) => t,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            let stored = match self.set_property_value(
+                                modules,
+                                &target,
+                                &key,
+                                value,
+                                &obj,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            if !stored && strict {
+                                break 'fast Some(Err(InterpError::Throw(type_error(
+                                    "property assignment failed",
+                                ))));
+                            }
+                        }
+                        Opcode::SetNamedProp | Opcode::SetNamedPropStrict => {
+                            // a=obj, b=常量名, c=value。
+                            let obj = self.top().registers[ins.a as usize].clone();
+                            let value = self.top().registers[ins.c as usize].clone();
+                            let key = match module.constants.get(ins.b).data() {
+                                ValueData::String(k) => Value::string(k.as_str()),
+                                _ => Value::string(""),
+                            };
+                            if obj.is_nullish() {
+                                break 'fast Some(Err(InterpError::Throw(type_error(
+                                    "Cannot set properties of null or undefined (setting property)",
+                                ))));
+                            }
+                            let key = match self.to_property_key_value(modules, key) {
+                                Ok(k) => k,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            let strict =
+                                ins.op == Opcode::SetNamedPropStrict || self.step_strict;
+                            let target = match self.to_object(&obj) {
+                                Ok(t) => t,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            let stored = match self.set_property_value(
+                                modules,
+                                &target,
+                                &key,
+                                value,
+                                &obj,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => break 'fast Some(Err(e)),
+                            };
+                            if !stored && strict {
+                                break 'fast Some(Err(InterpError::Throw(type_error(
+                                    "property assignment failed",
+                                ))));
                             }
                         }
                         Opcode::GetMemberRef => {
-                            let key = self.top().stack.pop();
-                            let obj = self.top().stack.pop();
+                            // a=dst, b=base, c=ref_id：null 检查 base、读 ref
+                            // 条目已转换的 key、Get，值写 a。
+                            let obj = self.top().registers[ins.b as usize].clone();
+                            let key = match self.top().member_keys.get(ins.c as usize) {
+                                Some(k) => k.clone(),
+                                None => break 'fast Some(Err(InterpError::Internal(
+                                    "GetMemberRef references an unprepared ref slot".into(),
+                                ))),
+                            };
                             if obj.is_nullish() {
                                 break 'fast Some(Err(InterpError::Throw(type_error(
                                     "Cannot read properties of null or undefined (reading property)",
                                 ))));
                             }
-                            let converted = match self.to_property_key_value(modules, key) {
-                                Ok(k) => k,
-                                Err(e) => break 'fast Some(Err(e)),
-                            };
-                            let value = match self.get_property_value(modules, &obj, &converted, &obj)
+                            let value = match self.get_property_value(modules, &obj, &key, &obj)
                             {
                                 Ok(v) => v,
                                 Err(e) => break 'fast Some(Err(e)),
                             };
-                            let slot = ins.operand as usize;
-                            if let Err(e) = self.top().locals[slot].set_mutable(converted) {
-                                // 已有副作用(用户 toString/getter 都跑过):
-                                // 不得让位重执行,必须传播错误。
-                                break 'fast Some(Err(binding_error_value(e)));
-                            }
-                            self.top().stack.push(value);
+                            self.top().registers[ins.a as usize] = value;
                         }
                         _ => break 'fast None,
                     }
@@ -610,6 +582,9 @@ impl Interpreter {
             let handler = self.frames.last_mut().unwrap().try_stack.pop();
             match handler {
                 Some(h) => {
+                    // 阶段 10：thrown 落 handler 的 catch_reg 寄存器（编译期
+                    // 与 catch 体 lower_pattern 契约对齐）。
+                    let catch_reg = h.catch_reg;
                     let frame = self.frames.last_mut().unwrap();
                     if let Some(catch_pc) = h.catch_pc {
                         // A catch handles this propagation. Any frames
@@ -617,7 +592,7 @@ impl Interpreter {
                         // longer describe an escaping exception.
                         self.error_trace.clear();
                         frame.pc = catch_pc as usize;
-                        frame.stack.push(thrown);
+                        frame.registers[catch_reg as usize] = thrown;
                         frame.completion = None;
                         // The catch arm consumed the combined handler, but its
                         // body is still protected by the same finally. Re-arm
@@ -627,6 +602,7 @@ impl Interpreter {
                             frame.try_stack.push(crate::frame::ActiveTry {
                                 catch_pc: None,
                                 finally_pc: h.finally_pc,
+                                catch_reg: 0,
                             });
                         }
                     } else if let Some(finally_pc) = h.finally_pc {
@@ -652,23 +628,19 @@ impl Interpreter {
                         }
                         let active_promise = frame.async_generator_promise.clone();
                         if let Some(promise) = active_promise {
+                            let dst = frame.ret_dst;
                             crate::builtins::reject_promise(self, promise.clone(), thrown);
                             self.pop_frame();
                             self.take_active_request(&generator);
                             self.finish_async_generator_request(generator);
-                            if let Some(caller) = self.frames.last_mut() {
-                                caller.stack.push(Value::object(promise));
-                                return Ok(());
-                            }
+                            self.deliver_caller_value(dst, Value::object(promise));
                             return Ok(());
                         }
                     } else if let Some(promise) = frame.async_promise.clone() {
+                        let dst = frame.ret_dst;
                         crate::builtins::reject_promise(self, promise.clone(), thrown);
                         self.pop_frame();
-                        if let Some(caller) = self.frames.last_mut() {
-                            caller.stack.push(Value::object(promise));
-                            return Ok(());
-                        }
+                        self.deliver_caller_value(dst, Value::object(promise));
                         return Ok(());
                     }
                     self.error_trace.push(runtime_frame(module, frame));
@@ -677,6 +649,59 @@ impl Interpreter {
             }
         }
         Err(InterpError::Throw(thrown))
+    }
+
+    /// 挂起点（pc-1）指令的恢复值落点：Yield/Await 的 a 槽。生成器恢复时
+    /// 把 resume 值写进 `registers[code[pc-1].a]`。直接经帧缓存代码基址读。
+    #[inline]
+    fn code_dst_at(&self, pc: usize) -> u16 {
+        if pc == 0 {
+            return 0;
+        }
+        // SAFETY: step_code 指向当前帧函数的指令数组（缓存建立时验证）。
+        unsafe { (*self.step_code.add(pc - 1)).a }
+    }
+
+    /// 解析任意帧 `code[pc + delta]` 的 a 槽（resume 值注入/读取协议：
+    /// Yield/Await 挂起点若被 repeat 回退则 delta=0 读指令自身，正常前进
+    /// 挂起 delta=-1 读前一条）。
+    pub(crate) fn frame_code_dst(
+        &self,
+        modules: &BytecodeGraph<'_>,
+        frame: &CallFrame,
+        delta: isize,
+    ) -> u16 {
+        let target = frame.pc as isize + delta;
+        if target < 0 {
+            return 0;
+        }
+        let module = Self::frame_module_ref(modules, frame);
+        let read = |module: &BytecodeModule| {
+            func_ref(module, frame.func_index)
+                .code
+                .get(target as usize)
+                .map(|ins| ins.a)
+        };
+        match module {
+            Some(module) => read(module).unwrap_or(0),
+            None => match frame.stored_module() {
+                Some(module) => read(module).unwrap_or(0),
+                None => 0,
+            },
+        }
+    }
+
+    /// 弹帧后的统一返回值交付：写 caller 的 `registers[dst]`。`dst` 是**被
+    /// 弹帧**的 `ret_dst`（它作为被调者时由 invoke 记录的 Call 指令 a 槽）
+    /// ——caller 自己的 ret_dst 字段是 caller 上一次被调时的旧值，不可用。
+    /// 收敛全部原 `caller.stack.push` 散点。
+    pub(crate) fn deliver_caller_value(&mut self, dst: u16, value: Value) {
+        if let Some(caller) = self.frames.last_mut() {
+            let idx = dst as usize;
+            if idx < caller.registers.len() {
+                caller.registers[idx] = value;
+            }
+        }
     }
 
     /// One-instruction outcome of [`Self::step`]: keep going, or the running
@@ -729,9 +754,14 @@ impl Interpreter {
         } else {
             None
         };
+        let pc = frame.pc;
         if let Some((kind, value)) = plain_resume {
             match kind {
-                GeneratorResumeKind::Next => frame.stack.push(value),
+                // 恢复值落 r[code[pc-1].a]（挂起点 Yield/Await 的 dst 槽）。
+                GeneratorResumeKind::Next => {
+                    let dst = self.code_dst_at(pc);
+                    frame.registers[dst as usize] = value;
+                }
                 GeneratorResumeKind::Throw => return Err(InterpError::Throw(value)),
                 GeneratorResumeKind::Return => return self.route_generator_return(value),
             }
@@ -740,7 +770,6 @@ impl Interpreter {
         // per-instruction `frame.span` write is DELIBERATELY GONE: error and
         // diagnostics paths recover the span lazily from `pc - 1`
         // (`runtime_frame`), saving a source-map lookup per instruction.
-        let pc = frame.pc;
         if pc >= self.step_code_len {
             // Fell off the end of a function without an explicit
             // Return — treat as `return undefined`.
@@ -760,12 +789,12 @@ impl Interpreter {
                     .push(js_runtime::value::DisposableScope::default());
             }
             Opcode::AddDisposableResource => {
-                let kind = if ins.operand == 0 {
+                let kind = if ins.b == 0 {
                     js_runtime::value::DisposeKind::Sync
                 } else {
                     js_runtime::value::DisposeKind::Async
                 };
-                let resource = self.top().stack.peek().clone();
+                let resource = self.top().registers[ins.a as usize].clone();
                 if let Some(record) = self.add_disposable_resource(modules, &resource, kind)? {
                     self.top()
                         .disposable_scopes
@@ -782,13 +811,13 @@ impl Interpreter {
                 return self.dispose_scope(modules);
             }
             Opcode::ArrayPush => {
-                let v = self.top().stack.pop();
-                let arr = self.top().stack.peek().clone();
+                let v = self.top().registers[ins.b as usize].clone();
+                let arr = self.top().registers[ins.a as usize].clone();
                 array_append(&arr, v);
             }
             Opcode::ArrayExtend => {
-                let src = self.top().stack.pop();
-                let arr = self.top().stack.peek().clone();
+                let src = self.top().registers[ins.b as usize].clone();
+                let arr = self.top().registers[ins.a as usize].clone();
                 let values: Vec<Value> = match src.data() {
                     ValueData::Object(o) => {
                         let b = o.borrow();
@@ -843,9 +872,9 @@ impl Interpreter {
                 }
             }
             Opcode::GetIterator => {
-                let v = self.top().stack.pop();
+                let v = self.top().registers[ins.b as usize].clone();
                 let record = self.get_iterator_record(modules, v, false)?;
-                self.top().stack.push(iterator_record_value(record));
+                self.top().registers[ins.a as usize] = iterator_record_value(record);
             }
             Opcode::IterNext => {
                 // Legacy single-shot step: pushes the raw `{value, done}` result
@@ -853,13 +882,13 @@ impl Interpreter {
                 // `iterator_complete` helpers so `[[Done]]` stays authoritative
                 // (the record is marked done the moment a result reports it,
                 // and `next` is never re-issued afterwards).
-                let record_value = self.top().stack.pop();
+                let record_value = self.top().registers[ins.b as usize].clone();
                 let result = self.iterator_call_next(modules, &record_value)?;
                 let done_val = self.iterator_complete(modules, &result)?;
                 if is_truthy(&done_val) {
                     self.mark_iter_done(&record_value);
                 }
-                self.top().stack.push(result);
+                self.top().registers[ins.a as usize] = result;
             }
             // --- destructuring iterator opcodes (Phase 0 frozen contracts) ---
             // ECMA-262 §7.4: IteratorStep / IteratorValue / IteratorToList /
@@ -867,11 +896,11 @@ impl Interpreter {
             // `GetIterator`. `done` is authoritative: once true, no further
             // `next` is issued and `IterClose` becomes a no-op.
             Opcode::IterStep => {
-                // `[iterRecord] -> [result | false]`
-                let record = self.top().stack.pop();
+                // `r[a] ← step(r[b])` — result | false 哨兵。
+                let record = self.top().registers[ins.b as usize].clone();
                 match self.iterator_step(modules, &record)? {
-                    Some(result) => self.top().stack.push(result),
-                    None => self.top().stack.push(Value::boolean(false)),
+                    Some(result) => self.top().registers[ins.a as usize] = result,
+                    None => self.top().registers[ins.a as usize] = Value::boolean(false),
                 }
             }
             Opcode::IterValue => {
@@ -883,8 +912,9 @@ impl Interpreter {
                 // `IterClose`/`IterCollect` from invoking `return()` in
                 // violation of the completion-record rules (an abrupt get is
                 // not an iterator-produced completion that should drive close).
-                let result = self.top().stack.pop();
-                let record = self.top().stack.pop();
+                // (dst=r[a], record=r[b], result=r[c])。
+                let result = self.top().registers[ins.c as usize].clone();
+                let record = self.top().registers[ins.b as usize].clone();
                 let value = match self.iterator_value(modules, &result) {
                     Ok(v) => v,
                     Err(error) => {
@@ -894,7 +924,7 @@ impl Interpreter {
                         return Err(error);
                     }
                 };
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::IterCollect => {
                 // `[iterRecord] -> [array]` — IteratorToList. The opcode owns
@@ -905,7 +935,7 @@ impl Interpreter {
                 // `iterator_call_next`): `[[Done]]` is set true before the error
                 // propagates, so `iterator_close_on_abrupt` becomes a no-op and
                 // `return()` is NOT invoked — the original throw wins unchanged.
-                let record = self.top().stack.pop();
+                let record = self.top().registers[ins.b as usize].clone();
                 let mut collected = Vec::new();
                 let collect_result: Result<(), InterpError> = (|| {
                     loop {
@@ -931,7 +961,7 @@ impl Interpreter {
                     Ok(()) => {
                         self.mark_iter_done(&record);
                         let proto = self.array_prototype();
-                        self.top().stack.push(make_array(collected, proto));
+                        self.top().registers[ins.a as usize] = make_array(collected, proto);
                     }
                     Err(error) => {
                         // IfAbruptCloseIterator with the original throw
@@ -944,8 +974,8 @@ impl Interpreter {
                 }
             }
             Opcode::IterClose => {
-                // `[iterRecord] -> []` — IteratorClose, completion-aware.
-                let record = self.top().stack.pop();
+                // record = r[a] — IteratorClose, completion-aware.
+                let record = self.top().registers[ins.a as usize].clone();
                 self.iterator_close(modules, &record, false, Value::undefined())?;
             }
             Opcode::GetAsyncIterator => {
@@ -953,30 +983,31 @@ impl Interpreter {
                 // `Symbol.asyncIterator`; else `Symbol.iterator` + an
                 // Async-from-Sync wrapper so the body sees a uniform async
                 // iterator (`.next()` returns the continuation Promise).
-                let v = self.top().stack.pop();
+                let v = self.top().registers[ins.b as usize].clone();
                 let record = self.get_iterator_record(modules, v, true)?;
                 let record = if record.async_from_sync {
                     self.wrap_async_from_sync(modules, record)?
                 } else {
                     record
                 };
-                self.top().stack.push(iterator_record_value(record));
+                self.top().registers[ins.a as usize] = iterator_record_value(record);
             }
             Opcode::AsyncIterNext => {
                 // `[iterRecord] -> [nextRaw]` — call next, push the raw result
                 // (a Promise for a native async iterator / the inline
                 // async-from-sync wrapper, or a plain result object). A separate
                 // `Await` follows so the suspension goes through the Promise job.
-                let record = self.top().stack.pop();
+                let record = self.top().registers[ins.b as usize].clone();
                 let raw = self.iterator_call_next_raw(modules, &record)?;
-                self.top().stack.push(raw);
+                self.top().registers[ins.a as usize] = raw;
             }
             Opcode::AsyncIterComplete => {
                 // `[iterRecord, result] -> [result | false]` — validate the
                 // (awaited) result is an object, then observe `done`. Output
                 // mirrors sync `IterStep` so the compiler branches identically.
-                let result = self.top().stack.pop();
-                let record = self.top().stack.pop();
+                // (dst=r[a], record=r[b], result=r[c])。
+                let result = self.top().registers[ins.c as usize].clone();
+                let record = self.top().registers[ins.b as usize].clone();
                 if !result.is_object() {
                     self.mark_iter_done(&record);
                     return Err(InterpError::Throw(type_error(
@@ -986,9 +1017,9 @@ impl Interpreter {
                 let done_val = self.iterator_complete(modules, &result)?;
                 if is_truthy(&done_val) {
                     self.mark_iter_done(&record);
-                    self.top().stack.push(Value::boolean(false));
+                    self.top().registers[ins.a as usize] = Value::boolean(false);
                 } else {
-                    self.top().stack.push(result);
+                    self.top().registers[ins.a as usize] = result;
                 }
             }
             Opcode::AsyncIterValue => {
@@ -997,8 +1028,9 @@ impl Interpreter {
                 // close is a no-op. The value is already unwrapped for an
                 // async-from-sync iterator (the wrapper's continuation awaited
                 // it), so no extra await is needed here.
-                let result = self.top().stack.pop();
-                let record = self.top().stack.pop();
+                // (dst=r[a], record=r[b], result=r[c])。
+                let result = self.top().registers[ins.c as usize].clone();
+                let record = self.top().registers[ins.b as usize].clone();
                 let value = match self.iterator_value(modules, &result) {
                     Ok(v) => v,
                     Err(error) => {
@@ -1006,27 +1038,29 @@ impl Interpreter {
                         return Err(error);
                     }
                 };
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::AsyncIterClose => {
-                // `[iterRecord] -> []` — AsyncIteratorClose, completion-aware;
+                // record = r[a] — AsyncIteratorClose, completion-aware;
                 // the return() result is AWAITED (replay-on-resume pattern).
                 if std::env::var_os("JST_DEBUG_GEN").is_some() {
                     eprintln!("[AsyncIterClose] opcode");
                 }
-                return self.async_iter_close(modules);
+                let record = self.top().registers[ins.a as usize].clone();
+                return self.async_iter_close(modules, record);
             }
             Opcode::RequireObjectCoercible => {
-                // `[value] -> [value]`; throw TypeError on null/undefined.
-                let v = self.top().stack.peek().clone();
+                // r[a] 就地校验（读 b 写 a 覆写同槽）。
+                let v = self.top().registers[ins.b as usize].clone();
                 if v.is_nullish() {
                     return Err(InterpError::Throw(type_error(
                         "cannot destructure null or undefined",
                     )));
                 }
+                self.top().registers[ins.a as usize] = v;
             }
             Opcode::ObjectKeys => {
-                let v = self.top().stack.pop();
+                let v = self.top().registers[ins.b as usize].clone();
                 self.ensure_deferred_namespace(modules, &v)?;
                 let keys: Vec<String> = match v.data() {
                     ValueData::String(s) => (0..s.len()).map(|i| i.to_string()).collect(),
@@ -1053,24 +1087,24 @@ impl Interpreter {
                         )),
                     );
                 }
-                self.top().stack.push(Value::object(o));
+                self.top().registers[ins.a as usize] = Value::object(o);
             }
 
-            // ---- stack / constants ----
-            Opcode::LdaUndefined => self.top().stack.push(Value::undefined()),
-            Opcode::LdaNull => self.top().stack.push(Value::null()),
-            Opcode::LdaTrue => self.top().stack.push(Value::boolean(true)),
-            Opcode::LdaFalse => self.top().stack.push(Value::boolean(false)),
+            // ---- registers / constants ----
+            Opcode::LdaUndefined => self.top().registers[ins.a as usize] = Value::undefined(),
+            Opcode::LdaNull => self.top().registers[ins.a as usize] = Value::null(),
+            Opcode::LdaTrue => self.top().registers[ins.a as usize] = Value::boolean(true),
+            Opcode::LdaFalse => self.top().registers[ins.a as usize] = Value::boolean(false),
             Opcode::LdaConst => {
-                let v = module.constants.get(ins.operand).clone();
-                self.top().stack.push(v);
+                let v = module.constants.get(ins.b).clone();
+                self.top().registers[ins.a as usize] = v;
             }
             Opcode::LdaFunction => {
-                let f = self.function_value(module, module_index, ins.operand as u32)?;
-                self.top().stack.push(Value::function(f));
+                let f = self.function_value(module, module_index, ins.b as u32)?;
+                self.top().registers[ins.a as usize] = Value::function(f);
             }
             Opcode::SetFunctionName => {
-                let name = match module.constants.get(ins.operand).data() {
+                let name = match module.constants.get(ins.b).data() {
                     ValueData::String(name) => name.as_str().to_string(),
                     _ => {
                         return Err(InterpError::Internal(
@@ -1078,7 +1112,7 @@ impl Interpreter {
                         ))
                     }
                 };
-                let mut value = self.top().stack.pop();
+                let mut value = self.top().registers[ins.a as usize].clone();
                 if let Some(mut function) = value.as_function_mut() {
                     function.name = name.clone();
                     function.object.borrow_mut().insert_string_property(
@@ -1093,11 +1127,11 @@ impl Interpreter {
                         },
                     );
                 }
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::LdaThis => {
                 let v = self.current_this()?;
-                self.top().stack.push(v);
+                self.top().registers[ins.a as usize] = v;
             }
             Opcode::LdaNewTarget => {
                 let value = self
@@ -1105,62 +1139,62 @@ impl Interpreter {
                     .last()
                     .and_then(|frame| frame.new_target.clone())
                     .unwrap_or_else(Value::undefined);
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::LdaSuperBase => {
                 let base = self.super_base_value()?;
-                self.top().stack.push(base);
+                self.top().registers[ins.a as usize] = base;
             }
             Opcode::LdaUpvalue => {
-                let v = self.top().upvalues[ins.operand as usize]
+                let v = self.top().upvalues[ins.b as usize]
                     .get()
                     .map_err(binding_error_value)?;
-                self.top().stack.push(v);
+                self.top().registers[ins.a as usize] = v;
             }
             Opcode::StaUpvalue => {
-                let v = self.top().stack.pop();
+                let v = self.top().registers[ins.b as usize].clone();
                 let strict = self.step_strict;
-                self.top().upvalues[ins.operand as usize]
+                self.top().upvalues[ins.a as usize]
                     .set_mutable_with_strict(v, strict)
                     .map_err(binding_error_value)?;
             }
             Opcode::InitUpvalue => {
-                let v = self.top().stack.pop();
-                self.top().upvalues[ins.operand as usize]
+                let v = self.top().registers[ins.b as usize].clone();
+                self.top().upvalues[ins.a as usize]
                     .initialize(v)
                     .map_err(binding_error_value)?;
             }
             Opcode::LdaLocal => {
-                let cell = &self.top().locals[ins.operand as usize];
+                let cell = &self.top().locals[ins.b as usize];
                 if let Some(v) = cell.get_inline() {
-                    self.top().stack.push(v);
+                    self.top().registers[ins.a as usize] = v;
                 } else {
                     let v = cell.get().map_err(binding_error_value)?;
-                    self.top().stack.push(v);
+                    self.top().registers[ins.a as usize] = v;
                 }
             }
             Opcode::LdaRestArgs => {
                 let values = self
                     .top()
                     .arguments
-                    .get(ins.operand as usize..)
+                    .get(ins.b as usize..)
                     .unwrap_or_default()
                     .to_vec();
                 let array = make_array(values, self.array_prototype());
-                self.top().stack.push(array);
+                self.top().registers[ins.a as usize] = array;
             }
             Opcode::StaLocal => {
-                let v = self.top().stack.pop();
+                let v = self.top().registers[ins.b as usize].clone();
                 let strict = self.step_strict;
-                let cell = &self.top().locals[ins.operand as usize];
+                let cell = &self.top().locals[ins.a as usize];
                 if !cell.set_inline_mutable(v.clone()) {
                     cell.set_mutable_with_strict(v, strict)
                         .map_err(binding_error_value)?;
                 }
             }
             Opcode::InitLocal => {
-                let v = self.top().stack.pop();
-                self.top().locals[ins.operand as usize]
+                let v = self.top().registers[ins.b as usize].clone();
+                self.top().locals[ins.a as usize]
                     .initialize(v)
                     .map_err(binding_error_value)?;
             }
@@ -1172,7 +1206,7 @@ impl Interpreter {
                 // holding it (a Cell is a shared Rc) — exactly the per-iteration
                 // fresh-binding semantics for `let` in `for`/`for-in`/`for-of`,
                 // and the per-block re-declaration semantics for `let`/`const`.
-                let (slot, kind) = js_bytecode::decode_renew_local(ins.operand);
+                let (slot, kind) = (ins.a, js_bytecode::local::BindingKind::from_u8(ins.b as u8));
                 let frame = self.top();
                 let idx = slot as usize;
                 if idx >= frame.locals.len() {
@@ -1202,11 +1236,8 @@ impl Interpreter {
                 };
                 frame.locals[idx] = fresh;
             }
-            Opcode::Pop => {
-                self.top().stack.pop();
-            }
             Opcode::SetCompletionValue => {
-                let value = self.top().stack.pop();
+                let value = self.top().registers[ins.a as usize].clone();
                 self.top().statement_completion = Some(value);
             }
             Opcode::SetCompletionUndefined => {
@@ -1218,21 +1249,12 @@ impl Interpreter {
                     .statement_completion
                     .clone()
                     .unwrap_or_else(Value::undefined);
-                self.top().stack.push(value);
-            }
-            Opcode::Dup => {
-                let v = self.top().stack.peek().clone();
-                self.top().stack.push(v);
-            }
-            Opcode::Swap => {
-                let b = self.top().stack.pop();
-                let a = self.top().stack.pop();
-                self.top().stack.push(b);
-                self.top().stack.push(a);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::SetClassHeritage => {
-                let mut class = self.top().stack.pop();
-                let superclass = self.top().stack.pop();
+                // a=class（保持存活），b=superclass。
+                let mut class = self.top().registers[ins.a as usize].clone();
+                let superclass = self.top().registers[ins.b as usize].clone();
                 if !superclass.is_null()
                     && !superclass
                         .as_function()
@@ -1291,11 +1313,11 @@ impl Interpreter {
                     }
                 }
                 refresh_function_prototype_constructor(&class);
-                self.top().stack.push(class);
+                self.top().registers[ins.a as usize] = class;
             }
             Opcode::SetClassInstanceInitializer => {
-                let mut initializer = self.top().stack.pop();
-                let mut class = self.top().stack.pop();
+                let mut initializer = self.top().registers[ins.b as usize].clone();
+                let mut class = self.top().registers[ins.a as usize].clone();
                 let class_brands = class
                     .as_function()
                     .map(|function| function.private_brands.clone())
@@ -1316,11 +1338,12 @@ impl Interpreter {
                 }
                 class.as_function_mut().unwrap().instance_initializer = Some(Box::new(initializer));
                 refresh_function_prototype_constructor(&class);
-                self.top().stack.push(class);
+                self.top().registers[ins.a as usize] = class;
             }
             Opcode::DefineClassFieldKey => {
-                let key = self.top().stack.pop();
-                let class = self.top().stack.pop();
+                // a=class（保持存活），b=key。
+                let class = self.top().registers[ins.a as usize].clone();
+                let key = self.top().registers[ins.b as usize].clone();
                 let key = self.to_property_key_value(modules, key)?;
                 {
                     let function = class.as_function().ok_or_else(|| {
@@ -1328,7 +1351,7 @@ impl Interpreter {
                     })?;
                     function.class_field_keys.borrow_mut().push(key);
                 }
-                self.top().stack.push(class);
+                self.top().registers[ins.a as usize] = class;
             }
             Opcode::LoadClassFieldKey => {
                 let key = self
@@ -1337,21 +1360,21 @@ impl Interpreter {
                     .unwrap()
                     .class_field_keys
                     .as_ref()
-                    .and_then(|keys| keys.borrow().get(ins.operand as usize).cloned())
+                    .and_then(|keys| keys.borrow().get(ins.b as usize).cloned())
                     .ok_or_else(|| {
                         InterpError::Internal(format!(
                             "computed class key {} was not initialized",
-                            ins.operand
+                            ins.b
                         ))
                     })?;
-                self.top().stack.push(key);
+                self.top().registers[ins.a as usize] = key;
             }
             Opcode::ActivateClassPrivateEnvironment => {
                 let brands = self
                     .top()
-                    .stack
-                    .peek()
-                    .as_function()
+                    .registers
+                    .get(ins.a as usize)
+                    .and_then(|v| v.as_function())
                     .ok_or_else(|| {
                         InterpError::Internal(
                             "class private environment target is not a function".into(),
@@ -1373,39 +1396,39 @@ impl Interpreter {
             }
 
             // ---- arithmetic / binary (all route through shared ToPrimitive) ----
-            Opcode::Add => self.op_add(modules)?,
-            Opcode::Sub => self.op_numeric_binary(modules, NumericBinOp::Sub)?,
-            Opcode::ToNumeric => self.op_to_numeric(modules)?,
-            Opcode::ToString => self.op_to_string(modules)?,
-            Opcode::Inc => self.op_update(modules, true)?,
-            Opcode::Dec => self.op_update(modules, false)?,
-            Opcode::Mul => self.op_numeric_binary(modules, NumericBinOp::Mul)?,
-            Opcode::Div => self.op_numeric_binary(modules, NumericBinOp::Div)?,
-            Opcode::Mod => self.op_numeric_binary(modules, NumericBinOp::Mod)?,
-            Opcode::Exp => self.op_numeric_binary(modules, NumericBinOp::Exp)?,
-            Opcode::BitAnd => self.op_numeric_binary(modules, NumericBinOp::BitAnd)?,
-            Opcode::BitOr => self.op_numeric_binary(modules, NumericBinOp::BitOr)?,
-            Opcode::BitXor => self.op_numeric_binary(modules, NumericBinOp::BitXor)?,
-            Opcode::Shl => self.op_numeric_binary(modules, NumericBinOp::Shl)?,
-            Opcode::Shr => self.op_numeric_binary(modules, NumericBinOp::Shr)?,
-            Opcode::Ushr => self.op_numeric_binary(modules, NumericBinOp::Ushr)?,
+            Opcode::Add => self.op_add(modules, ins.a, ins.b, ins.c)?,
+            Opcode::Sub => self.op_numeric_binary(modules, NumericBinOp::Sub, ins.a, ins.b, ins.c)?,
+            Opcode::ToNumeric => self.op_to_numeric(modules, ins.a, ins.b)?,
+            Opcode::ToString => self.op_to_string(modules, ins.a, ins.b)?,
+            Opcode::Inc => self.op_update(modules, true, ins.a, ins.b)?,
+            Opcode::Dec => self.op_update(modules, false, ins.a, ins.b)?,
+            Opcode::Mul => self.op_numeric_binary(modules, NumericBinOp::Mul, ins.a, ins.b, ins.c)?,
+            Opcode::Div => self.op_numeric_binary(modules, NumericBinOp::Div, ins.a, ins.b, ins.c)?,
+            Opcode::Mod => self.op_numeric_binary(modules, NumericBinOp::Mod, ins.a, ins.b, ins.c)?,
+            Opcode::Exp => self.op_numeric_binary(modules, NumericBinOp::Exp, ins.a, ins.b, ins.c)?,
+            Opcode::BitAnd => self.op_numeric_binary(modules, NumericBinOp::BitAnd, ins.a, ins.b, ins.c)?,
+            Opcode::BitOr => self.op_numeric_binary(modules, NumericBinOp::BitOr, ins.a, ins.b, ins.c)?,
+            Opcode::BitXor => self.op_numeric_binary(modules, NumericBinOp::BitXor, ins.a, ins.b, ins.c)?,
+            Opcode::Shl => self.op_numeric_binary(modules, NumericBinOp::Shl, ins.a, ins.b, ins.c)?,
+            Opcode::Shr => self.op_numeric_binary(modules, NumericBinOp::Shr, ins.a, ins.b, ins.c)?,
+            Opcode::Ushr => self.op_numeric_binary(modules, NumericBinOp::Ushr, ins.a, ins.b, ins.c)?,
 
             // ---- comparison ----
-            Opcode::Eq => self.op_eq_loose(modules)?,
-            Opcode::StrictEq => self.cmp(eq_strict),
-            Opcode::Lt => self.op_compare(modules, OrdDir::Lt)?,
-            Opcode::Le => self.op_compare(modules, OrdDir::Le)?,
-            Opcode::Gt => self.op_compare(modules, OrdDir::Gt)?,
-            Opcode::Ge => self.op_compare(modules, OrdDir::Ge)?,
+            Opcode::Eq => self.op_eq_loose(modules, ins.a, ins.b, ins.c)?,
+            Opcode::StrictEq => self.cmp_reg(ins.a, ins.b, ins.c, eq_strict),
+            Opcode::Lt => self.op_compare(modules, OrdDir::Lt, ins.a, ins.b, ins.c)?,
+            Opcode::Le => self.op_compare(modules, OrdDir::Le, ins.a, ins.b, ins.c)?,
+            Opcode::Gt => self.op_compare(modules, OrdDir::Gt, ins.a, ins.b, ins.c)?,
+            Opcode::Ge => self.op_compare(modules, OrdDir::Ge, ins.a, ins.b, ins.c)?,
             Opcode::Instanceof => {
-                let b = self.top().stack.pop();
-                let a = self.top().stack.pop();
+                let b = self.top().registers[ins.c as usize].clone();
+                let a = self.top().registers[ins.b as usize].clone();
                 let result = self.instanceof_operator(modules, &a, &b)?;
-                self.top().stack.push(Value::boolean(result));
+                self.top().registers[ins.a as usize] = Value::boolean(result);
             }
             Opcode::In => {
-                let object = self.top().stack.pop();
-                let key = self.top().stack.pop();
+                let object = self.top().registers[ins.b as usize].clone();
+                let key = self.top().registers[ins.c as usize].clone();
                 if !is_object_value(&object) {
                     return Err(InterpError::Throw(type_error(
                         "right-hand side of 'in' is not an object",
@@ -1415,26 +1438,25 @@ impl Interpreter {
                 // right-hand side is type-checked (§13.10.2).
                 let key = self.to_property_key_value(modules, key)?;
                 let result = self.has_property_observable(modules, &object, &key)?;
-                self.top().stack.push(Value::boolean(result));
+                self.top().registers[ins.a as usize] = Value::boolean(result);
             }
 
             // ---- unary ----
-            Opcode::Neg => self.op_numeric_unary(modules, UnaryOp::Neg)?,
-            Opcode::Pos => self.op_numeric_unary(modules, UnaryOp::Pos)?,
+            Opcode::Neg => self.op_numeric_unary(modules, UnaryOp::Neg, ins.a, ins.b)?,
+            Opcode::Pos => self.op_numeric_unary(modules, UnaryOp::Pos, ins.a, ins.b)?,
             Opcode::Not => {
-                let b = is_falsy(&self.top().stack.pop());
-                self.top().stack.push(Value::boolean(b));
+                let b = is_falsy(&self.top().registers[ins.b as usize]);
+                self.top().registers[ins.a as usize] = Value::boolean(b);
             }
-            Opcode::BitNot => self.op_numeric_unary(modules, UnaryOp::BitNot)?,
-            Opcode::Typeof => self.unary(typeof_),
+            Opcode::BitNot => self.op_numeric_unary(modules, UnaryOp::BitNot, ins.a, ins.b)?,
+            Opcode::Typeof => self.unary_reg(ins.a, ins.b, typeof_),
             Opcode::Void => {
-                self.top().stack.pop();
-                self.top().stack.push(Value::undefined());
+                self.top().registers[ins.a as usize] = Value::undefined();
             }
 
             // ---- globals ----
             Opcode::GetGlobal => {
-                let name = match module.constants.get(ins.operand).data() {
+                let name = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
@@ -1444,10 +1466,10 @@ impl Interpreter {
                 // cache. A TDZ cell here surfaces ReferenceError via `Cell::get`.
                 if let Some(cell) = self.dynamic_binding_cell(name) {
                     let value = cell.get().map_err(binding_error_value)?;
-                    self.top().stack.push(value);
+                    self.top().registers[ins.a as usize] = value;
                     return Ok(Step::More);
                 }
-                let lexical_cell = match module.constants.get(ins.operand).data() {
+                let lexical_cell = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => self.global_lexical_cell_cached(s),
                     _ => None,
                 };
@@ -1501,10 +1523,10 @@ impl Interpreter {
                         }
                     }
                 };
-                self.top().stack.push(v);
+                self.top().registers[ins.a as usize] = v;
             }
             Opcode::GetGlobalObject => {
-                let name = match module.constants.get(ins.operand).data() {
+                let name = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
@@ -1534,10 +1556,10 @@ impl Interpreter {
                     }
                     self.get_property_value(modules, &global, &key, &global)?
                 };
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::TypeofGlobal => {
-                let name = match module.constants.get(ins.operand).data() {
+                let name = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
@@ -1551,10 +1573,10 @@ impl Interpreter {
                 // sub-records yields "undefined".
                 if let Some(cell) = self.dynamic_binding_cell(name) {
                     let value = cell.get().map_err(binding_error_value)?;
-                    self.top().stack.push(typeof_(value));
+                    self.top().registers[ins.a as usize] = typeof_(value);
                     return Ok(Step::More);
                 }
-                let lexical_cell = match module.constants.get(ins.operand).data() {
+                let lexical_cell = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => self.global_lexical_cell_cached(s),
                     _ => None,
                 };
@@ -1575,14 +1597,14 @@ impl Interpreter {
                         intrinsic
                     }
                 };
-                self.top().stack.push(match value {
+                self.top().registers[ins.a as usize] = match value {
                     Some(value) => typeof_(value),
                     None => Value::string("undefined"),
-                });
+                };
             }
             Opcode::SetGlobal => {
-                let v = self.top().stack.pop();
-                let name = match module.constants.get(ins.operand).data() {
+                let v = self.top().registers[ins.b as usize].clone();
+                let name = match module.constants.get(ins.a).data() {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
@@ -1603,7 +1625,7 @@ impl Interpreter {
                         .map_err(binding_error_value)?;
                     return Ok(Step::More);
                 }
-                let lexical_cell = match module.constants.get(ins.operand).data() {
+                let lexical_cell = match module.constants.get(ins.a).data() {
                     ValueData::String(s) => self.global_lexical_cell_cached(s),
                     _ => None,
                 };
@@ -1652,8 +1674,8 @@ impl Interpreter {
                 }
             }
             Opcode::SetGlobalObject => {
-                let value = self.top().stack.pop();
-                let name = match module.constants.get(ins.operand).data() {
+                let value = self.top().registers[ins.b as usize].clone();
+                let name = match module.constants.get(ins.a).data() {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
@@ -1692,11 +1714,11 @@ impl Interpreter {
                 }
             }
             Opcode::GetGlobalLexical => {
-                let name = match module.constants.get(ins.operand).data() {
+                let name = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
-                let cell = match module.constants.get(ins.operand).data() {
+                let cell = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => self.global_lexical_cell_cached(s),
                     _ => None,
                 };
@@ -1708,15 +1730,15 @@ impl Interpreter {
                     ))
                 })?;
                 let v = cell.get().map_err(binding_error_value)?;
-                self.top().stack.push(v);
+                self.top().registers[ins.a as usize] = v;
             }
             Opcode::SetGlobalLexical => {
-                let value = self.top().stack.pop();
-                let name = match module.constants.get(ins.operand).data() {
+                let value = self.top().registers[ins.b as usize].clone();
+                let name = match module.constants.get(ins.a).data() {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
-                let cell = match module.constants.get(ins.operand).data() {
+                let cell = match module.constants.get(ins.a).data() {
                     ValueData::String(s) => self.global_lexical_cell_cached(s),
                     _ => None,
                 };
@@ -1737,12 +1759,12 @@ impl Interpreter {
                     .map_err(binding_error_value)?;
             }
             Opcode::InitGlobalLexical => {
-                let value = self.top().stack.pop();
-                let name = match module.constants.get(ins.operand).data() {
+                let value = self.top().registers[ins.b as usize].clone();
+                let name = match module.constants.get(ins.a).data() {
                     ValueData::String(s) => s.as_str(),
                     _ => "",
                 };
-                let cell = match module.constants.get(ins.operand).data() {
+                let cell = match module.constants.get(ins.a).data() {
                     ValueData::String(s) => self.global_lexical_cell_cached(s),
                     _ => None,
                 };
@@ -1758,7 +1780,7 @@ impl Interpreter {
                 cell.initialize(value).map_err(binding_error_value)?;
             }
             Opcode::EnterWith => {
-                let value = self.top().stack.pop();
+                let value = self.top().registers[ins.a as usize].clone();
                 let object = self.to_object(&value)?;
                 self.top().with_environments.push(object);
             }
@@ -1768,7 +1790,7 @@ impl Interpreter {
                 })?;
             }
             Opcode::GetName | Opcode::TypeofName => {
-                let name = constant_string(module, ins.operand);
+                let name = constant_string(module, ins.b);
                 let value = if let Some(object) = self.with_binding_object(modules, &name)? {
                     let strict = {
                         let frame = self.frames.last().expect("active frame");
@@ -1792,21 +1814,23 @@ impl Interpreter {
                         Err(error) => return Err(error),
                     }
                 };
-                self.top().stack.push(if ins.op == Opcode::TypeofName {
+                self.top().registers[ins.a as usize] = if ins.op == Opcode::TypeofName {
                     typeof_(value)
                 } else {
                     value
-                });
+                };
             }
             Opcode::GetNameForCall => {
-                let name = constant_string(module, ins.operand);
+                // a=Reg2 双写 [this, callee]。
+                let name = constant_string(module, ins.b);
                 let (this_value, function) = self.resolve_name_for_call(modules, module, name)?;
-                self.top().stack.push(this_value);
-                self.top().stack.push(function);
+                let frame = self.top();
+                frame.registers[ins.a as usize] = this_value;
+                frame.registers[ins.a as usize + 1] = function;
             }
             Opcode::SetName | Opcode::SetNameStrict => {
-                let value = self.top().stack.pop();
-                let name = constant_string(module, ins.operand);
+                let value = self.top().registers[ins.b as usize].clone();
+                let name = constant_string(module, ins.a);
                 let force_strict = ins.op == Opcode::SetNameStrict;
                 if let Some(object) = self.with_binding_object(modules, &name)? {
                     let strict = {
@@ -1829,11 +1853,12 @@ impl Interpreter {
                 }
             }
             Opcode::PrepareNameRef | Opcode::PrepareNameRefStrict => {
-                let name = match self.top().stack.pop().data() {
+                // a=ref_id, b=name_const（名字直接取常量池，不再经寄存器）。
+                let name = match module.constants.get(ins.b).data() {
                     ValueData::String(name) => name.as_str().to_string(),
                     _ => {
                         return Err(InterpError::Internal(
-                            "PrepareNameRef expected a string constant".into(),
+                            "PrepareNameRef operand is not a string".into(),
                         ))
                     }
                 };
@@ -1843,85 +1868,85 @@ impl Interpreter {
                     &name,
                     ins.op == Opcode::PrepareNameRefStrict,
                 )?;
-                self.top().binding_references.insert(ins.operand, reference);
+                self.top().binding_references.insert(ins.a, reference);
             }
             Opcode::GetNameRef => {
                 let reference = self
                     .top()
                     .binding_references
-                    .get(&ins.operand)
+                    .get(&ins.b)
                     .cloned()
                     .ok_or_else(|| {
                         InterpError::Internal("prepared identifier Reference is missing".into())
                     })?;
                 let value = self.get_binding_reference_value(modules, &reference)?;
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::PutNameRef => {
-                let value = self.top().stack.pop();
+                let value = self.top().registers[ins.b as usize].clone();
                 let reference = self
                     .top()
                     .binding_references
-                    .remove(&ins.operand)
+                    .remove(&ins.a)
                     .ok_or_else(|| {
                         InterpError::Internal("prepared identifier Reference is missing".into())
                     })?;
                 self.put_binding_reference_value(modules, reference, value)?;
             }
             Opcode::DeleteName => {
-                let name = constant_string(module, ins.operand);
+                let name = constant_string(module, ins.b);
                 let deleted = if let Some(object) = self.with_binding_object(modules, &name)? {
                     delete_property(&object, &Value::string(name.as_str()))
                 } else {
                     self.delete_static_name(module, &name)
                 };
-                self.top().stack.push(Value::boolean(deleted));
+                self.top().registers[ins.a as usize] = Value::boolean(deleted);
             }
             Opcode::DeleteGlobal => {
-                let name = match module.constants.get(ins.operand).data() {
+                let name = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => s.as_str().to_string(),
                     _ => String::new(),
                 };
                 if let Some(deleted) = self.delete_dynamic_binding(&name) {
-                    self.top().stack.push(Value::boolean(deleted));
+                    self.top().registers[ins.a as usize] = Value::boolean(deleted);
                     return Ok(Step::More);
                 }
                 let deleted = self.delete_global_object_binding(&name);
-                self.top().stack.push(Value::boolean(deleted));
+                self.top().registers[ins.a as usize] = Value::boolean(deleted);
             }
 
             // ---- control flow ----
             Opcode::Jump => {
-                self.top().pc = ins.operand as usize;
+                self.top().pc = ins.a as usize;
             }
             Opcode::AbruptJump => {
                 let spec =
-                    func_ref(module, self.top().func_index).abrupt_jumps[ins.operand as usize];
+                    func_ref(module, self.top().func_index).abrupt_jumps[ins.a as usize];
                 // An abrupt completion originating inside a finally replaces
                 // the completion that entered that finally.
                 self.top().completion = None;
                 self.continue_abrupt_jump(spec.target_pc as usize, spec.handler_count)?;
             }
             Opcode::JumpIfTrue => {
-                let v = self.top().stack.pop();
+                let v = self.top().registers[ins.b as usize].clone();
                 if is_truthy(&v) {
-                    self.top().pc = ins.operand as usize;
+                    self.top().pc = ins.a as usize;
                 }
             }
             Opcode::JumpIfFalse => {
-                let v = self.top().stack.pop();
+                let v = self.top().registers[ins.b as usize].clone();
                 if is_falsy(&v) {
-                    self.top().pc = ins.operand as usize;
+                    self.top().pc = ins.a as usize;
                 }
             }
             Opcode::JumpIfNullish => {
-                let value = self.top().stack.pop();
+                let value = self.top().registers[ins.b as usize].clone();
                 if value.is_nullish() {
-                    self.top().pc = ins.operand as usize;
+                    self.top().pc = ins.a as usize;
                 }
             }
             Opcode::Return => {
-                let ret = self.frames.last_mut().unwrap().stack.pop();
+                let ret = self.frames.last().unwrap().registers[ins.a as usize].clone();
                 // If this return crosses an active `finally`, defer completion:
                 // pop the handler (its obligation is now satisfied), install a
                 // Return completion and jump to the finally block. The finally's
@@ -1946,7 +1971,7 @@ impl Interpreter {
                 }
             }
             Opcode::Throw => {
-                let v = self.top().stack.pop();
+                let v = self.top().registers[ins.a as usize].clone();
                 return Err(InterpError::Throw(v));
             }
             Opcode::ThrowCallTarget => {
@@ -1958,10 +1983,11 @@ impl Interpreter {
             }
             Opcode::TryBegin => {
                 let idx = self.top().func_index;
-                let spec = func_ref(module, idx).handlers[ins.operand as usize];
+                let spec = func_ref(module, idx).handlers[ins.a as usize];
                 self.top().try_stack.push(crate::frame::ActiveTry {
                     catch_pc: spec.catch_pc,
                     finally_pc: spec.finally_pc,
+                    catch_reg: spec.catch_reg,
                 });
             }
             Opcode::TryEnd => {
@@ -2001,7 +2027,7 @@ impl Interpreter {
                 }
             }
             Opcode::Yield => {
-                let yielded = self.frames.last_mut().unwrap().stack.pop();
+                let yielded = self.frames.last().unwrap().registers[ins.b as usize].clone();
                 let is_async = self
                     .frames
                     .last()
@@ -2024,11 +2050,11 @@ impl Interpreter {
             }
             Opcode::YieldStar => return self.step_yield_star(modules),
             Opcode::Await => {
-                let awaited = self.top().stack.pop();
+                let awaited = self.top().registers[ins.b as usize].clone();
                 return self.suspend_async_await(modules, awaited, true, AsyncAwaitSite::Plain);
             }
             Opcode::AsyncGeneratorAwaitReturn => {
-                let awaited = self.top().stack.pop();
+                let awaited = self.top().registers[ins.b as usize].clone();
                 return self.suspend_generator(
                     modules,
                     awaited,
@@ -2039,47 +2065,48 @@ impl Interpreter {
                 );
             }
 
-            // ---- calls ----
+            // ---- calls（staging 连续寄存器区；dst=ins.a，invoke 记 ret_dst） ----
             Opcode::Call => {
-                let (callee, args) = pop_args(self, ins.operand);
-                self.invoke(modules, callee, args, Value::undefined(), false, None)?;
+                let (callee, args) = staging_args(self, ins.b, 1, ins.c);
+                self.invoke(modules, callee, args, Value::undefined(), false, None, ins.a)?;
             }
             Opcode::CallWithArgumentList | Opcode::CallDirectEvalWithArgumentList => {
-                let arguments = self.top().stack.pop();
+                let arguments = self.top().registers[ins.c as usize].clone();
                 let args = argument_list_values(&arguments)?;
-                let callee = self.top().stack.pop();
+                let callee = self.top().registers[ins.b as usize].clone();
                 let intrinsic_eval = ins.op == Opcode::CallDirectEvalWithArgumentList
                     && self.is_current_realm_eval(&callee);
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
                     let site_pc = self.top().pc.saturating_sub(1) as u32;
                     let value = self.eval_value(modules, input, true, Some(site_pc))?;
-                    self.top().stack.push(value);
+                    self.top().registers[ins.a as usize] = value;
                 } else {
-                    self.invoke(modules, callee, args, Value::undefined(), false, None)?;
+                    self.invoke(modules, callee, args, Value::undefined(), false, None, ins.a)?;
                 }
             }
             Opcode::CallDirectEval => {
-                let (callee, args) = pop_args(self, ins.operand);
+                let (callee, args) = staging_args(self, ins.b, 1, ins.c);
                 let intrinsic_eval = self.is_current_realm_eval(&callee);
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
                     let site_pc = self.top().pc.saturating_sub(1) as u32;
                     let value = self.eval_value(modules, input, true, Some(site_pc))?;
-                    self.top().stack.push(value);
+                    self.top().registers[ins.a as usize] = value;
                 } else {
-                    self.invoke(modules, callee, args, Value::undefined(), false, None)?;
+                    self.invoke(modules, callee, args, Value::undefined(), false, None, ins.a)?;
                 }
             }
             Opcode::CallMethod => {
-                // Stack: [obj, fn, args...]
+                // staging：r[b]=this, r[b+1]=callee, args 于 [b+2..b+2+c)。
                 let (args, this, callee) = {
-                    let n = ins.operand as usize;
-                    let frame = self.frames.last_mut().unwrap();
-                    let mut a: Vec<Value> = (0..n).map(|_| frame.stack.pop()).collect();
-                    a.reverse();
-                    let mut callee = frame.stack.pop();
-                    let this = frame.stack.pop();
+                    let n = ins.c as usize;
+                    let frame = self.frames.last().unwrap();
+                    let base = ins.b as usize;
+                    let a: Vec<Value> =
+                        frame.registers[base + 2..base + 2 + n].to_vec();
+                    let mut callee = frame.registers[base + 1].clone();
+                    let this = frame.registers[base].clone();
                     // 先在 Ref 存活期间把 receiver 的类上下文 clone 出来再
                     // RefMut callee:`X.call.call(...)` 中 this 与 callee 可以
                     // 是同一个函数,同时持有 Ref + RefMut 会 panic。
@@ -2107,15 +2134,17 @@ impl Interpreter {
                     }
                     (a, this, callee)
                 };
-                self.invoke(modules, callee, args, this, false, None)?;
+                let dst = ins.a;
+                self.invoke(modules, callee, args, this, false, None, dst)?;
             }
             Opcode::CallMethodWithArgumentList => {
-                let arguments = self.top().stack.pop();
+                // a=dst, b=this, c=callee, d=list。
+                let arguments = self.top().registers[ins.d as usize].clone();
                 let args = argument_list_values(&arguments)?;
-                let mut callee = self.top().stack.pop();
-                let this = self.top().stack.pop();
+                let mut callee = self.top().registers[ins.c as usize].clone();
+                let this = self.top().registers[ins.b as usize].clone();
                 inherit_method_context(&this, &mut callee);
-                self.invoke(modules, callee, args, this, false, None)?;
+                self.invoke(modules, callee, args, this, false, None, ins.a)?;
             }
             Opcode::PrepareSuperCall => {
                 let frame = self.frames.last().expect("active constructor frame");
@@ -2134,23 +2163,27 @@ impl Interpreter {
                     .and_then(obj_as_object)
                     .and_then(|constructor| constructor.borrow().proto.clone())
                     .unwrap_or_else(Value::null);
-                self.top().stack.push(new_target);
-                self.top().stack.push(superclass);
+                // 双写 [a]=newTarget, [a+1]=superConstructor。
+                let frame = self.top();
+                frame.registers[ins.a as usize] = new_target;
+                frame.registers[ins.a as usize + 1] = superclass;
             }
             Opcode::CallSuper | Opcode::CallSuperWithArgumentList => {
+                // CallSuper：b=staging base（[newTarget, superConstructor]），
+                // c=argc（u16::MAX = 转发 frame.arguments）；List 变体
+                // b=base、c=list_reg。
                 let args = if ins.op == Opcode::CallSuperWithArgumentList {
-                    let arguments = self.top().stack.pop();
+                    let arguments = self.top().registers[ins.c as usize].clone();
                     argument_list_values(&arguments)?
-                } else if ins.operand == u16::MAX {
+                } else if ins.c == u16::MAX {
                     self.frames.last().unwrap().arguments.clone()
                 } else {
-                    let count = ins.operand as usize;
-                    let mut args: Vec<_> = (0..count).map(|_| self.top().stack.pop()).collect();
-                    args.reverse();
-                    args
+                    let base = ins.b as usize + 2;
+                    let count = ins.c as usize;
+                    self.frames.last().unwrap().registers[base..base + count].to_vec()
                 };
-                let superclass = self.top().stack.pop();
-                let new_target = self.top().stack.pop();
+                let superclass = self.top().registers[ins.b as usize + 1].clone();
+                let new_target = self.top().registers[ins.b as usize].clone();
                 let derived_constructor = self
                     .frames
                     .last()
@@ -2194,13 +2227,14 @@ impl Interpreter {
                     self.initialize_instance_elements(modules, &constructor, &effective_this)?;
                 }
                 let frame = self.frames.last_mut().unwrap();
-                frame.stack.push(result);
+                frame.registers[ins.a as usize] = result;
             }
             Opcode::SetSuperProp => {
-                let key = self.top().stack.pop();
-                let receiver = self.top().stack.pop();
-                let base = self.top().stack.pop();
-                let value = self.top().stack.pop();
+                // a=base, b=receiver, c=key, d=value。
+                let base = self.top().registers[ins.a as usize].clone();
+                let receiver = self.top().registers[ins.b as usize].clone();
+                let key = self.top().registers[ins.c as usize].clone();
+                let value = self.top().registers[ins.d as usize].clone();
                 // GetValue/PutValue perform ToObject(base) before converting a
                 // raw [[ReferencedName]]. A null super base therefore throws
                 // before any observable key conversion.
@@ -2222,9 +2256,10 @@ impl Interpreter {
                 }
             }
             Opcode::GetSuperProp => {
-                let key = self.top().stack.pop();
-                let receiver = self.top().stack.pop();
-                let base = self.top().stack.pop();
+                // a=dst, b=base, c=receiver, d=key_reg（转换写回 d）。
+                let base = self.top().registers[ins.b as usize].clone();
+                let receiver = self.top().registers[ins.c as usize].clone();
+                let key = self.top().registers[ins.d as usize].clone();
                 if base.is_nullish() {
                     return Err(InterpError::Throw(type_error(
                         "cannot read a property through a null super base",
@@ -2232,20 +2267,18 @@ impl Interpreter {
                 }
                 let converted = self.to_property_key_value(modules, key)?;
                 let value = self.get_property_value(modules, &base, &converted, &receiver)?;
-                self.top().locals[ins.operand as usize]
-                    .set_mutable(converted)
-                    .map_err(binding_error_value)?;
-                self.top().stack.push(value);
+                self.top().registers[ins.d as usize] = converted;
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::NewObject => {
                 let o = js_runtime::object::ObjectData::new_handle();
                 o.borrow_mut().proto = self.object_prototype();
-                self.top().stack.push(Value::object(o));
+                self.top().registers[ins.a as usize] = Value::object(o);
             }
             Opcode::NewRegex => {
                 // Constant holds exact UTF-16
                 // "<pattern-code-unit-length>:<pattern><flags>".
-                let combined = match module.constants.get(ins.operand).data() {
+                let combined = match module.constants.get(ins.b).data() {
                     ValueData::String(s) => s.clone(),
                     _ => js_runtime::value::JsString::default(),
                 };
@@ -2274,12 +2307,14 @@ impl Interpreter {
                     String::from_utf16_lossy(flags),
                     self.regexp_prototype(),
                 )?;
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::NewArray => {
-                let n = ins.operand as usize;
-                let mut args: Vec<Value> = (0..n).map(|_| self.top().stack.pop()).collect();
-                args.reverse();
+                // a=dst, b=staging base, c=count。
+                let base = ins.b as usize;
+                let n = ins.c as usize;
+                let args: Vec<Value> =
+                    self.frames.last().unwrap().registers[base..base + n].to_vec();
                 let o = js_runtime::object::ObjectData::new_handle();
                 {
                     let mut obj = o.borrow_mut();
@@ -2305,7 +2340,7 @@ impl Interpreter {
                         ),
                     );
                 }
-                self.top().stack.push(Value::object(o));
+                self.top().registers[ins.a as usize] = Value::object(o);
             }
             Opcode::GetTemplateObject => {
                 // The template cache lives in the engine-wide
@@ -2326,7 +2361,7 @@ impl Interpreter {
                     let frame = self.top();
                     (frame.code_id(), frame.func_index)
                 };
-                let key = (self.realm_id, code_id, func_index as u32, ins.operand);
+                let key = (self.realm_id, code_id, func_index as u32, ins.b);
                 // Bind the cache lookup to a local so the persistent `Ref` is
                 // dropped at the end of this statement — otherwise NLL keeps it
                 // alive across the `else`/`None` branch and the subsequent
@@ -2336,7 +2371,7 @@ impl Interpreter {
                     Some(value) => value,
                     None => {
                         let site =
-                            &func_ref(module, func_index).template_sites[ins.operand as usize];
+                            &func_ref(module, func_index).template_sites[ins.b as usize];
                         let value = create_template_object(site);
                         self.persistent
                             .borrow_mut()
@@ -2344,15 +2379,51 @@ impl Interpreter {
                         value
                     }
                 };
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::GetImportMeta => {
                 let value = self.get_import_meta_value()?;
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
+            }
+            Opcode::GetNamedProp => {
+                // 静态名融合：a=dst, b=obj, c=name 常量。
+                let obj = self.top().registers[ins.b as usize].clone();
+                let key = match module.constants.get(ins.c).data() {
+                    ValueData::String(k) => Value::string(k.as_str()),
+                    _ => Value::string(""),
+                };
+                if obj.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot read properties of null or undefined (reading property)",
+                    )));
+                }
+                let key = self.to_property_key_value(modules, key)?;
+                let value = self.get_property_value(modules, &obj, &key, &obj)?;
+                self.top().registers[ins.a as usize] = value;
+            }
+            Opcode::SetNamedProp | Opcode::SetNamedPropStrict => {
+                // 静态名融合：a=obj, b=name 常量, c=value。
+                let obj = self.top().registers[ins.a as usize].clone();
+                let value = self.top().registers[ins.c as usize].clone();
+                let key = match module.constants.get(ins.b).data() {
+                    ValueData::String(k) => Value::string(k.as_str()),
+                    _ => Value::string(""),
+                };
+                if obj.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot set properties of null or undefined (setting property)",
+                    )));
+                }
+                let key = self.to_property_key_value(modules, key)?;
+                let strict = ins.op == Opcode::SetNamedPropStrict || self.step_strict;
+                let target = self.to_object(&obj)?;
+                if !self.set_property_value(modules, &target, &key, value, &obj)? && strict {
+                    return Err(InterpError::Throw(type_error("property assignment failed")));
+                }
             }
             Opcode::GetProp => {
-                let key = self.top().stack.pop();
-                let obj = self.top().stack.pop();
+                let key = self.top().registers[ins.c as usize].clone();
+                let obj = self.top().registers[ins.b as usize].clone();
                 // A null/undefined base raises TypeError BEFORE ToPropertyKey
                 // (the member-access ToObject check precedes property-key
                 // conversion), so `null[{ toString(){ throw 'x' } }]` throws
@@ -2364,15 +2435,13 @@ impl Interpreter {
                 }
                 let key = self.to_property_key_value(modules, key)?;
                 let value = self.get_property_value(modules, &obj, &key, &obj)?;
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::SetProp | Opcode::SetPropStrict => {
-                // Stack: [..., value, obj, key] (key on top). Pops key, obj,
-                // value; the compiler keeps the assignment result via a
-                // preceding `Dup` of the value.
-                let key = self.top().stack.pop();
-                let obj = self.top().stack.pop();
-                let value = self.top().stack.pop();
+                // a=obj, b=key, c=value（值寄存器保持存活：赋值表达式值）。
+                let obj = self.top().registers[ins.a as usize].clone();
+                let key = self.top().registers[ins.b as usize].clone();
+                let value = self.top().registers[ins.c as usize].clone();
                 // A null/undefined base throws TypeError BEFORE ToPropertyKey
                 // (the reference's null-base check precedes key conversion), so
                 // `null[k] = v` throws regardless of strictness and never
@@ -2398,52 +2467,73 @@ impl Interpreter {
                 }
             }
             Opcode::GetMemberRef => {
-                // Compound member read: null-check the base, ToPropertyKey the
-                // key ONCE (stashing the converted key back into the operand
-                // local), then read. The matching write is a later `SetProp`
-                // that reloads this key; ToPropertyKey is idempotent on an
-                // already-converted key, so the user conversion runs once.
-                let key = self.top().stack.pop();
-                let obj = self.top().stack.pop();
+                // a=dst, b=base, c=ref_id：null 检查 base、读 ref 条目中
+                // PrepareMemberRef 转换好的 key、Get。值写 a。
+                let obj = self.top().registers[ins.b as usize].clone();
                 if obj.is_nullish() {
                     return Err(InterpError::Throw(type_error(
                         "Cannot read properties of null or undefined (reading property)",
                     )));
                 }
-                let converted = self.to_property_key_value(modules, key)?;
+                let converted = match self.top().member_keys.get(ins.c as usize) {
+                    Some(k) => k.clone(),
+                    None => {
+                        return Err(InterpError::Internal(
+                            "GetMemberRef references an unprepared ref slot".into(),
+                        ))
+                    }
+                };
                 let value = self.get_property_value(modules, &obj, &converted, &obj)?;
-                self.top().locals[ins.operand as usize]
-                    .set_mutable(converted)
-                    .map_err(binding_error_value)?;
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::PrepareMemberRef => {
-                // Resolve a member Reference's key ahead of a later Get/Set:
-                // pop the key, null-check the base (left on the stack below it),
-                // ToPropertyKey the key ONCE into the operand local. The base
-                // stays on the stack; a later `SetProp` reuses the stashed key
-                // (ToPropertyKey is idempotent on an already-converted key, so
-                // the user conversion runs exactly once, here).
-                let key = self.top().stack.pop();
-                let base = self.top().stack.peek().clone();
-                if base.is_nullish() {
-                    return Err(InterpError::Throw(type_error(
-                        "Cannot read properties of null or undefined (preparing property key)",
-                    )));
-                }
+                // a=ref_id, b=key_reg：ToPropertyKey 恰一次存进 member_keys
+                // ref 条目（复合成员赋值跨 get+set 复用）。
+                let key = self.top().registers[ins.b as usize].clone();
                 let converted = self.to_property_key_value(modules, key)?;
-                self.top().locals[ins.operand as usize]
-                    .set_mutable(converted)
-                    .map_err(binding_error_value)?;
+                let frame = self.top();
+                let idx = ins.a as usize;
+                if frame.member_keys.len() <= idx {
+                    frame.member_keys.resize(idx + 1, Value::undefined());
+                }
+                frame.member_keys[idx] = converted;
+            }
+            Opcode::LdaRefKey => {
+                // 把 ref 条目 b 的转换后 key 物化到寄存器 a。
+                let key = match self.top().member_keys.get(ins.b as usize) {
+                    Some(k) => k.clone(),
+                    None => {
+                        return Err(InterpError::Internal(
+                            "LdaRefKey references an unprepared ref slot".into(),
+                        ))
+                    }
+                };
+                self.top().registers[ins.a as usize] = key;
             }
             Opcode::DefineDataProperty
-            | Opcode::DefineObjectPropertyNamed
             | Opcode::DefineMethod
-            | Opcode::DefineObjectMethod => {
-                let key = self.top().stack.pop();
-                let key = self.to_property_key_value(modules, key)?;
-                let object = self.top().stack.pop();
-                let mut value = self.top().stack.pop();
+            | Opcode::DefineObjectMethod
+            | Opcode::DefineObjectPropertyNamed
+            | Opcode::DefineObjectPropertyComputed => {
+                // 新 ISA：a=obj, b=key(reg)/const/computed reg, c=value。
+                // （DefineObjectPropertyNamed 的 b 是值、c 是常量——分支处理。）
+                let (object, key, value) = if ins.op == Opcode::DefineObjectPropertyNamed {
+                    let object = self.top().registers[ins.a as usize].clone();
+                    let key = match module.constants.get(ins.c).data() {
+                        ValueData::String(s) => Value::string(s.as_str()),
+                        _ => Value::string(""),
+                    };
+                    let value = self.top().registers[ins.b as usize].clone();
+                    let key = self.to_property_key_value(modules, key)?;
+                    (object, key, value)
+                } else {
+                    let object = self.top().registers[ins.a as usize].clone();
+                    let key = self.top().registers[ins.b as usize].clone();
+                    let key = self.to_property_key_value(modules, key)?;
+                    let value = self.top().registers[ins.c as usize].clone();
+                    (object, key, value)
+                };
+                let mut value = value;
                 self.ensure_deferred_namespace_for_key(modules, &object, &key)?;
                 let handle = obj_as_object(&object).cloned().ok_or_else(|| {
                     InterpError::Throw(type_error("class element base is not an object"))
@@ -2465,12 +2555,16 @@ impl Interpreter {
                     set_function_name_from_key(&mut value, &key);
                 }
                 // Object-literal property values: an anonymous function value
-                // under a computed key is named after the key at runtime.
-                if ins.op == Opcode::DefineObjectPropertyNamed
-                    && value
-                        .as_function()
-                        .map(|f| f.name.is_empty())
-                        .unwrap_or(false)
+                // under a (computed or static) key is named after the key at
+                // runtime — DefineObjectPropertyNamed/Computed both carry
+                // SetFunctionName semantics.
+                if matches!(
+                    ins.op,
+                    Opcode::DefineObjectPropertyNamed | Opcode::DefineObjectPropertyComputed
+                ) && value
+                    .as_function()
+                    .map(|f| f.name.is_empty())
+                    .unwrap_or(false)
                 {
                     set_function_name_from_key(&mut value, &key);
                 }
@@ -2482,6 +2576,7 @@ impl Interpreter {
                             ins.op,
                             Opcode::DefineDataProperty
                                 | Opcode::DefineObjectPropertyNamed
+                                | Opcode::DefineObjectPropertyComputed
                                 | Opcode::DefineObjectMethod
                         ),
                         configurable: true,
@@ -2523,8 +2618,8 @@ impl Interpreter {
                 }
             }
             Opcode::SetObjectPrototype => {
-                let prototype = self.top().stack.pop();
-                let object = self.top().stack.pop();
+                let prototype = self.top().registers[ins.b as usize].clone();
+                let object = self.top().registers[ins.a as usize].clone();
                 if prototype.is_null() || obj_as_object(&prototype).is_some() {
                     let handle = obj_as_object(&object).ok_or_else(|| {
                         InterpError::Internal("SetObjectPrototype target is not an object".into())
@@ -2536,10 +2631,10 @@ impl Interpreter {
             | Opcode::DefineSetter
             | Opcode::DefineObjectGetter
             | Opcode::DefineObjectSetter => {
-                let key = self.top().stack.pop();
+                let key = self.top().registers[ins.b as usize].clone();
                 let key = self.to_property_key_value(modules, key)?;
-                let object = self.top().stack.pop();
-                let mut function = self.top().stack.pop();
+                let object = self.top().registers[ins.a as usize].clone();
+                let mut function = self.top().registers[ins.c as usize].clone();
                 if let Some(mut callable) = function.as_function_mut() {
                     callable.home_object = Some(Box::new(object.clone()));
                 }
@@ -2565,8 +2660,9 @@ impl Interpreter {
                 }
             }
             Opcode::GetPrivate => {
-                let object = self.top().stack.pop();
-                let private_name = self.private_name(module, ins.operand)?;
+                // a=dst, b=obj, c=私有名常量。
+                let object = self.top().registers[ins.b as usize].clone();
+                let private_name = self.private_name(module, ins.c)?;
                 let descriptor = obj_as_object(&object)
                     .and_then(|object| object.borrow().private_elements.get(&private_name).cloned())
                     .ok_or_else(|| {
@@ -2587,12 +2683,12 @@ impl Interpreter {
                         }
                     },
                 };
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::SetPrivate => {
-                let object = self.top().stack.pop();
-                let value = self.top().stack.pop();
-                let private_name = self.private_name(module, ins.operand)?;
+                let object = self.top().registers[ins.a as usize].clone();
+                let value = self.top().registers[ins.c as usize].clone();
+                let private_name = self.private_name(module, ins.b)?;
                 let handle = obj_as_object(&object).cloned().ok_or_else(|| {
                     InterpError::Throw(type_error("private member base is not an object"))
                 })?;
@@ -2632,9 +2728,19 @@ impl Interpreter {
             | Opcode::DefinePrivateMethodTemplate
             | Opcode::DefinePrivateGetterTemplate
             | Opcode::DefinePrivateSetterTemplate => {
-                let object = self.top().stack.pop();
-                let mut value = self.top().stack.pop();
-                let private_name = self.private_name(module, ins.operand)?;
+                let object = self.top().registers[ins.a as usize].clone();
+                let mut value = if matches!(
+                    ins.op,
+                    Opcode::DefinePrivateMethodTemplate
+                        | Opcode::DefinePrivateGetterTemplate
+                        | Opcode::DefinePrivateSetterTemplate
+                ) {
+                    let f = self.function_value(module, module_index, ins.c as u32)?;
+                    Value::function(f)
+                } else {
+                    self.top().registers[ins.c as usize].clone()
+                };
+                let private_name = self.private_name(module, ins.b)?;
                 if ins.op != Opcode::DefinePrivate {
                     let home_object = if matches!(
                         ins.op,
@@ -2653,15 +2759,16 @@ impl Interpreter {
                 define_private_element(&object, private_name, value, ins.op)?;
             }
             Opcode::PrivateIn => {
-                let object = self.top().stack.pop();
-                let private_name = self.private_name(module, ins.operand)?;
+                // a=dst, b=obj, c=私有名常量。
+                let object = self.top().registers[ins.b as usize].clone();
+                let private_name = self.private_name(module, ins.c)?;
                 let handle = obj_as_object(&object).ok_or_else(|| {
                     InterpError::Throw(type_error(
                         "right-hand side of private `in` is not an object",
                     ))
                 })?;
                 let present = handle.borrow().private_elements.contains_key(&private_name);
-                self.top().stack.push(Value::boolean(present));
+                self.top().registers[ins.a as usize] = Value::boolean(present);
             }
             Opcode::CopyDataProperties => {
                 // Frozen contract: `[target, source, excluded] -> [target]`.
@@ -2670,9 +2777,9 @@ impl Interpreter {
                 // implementation lives on the Interpreter itself so it can route
                 // Get/[[GetOwnProperty]]/[[OwnPropertyKeys]] through the
                 // observable property pipeline (accessor getters + Proxy traps).
-                let excluded_array = self.top().stack.pop();
-                let source = self.top().stack.pop();
-                let target = self.top().stack.pop();
+                let excluded_array = self.top().registers[ins.d as usize].clone();
+                let source = self.top().registers[ins.c as usize].clone();
+                let target = self.top().registers[ins.b as usize].clone();
                 let excluded = argument_list_values(&excluded_array).map_err(|mut e| {
                     // argument_list_values surfaces an Internal error; keep the
                     // shape but the caller is responsible for producing a real
@@ -2685,11 +2792,25 @@ impl Interpreter {
                     e
                 })?;
                 self.copy_data_properties(modules, &target, &source, &excluded)?;
-                self.top().stack.push(target);
+                self.top().registers[ins.a as usize] = target;
             }
-            Opcode::DeleteProp | Opcode::DeletePropStrict => {
-                let key = self.top().stack.pop();
-                let object = self.top().stack.pop();
+            Opcode::DeleteProp | Opcode::DeletePropStrict
+            | Opcode::DeleteNamedProp | Opcode::DeleteNamedPropStrict => {
+                let (object, key) = match ins.op {
+                    Opcode::DeleteNamedProp | Opcode::DeleteNamedPropStrict => {
+                        let object = self.top().registers[ins.b as usize].clone();
+                        let key = match module.constants.get(ins.c).data() {
+                            ValueData::String(s) => Value::string(s.as_str()),
+                            _ => Value::string(""),
+                        };
+                        (object, key)
+                    }
+                    _ => {
+                        let key = self.top().registers[ins.c as usize].clone();
+                        let object = self.top().registers[ins.b as usize].clone();
+                        (object, key)
+                    }
+                };
                 // A null/undefined base throws TypeError BEFORE ToPropertyKey
                 // (the reference's null-base check precedes key conversion), so
                 // `delete null[k]` throws and never converts the key.
@@ -2716,12 +2837,10 @@ impl Interpreter {
                         "Cannot delete property: property is non-configurable",
                     )));
                 }
-                self.top().stack.push(Value::boolean(deleted));
+                self.top().registers[ins.a as usize] = Value::boolean(deleted);
             }
             Opcode::DeleteSuperProp => {
-                let _key = self.top().stack.pop();
-                let _receiver = self.top().stack.pop();
-                let _base = self.top().stack.pop();
+                // a=base, b=receiver, c=key_reg（求值后拒绝）。
                 return Err(InterpError::Throw(crate::builtins::error_ctor(
                     &Value::undefined(),
                     &[Value::string("cannot delete a super property")],
@@ -2730,15 +2849,15 @@ impl Interpreter {
             }
             Opcode::New | Opcode::NewWithArgumentList => {
                 let (callee, args) = if ins.op == Opcode::NewWithArgumentList {
-                    let arguments = self.top().stack.pop();
+                    let arguments = self.top().registers[ins.c as usize].clone();
                     let args = argument_list_values(&arguments)?;
-                    let callee = self.top().stack.pop();
+                    let callee = self.top().registers[ins.b as usize].clone();
                     (callee, args)
                 } else {
-                    pop_args(self, ins.operand)
+                    staging_args(self, ins.b, 1, ins.c)
                 };
                 let value = self.construct_value(modules, callee.clone(), args, callee)?;
-                self.top().stack.push(value);
+                self.top().registers[ins.a as usize] = value;
             }
             Opcode::DynamicImport | Opcode::DynamicImportSource | Opcode::DynamicImportDefer => {
                 // The source expression was evaluated for side effects; its
@@ -2749,8 +2868,12 @@ impl Interpreter {
                 // with different attributes resolve to distinct records. A
                 // sentinel index (`u16::MAX`, non-literal source) or an index
                 // with no host resolution yields "unresolved".
-                let options = self.top().stack.pop();
-                let source = self.top().stack.pop();
+                let options = if ins.op == Opcode::DynamicImportSource {
+                    Value::undefined()
+                } else {
+                    self.top().registers[ins.c as usize].clone()
+                };
+                let source = self.top().registers[ins.b as usize].clone();
                 let promise = crate::builtins::promise_pending(self);
                 let specifier = match self
                     .to_primitive(modules, source, ToPrimitiveHint::String)
@@ -2759,7 +2882,7 @@ impl Interpreter {
                     Ok(specifier) => specifier,
                     Err(InterpError::Throw(reason)) => {
                         crate::builtins::reject_promise(self, promise.clone(), reason);
-                        self.top().stack.push(Value::object(promise));
+                        self.top().registers[ins.a as usize] = Value::object(promise);
                         return Ok(Step::More);
                     }
                     Err(error @ InterpError::Internal(_)) => return Err(error),
@@ -2768,7 +2891,7 @@ impl Interpreter {
                     Ok(attributes) => attributes,
                     Err(InterpError::Throw(reason)) => {
                         crate::builtins::reject_promise(self, promise.clone(), reason);
-                        self.top().stack.push(Value::object(promise));
+                        self.top().registers[ins.a as usize] = Value::object(promise);
                         return Ok(Step::More);
                     }
                     Err(error @ InterpError::Internal(_)) => return Err(error),
@@ -2779,7 +2902,7 @@ impl Interpreter {
                     Opcode::DynamicImportDefer => js_syntax::ImportPhase::Defer,
                     _ => unreachable!(),
                 };
-                let request_index = ins.operand as usize;
+                let request_index = ins.d as usize;
                 // Dynamic import needs the active host graph to look up the
                 // request's resolution. A frame with `graph_slot = None`
                 // (Script/eval, or a module function that escaped its graph and
@@ -2813,15 +2936,10 @@ impl Interpreter {
                         referrer,
                         promise: promise.clone(),
                     });
-                self.top().stack.push(Value::object(promise));
+                self.top().registers[ins.a as usize] = Value::object(promise);
             }
 
-            Opcode::LogicalAnd | Opcode::LogicalOr | Opcode::NullishCoal => {
-                return Err(InterpError::Internal(format!(
-                    "opcode {:?} not implemented yet (lowered to runtime calls)",
-                    ins.op
-                )));
-            }
+            Opcode::NullishCoal => self.op_eq_nullish_coal(ins.a, ins.b, ins.c)?,
         }
         Ok(Step::More)
     }
@@ -2907,6 +3025,7 @@ impl Interpreter {
             gen,
             async_generator_promise,
             async_promise,
+            ret_dst,
         ) = {
             let f = self.frames.last().expect("frame returning");
             (
@@ -2917,6 +3036,7 @@ impl Interpreter {
                 f.generator.clone(),
                 f.async_generator_promise.clone(),
                 f.async_promise.clone(),
+                f.ret_dst,
             )
         };
         // A generator body completing: mark done, return {value, done:true}.
@@ -2934,13 +3054,13 @@ impl Interpreter {
                 if self.frames.is_empty() {
                     return Ok(Step::Done(Value::object(promise)));
                 }
-                self.top().stack.push(Value::object(promise));
+                self.deliver_caller_value(ret_dst, Value::object(promise));
                 return Ok(Step::More);
             }
             if self.frames.is_empty() {
                 return Ok(Step::Done(Value::undefined()));
             }
-            self.top().stack.push(iter_result(ret, true));
+            self.deliver_caller_value(ret_dst, iter_result(ret, true));
             return Ok(Step::More);
         }
         if self.frames.len() == 1 {
@@ -2981,7 +3101,7 @@ impl Interpreter {
         if self.frames.is_empty() {
             return Ok(Step::Done(ret));
         }
-        self.top().stack.push(ret);
+        self.deliver_caller_value(ret_dst, ret);
         Ok(Step::More)
     }
 

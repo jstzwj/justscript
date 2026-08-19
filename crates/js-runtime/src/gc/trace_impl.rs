@@ -483,7 +483,7 @@ impl Trace for GeneratorState {
         for c in &self.locals {
             v.visit_cell(c);
         }
-        v.visit_value_slice(&self.stack);
+        v.visit_value_slice(&self.registers);
         v.visit_value_slice(&self.arguments);
         for c in &self.upvalues {
             v.visit_cell(c);

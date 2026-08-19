@@ -962,6 +962,8 @@ impl Interpreter {
         })?;
         let caller_depth = self.frames.len();
         let mut frame = CallFrame::for_module(None, 0, eval_bytecode.main.span);
+        frame.registers =
+            vec![Value::undefined(); eval_bytecode.main.register_count as usize];
         frame.realm_id = Some(self.realm_id);
         frame.set_stored_code(eval_code_id, eval_bytecode.clone());
         // An eval body runs in the global scope only when its declarations
@@ -1044,7 +1046,20 @@ impl Interpreter {
                 },
             }
         }
-        Ok(self.top().stack.pop())
+        // 被调帧的 Return 已把值写进 caller 的 ret_dst 寄存器。
+        let dst = self
+            .native_ret_dst
+            .last()
+            .copied()
+            .or_else(|| self.frames.last().map(|f| f.ret_dst))
+            .unwrap_or(0);
+        let value = self
+            .top()
+            .registers
+            .get(dst as usize)
+            .cloned()
+            .unwrap_or_else(Value::undefined);
+        Ok(value)
     }
 
 }

@@ -14,14 +14,12 @@ pub mod frame;
 pub mod interp;
 pub mod persistent;
 pub mod regex;
-pub mod stack;
 
 pub use error::{EngineFault, JsException, RuntimeError, RuntimeFrame};
 pub use frame::CallFrame;
 pub use interp::{
     DynamicImportError, DynamicImportRequest, InterpError, Interpreter, ModuleExecution,
 };
-pub use stack::OperandStack;
 
 /// The evaluation status of a Module Record (ECMA-262 cyclic-module status
 /// slot). Lives in the VM layer so the interpreter (`ReadyForSyncExecution`,

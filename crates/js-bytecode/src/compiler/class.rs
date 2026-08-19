@@ -617,7 +617,7 @@ pub(crate) fn emit_class_value(
         let callee = class_reg + 1;
         func.e2(Opcode::LdaFunction, callee, initializer as u16);
         func.produced(callee);
-        func.e3(Opcode::CallMethod, callee, class_reg, 0);
+        func.e3(Opcode::CallMethod, class_reg, class_reg, 0);
         func.free_to(class_reg + 1);
     }
     func.e0(Opcode::DeactivateClassPrivateEnvironment);

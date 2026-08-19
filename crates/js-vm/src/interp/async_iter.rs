@@ -1384,9 +1384,8 @@ impl Interpreter {
             },
         );
         crate::builtins::register_await_reaction(self, &awaited, await_id)?;
-        if let Some(caller) = self.frames.last_mut() {
-            caller.stack.push(Value::object(result_promise));
-        }
+        let dst = self.native_ret_dst.last().copied().unwrap_or(0);
+        self.deliver_caller_value(dst, Value::object(result_promise));
         Ok(Step::More)
     }
 
@@ -1437,8 +1436,11 @@ impl Interpreter {
     /// `return` getter/call when the original completion is a Throw, are no-ops.
     /// There is no pc rewind and no frame bool — the post-await validation runs
     /// in `resume_async_continuation`, not by re-entering this opcode.
-    pub(crate) fn async_iter_close(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
-        let record_value = self.top().stack.pop();
+    pub(crate) fn async_iter_close(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        record_value: Value,
+    ) -> Result<Step, InterpError> {
         let snapshot = self.iter_record_snapshot(&record_value)?;
         if snapshot.done {
             return Ok(Step::More);
@@ -1655,12 +1657,17 @@ impl Interpreter {
             InterpError::Internal(format!("missing async continuation {await_id}"))
         })?;
         let target_depth = self.frames.len();
-        let caller_stack_depth = self.frames.last().map(|frame| frame.stack.depth());
         let push_result = continuation.push_result;
         let site = continuation.site.clone();
         let mut frame = continuation.frame;
+        // Await 恢复值落 r[code[pc-1].a]（挂起时 pc 已前进；DisposeResources
+        // 重放不读值——dst 写入无害）。
         if !rejected && push_result {
-            frame.stack.push(argument.clone());
+            let dst = Self::frame_slot_a(modules, &frame, -1);
+            let idx = dst as usize;
+            if idx < frame.registers.len() {
+                frame.registers[idx] = argument.clone();
+            }
         }
         // A resumed `DisposeResources` suspension carries its in-flight disposal
         // (remaining records + aggregation chain + pending completion). The pc
@@ -1690,11 +1697,6 @@ impl Interpreter {
                     ))
                 }
                 Err(error) => self.handle_exception(modules, error, target_depth)?,
-            }
-        }
-        if let (Some(depth), Some(caller)) = (caller_stack_depth, self.frames.last_mut()) {
-            while caller.stack.depth() > depth {
-                caller.stack.pop();
             }
         }
         Ok(())
