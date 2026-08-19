@@ -1373,6 +1373,16 @@ impl Interpreter {
             })?;
         let await_id = self.next_async_continuation;
         self.next_async_continuation += 1;
+        // 交付落点：bytecode 直调语境读被弹 async 帧自身的 ret_dst（invoke
+        // 记录的 Call a 槽）；native 驱动语境（drain_jobs 的内部 call_value）
+        // 读栈顶。pop 前取——帧弹出后 caller 的 ret_dst 是它自己的旧值。
+        let dst = self
+            .frames
+            .last()
+            .map(|f| f.ret_dst)
+            .filter(|d| *d != u16::MAX)
+            .or_else(|| self.native_ret_dst.last().copied())
+            .unwrap_or(0);
         let frame = self.pop_frame().expect("awaiting frame");
         self.suspended_async.insert(
             await_id,
@@ -1384,7 +1394,6 @@ impl Interpreter {
             },
         );
         crate::builtins::register_await_reaction(self, &awaited, await_id)?;
-        let dst = self.native_ret_dst.last().copied().unwrap_or(0);
         self.deliver_caller_value(dst, Value::object(result_promise));
         Ok(Step::More)
     }
