@@ -60,6 +60,7 @@ fn fast_opcode(op: Opcode) -> bool {
             | Opcode::SetNamedProp
             | Opcode::SetNamedPropStrict
             | Opcode::GetMemberRef
+            | Opcode::Mov
     )
 }
 
@@ -387,6 +388,10 @@ impl Interpreter {
                                     "property assignment failed",
                                 ))));
                             }
+                        }
+                        Opcode::Mov => {
+                            let v = frame.registers[ins.b as usize].clone();
+                            frame.registers[ins.a as usize] = v;
                         }
                         Opcode::GetMemberRef => {
                             // a=dst, b=base, c=ref_id：null 检查 base、读 ref
@@ -1242,6 +1247,10 @@ impl Interpreter {
                     }
                 };
                 frame.locals[idx] = fresh;
+            }
+            Opcode::Mov => {
+                let v = self.top().registers[ins.b as usize].clone();
+                self.top().registers[ins.a as usize] = v;
             }
             Opcode::SetCompletionValue => {
                 let value = self.top().registers[ins.a as usize].clone();

@@ -469,6 +469,7 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                     parenthesized,
                     ..
                 } => {
+                    let base = func.freereg();
                     if *op == AssignOp::Assign {
                         let mut target = prepare_assign_target(left, func, ctx)
                             .expect("identifier assignment target must prepare");
@@ -486,6 +487,11 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                         // put 读 r[freereg-1] 不消耗 —— 赋值表达式值天然保留
                         // （栈机的 Dup 消失）。
                         put_prepared_assignment(target, func, ctx);
+                        let w = func.freereg() - 1;
+                        if w != base {
+                            func.e2(Opcode::Mov, base, w);
+                        }
+                        func.free_to(base + 1);
                     } else {
                         // Compound: resolve the Reference once, load, op=, then
                         // write through the same Environment Record.
@@ -495,9 +501,17 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                         compile_expr(right, func, ctx); // rhs@w+1
                         emit_binop(compound_to_binop(*op), func.freereg() - 2, func);
                         put_prepared_assignment(target, func, ctx); // 值@freereg-1
+                        let w = func.freereg() - 1;
+                        if w != base {
+                            func.e2(Opcode::Mov, base, w);
+                        }
+                        func.free_to(base + 1);
                     }
                 }
                 AssignTarget::Member(m) => {
+                    // 表达式值 Mov 归位到语句入口水位（prepare 钉住区上方），
+                    // 参数/数组元素的单槽占位连续性成立。
+                    let base = func.freereg();
                     if *op == AssignOp::Assign {
                         // BKR: evaluate the Reference (object then key) BEFORE the
                         // RHS, then PutValue. The prepared-target machinery
@@ -511,6 +525,11 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                             .expect("member assignment target must prepare");
                         compile_expr(right, func, ctx); // 值@freereg-1
                         put_prepared_assignment(target, func, ctx); // 值保持
+                        let w = func.freereg() - 1;
+                        if w != base {
+                            func.e2(Opcode::Mov, base, w);
+                        }
+                        func.free_to(base + 1);
                     } else {
                         let mut target = prepare_assign_target(left, func, ctx)
                             .expect("member assignment target must prepare");
@@ -518,6 +537,11 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                         compile_expr(right, func, ctx); // rhs@w+1
                         emit_binop(compound_to_binop(*op), func.freereg() - 2, func);
                         put_prepared_assignment(target, func, ctx);
+                        let w = func.freereg() - 1;
+                        if w != base {
+                            func.e2(Opcode::Mov, base, w);
+                        }
+                        func.free_to(base + 1);
                     }
                 }
                 AssignTarget::Pat(pattern) => {
@@ -2026,6 +2050,8 @@ pub(crate) fn compile_update(
             }
         }
         Expr::Member(m) => {
+            // prepare 钉住区上方，值 Mov 归位到语句入口水位。
+            let base = func.freereg();
             let mut target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
                 .expect("member update target must prepare");
             load_prepared_assignment(&mut target, func, ctx); // old@w
@@ -2037,12 +2063,18 @@ pub(crate) fn compile_update(
             if prefix {
                 func.e2(arith, w, w);
                 put_prepared_assignment(target, func, ctx);
+                let w = func.freereg() - 1;
+                if w != base {
+                    func.e2(Opcode::Mov, base, w);
+                }
+                func.free_to(base + 1);
             } else {
                 let nw = w + 1;
                 func.e2(arith, nw, w);
                 func.produced(nw);
                 put_prepared_assignment(target, func, ctx);
-                func.free_to(w + 1); // 表达式值=旧值@w（见 Ident 分支注释）
+                func.e2(Opcode::Mov, base, w); // 表达式值=旧值@w
+                func.free_to(base + 1);
             }
         }
         _ => {

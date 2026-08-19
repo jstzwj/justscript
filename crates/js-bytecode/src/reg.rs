@@ -94,6 +94,9 @@ pub enum Opcode {
     /// 寄存器 `a` 的值经 SetFunctionName 以字符串常量 `b` 命名（原地更新；
     /// 匿名 function/class/arrow 的命名求值）。
     SetFunctionName,
+    /// `a ← r[b]`：值归位（member 赋值的 prepare 钉住区上方值回落表达式
+    /// 槽，保参数/数组元素的单槽占位连续性）。
+    Mov,
 
     // --- 存储（a=目标槽, b=src；src 保持存活——赋值表达式值仍在 b） ---
     /// `locals[a] ← r[b]`。
@@ -531,6 +534,7 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             LdaUpvalue => (R::Reg, R::Upvalue, R::None, R::None),
             LdaFunction => (R::Reg, R::Func, R::None, R::None),
             SetFunctionName => (R::Reg, R::Const, R::None, R::None),
+            Mov => (R::Reg, R::Reg, R::None, R::None),
             // 存储
             StaLocal | InitLocal => (R::Local, R::Reg, R::None, R::None),
             StaUpvalue | InitUpvalue => (R::Upvalue, R::Reg, R::None, R::None),
@@ -853,6 +857,10 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         }
         Opcode::SetFunctionName => {
             e.reads[0] = Some(0);
+            e.writes[0] = Some(0);
+        }
+        Opcode::Mov => {
+            e.reads[0] = Some(1);
             e.writes[0] = Some(0);
         }
         // super 引用四件套。
