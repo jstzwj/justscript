@@ -145,12 +145,12 @@ pub(crate) fn compile_class_value(
     }
     ctor.param_count = ctor_params.len() as u16;
     let ctor_has_parameter_expressions = ctor_params.iter().any(parameter_has_expressions);
+    let mut ctor = FuncEmitter::new(ctor);
     if !ctor_has_parameter_expressions {
         preallocate_function_body_bindings(&ctor_body, &mut ctor, ctx, false);
     }
     declare_arguments_binding(&mut ctor, false, ctx);
     capture_visible_environment(ctx);
-    let mut ctor = FuncEmitter::new(ctor);
 
     if superclass.is_some() && !has_constructor {
         // 合成派生默认构造器：转发全部实参调 super。PrepareSuperCall 写
@@ -158,7 +158,7 @@ pub(crate) fn compile_class_value(
         // undefined 时自动回退 this，此值仅为对齐协议）。
         ctor.e1(Opcode::PrepareSuperCall, 0);
         ctor.e3(Opcode::CallSuper, 0, 0, u16::MAX);
-        ctor.produced(0);
+        ctor.produced(1); // 双写 [r0, r1]（newTarget/superConstructor）
         ctor.free_to(0);
     }
 
@@ -222,7 +222,7 @@ pub(crate) fn compile_class_value(
     let instance_initializer = has_instance_fields.then(|| {
         let initializer_id = (ctx.functions.len() + 1) as u32;
         ctx.functions.push(BytecodeFunction::default());
-        let initializer = BytecodeFunction::new(span, "<class-instance-initializer>", 0);
+        let mut initializer = BytecodeFunction::new(span, "<class-instance-initializer>", 0);
         initializer.is_strict = true;
         ctx.scopes.push(Scope::function());
         ctx.function_dispose_bases.push(ctx.dispose_depth);
@@ -293,7 +293,7 @@ pub(crate) fn compile_class_value(
     let static_initializer = has_static_elements.then(|| {
         let initializer_id = (ctx.functions.len() + 1) as u32;
         ctx.functions.push(BytecodeFunction::default());
-        let initializer = BytecodeFunction::new(span, "<class-static-initializer>", 0);
+        let mut initializer = BytecodeFunction::new(span, "<class-static-initializer>", 0);
         initializer.is_strict = true;
         ctx.scopes.push(Scope::function());
         ctx.function_dispose_bases.push(ctx.dispose_depth);
@@ -636,7 +636,7 @@ pub(crate) fn compile_class_static_block(
 ) -> u32 {
     let id = (ctx.functions.len() + 1) as u32;
     ctx.functions.push(BytecodeFunction::default());
-    let block = BytecodeFunction::new(span, "<class-static-block>", 0);
+    let mut block = BytecodeFunction::new(span, "<class-static-block>", 0);
     block.is_strict = true;
     block.is_method = true;
 
@@ -644,10 +644,11 @@ pub(crate) fn compile_class_static_block(
     ctx.strict_stack.push(true);
     ctx.function_with_bases.push(ctx.with_depth);
     ctx.function_dispose_bases.push(ctx.dispose_depth);
+
+    let mut block = FuncEmitter::new(block);
     preallocate_function_body_bindings(body, &mut block, ctx, false);
     capture_visible_environment(ctx);
 
-    let mut block = FuncEmitter::new(block);
     compile_stmt_list_body(body, &mut block, ctx);
     let w = block.freereg();
     block.emit_at(Instruction::a(Opcode::LdaUndefined, w), span);

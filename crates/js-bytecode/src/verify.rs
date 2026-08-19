@@ -4,13 +4,19 @@
 //! backends may assume that table indices and control-flow targets have been
 //! checked once before execution. Semantic JavaScript errors never belong in
 //! this layer; a verification failure is always an engine/compiler fault.
+//!
+//! 阶段 10 寄存器机：指令级校验（槽位角色/索引上界/staging 越界 + def-use
+//! 活性数据流）委托 [`crate::reg::verify_reg`]；本文件保留跨表结构不变量
+//! （source_map 对齐、形参/局部数、upvalue 名表、direct-eval 站点、handler
+//! 目标与 catch_reg 上界）。
 
-use crate::{BytecodeFunction, BytecodeModule, Opcode, OperandKind};
+use crate::reg::{RegHandlerSpec, RegVerifySpec};
+use crate::{BytecodeFunction, BytecodeModule, Opcode};
 use std::fmt;
 
 /// Version of the in-memory bytecode contract. This is intentionally separate
 /// from any future serialized file-format version.
-pub const BYTECODE_FORMAT_VERSION: u32 = 18;
+pub const BYTECODE_FORMAT_VERSION: u32 = 19;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifyError {
@@ -117,47 +123,6 @@ fn verify_function(
         }
     }
 
-    for (pc, instruction) in function.code.iter().enumerate() {
-        let operand = instruction.operand as usize;
-        let valid = match instruction.op.operand_kind() {
-            OperandKind::None => instruction.operand == 0,
-            OperandKind::Constant => operand < module.constants.len(),
-            OperandKind::Local => operand < function.locals.slot_count() as usize,
-            OperandKind::Upvalue => operand < function.upvalues.len(),
-            // Function zero is the module entry point and is never a closure.
-            OperandKind::Function => operand > 0 && operand <= module.functions.len(),
-            // A branch to code.len() is a valid function exit boundary.
-            OperandKind::JumpTarget => operand <= function.code.len(),
-            OperandKind::ArgumentCount => true,
-            OperandKind::Handler => operand < function.handlers.len(),
-            OperandKind::AbruptJump => operand < function.abrupt_jumps.len(),
-            OperandKind::ClassField => true,
-            OperandKind::TemplateSite => operand < function.template_sites.len(),
-            // RenewLocal packs (slot, BindingKind) into the operand; only the
-            // low bits are the local slot.
-            OperandKind::RenewLocal => {
-                let (slot, _kind) = crate::decode_renew_local(instruction.operand);
-                (slot as usize) < function.locals.slot_count() as usize
-            }
-            // AddDisposableResource operand: 0 = sync, 1 = async.
-            OperandKind::DisposeKind => instruction.operand <= 1,
-            // 属性 IC 槽位索引（阶段 9b）：编译期 `alloc_ic` 分配。
-            OperandKind::Ic => operand < function.ic_slots as usize,
-        };
-        if !valid {
-            errors.push(VerifyError {
-                function: function_id,
-                pc: Some(pc),
-                message: format!(
-                    "invalid {:?} operand {} for {:?}",
-                    instruction.op.operand_kind(),
-                    instruction.operand,
-                    instruction.op
-                ),
-            });
-        }
-    }
-
     for (index, handler) in function.handlers.iter().enumerate() {
         for (kind, target) in [("catch", handler.catch_pc), ("finally", handler.finally_pc)] {
             if target.is_some_and(|pc| pc as usize >= function.code.len()) {
@@ -168,13 +133,59 @@ fn verify_function(
                 });
             }
         }
+        if handler.catch_pc.is_some() && handler.catch_reg >= function.register_count {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: None,
+                message: format!(
+                    "handler {index} catch_reg {} out of range (register_count={})",
+                    handler.catch_reg, function.register_count
+                ),
+            });
+        }
+    }
+
+    // 指令级：槽位角色/上界 + def-use 活性数据流（must-defined 位图）。
+    let reg_handlers: Vec<RegHandlerSpec> = function
+        .handlers
+        .iter()
+        .map(|h| RegHandlerSpec {
+            catch_pc: h.catch_pc,
+            finally_pc: h.finally_pc,
+            catch_reg: h.catch_reg,
+        })
+        .collect();
+    let abrupt_jump_targets: Vec<u16> = function
+        .abrupt_jumps
+        .iter()
+        .map(|j| j.target_pc)
+        .collect();
+    let spec = RegVerifySpec {
+        code: &function.code,
+        register_count: function.register_count,
+        handlers: &reg_handlers,
+        abrupt_jump_targets: &abrupt_jump_targets,
+        constants_len: module.constants.len(),
+        functions_len: module.functions.len(),
+        locals_len: function.locals.slot_count(),
+        upvalues_len: function.upvalues.len(),
+        template_sites_len: function.template_sites.len(),
+        ref_count: function.ref_count,
+    };
+    for err in crate::reg::verify_reg(&spec) {
+        errors.push(VerifyError {
+            function: function_id,
+            pc: Some(err.pc),
+            message: err.message,
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConstantPool, Instruction, Opcode};
+    use crate::reg::Instruction;
+    use crate::{ConstantPool, Opcode};
     use js_syntax::Span;
 
     #[test]
@@ -188,19 +199,64 @@ mod tests {
     #[test]
     fn rejects_out_of_range_constant() {
         let mut function = BytecodeFunction::new(Span::DUMMY, "<main>", 0);
-        function.emit(Instruction::new(Opcode::LdaConst, 7));
-        function.emit_bare(Opcode::Return);
+        function.register_count = 1;
+        function.code.push(Instruction::ab(Opcode::LdaConst, 0, 7));
+        function.source_map.push(Span::DUMMY);
         let module = BytecodeModule::new(ConstantPool::new(), function);
         let errors = verify_module(&module).expect_err("invalid constant index");
-        assert!(errors[0].message.contains("Constant"));
+        assert!(errors[0].message.contains("constant index"));
     }
 
     #[test]
     fn rejects_instruction_source_map_mismatch() {
         let mut function = BytecodeFunction::new(Span::DUMMY, "<main>", 0);
-        function.code.push(Instruction::bare(Opcode::Return));
+        function.register_count = 1;
+        function.code.push(Instruction::a(Opcode::Return, 0));
         let module = BytecodeModule::new(ConstantPool::new(), function);
         let errors = verify_module(&module).expect_err("missing source-map entry");
         assert!(errors[0].message.contains("source-map length mismatch"));
+    }
+
+    /// 阶段 10 L1 门：代表性语言面（可选链/解构/生成器/类字段/spread/
+    /// with/direct eval/try-finally/嵌套调用/模板/逻辑赋值/更新/for-of/
+    /// for-in/switch/标签）全部编译并过 def-use 活性数据流校验。
+    #[test]
+    fn representative_sources_pass_reg_verification() {
+        let sources = [
+            // 可选链 + 链中调用 + 短路。
+            "let r = a?.b.c?.(x, ...ys)?.d ?? e; r = f && g || h;",
+            // 解构：数组/对象/rest/默认值/nested/member 目标。
+            "let [a = 1, {b: {c}}, ...rest] = src; ({x: o.k} = v); [p[0]] = q;",
+            // 生成器 + await + yield*。
+            "async function* g(){ yield 1; await 2; yield* it; return 3; }",
+            // 类：字段/computed key/私有/静态块/派生构造器 super。
+            "class A extends B { #p = 1; [k()] = 2; static { s(); } m(){ super.n(); } }",
+            // spread 数组/对象/调用/new。
+            "f(...a, b, ...c); let o2 = {...o, k: 1}; new D(...args); let arr = [,0,,2,];",
+            // with + direct eval + 嵌套作用域。
+            "with (o) { let z = eval('1 + q'); }",
+            // try/catch/finally + catch 模式 + 嵌套。
+            "try { t(); } catch ({m, n}) { u(m); } finally { fin(); }",
+            // 嵌套调用/模板/tagged template/更新/复合赋值/逻辑赋值。
+            "let s = `a${x}b${tag`t${y}`}c`; i++; ++j; o.k += 2; v &&= w; z ??= q;",
+            // for-of/for-in/for/标签 continue/switch。
+            "outer: for (const [k2, v2] of pairs) { for (k3 in obj) { if (k3) continue outer; } }",
+            "for (let i2 = 0; i2 < 10; i2++) { switch (i2) { case 1: break; default: } }",
+            // super 属性读写/delete/私有 in/instanceof/in。
+            "class C2 extends B2 { set(){ super.f = 1; let t = super.g; delete super.h; } }",
+            "class C3 { #x; has(o3){ return #x in o3; } } let io = k4 in o4; let inst = a5 instanceof F5;",
+            // using 声明 + for-using。
+            "{ using res = open(); for (using r2 of list) consume(r2); }",
+        ];
+        for source in sources {
+            let program = js_parser::parse_script(source)
+                .unwrap_or_else(|_| panic!("parse failed: {source}"));
+            let module = crate::compile_program(&program)
+                .unwrap_or_else(|_| panic!("compile failed: {source}"));
+            // verify_module 校验 <main> 与全部嵌套函数。
+            if let Err(errs) = verify_module(&module) {
+                panic!("verify failed for {source}:\n{errs:?}");
+            }
+        }
     }
 }

@@ -168,10 +168,10 @@ pub enum Opcode {
     GetProp,
     /// 静态名读（新融合）：`a ← r[b][constants[c]]`。
     GetNamedProp,
-    /// 动态键写：`r[b][r[c]] ← r[d]`；赋值表达式值 = `r[d]`（保持存活）。
+    /// 动态键写：`r[a][r[b]] ← r[c]`；赋值表达式值 = `r[c]`（保持存活）。
     SetProp,
     SetPropStrict,
-    /// 静态名写（新融合）：`r[b][constants[c]] ← r[d]`。
+    /// 静态名写（新融合）：`r[a][constants[b]] ← r[c]`。
     SetNamedProp,
     SetNamedPropStrict,
     /// 动态键删除：`a ← delete r[b][r[c]]`。
@@ -209,6 +209,9 @@ pub enum Opcode {
     /// 对象字面量属性值可能需 SetFunctionName：匿名函数以 key 命名
     ///（Symbol 作 `[desc]`）。`a=obj, b=value, c=name_const`。
     DefineObjectPropertyNamed,
+    /// computed 键版：key 已在寄存器（经 PrepareMemberRef 转换恰一次）。
+    /// `a=obj, b=key_reg, c=value`。
+    DefineObjectPropertyComputed,
     /// 公有类方法（enumerable:false）：`a=obj, b=key_reg, c=value`。
     DefineMethod,
     /// 对象字面量方法（enumerable:true）+ 安装 [[HomeObject]]。
@@ -278,11 +281,13 @@ pub enum Opcode {
     CallMethodWithArgumentList,
     /// `new`：`a ← new r[b](r[b+1..b+1+c])`。
     New,
+    /// `a=dst, b=callee, c=list_reg`。
     NewWithArgumentList,
     /// 派生构造器 super 调用。`c = u16::MAX` 表示转发合成默认构造器的全部
     /// 参数（此时**无** staging 读，参数取自 frame.arguments）。
     CallSuper,
-    /// `a=dst, b=list_reg`。
+    /// `a=dst, b=staging base`（`[newTarget, superConstructor]`，由
+    /// PrepareSuperCall 产），`c=list_reg`。
     CallSuperWithArgumentList,
     /// SuperCall 参数表求值前捕获 `[a]=newTarget, [a+1]=superConstructor`
     ///（双写）。后续 `CallSuper*` 消费。
@@ -366,11 +371,12 @@ pub enum Opcode {
     GetTemplateObject,
     /// `a ←` 活动 Module Record 的 import.meta。
     GetImportMeta,
-    /// 动态 import：`a ←` host 的 Promise。`b` = specifier, `c` = options。
+    /// 动态 import：`a ←` host 的 Promise。`b` = specifier, `c` = options,
+    /// `d` = 静态 ModuleRequest 索引（u16::MAX = 运行时求值 specifier）。
     DynamicImport,
-    /// source-phase：`a=dst, b=specifier`。
+    /// source-phase：`a=dst, b=specifier, d=request`。
     DynamicImportSource,
-    /// defer：`a=dst, b=specifier, c=options`。
+    /// defer：`a=dst, b=specifier, c=options, d=request`。
     DynamicImportDefer,
 
     // --- with 环境 --------------------------------------------------------
@@ -543,8 +549,8 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             // 属性
             GetProp => (R::Reg, R::Reg, R::Reg, R::None),
             GetNamedProp => (R::Reg, R::Reg, R::Const, R::None),
-            SetProp | SetPropStrict => (R::Reg, R::Reg, R::Reg, R::Reg),
-            SetNamedProp | SetNamedPropStrict => (R::Reg, R::Reg, R::Const, R::Reg),
+            SetProp | SetPropStrict => (R::Reg, R::Reg, R::Reg, R::None),
+            SetNamedProp | SetNamedPropStrict => (R::Reg, R::Const, R::Reg, R::None),
             DeleteProp | DeletePropStrict => (R::Reg, R::Reg, R::Reg, R::None),
             DeleteNamedProp | DeleteNamedPropStrict => (R::Reg, R::Reg, R::Const, R::None),
             GetMemberRef => (R::Reg, R::Reg, R::Ref, R::None),
@@ -559,6 +565,7 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             | DefineSetter | DefineObjectGetter | DefineObjectSetter
                 => (R::Reg, R::Reg, R::Reg, R::None),
             DefineObjectPropertyNamed => (R::Reg, R::Reg, R::Const, R::None),
+            DefineObjectPropertyComputed => (R::Reg, R::Reg, R::Reg, R::None),
             SetObjectPrototype => (R::Reg, R::Reg, R::None, R::None),
             // 私有
             GetPrivate => (R::Reg, R::Reg, R::Const, R::None),
@@ -576,7 +583,8 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             Call | CallDirectEval | New | CallMethod | CallSuper
                 => (R::Reg, R::RegBase, R::Count, R::None),
             CallWithArgumentList | CallDirectEvalWithArgumentList
-            | NewWithArgumentList | CallSuperWithArgumentList => (R::Reg, R::Reg, R::Reg, R::None),
+            | NewWithArgumentList => (R::Reg, R::Reg, R::Reg, R::None),
+            CallSuperWithArgumentList => (R::Reg, R::RegBase, R::Reg, R::None),
             CallMethodWithArgumentList => (R::Reg, R::Reg, R::Reg, R::Reg),
             PrepareSuperCall => (R::Reg2, R::None, R::None, R::None),
             // 控制流
@@ -593,8 +601,8 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             RequireObjectCoercible => (R::Reg, R::Reg, R::None, R::None),
             // 模板/模块
             GetTemplateObject => (R::Reg, R::Template, R::None, R::None),
-            DynamicImport | DynamicImportDefer => (R::Reg, R::Reg, R::Reg, R::None),
-            DynamicImportSource => (R::Reg, R::Reg, R::None, R::None),
+            DynamicImport | DynamicImportDefer => (R::Reg, R::Reg, R::Reg, R::Count),
+            DynamicImportSource => (R::Reg, R::Reg, R::None, R::Count),
             // with/类
             EnterWith => (R::Reg, R::None, R::None, R::None),
             SetClassHeritage | SetClassInstanceInitializer | DefineClassFieldKey
@@ -698,13 +706,13 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         | Opcode::SetName
         | Opcode::SetNameStrict
         | Opcode::PutNameRef
-        | Opcode::SetCompletionValue
         | Opcode::PrepareMemberRef => e.reads[0] = Some(1),
         // 纯读 a（副作用/终止指令，无产出）。
         Opcode::Throw
         | Opcode::Return
         | Opcode::ThrowCallTarget
         | Opcode::EnterWith
+        | Opcode::SetCompletionValue
         | Opcode::AddDisposableResource
         | Opcode::ActivateClassPrivateEnvironment
         | Opcode::DefinePrivateMethodTemplate
@@ -754,7 +762,7 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
             e.reads[0] = Some(1);
             e.writes[0] = Some(0);
         }
-        // 动态导入：读 b(+c) 写 a。
+        // 动态导入：读 b(+c) 写 a（d 是 ModuleRequest 索引非寄存器）。
         Opcode::DynamicImport | Opcode::DynamicImportDefer => {
             e.reads[0] = Some(1);
             e.reads[1] = Some(2);
@@ -816,6 +824,11 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
             e.reads[0] = Some(0);
             e.reads[1] = Some(1);
         }
+        Opcode::DefineObjectPropertyComputed => {
+            e.reads[0] = Some(0);
+            e.reads[1] = Some(1);
+            e.reads[2] = Some(2);
+        }
         // 私有定义/写：a=obj, c=value（b 是私有名常量）。
         Opcode::SetPrivate
         | Opcode::DefinePrivate
@@ -829,9 +842,9 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         // 保持存活（赋值表达式值）。
         Opcode::SetProp | Opcode::SetPropStrict | Opcode::SetNamedProp
         | Opcode::SetNamedPropStrict => {
-            e.reads[0] = Some(1);
-            e.reads[1] = Some(2);
-            e.reads[2] = Some(3);
+            e.reads[0] = Some(0);
+            e.reads[1] = Some(1);
+            e.reads[2] = Some(2);
         }
         Opcode::ArrayPush | Opcode::ArrayExtend | Opcode::CopyDataProperties => {
             e.reads[0] = Some(0);
@@ -885,9 +898,16 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
             e.writes[0] = Some(0);
         }
         Opcode::CallWithArgumentList | Opcode::CallDirectEvalWithArgumentList
-        | Opcode::NewWithArgumentList | Opcode::CallSuperWithArgumentList => {
+        | Opcode::NewWithArgumentList => {
             e.reads[0] = Some(1);
             e.reads[1] = Some(2);
+            e.writes[0] = Some(0);
+        }
+        // [base]=newTarget, [base+1]=superConstructor（PrepareSuperCall 产，
+        // staging 区宽恒 2），c=list_reg。
+        Opcode::CallSuperWithArgumentList => {
+            e.staging = Some((1, 2, u8::MAX));
+            e.reads[0] = Some(2);
             e.writes[0] = Some(0);
         }
         Opcode::CallMethodWithArgumentList => {
@@ -1157,7 +1177,13 @@ pub fn verify_reg(spec: &RegVerifySpec) -> Vec<RegVerifyError> {
         if let Some((base_slot, skip, count_slot)) = effects.staging {
             if !(ins.op == Opcode::CallSuper && ins.c == u16::MAX) {
                 let base = slot(ins, base_slot as usize) as usize;
-                let count = slot(ins, count_slot as usize) as usize;
+                // count_slot == u8::MAX：固定区宽（只有 skip，无数量槽——
+                // CallSuperWithArgumentList 的 [newTarget, superConstructor]）。
+                let count = if count_slot == u8::MAX {
+                    0
+                } else {
+                    slot(ins, count_slot as usize) as usize
+                };
                 if base + skip as usize + count > rc {
                     errors.push(RegVerifyError {
                         pc,

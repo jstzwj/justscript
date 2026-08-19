@@ -14,4 +14,4 @@ js-diagnostics.workspace = true
 
 [dev-dependencies]
 js-parser.workspace = true
-js-vm.workspace = true
+

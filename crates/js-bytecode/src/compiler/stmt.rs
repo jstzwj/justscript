@@ -1,9 +1,20 @@
 //! 语句编译域：块/语句分发/声明/函数声明提升/try/for-of/for-in 与 for 目标辅助（阶段 5 从原 compiler.rs 机械搬出）
+//!
+//! 阶段 10 寄存器化：控制流的条件值由 `JumpIf*`（读不消耗）消费，语句边界
+//! 以 `free_to` 复位水位；循环临时（for-of 的 iter/step、for-in 的
+//! object/src/len/idx/key、finally 的 saved completion）从 `fresh_temp` 局部
+//! 全部改为**钉住寄存器**——跨 TryBegin/回边存活由 def-use 位图验证。
+//!
+//! `TryBegin` 的 handler spec 在回填时携带 `catch_reg`（try 入口水位处的首
+//! 寄存器）：VM 把 thrown 值写入该寄存器后进 catch 体，`lower_pattern` 按
+//! "值在 r[freereg-1] 被消费"契约直接吃掉它。finally-only handler 无 catch
+//! 落点，`catch_reg` 填 0。
+
+
 
 
 
 use super::*;
-
 
 
 /// Compile a sequence of [`ProgramItem`]s. Expression statements write the
@@ -18,7 +29,7 @@ use super::*;
 /// 7B-3; for now the normal path is covered.)
 pub(crate) fn compile_block(
     items: &[js_syntax::ast::ProgramItem],
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     top_level: bool,
 ) {
@@ -39,11 +50,10 @@ pub(crate) fn compile_block(
         // finish a return) after the disposers ran.
         let spec_idx = func.handlers.len() as u16;
         func.handlers.push(crate::module::HandlerSpec::default());
-        let try_begin_pc = func.code.len();
         ctx.dispose_depth += 1;
-        func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+        func.e2(Opcode::TryBegin, spec_idx, 0);
         ctx.handler_depth += 1;
-        func.emit_bare(Opcode::EnterDisposableScope);
+        func.e0(Opcode::EnterDisposableScope);
         for item in items {
             match item {
                 js_syntax::ast::ProgramItem::Stmt(s) => compile_stmt(s, func, ctx, top_level),
@@ -52,15 +62,15 @@ pub(crate) fn compile_block(
         }
         ctx.dispose_depth -= 1;
         ctx.handler_depth -= 1;
-        func.emit_bare(Opcode::TryEnd); // normal exit → pop the handler
+        func.e0(Opcode::TryEnd); // normal exit → pop the handler
         let dispose_pc = func.code.len();
-        func.emit_bare(Opcode::DisposeResources);
-        func.emit_bare(Opcode::FinallyEnd);
+        func.e0(Opcode::DisposeResources);
+        func.e0(Opcode::FinallyEnd);
         func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
             catch_pc: None,
             finally_pc: Some(dispose_pc as u16),
+            catch_reg: 0,
         };
-        let _ = try_begin_pc;
         return;
     }
     for item in items {
@@ -90,13 +100,13 @@ pub(crate) fn decl_is_using_decl(decl: &Decl) -> bool {
     )
 }
 
-pub(crate) fn compile_stmt(stmt: &Stmt, func: &mut BytecodeFunction, ctx: &mut CompilerCtx, top_level: bool) {
+pub(crate) fn compile_stmt(stmt: &Stmt, func: &mut FuncEmitter, ctx: &mut CompilerCtx, top_level: bool) {
     compile_stmt_with_labels(stmt, func, ctx, top_level, &[]);
 }
 
 pub(crate) fn compile_stmt_with_labels(
     stmt: &Stmt,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     _top_level: bool,
     target_labels: &[String],
@@ -125,15 +135,18 @@ pub(crate) fn compile_stmt_with_labels(
             // Script/eval `<main>` tracks the statement completion (observable
             // at the host boundary). Ordinary function bodies never observe it
             // — `Return` supplies the value — so the statement value is
-            // compiled in discard form there (no Dup/Pop value round-trip).
+            // compiled in discard form there (no value round-trip).
             if func.is_script_main {
+                let w = func.freereg();
                 compile_expr(expr, func, ctx);
-                func.emit_bare(Opcode::SetCompletionValue);
+                func.e1(Opcode::SetCompletionValue, w);
+                func.free_to(w);
             } else {
                 compile_expr_discard(expr, func, ctx);
             }
         }
         Stmt::Return { arg, .. } => {
+            let w = func.freereg();
             match arg {
                 Some(e) => {
                     compile_expr(e, func, ctx);
@@ -142,22 +155,31 @@ pub(crate) fn compile_stmt_with_labels(
                     // implicit fall-through) returns undefined directly and
                     // therefore intentionally does not take this extra turn.
                     if func.is_async && func.is_generator {
-                        func.emit_bare(Opcode::AsyncGeneratorAwaitReturn);
+                        func.e2(Opcode::AsyncGeneratorAwaitReturn, w, w);
                     }
                 }
-                None => func.emit_bare(Opcode::LdaUndefined),
+                None => {
+                    func.e1(Opcode::LdaUndefined, w);
+                    func.produced(w);
+                }
             }
-            func.emit_bare(Opcode::Return);
+            func.e1(Opcode::Return, w);
+            func.free_to(w);
         }
         Stmt::Decl(d) => compile_decl(d, func, ctx, false),
         Stmt::If {
             test, cons, alt, ..
         } => {
             if func.is_script_main {
-                func.emit_bare(Opcode::SetCompletionUndefined);
+                func.e0(Opcode::SetCompletionUndefined);
             }
+            let w = func.freereg();
             compile_expr(test, func, ctx);
-            let jmp_false = emit_placeholder(func, Opcode::JumpIfFalse);
+            let jmp_false = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
+            // JumpIf* reads without consuming, but the condition value is dead
+            // after the branch — release the register before the bodies so
+            // they allocate from `w` upward.
+            func.free_to(w);
             compile_stmt(cons, func, ctx, false);
             let jmp_end = if alt.is_some() {
                 let j = emit_placeholder(func, Opcode::Jump);
@@ -174,11 +196,13 @@ pub(crate) fn compile_stmt_with_labels(
         }
         Stmt::While { test, body, .. } => {
             if func.is_script_main {
-                func.emit_bare(Opcode::SetCompletionUndefined);
+                func.e0(Opcode::SetCompletionUndefined);
             }
             let start = func.here();
+            let w = func.freereg();
             compile_expr(test, func, ctx);
-            let jmp_end = emit_placeholder(func, Opcode::JumpIfFalse);
+            let jmp_end = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
+            func.free_to(w);
             ctx.push_loop(target_labels, true);
             compile_stmt(body, func, ctx, false);
             // `continue` targets the test.
@@ -190,14 +214,16 @@ pub(crate) fn compile_stmt_with_labels(
         }
         Stmt::DoWhile { body, test, .. } => {
             if func.is_script_main {
-                func.emit_bare(Opcode::SetCompletionUndefined);
+                func.e0(Opcode::SetCompletionUndefined);
             }
             let start = func.here();
             ctx.push_loop(target_labels, true);
             compile_stmt(body, func, ctx, false);
             let test_target = func.here();
+            let w = func.freereg();
             compile_expr(test, func, ctx);
-            emit_jump(func, Opcode::JumpIfTrue, start);
+            func.e2(Opcode::JumpIfTrue, start, w);
+            func.free_to(w);
             let end = func.here();
             ctx.pop_loop(func, end, test_target);
         }
@@ -209,7 +235,7 @@ pub(crate) fn compile_stmt_with_labels(
             ..
         } => {
             if func.is_script_main {
-                func.emit_bare(Opcode::SetCompletionUndefined);
+                func.e0(Opcode::SetCompletionUndefined);
             }
             // The whole `for (let i = ...; ...; ...)` is one lexical block
             // (target + body share it), matching `compile_for_of/in`. Pre-
@@ -232,9 +258,9 @@ pub(crate) fn compile_stmt_with_labels(
                 let spec_idx = func.handlers.len() as u16;
                 func.handlers.push(crate::module::HandlerSpec::default());
                 ctx.dispose_depth += 1;
-                func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+                func.e2(Opcode::TryBegin, spec_idx, 0);
                 ctx.handler_depth += 1;
-                func.emit_bare(Opcode::EnterDisposableScope);
+                func.e0(Opcode::EnterDisposableScope);
                 Some(spec_idx)
             } else {
                 None
@@ -295,12 +321,12 @@ pub(crate) fn compile_stmt_with_labels(
             // repeat the same copy below before evaluating the update.
             if renew_lexical {
                 for &(slot, kind) in &lexical_slots {
-                    func.emit(Instruction::new(Opcode::LdaLocal, slot));
-                    func.emit(Instruction::new(
-                        Opcode::RenewLocal,
-                        crate::pack_renew_local(slot, kind),
-                    ));
-                    func.emit(Instruction::new(Opcode::InitLocal, slot));
+                    let w = func.freereg();
+                    func.e2(Opcode::LdaLocal, w, slot);
+                    func.produced(w);
+                    func.e2(Opcode::RenewLocal, slot, kind.as_u8() as u16);
+                    func.e2(Opcode::InitLocal, slot, w);
+                    func.free_to(w);
                 }
             }
             // `start` is the loop-back target: test → body → perIter → update → here.
@@ -314,8 +340,11 @@ pub(crate) fn compile_stmt_with_labels(
             // Test.
             let jmp_end = match test {
                 Some(t) => {
+                    let w = func.freereg();
                     compile_expr(t, func, ctx);
-                    Some(emit_placeholder(func, Opcode::JumpIfFalse))
+                    let j = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
+                    func.free_to(w);
+                    Some(j)
                 }
                 None => None,
             };
@@ -329,17 +358,17 @@ pub(crate) fn compile_stmt_with_labels(
             // captured the previous cell; the update below writes this new one.
             if renew_lexical {
                 for &(slot, kind) in &lexical_slots {
-                    func.emit(Instruction::new(Opcode::LdaLocal, slot)); // [prev]
-                    func.emit(Instruction::new(
-                        Opcode::RenewLocal,
-                        crate::pack_renew_local(slot, kind),
-                    )); // [prev]
-                    func.emit(Instruction::new(Opcode::InitLocal, slot)); // []
+                    let w = func.freereg();
+                    func.e2(Opcode::LdaLocal, w, slot);
+                    func.produced(w);
+                    func.e2(Opcode::RenewLocal, slot, kind.as_u8() as u16);
+                    func.e2(Opcode::InitLocal, slot, w);
+                    func.free_to(w);
                 }
             }
             if let Some(u) = update {
                 // The update expression's value is grammatically discarded
-                // (even in `<main>`): side-effect-only form, no Dup/Pop.
+                // (even in `<main>`): side-effect-only form.
                 compile_expr_discard(u, func, ctx);
             }
             emit_jump(func, Opcode::Jump, start);
@@ -356,31 +385,31 @@ pub(crate) fn compile_stmt_with_labels(
                 // `FinallyEnd` to re-raise after disposal.
                 ctx.dispose_depth -= 1;
                 ctx.handler_depth -= 1;
-                func.emit_bare(Opcode::TryEnd);
+                func.e0(Opcode::TryEnd);
                 let dispose_pc = func.code.len();
-                func.emit_bare(Opcode::DisposeResources);
-                func.emit_bare(Opcode::FinallyEnd);
+                func.e0(Opcode::DisposeResources);
+                func.e0(Opcode::FinallyEnd);
                 func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
                     catch_pc: None,
                     finally_pc: Some(dispose_pc as u16),
+                    catch_reg: 0,
                 };
             }
             ctx.leave_block(func);
         }
         Stmt::Switch { disc, cases, .. } => {
             if func.is_script_main {
-                func.emit_bare(Opcode::SetCompletionUndefined);
+                func.e0(Opcode::SetCompletionUndefined);
             }
             // ECMA-262: a `switch` evaluates the discriminant in the OUTER
             // (lexically enclosing) environment, then creates ONE shared
             // CaseBlock environment for all case-clause lexical declarations,
-            // THEN evaluates case expressions and bodies inside it. Stash the
-            // discriminant in a scratch local (function-scoped) BEFORE entering
-            // the CaseBlock so the operand stack stays clean across comparisons
-            // and bodies.
-            compile_expr(disc, func, ctx);
-            let tmp = func.locals.intern("<switch-disc>");
-            func.emit(Instruction::new(Opcode::StaLocal, tmp));
+            // THEN evaluates case expressions and bodies inside it. The
+            // discriminant is pinned in a register (spanning the comparison
+            // chain and the CaseBlock environment) — registers cross scope
+            // frames freely, so no scratch local is needed.
+            let disc_base = func.freereg();
+            compile_expr(disc, func, ctx); // disc@r_disc_base (pinned)
             // Collect the DIRECT lexical declarations across ALL case clauses
             // (case bodies; case expressions are pure expressions and contribute
             // no bindings). These share the ONE CaseBlock scope: a `let x` in
@@ -403,17 +432,17 @@ pub(crate) fn compile_stmt_with_labels(
                 .collect();
             compile_block_function_initializers(&caseblock_items, func, ctx);
             // First pass: emit comparisons jumping to each case body. The
-            // discriminant is read from the scratch local INSIDE the CaseBlock
-            // (it was stashed before entering — the scratch local is function-
-            // scoped, so it remains visible through the block frame).
+            // discriminant stays in its pinned register (readable through the
+            // block frame — registers are function-scoped).
             let mut case_jumps = Vec::new();
             let mut default_idx: Option<usize> = None;
             for (i, c) in cases.iter().enumerate() {
                 if let Some(t) = &c.test {
-                    func.emit(Instruction::new(Opcode::LdaLocal, tmp));
-                    compile_expr(t, func, ctx);
-                    func.emit_bare(Opcode::StrictEq);
-                    let j = emit_placeholder(func, Opcode::JumpIfTrue);
+                    let w = func.freereg();
+                    compile_expr(t, func, ctx); // t@w
+                    func.e3(Opcode::StrictEq, w, disc_base, w); // eq 覆写 t 槽
+                    let j = emit_jump_placeholder(func, Opcode::JumpIfTrue, w);
+                    func.free_to(w);
                     case_jumps.push((i, j));
                 } else {
                     default_idx = Some(i);
@@ -421,6 +450,7 @@ pub(crate) fn compile_stmt_with_labels(
             }
             // No match: jump to default (or end).
             let jmp_default = emit_placeholder(func, Opcode::Jump);
+            func.free_to(disc_base); // 比较链结束，discriminants 寄存器释放
             // Switches allow `break` only.
             ctx.push_loop(&[], false);
             let mut body_starts = vec![0u16; cases.len()];
@@ -459,8 +489,10 @@ pub(crate) fn compile_stmt_with_labels(
             }
         }
         Stmt::Throw { arg, .. } => {
+            let w = func.freereg();
             compile_expr(arg, func, ctx);
-            func.emit_bare(Opcode::Throw);
+            func.e1(Opcode::Throw, w);
+            func.free_to(w);
         }
         Stmt::Try {
             block,
@@ -506,12 +538,14 @@ pub(crate) fn compile_stmt_with_labels(
             }
         }
         Stmt::With { obj, body, .. } => {
+            let w = func.freereg();
             compile_expr(obj, func, ctx);
-            func.emit_bare(Opcode::EnterWith);
+            func.e1(Opcode::EnterWith, w);
+            func.free_to(w);
             // WithStatement applies UpdateEmpty to the body's completion. An
             // empty body therefore produces undefined instead of inheriting a
             // preceding StatementList value.
-            func.emit_bare(Opcode::SetCompletionUndefined);
+            func.e0(Opcode::SetCompletionUndefined);
 
             // Restoring the lexical environment is unconditional. Model that
             // obligation as a finally-only protected region so throw, return,
@@ -520,7 +554,7 @@ pub(crate) fn compile_stmt_with_labels(
             // does not cross this handler and therefore keeps the environment.
             let spec_idx = func.handlers.len() as u16;
             func.handlers.push(crate::module::HandlerSpec::default());
-            func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+            func.e2(Opcode::TryBegin, spec_idx, 0);
             ctx.handler_depth += 1;
             ctx.with_depth += 1;
             // Push a `with` scope-chain marker so `uses_dynamic_name` can detect
@@ -537,18 +571,19 @@ pub(crate) fn compile_stmt_with_labels(
             }
             ctx.with_depth -= 1;
             ctx.handler_depth -= 1;
-            func.emit_bare(Opcode::TryEnd);
-            func.emit_bare(Opcode::LeaveWith);
+            func.e0(Opcode::TryEnd);
+            func.e0(Opcode::LeaveWith);
             let jump_end = emit_placeholder(func, Opcode::Jump);
 
             let finally_pc = func.here();
-            func.emit_bare(Opcode::LeaveWith);
-            func.emit_bare(Opcode::FinallyEnd);
+            func.e0(Opcode::LeaveWith);
+            func.e0(Opcode::FinallyEnd);
             let end = func.here();
             patch(func, jump_end, end);
             func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
                 catch_pc: None,
                 finally_pc: Some(finally_pc),
+                catch_reg: 0,
             };
         }
     }
@@ -568,7 +603,7 @@ pub(crate) fn is_iteration_statement(statement: &Stmt) -> bool {
 
 pub(crate) fn compile_decl(
     decl: &Decl,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     module_level: bool,
 ) {
@@ -597,11 +632,9 @@ pub(crate) fn compile_decl(
                 // let/const cells in the TDZ.
                 declare_pattern_names_kind(&d.name, func, ctx, binding_kind);
                 // `using`/`await using` capture the initializer as a disposable
-                // resource. The `AddDisposableResource` opcode reads the value
-                // on top of the stack (the initializer result) and records it in
-                // the innermost scope WITHOUT consuming it, so `lower_pattern`
-                // still binds it. Operand distinguishes sync (`using`) from
-                // async (`await using`).
+                // resource. `AddDisposableResource` reads the value in the
+                // initializer-result register WITHOUT consuming it (a=src 读不
+                // 消耗, b: 0=sync 1=async)，so `lower_pattern` still binds it.
                 let is_using = matches!(
                     kind,
                     js_syntax::ast::stmt::VarKind::Using
@@ -636,16 +669,14 @@ pub(crate) fn compile_decl(
                         }
                         _ => None,
                     };
+                    let w = func.freereg();
                     if let Pat::Ident { name, .. } = &d.name {
                         compile_named_evaluation(init, name, func, ctx);
                     } else {
                         compile_expr(init, func, ctx);
-                    } // [value]
+                    } // value@r_w
                     if is_using {
-                        func.emit(Instruction::new(
-                            Opcode::AddDisposableResource,
-                            dispose_kind_operand,
-                        ));
+                        func.e2(Opcode::AddDisposableResource, w, dispose_kind_operand);
                     }
                     // A `var` binding is instantiated in the VariableEnvironment,
                     // but its initializer performs PutValue after ResolveBinding.
@@ -669,12 +700,11 @@ pub(crate) fn compile_decl(
                     // out of the TDZ. `const x;` is a parse error and never
                     // reaches here. A `using x;` initializes to undefined,
                     // which (sync) records no resource.
-                    func.emit_bare(Opcode::LdaUndefined);
+                    let w = func.freereg();
+                    func.e1(Opcode::LdaUndefined, w);
+                    func.produced(w);
                     if is_using {
-                        func.emit(Instruction::new(
-                            Opcode::AddDisposableResource,
-                            dispose_kind_operand,
-                        ));
+                        func.e2(Opcode::AddDisposableResource, w, dispose_kind_operand);
                     }
                     lower_pattern(&d.name, PatternMode::InitializeBinding, func, ctx);
                 }
@@ -688,6 +718,7 @@ pub(crate) fn compile_decl(
             } else {
                 c.name.as_ref().map(|name| ctx.declare_lexical(func, name))
             };
+            let w = func.freereg();
             compile_class_definition(
                 c.span,
                 c.name.as_deref(),
@@ -696,7 +727,7 @@ pub(crate) fn compile_decl(
                 c.superclass.as_deref(),
                 func,
                 ctx,
-            );
+            ); // class value@r_w
             if let Some(name) = &c.name {
                 // Class bindings are lexical (`let`-like: TDZ until evaluation).
                 // A top-level Script class lives in the realm's `global_lexical`
@@ -708,21 +739,24 @@ pub(crate) fn compile_decl(
                 // it as an upvalue).
                 if global_lex {
                     let idx = ctx.constants.intern_str(name);
-                    func.emit(Instruction::new(Opcode::InitGlobalLexical, idx));
+                    func.e2(Opcode::InitGlobalLexical, idx, w);
                 } else {
-                    func.emit(Instruction::new(Opcode::InitLocal, name_slot.unwrap()));
+                    func.e2(Opcode::InitLocal, name_slot.unwrap(), w);
                 }
             }
+            func.free_to(w);
         }
         Decl::Import { .. } => {}
         Decl::Export { spec, .. } => match spec {
             ExportSpec::Named { .. } | ExportSpec::All { .. } | ExportSpec::ReExport { .. } => {}
             ExportSpec::Decl(inner) => compile_decl(inner, func, ctx, module_level),
             ExportSpec::Default(expr) => {
+                let w = func.freereg();
                 compile_named_evaluation(expr, "default", func, ctx);
                 // The `*default*` export binding is lexical.
                 let slot = ctx.declare_lexical(func, crate::module::DEFAULT_EXPORT_LOCAL);
-                func.emit(Instruction::new(Opcode::InitLocal, slot));
+                func.e2(Opcode::InitLocal, slot, w);
+                func.free_to(w);
             }
             ExportSpec::DefaultDecl(inner) => compile_default_decl(inner, func, ctx, module_level),
         },
@@ -732,7 +766,7 @@ pub(crate) fn compile_decl(
 
 pub(crate) fn compile_default_decl(
     decl: &Decl,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     module_level: bool,
 ) {
@@ -754,11 +788,15 @@ pub(crate) fn compile_default_decl(
             if module_level && ctx.is_module {
                 ctx.module_function_initializers.push((slot, id));
             } else {
-                func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
-                func.emit(Instruction::new(Opcode::InitLocal, slot));
+                let w = func.freereg();
+                func.e2(Opcode::LdaFunction, w, id as u16);
+                func.produced(w);
+                func.e2(Opcode::InitLocal, slot, w);
+                func.free_to(w);
             }
         }
         Decl::Class(class) if class.name.is_none() => {
+            let w = func.freereg();
             compile_class_definition(
                 class.span,
                 None,
@@ -767,9 +805,10 @@ pub(crate) fn compile_default_decl(
                 class.superclass.as_deref(),
                 func,
                 ctx,
-            );
+            ); // class@r_w
             let slot = ctx.declare_lexical(func, crate::module::DEFAULT_EXPORT_LOCAL);
-            func.emit(Instruction::new(Opcode::InitLocal, slot));
+            func.e2(Opcode::InitLocal, slot, w);
+            func.free_to(w);
         }
         _ => compile_decl(decl, func, ctx, module_level),
     }
@@ -777,7 +816,7 @@ pub(crate) fn compile_default_decl(
 
 pub(crate) fn compile_function_decl(
     f: &FunctionDecl,
-    parent: &mut BytecodeFunction,
+    parent: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     module_level: bool,
 ) {
@@ -835,14 +874,17 @@ pub(crate) fn compile_function_decl(
         if module_level && ctx.is_module {
             ctx.module_function_initializers.push((slot, id));
         } else {
-            parent.emit(Instruction::new(Opcode::LdaFunction, id as u16));
+            let w = parent.freereg();
+            parent.e2(Opcode::LdaFunction, w, id as u16);
+            parent.produced(w);
             // SetMutableBinding: function declarations are hoisted, so the
             // binding already exists in the function environment (a `Var` slot
             // pre-initialized to `undefined` by `build_locals`). The declaration
             // statement assigns the function value over it — SetMutableBinding,
             // not InitializeBinding (which is one-shot and would reject the
             // already-initialized slot).
-            parent.emit(Instruction::new(Opcode::StaLocal, slot));
+            parent.e2(Opcode::StaLocal, slot, w);
+            parent.free_to(w);
         }
     }
 }
@@ -857,7 +899,7 @@ pub(crate) fn is_lexical_block_function(function: &FunctionDecl, strict: bool) -
 /// textually earlier reference sees the initialized function binding.
 pub(crate) fn compile_block_function_initializers(
     items: &[js_syntax::ast::ProgramItem],
-    function: &mut BytecodeFunction,
+    function: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     let strict = ctx.current_strict();
@@ -889,14 +931,17 @@ pub(crate) fn compile_block_function_initializers(
             ctx,
         );
         let slot = ctx.declare_lexical(function, name);
-        function.emit(Instruction::new(Opcode::LdaFunction, id as u16));
-        function.emit(Instruction::new(Opcode::InitLocal, slot));
+        let w = function.freereg();
+        function.e2(Opcode::LdaFunction, w, id as u16);
+        function.produced(w);
+        function.e2(Opcode::InitLocal, slot, w);
+        function.free_to(w);
         ctx.preinitialized_block_functions.insert(declaration.span);
     }
 }
 
 /// Compile a function body (a `Vec<Stmt>`).
-pub(crate) fn compile_stmt_list_body(body: &[Stmt], func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+pub(crate) fn compile_stmt_list_body(body: &[Stmt], func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     let items: Vec<_> = body
         .iter()
         .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
@@ -908,7 +953,7 @@ pub(crate) fn compile_stmt_list_body(body: &[Stmt], func: &mut BytecodeFunction,
 /// been instantiated by `compile_direct_function_initializers`.
 pub(crate) fn compile_function_stmt_list_body(
     body: &[Stmt],
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     let items: Vec<_> = body
@@ -973,23 +1018,29 @@ pub(crate) fn extract_literal_import_attributes(options: Option<&Expr>) -> Optio
 
 /// Compile `try { B } catch(e?) { C } finally? { F }`.
 ///
-/// Emits a `TryBegin` referencing a handler spec (catch_pc + finally_pc,
-/// backpatched), the try body, a `TryEnd` on normal exit, the catch clause,
-/// and (if present) a finally block ending in `FinallyEnd`.
+/// Emits a `TryBegin` referencing a handler spec (catch_pc + finally_pc +
+/// catch_reg, backpatched), the try body, a `TryEnd` on normal exit, the catch
+/// clause, and (if present) a finally block ending in `FinallyEnd`.
+///
+/// 寄存器布局：`catch_reg` = try 入口水位（`try_entry`）。VM 派发异常时把
+/// thrown 值写进 `r[try_entry]` 再跳 catch_pc，catch 体的 pattern 绑定按
+/// "值在 r[freereg-1] 被消费"契约直接吃它（无 param 则编译期直接不呈现）。
+/// finally 的 saved completion 钉在一个寄存器上（旧版为 fresh_temp 局部）。
 pub(crate) fn compile_try(
     block: &js_syntax::ast::stmt::TryBlock,
     handler: Option<&js_syntax::ast::stmt::CatchClause>,
     finalizer: Option<&Vec<Stmt>>,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     // TryStatement always applies UpdateEmpty(..., undefined), unlike a plain
     // BlockStatement whose empty completion preserves the surrounding
     // StatementList value.
-    func.emit_bare(Opcode::SetCompletionUndefined);
+    func.e0(Opcode::SetCompletionUndefined);
     let spec_idx = func.handlers.len() as u16;
     func.handlers.push(crate::module::HandlerSpec::default());
-    func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+    let try_entry = func.freereg();
+    func.e2(Opcode::TryBegin, spec_idx, 0);
     ctx.handler_depth += 1;
     // Try body. This is a lexical BLOCK: a `let`/`const` declared here gets a
     // fresh binding (RenewLocal) exactly like `Stmt::Block`, so a module-level
@@ -1005,7 +1056,7 @@ pub(crate) fn compile_try(
     collect_scope_lexical(&items, &mut try_lexical, true, ctx.current_strict());
     ctx.enter_block_in_func(func, &try_lexical);
     compile_block(&items, func, ctx, false);
-    func.emit_bare(Opcode::TryEnd); // normal try exit → pop handler
+    func.e0(Opcode::TryEnd); // normal try exit → pop handler
     ctx.handler_depth -= 1;
     let jmp_past_catch = emit_placeholder(func, Opcode::Jump);
     ctx.leave_block(func);
@@ -1016,10 +1067,11 @@ pub(crate) fn compile_try(
         if let Some(h) = handler {
             // CatchClauseEvaluation starts a fresh completion value; an empty
             // catch must not retain an expression evaluated before the throw.
-            func.emit_bare(Opcode::SetCompletionUndefined);
-            // The thrown value is on the stack. CatchClauseEvaluation creates
-            // a parameter Environment Record first, initializes the pattern in
-            // that record, then evaluates the catch Block in a distinct nested
+            func.e0(Opcode::SetCompletionUndefined);
+            // The thrown value is in `r[try_entry]` (VM wrote it via
+            // catch_reg). CatchClauseEvaluation creates a parameter
+            // Environment Record first, initializes the pattern in that
+            // record, then evaluates the catch Block in a distinct nested
             // lexical environment. Keeping these scopes separate matters when
             // a parameter initializer and the body both close over a
             // same-named outer/body binding.
@@ -1043,8 +1095,13 @@ pub(crate) fn compile_try(
                 ctx.handler_depth += 1;
             }
             match &h.param {
-                Some(p) => lower_pattern(p, PatternMode::InitializeBinding, func, ctx),
-                None => func.emit_bare(Opcode::Pop),
+                // 值在 r[freereg-1] 被消费：先把 thrown 呈现为"栈顶"。
+                Some(p) => {
+                    func.produced(try_entry);
+                    lower_pattern(p, PatternMode::InitializeBinding, func, ctx);
+                }
+                // 无 param：旧栈机的 Pop 消失——值直接不呈现。
+                None => {}
             }
 
             let mut catch_body_lexical = Vec::new();
@@ -1061,7 +1118,7 @@ pub(crate) fn compile_try(
             // catch body runs. Normal completion pops it before entering the
             // finalizer; abrupt completion consumes it in the VM.
             if finalizer.is_some() {
-                func.emit_bare(Opcode::TryEnd);
+                func.e0(Opcode::TryEnd);
                 ctx.handler_depth -= 1;
             }
             ctx.leave_block(func);
@@ -1077,11 +1134,13 @@ pub(crate) fn compile_try(
     if let Some(fin) = finalizer {
         // A normally-completing finally is discarded and the preceding try /
         // catch completion is restored. An abrupt exit skips the restore and
-        // therefore carries the finalizer's own UpdateEmpty value.
-        let saved_completion = fresh_temp(func, "finally-completion");
-        func.emit_bare(Opcode::LoadCompletionValue);
-        func.emit(Instruction::new(Opcode::StaLocal, saved_completion));
-        func.emit_bare(Opcode::SetCompletionUndefined);
+        // therefore carries the finalizer's own UpdateEmpty value. The saved
+        // completion is pinned in a register (function-scoped — the finalizer's
+        // block frame does not shadow it).
+        let saved = func.freereg();
+        func.e1(Opcode::LoadCompletionValue, saved);
+        func.produced(saved);
+        func.e0(Opcode::SetCompletionUndefined);
         let items: Vec<_> = fin
             .iter()
             .map(|s| js_syntax::ast::ProgramItem::Stmt(s.clone()))
@@ -1090,9 +1149,9 @@ pub(crate) fn compile_try(
         collect_scope_lexical(&items, &mut fin_lexical, true, ctx.current_strict());
         ctx.enter_block_in_func(func, &fin_lexical);
         compile_block(&items, func, ctx, false);
-        func.emit(Instruction::new(Opcode::LdaLocal, saved_completion));
-        func.emit_bare(Opcode::SetCompletionValue);
-        func.emit_bare(Opcode::FinallyEnd);
+        func.e1(Opcode::SetCompletionValue, saved);
+        func.free_to(saved);
+        func.e0(Opcode::FinallyEnd);
         ctx.leave_block(func);
     }
     let end = func.here();
@@ -1106,6 +1165,7 @@ pub(crate) fn compile_try(
         } else {
             None
         },
+        catch_reg: try_entry,
     };
     let _ = end;
 }
@@ -1129,7 +1189,7 @@ pub(crate) fn for_target_pat(left: &ForTarget) -> &Pat {
 
 /// The `AddDisposableResource` operand for a `for...of`/`for...in` target that
 /// is a `using`/`await using` declaration: `0` = sync (`using`), `1` = async
-/// (`await using`). `None` for an ordinary (`let`/`const`/`var`/pattern) target,
+/// (`await using`). `None` for an ordinary (`let`/`const`/var`/pattern`) target,
 /// which records no resource.
 pub(crate) fn for_target_using_operand(target: &ForTarget) -> Option<u16> {
     match target {
@@ -1151,7 +1211,10 @@ pub(crate) fn for_target_is_using(target: &ForTarget) -> bool {
     for_target_using_operand(target).is_some()
 }
 
-pub(crate) fn assign_for_target(target: &ForTarget, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+/// Bind the per-iteration value. Contract: the iteration value sits in
+/// `r[freereg-1]` on entry and is CONSUMED (freereg -= 1) by the pattern
+/// lowering below.
+pub(crate) fn assign_for_target(target: &ForTarget, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     // Per-iteration fresh binding (P0-1 entry-renew model). The head's lexical
     // slot's cell was minted at scope ENTRY (by `enter_block_in_func`'s entry-
     // renew) for the FIRST iteration; each SUBSEQUENT iteration must mint its
@@ -1163,26 +1226,26 @@ pub(crate) fn assign_for_target(target: &ForTarget, func: &mut BytecodeFunction,
     // renew; the head slots are this loop's responsibility.)
     if let ForTarget::Var(boxed) = target {
         for (slot, kind) in collect_for_lexical_slots(boxed.as_ref(), ctx) {
-            func.emit(Instruction::new(
-                Opcode::RenewLocal,
-                crate::pack_renew_local(slot, kind),
-            ));
+            func.e2(Opcode::RenewLocal, slot, kind.as_u8() as u16);
         }
     }
     // A `for (using x of ...)` / `for (using x in ...)` target records the
     // iterated value in the per-iteration disposable scope (the caller must have
-    // entered one) before binding it. `AddDisposableResource` reads the value on
-    // top of the stack without consuming it; `lower_pattern` then binds it.
-    if let Some(operand) = for_target_using_operand(target) {
-        func.emit(Instruction::new(Opcode::AddDisposableResource, operand));
+    // entered one) before binding it. `AddDisposableResource` reads the value in
+    // r[freereg-1] without consuming it (a=src, b: 0=sync 1=async);
+    // `lower_pattern` then binds it.
+    if let Some(kind) = for_target_using_operand(target) {
+        let w = func.freereg() - 1;
+        func.e2(Opcode::AddDisposableResource, w, kind);
     }
     // Annex B web-compat (`for (f() in o)`): evaluate the call for its side
     // effects, discard the value, throw ReferenceError. Reached once per
     // iteration, before the first enumerated key would be bound.
     if let ForTarget::Call(expr) = target {
-        compile_expr(expr, func, ctx);
-        func.emit_bare(Opcode::Pop);
-        func.emit_bare(Opcode::ThrowCallTarget);
+        let w = func.freereg();
+        compile_expr(expr, func, ctx); // value@r_w（ callee 已运行）
+        func.e1(Opcode::ThrowCallTarget, w);
+        func.free_to(w);
         return;
     }
     match target {
@@ -1209,16 +1272,20 @@ pub(crate) fn assign_for_target(target: &ForTarget, func: &mut BytecodeFunction,
 /// route through an `IterClose` sequence (a non-exhausted iterator is closed
 /// exactly once); a throw inside the body is caught, the iterator is closed,
 /// and the original exception is re-raised. `for-in` still uses ObjectKeys.
+///
+/// 寄存器布局（钉住，跨回边/TryBegin 存活）：`iter@base`（GetIterator 覆写
+/// iterable 槽）、`step@base+1`（IterStep 的 result|false，IterValue 的 value
+/// 覆写同槽）。迭代值由 `assign_for_target` 消费 step 槽。
 pub(crate) fn compile_for_of(
     left: &ForTarget,
     right: &Expr,
     body: &Stmt,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     target_labels: &[String],
     is_async: bool,
 ) {
-    func.emit_bare(Opcode::SetCompletionUndefined);
+    func.e0(Opcode::SetCompletionUndefined);
     // The whole `for (let x of ...)` is one lexical block. Pre-allocate the
     // head's lexical loop-variable bindings and entry-renew their cells so a
     // forward-capturing closure in the body shares the slot with the per-
@@ -1249,50 +1316,47 @@ pub(crate) fn compile_for_of(
             }
         }
     }
-    // Each syntactic loop owns a distinct iterator-record slot. Interning a
-    // fixed synthetic name aliases nested for-of loops, so the inner loop
-    // overwrites the outer record and prematurely exhausts it.
-    let iter = fresh_temp(func, "forof-iter");
     // ITER = GetIterator(right)  (async hint for `for await`)
-    compile_expr(right, func, ctx);
-    func.emit_bare(if is_async {
-        Opcode::GetAsyncIterator
-    } else {
-        Opcode::GetIterator
-    });
-    func.emit(Instruction::new(Opcode::StaLocal, iter));
+    let base = func.freereg();
+    compile_expr(right, func, ctx); // iterable@base
+    let iter = base;
+    func.e2(
+        if is_async {
+            Opcode::GetAsyncIterator
+        } else {
+            Opcode::GetIterator
+        },
+        iter,
+        base,
+    ); // iterator record 覆写 iterable 槽
+    let step = func.reserve(1); // step@base+1（produced）
 
     let start = func.here();
     // IteratorStep: false means [[Done]] (no further next() calls). For
     // `for await` the step is `await iter.next()` then validate + read `done`.
-    let step = fresh_temp(func, "forof-step");
     if is_async {
-        func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iterRecord]
-        func.emit_bare(Opcode::AsyncIterNext); // [nextRaw]
-        func.emit_bare(Opcode::Await); // [nextResult]
-        func.emit(Instruction::new(Opcode::StaLocal, step)); // []
-        func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iterRecord]
-        func.emit(Instruction::new(Opcode::LdaLocal, step)); // [iterRecord, result]
-        func.emit_bare(Opcode::AsyncIterComplete); // [result | false]
+        func.e2(Opcode::AsyncIterNext, step, iter); // promise@step
+        func.e2(Opcode::Await, step, step); // awaited result 覆写
+        func.e3(Opcode::AsyncIterComplete, step, iter, step); // result|false 覆写
     } else {
-        func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iter]
-        func.emit_bare(Opcode::IterStep); // [result | false]
+        func.e2(Opcode::IterStep, step, iter); // result|false@step
     }
-    func.emit(Instruction::new(Opcode::StaLocal, step)); // []
-    func.emit(Instruction::new(Opcode::LdaLocal, step)); // [result | false]
-                                                         // JumpIfFalse pops its operand; reload the saved result below.
-    let jmp_end = emit_placeholder(func, Opcode::JumpIfFalse); // []
+    // JumpIfFalse reads `step` without consuming it (false = exhausted).
+    let jmp_end = emit_jump_placeholder(func, Opcode::JumpIfFalse, step);
 
     // target = IteratorValue(result)
-    // IterValue new contract: [iterRecord, result] -> [value]. Carries the
-    // iterator record so a value-getter abrupt can mark `[[Done]]` true.
-    func.emit(Instruction::new(Opcode::LdaLocal, iter)); // [iterRecord]
-    func.emit(Instruction::new(Opcode::LdaLocal, step)); // [iterRecord, result]
-    func.emit_bare(if is_async {
-        Opcode::AsyncIterValue
-    } else {
-        Opcode::IterValue
-    }); // [value]
+    // IterValue new contract: (dst, record, result) — carries the iterator
+    // record so a value-getter abrupt can mark `[[Done]]` true.
+    func.e3(
+        if is_async {
+            Opcode::AsyncIterValue
+        } else {
+            Opcode::IterValue
+        },
+        step,
+        iter,
+        step,
+    ); // value 覆写 step 槽
 
     if for_target_is_using(left) {
         // `for (using x of ...)` / `for (await using x of ...)`: each iteration's
@@ -1310,10 +1374,10 @@ pub(crate) fn compile_for_of(
         let spec_idx = func.handlers.len() as u16;
         func.handlers.push(crate::module::HandlerSpec::default());
         ctx.dispose_depth += 1;
-        func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+        func.e2(Opcode::TryBegin, spec_idx, 0);
         ctx.handler_depth += 1;
-        func.emit_bare(Opcode::EnterDisposableScope); // iteration scope
-        assign_for_target(left, func, ctx); // [value] → AddDisposableResource + bind
+        func.e0(Opcode::EnterDisposableScope); // iteration scope
+        assign_for_target(left, func, ctx); // value@step → AddDisposableResource + bind（消费）
 
         ctx.push_loop(target_labels, true);
         compile_stmt(body, func, ctx, false);
@@ -1324,36 +1388,40 @@ pub(crate) fn compile_for_of(
         // throwing disposer does not re-enter the still-active handler and hit an
         // already-popped scope.
         let continue_target = func.here();
-        func.emit_bare(Opcode::TryEnd);
-        func.emit_bare(Opcode::DisposeResources);
+        func.e0(Opcode::TryEnd);
+        func.e0(Opcode::DisposeResources);
         emit_jump(func, Opcode::Jump, start);
 
         // `break`: pop the iteration handler, dispose this iteration's resources,
         // then close the iterator (resource disposal precedes IteratorClose per
         // spec).
         let break_target = func.here();
-        func.emit_bare(Opcode::TryEnd);
-        func.emit_bare(Opcode::DisposeResources);
-        func.emit(Instruction::new(Opcode::LdaLocal, iter));
-        func.emit_bare(if is_async {
-            Opcode::AsyncIterClose
-        } else {
-            Opcode::IterClose
-        });
+        func.e0(Opcode::TryEnd);
+        func.e0(Opcode::DisposeResources);
+        func.e1(
+            if is_async {
+                Opcode::AsyncIterClose
+            } else {
+                Opcode::IterClose
+            },
+            iter,
+        );
         let break_exit = emit_placeholder(func, Opcode::Jump);
 
         // Finally (body threw / returned): the VM enters with a pending
         // completion; dispose this iteration's resources, close the iterator,
         // then `FinallyEnd` re-raises / completes the return.
         let finally_pc = func.here();
-        func.emit_bare(Opcode::DisposeResources);
-        func.emit(Instruction::new(Opcode::LdaLocal, iter));
-        func.emit_bare(if is_async {
-            Opcode::AsyncIterClose
-        } else {
-            Opcode::IterClose
-        });
-        func.emit_bare(Opcode::FinallyEnd);
+        func.e0(Opcode::DisposeResources);
+        func.e1(
+            if is_async {
+                Opcode::AsyncIterClose
+            } else {
+                Opcode::IterClose
+            },
+            iter,
+        );
+        func.e0(Opcode::FinallyEnd);
 
         let end = func.here();
         patch(func, break_exit, end);
@@ -1363,8 +1431,10 @@ pub(crate) fn compile_for_of(
         func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
             catch_pc: None,
             finally_pc: Some(finally_pc),
+            catch_reg: 0,
         };
         ctx.dispose_depth -= 1;
+        func.free_to(base);
         ctx.leave_block(func);
         return;
     }
@@ -1374,9 +1444,9 @@ pub(crate) fn compile_for_of(
     // iterator before propagating, just like an abrupt completion in the body.
     let spec_idx = func.handlers.len() as u16;
     func.handlers.push(crate::module::HandlerSpec::default());
-    func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+    func.e2(Opcode::TryBegin, spec_idx, 0);
     ctx.handler_depth += 1;
-    assign_for_target(left, func, ctx);
+    assign_for_target(left, func, ctx); // 消费 value@step
     ctx.push_loop(target_labels, true);
     compile_stmt(body, func, ctx, false);
 
@@ -1385,7 +1455,7 @@ pub(crate) fn compile_for_of(
     // break/return/throw close it (ForIn/OfBodyEvaluation). Using TryEnd rather
     // than a finally dispatch means a body throw does not land here.
     let continue_target = func.here();
-    func.emit_bare(Opcode::TryEnd);
+    func.e0(Opcode::TryEnd);
     emit_jump(func, Opcode::Jump, start);
 
     // `break`: pop the handler, close the iterator (normal completion), then
@@ -1393,30 +1463,34 @@ pub(crate) fn compile_for_of(
     // VM auto-pops a handler only when dispatching an exception to finally. A
     // `for await` close must AWAIT `return()` — use `AsyncIterClose`.
     let break_target = func.here();
-    func.emit_bare(Opcode::TryEnd);
-    func.emit(Instruction::new(Opcode::LdaLocal, iter));
-    func.emit_bare(if is_async {
-        Opcode::AsyncIterClose
-    } else {
-        Opcode::IterClose
-    });
+    func.e0(Opcode::TryEnd);
+    func.e1(
+        if is_async {
+            Opcode::AsyncIterClose
+        } else {
+            Opcode::IterClose
+        },
+        iter,
+    );
     let break_exit = emit_placeholder(func, Opcode::Jump);
 
     // Finally (body threw): the VM enters with `completion = Some(Throw(thrown))`
-    // and the thrown value is NOT on the operand stack. Close the iterator. The
-    // close observes the pending throw and suppresses any error raised by
+    // held in the frame (NOT in a register). Close the iterator. The close
+    // observes the pending throw and suppresses any error raised by
     // `return()` so the original exception wins (IteratorClose precedence) —
     // then `FinallyEnd` re-raises the original throw. A `for await` close
     // AWAITS `return()` first (`AsyncIterClose`), carrying the original Throw
     // completion so a rejected `return()` cannot override it.
     let finally_pc = func.here();
-    func.emit(Instruction::new(Opcode::LdaLocal, iter));
-    func.emit_bare(if is_async {
-        Opcode::AsyncIterClose
-    } else {
-        Opcode::IterClose
-    });
-    func.emit_bare(Opcode::FinallyEnd);
+    func.e1(
+        if is_async {
+            Opcode::AsyncIterClose
+        } else {
+            Opcode::IterClose
+        },
+        iter,
+    );
+    func.e0(Opcode::FinallyEnd);
 
     // Real loop exit. Reached by iterator exhaustion (jmp_end — handler never
     // pushed, iterator already [[Done]]) and by `break` via break_target (which
@@ -1429,22 +1503,29 @@ pub(crate) fn compile_for_of(
     func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
         catch_pc: None,
         finally_pc: Some(finally_pc),
+        catch_reg: 0,
     };
 
     // On normal/done exit the iterator is already exhausted, so no extra close.
+    func.free_to(base);
     ctx.leave_block(func);
 }
 
 /// Lower `for (target in obj) body` over object/array string keys.
+///
+/// 寄存器布局（钉住）：`object@base`（枚举对象，`in` 活性重检查用）、
+/// `src@base+1`（ObjectKeys 快照数组）、`len@base+2`、`idx@base+3`、
+/// `key@base+4`（每迭代的枚举键，交给 `assign_for_target` 消费）。比较与
+/// `in` 的瞬时结果从 `freereg` 分配（key 被消费后复用其槽）。
 pub(crate) fn compile_for_in(
     left: &ForTarget,
     right: &Expr,
     body: &Stmt,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     target_labels: &[String],
 ) {
-    func.emit_bare(Opcode::SetCompletionUndefined);
+    func.e0(Opcode::SetCompletionUndefined);
     // `for (let x in ...)` shares the per-iteration rationale documented on
     // `compile_for_of`: the head's lexical slot is renewed explicitly before
     // each iteration's binding init. Pre-allocate the head's lexical loop-
@@ -1470,11 +1551,12 @@ pub(crate) fn compile_for_in(
             }
         }
     }
-    let object = fresh_temp(func, "forin-object");
-    let src = fresh_temp(func, "forin-src");
-    let idx = fresh_temp(func, "forin-idx");
-    let len = fresh_temp(func, "forin-len");
-    let key = fresh_temp(func, "forin-key");
+    let base = func.reserve(5);
+    let object = base;
+    let src = base + 1;
+    let len = base + 2;
+    let idx = base + 3;
+    let key = base + 4;
     // Annex B (B.3.7) sloppy `for (var a = init in obj)`: the initializer runs
     // exactly once, BEFORE the enumerated expression is evaluated, assigning
     // over the hoisted `var` binding (which each enumerated key then replaces).
@@ -1482,49 +1564,43 @@ pub(crate) fn compile_for_in(
         if let Decl::Var { declarations, .. } = boxed.as_ref() {
             for d in declarations {
                 if let Some(init) = &d.init {
+                    let w = func.freereg();
                     compile_expr(init, func, ctx);
                     let mut names = Vec::new();
                     collect_pat_bindings(&d.name, &mut names);
                     for name in names {
                         let slot = ctx.declare_local(func, &name);
-                        func.emit(Instruction::new(Opcode::StaLocal, slot));
+                        func.e2(Opcode::StaLocal, slot, w);
                     }
+                    func.free_to(w);
                 }
             }
         }
     }
-    compile_expr(right, func, ctx);
-    func.emit_bare(Opcode::Dup);
-    func.emit(Instruction::new(Opcode::StaLocal, object));
-    func.emit_bare(Opcode::ObjectKeys);
-    func.emit(Instruction::new(Opcode::StaLocal, src));
-    func.emit(Instruction::new(Opcode::LdaLocal, src));
-    let k = ctx.constants.intern_str("length");
-    func.emit(Instruction::new(Opcode::LdaConst, k));
-    let ic = func.alloc_ic();
-    func.emit(Instruction::new(Opcode::GetProp, ic));
-    func.emit(Instruction::new(Opcode::StaLocal, len));
+    compile_expr(right, func, ctx); // expr@object
+    func.e2(Opcode::ObjectKeys, src, object); // key 快照数组@src（object 保留）
+    let len_k = ctx.constants.intern_str("length");
+    func.e3(Opcode::GetNamedProp, len, src, len_k); // len = src.length
     let zero = ctx.constants.intern_int(0);
-    func.emit(Instruction::new(Opcode::LdaConst, zero));
-    func.emit(Instruction::new(Opcode::StaLocal, idx));
+    func.e2(Opcode::LdaConst, idx, zero);
     let start = func.here();
-    func.emit(Instruction::new(Opcode::LdaLocal, idx));
-    func.emit(Instruction::new(Opcode::LdaLocal, len));
-    func.emit_bare(Opcode::Ge);
-    let jmp_end = emit_placeholder(func, Opcode::JumpIfTrue);
-    func.emit(Instruction::new(Opcode::LdaLocal, src));
-    func.emit(Instruction::new(Opcode::LdaLocal, idx));
-    let ic = func.alloc_ic();
-    func.emit(Instruction::new(Opcode::GetProp, ic));
-    func.emit(Instruction::new(Opcode::StaLocal, key));
+    // idx >= len → exhausted?
+    let tmp = func.freereg();
+    func.e3(Opcode::Ge, tmp, idx, len);
+    func.produced(tmp);
+    let jmp_end = emit_jump_placeholder(func, Opcode::JumpIfTrue, tmp);
+    func.free_to(tmp);
+    // key = src[idx]
+    func.e3(Opcode::GetProp, key, src, idx);
     // EnumerateObjectProperties snapshots candidate keys, but a property
     // deleted before its turn must not be yielded. Recheck the live object
     // (including its current prototype chain) immediately before binding.
-    func.emit(Instruction::new(Opcode::LdaLocal, key));
-    func.emit(Instruction::new(Opcode::LdaLocal, object));
-    func.emit_bare(Opcode::In);
-    let jmp_deleted = emit_placeholder(func, Opcode::JumpIfFalse);
-    func.emit(Instruction::new(Opcode::LdaLocal, key));
+    let tmp = func.freereg();
+    func.e3(Opcode::In, tmp, object, key);
+    func.produced(tmp);
+    let jmp_deleted = emit_jump_placeholder(func, Opcode::JumpIfFalse, tmp);
+    func.free_to(tmp);
+    // 此刻 key@freereg-1 呈现给 assign_for_target。
 
     if for_target_is_using(left) {
         // `for (using x in ...)`: per-iteration disposable scope, disposed on
@@ -1534,37 +1610,37 @@ pub(crate) fn compile_for_in(
         let spec_idx = func.handlers.len() as u16;
         func.handlers.push(crate::module::HandlerSpec::default());
         ctx.dispose_depth += 1;
-        func.emit(Instruction::new(Opcode::TryBegin, spec_idx));
+        func.e2(Opcode::TryBegin, spec_idx, 0);
         ctx.handler_depth += 1;
-        func.emit_bare(Opcode::EnterDisposableScope);
+        func.e0(Opcode::EnterDisposableScope);
         assign_for_target(left, func, ctx);
 
         ctx.push_loop(target_labels, true);
         compile_stmt(body, func, ctx, false);
         let continue_target = func.here();
-        func.emit_bare(Opcode::TryEnd);
-        func.emit_bare(Opcode::DisposeResources);
+        func.e0(Opcode::TryEnd);
+        func.e0(Opcode::DisposeResources);
         // A deleted snapshot key never entered the per-iteration disposable
         // scope, so it must skip the close sequence and continue at the
         // shared index update.
         let update_target = func.here();
         patch(func, jmp_deleted, update_target);
         // Advance the index.
+        let w = func.freereg();
         let one = ctx.constants.intern_int(1);
-        func.emit(Instruction::new(Opcode::LdaLocal, idx));
-        func.emit(Instruction::new(Opcode::LdaConst, one));
-        func.emit_bare(Opcode::Add);
-        func.emit(Instruction::new(Opcode::StaLocal, idx));
+        func.e2(Opcode::LdaConst, w, one);
+        func.e3(Opcode::Add, idx, idx, w);
+        func.free_to(w);
         emit_jump(func, Opcode::Jump, start);
 
         let break_target = func.here();
-        func.emit_bare(Opcode::TryEnd);
-        func.emit_bare(Opcode::DisposeResources);
+        func.e0(Opcode::TryEnd);
+        func.e0(Opcode::DisposeResources);
         let break_exit = emit_placeholder(func, Opcode::Jump);
 
         let finally_pc = func.here();
-        func.emit_bare(Opcode::DisposeResources);
-        func.emit_bare(Opcode::FinallyEnd);
+        func.e0(Opcode::DisposeResources);
+        func.e0(Opcode::FinallyEnd);
 
         let end = func.here();
         patch(func, break_exit, end);
@@ -1574,8 +1650,10 @@ pub(crate) fn compile_for_in(
         func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
             catch_pc: None,
             finally_pc: Some(finally_pc),
+            catch_reg: 0,
         };
         ctx.dispose_depth -= 1;
+        func.free_to(base);
         ctx.leave_block(func);
         return;
     }
@@ -1585,14 +1663,15 @@ pub(crate) fn compile_for_in(
     compile_stmt(body, func, ctx, false);
     let update_target = func.here();
     patch(func, jmp_deleted, update_target);
+    let w = func.freereg();
     let one = ctx.constants.intern_int(1);
-    func.emit(Instruction::new(Opcode::LdaLocal, idx));
-    func.emit(Instruction::new(Opcode::LdaConst, one));
-    func.emit_bare(Opcode::Add);
-    func.emit(Instruction::new(Opcode::StaLocal, idx));
+    func.e2(Opcode::LdaConst, w, one);
+    func.e3(Opcode::Add, idx, idx, w);
+    func.free_to(w);
     emit_jump(func, Opcode::Jump, start);
     let end = func.here();
     ctx.pop_loop(func, end, update_target);
     patch(func, jmp_end, end);
+    func.free_to(base);
     ctx.leave_block(func);
 }

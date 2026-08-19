@@ -1,4 +1,25 @@
 //! 表达式编译域：compile_expr 巨型 match（整体挪不拆）+ 调用/可选链/命名求值/字面量/模板/二元删除更新与赋值目标系列（阶段 5 从原 compiler.rs 机械搬出）
+//!
+//! 阶段 10 寄存器化：`compile_expr` 契约 = 结果落 `r[freereg]`、返回时
+//! freereg+1（子表达式在消费点覆写同槽）。关键惯用法：
+//!
+//! - **短路 `&&`/`||`/`??`**：lhs@w，`JumpIf*`（读不消耗）b=w，rhs 前
+//!   `free_to(w)` 使其覆写 w —— 两分支同寄存器，无 Dup/Pop。
+//! - **调用 staging**：`[callee, args...]`/`[this, callee, args...]` 连续
+//!   借用调用者寄存器区；dst 覆写首槽。
+//! - **PreparedAssignmentTarget**：object/key/base 字段从 temp 局部改为
+//!   **钉住寄存器**（prepare 时求值落位，跨 RHS 副作用存活）；
+//!   `put_prepared_assignment` 读 `r[freereg-1]` 的值**不消耗**（赋值表达
+//!   式值语义）。复合赋值的 key 转换走 PrepareMemberRef/GetMemberRef/LdaRefKey
+//!   三段（用户 ToPropertyKey 恰一次跨 get+set）。
+//! - **可选链**：链值槽动态推进——Member 步产 `v+1`（保留 v 作 this），
+//!   Call 的 dst 落 `v+1`；尾节点统一结果槽由编译器回传，短路路径在
+//!   结果槽 `LdaUndefined`。
+//! - **super 调用专用序列**：this@P → superbase@P+1 → key@P+2 →
+//!   `GetSuperProp dst=P+1`（覆写 superbase 作 callee）→ `free_to(P+2)` →
+//!   args 从 P+2 连续 staging。
+
+
 
 
 
@@ -6,7 +27,7 @@ use super::*;
 
 
 
-pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     let start_pc = func.code.len();
     match expr {
         Expr::Lit(lit) => compile_lit(lit, func, ctx),
@@ -16,51 +37,56 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
             js_syntax::ast::op::UnaryOp::Delete => compile_delete(arg, func, ctx),
             js_syntax::ast::op::UnaryOp::Typeof => compile_typeof(arg, func, ctx),
             _ => {
-                compile_expr(arg, func, ctx);
-                func.emit_bare(
-                    Opcode::for_unaryop(*op).expect("non-delete unary opcode must lower"),
-                );
+                let w = func.freereg();
+                compile_expr(arg, func, ctx); // arg@w
+                func.e2(
+                    crate::reg::for_unaryop(*op).expect("non-delete unary opcode must lower"),
+                    w,
+                    w,
+                ); // 覆写
             }
         },
         Expr::Binary {
             op, left, right, ..
         } => {
-            compile_expr(left, func, ctx);
-            compile_expr(right, func, ctx);
-            emit_binop(*op, func);
+            let w = func.freereg();
+            compile_expr(left, func, ctx); // lhs@w
+            compile_expr(right, func, ctx); // rhs@w+1
+            emit_binop(*op, w, func); // dst 覆写 lhs 槽，free_to(w+1)
         }
         Expr::PrivateIn {
             name, right, span, ..
         } => {
-            compile_expr(right, func, ctx);
+            let w = func.freereg();
+            compile_expr(right, func, ctx); // rhs@w
             let private = ctx.private_name_constant(name, *span);
-            func.emit(Instruction::new(Opcode::PrivateIn, private));
+            func.e3(Opcode::PrivateIn, w, w, private); // a=dst, b=obj, c=const
         }
         Expr::Logical {
             op, left, right, ..
         } => {
             // Short-circuit. `a && b`: if a falsy, result is a; else b.
-            // JumpIf* pops the test, so Dup first to retain `a` as the result
-            // on the taken branch.
-            compile_expr(left, func, ctx);
-            func.emit_bare(Opcode::Dup);
+            // JumpIf* READS without consuming, and the rhs is compiled to
+            // OVERWRITE the lhs slot — both branches leave the result in r_w.
+            let w = func.freereg();
+            compile_expr(left, func, ctx); // lhs@w
             if *op == BinOp::NullishCoal {
-                let rhs = emit_placeholder(func, Opcode::JumpIfNullish);
+                // `??`: lhs nullish → result is lhs (stays in r_w); else rhs.
+                let rhs = emit_jump_placeholder(func, Opcode::JumpIfNullish, w);
                 let done = emit_placeholder(func, Opcode::Jump);
                 patch(func, rhs, func.here());
-                func.emit_bare(Opcode::Pop);
+                func.free_to(w); // rhs 覆写 w
                 compile_expr(right, func, ctx);
                 patch(func, done, func.here());
                 func.annotate_since(start_pc, expr.span());
                 return;
             }
             let jmp = match op {
-                BinOp::And => emit_placeholder(func, Opcode::JumpIfFalse),
-                BinOp::Or => emit_placeholder(func, Opcode::JumpIfTrue),
+                BinOp::And => emit_jump_placeholder(func, Opcode::JumpIfFalse, w),
+                BinOp::Or => emit_jump_placeholder(func, Opcode::JumpIfTrue, w),
                 _ => unreachable!("logical expression has a logical operator"),
             };
-            // Fall-through (a had the "continue" truthiness): drop `a`, push `b`.
-            func.emit_bare(Opcode::Pop);
+            func.free_to(w); // rhs 覆写 w（跳转路径的 lhs 值就留在 w）
             compile_expr(right, func, ctx);
             patch(func, jmp, func.here());
         }
@@ -74,21 +100,30 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
             expressions,
             ..
         } => {
-            // Concatenate: quasi0, then for each (expr, quasi_i) push + Add.
+            // Concatenate: quasi0 seeds the accumulator register; each further
+            // quasi/expression lands in the scratch slot above it and Add folds
+            // it back down. acc@w, segment@w+1.
+            let w = func.freereg();
             let mut first = true;
             let mut exprs = expressions.iter();
             for (cooked, raw) in quasis {
                 let text = cooked.clone().unwrap_or_else(|| raw.clone());
                 let idx = ctx.constants.intern_str(text);
-                func.emit(Instruction::new(Opcode::LdaConst, idx));
-                if !first {
-                    func.emit_bare(Opcode::Add);
+                if first {
+                    func.e2(Opcode::LdaConst, w, idx);
+                    func.produced(w);
+                    first = false;
+                } else {
+                    func.e2(Opcode::LdaConst, w + 1, idx);
+                    func.produced(w + 1);
+                    func.e3(Opcode::Add, w, w, w + 1);
+                    func.free_to(w + 1);
                 }
-                first = false;
                 if let Some(e) = exprs.next() {
-                    compile_expr(e, func, ctx);
-                    func.emit_bare(Opcode::ToString);
-                    func.emit_bare(Opcode::Add);
+                    compile_expr(e, func, ctx); // segment@w+1
+                    func.e2(Opcode::ToString, w + 1, w + 1); // String hint（可观察顺序与 Add 的 Default hint 不同）
+                    func.e3(Opcode::Add, w, w, w + 1);
+                    func.free_to(w + 1);
                 }
             }
         }
@@ -103,7 +138,9 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                 .any(|e| matches!(e, ArrayExprElement::Spread(_)));
             let has_hole = elements.iter().any(|e| e.is_none());
             if !has_spread && !has_hole {
-                // Fast path: fixed element count, no holes.
+                // Fast path: elements staged in [base..base+count), NewArray
+                // overwrites the first element slot with the array.
+                let base = func.freereg();
                 let mut count = 0u16;
                 for el in elements.iter().flatten() {
                     if let ArrayExprElement::Expr(e) = el {
@@ -111,7 +148,8 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                         count += 1;
                     }
                 }
-                func.emit(Instruction::new(Opcode::NewArray, count));
+                func.e3(Opcode::NewArray, base, base, count);
+                func.free_to(base + 1);
                 func.annotate_since(start_pc, expr.span());
                 return;
             }
@@ -123,80 +161,90 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                 // `length` to the total slot count so trailing/interior holes
                 // are reflected correctly (ECMA-262 13.2.4.1 ArrayAccumulation:
                 // an elision increases the index without creating a property).
-                func.emit(Instruction::new(Opcode::NewArray, 0));
-                let arr_tmp = fresh_temp(func, "array-lit");
-                func.emit(Instruction::new(Opcode::StaLocal, arr_tmp));
+                // arr@base 钉住；value/key 瞬态于 base+1/base+2。
+                let base = func.freereg();
+                func.e3(Opcode::NewArray, base, base, 0);
+                func.produced(base);
                 for (i, el) in elements.iter().enumerate() {
                     if let Some(ArrayExprElement::Expr(e)) = el {
-                        compile_expr(e, func, ctx);
-                        func.emit(Instruction::new(Opcode::LdaLocal, arr_tmp));
+                        let v = func.freereg();
+                        compile_expr(e, func, ctx); // v@base+1
+                        let k = func.freereg(); // base+2
                         let idx = ctx.constants.intern_int(i as i32);
-                        func.emit(Instruction::new(Opcode::LdaConst, idx));
-                        let ic = func.alloc_ic();
-                        func.emit(Instruction::new(Opcode::SetProp, ic));
+                        func.e2(Opcode::LdaConst, k, idx);
+                        func.produced(k);
+                        func.e3(Opcode::SetProp, base, k, v); // a=obj,b=key,c=value
+                        func.free_to(v);
                     }
                 }
-                // Set `length` to the total slot count (SetProp stack order is
-                // [value, obj, key], so value goes on the stack first).
+                // Set `length` to the total slot count.
+                let v = func.freereg();
                 let total = ctx.constants.intern_int(elements.len() as i32);
-                func.emit(Instruction::new(Opcode::LdaConst, total));
-                func.emit(Instruction::new(Opcode::LdaLocal, arr_tmp));
+                func.e2(Opcode::LdaConst, v, total);
+                func.produced(v);
+                let k = func.freereg();
                 let len_key = ctx.constants.intern_str("length");
-                func.emit(Instruction::new(Opcode::LdaConst, len_key));
-                let ic = func.alloc_ic();
-                func.emit(Instruction::new(Opcode::SetProp, ic));
-                func.emit(Instruction::new(Opcode::LdaLocal, arr_tmp));
+                func.e2(Opcode::LdaConst, k, len_key);
+                func.produced(k);
+                func.e3(Opcode::SetProp, base, k, v);
+                func.free_to(base + 1); // 数组值保留@base
                 func.annotate_since(start_pc, expr.span());
                 return;
             }
-            // Spread path: build incrementally.
-            func.emit(Instruction::new(Opcode::NewArray, 0));
+            // Spread path: build incrementally. arr@base 钉住。
+            let base = func.freereg();
+            func.e3(Opcode::NewArray, base, base, 0);
+            func.produced(base);
             for el in elements.iter().flatten() {
                 match el {
                     ArrayExprElement::Expr(e) => {
-                        compile_expr(e, func, ctx);
-                        func.emit_bare(Opcode::ArrayPush);
+                        let w = func.freereg();
+                        compile_expr(e, func, ctx); // v@w
+                        func.e2(Opcode::ArrayPush, base, w);
+                        func.free_to(w);
                     }
                     ArrayExprElement::Spread(src) => {
                         // Drive the iterator protocol via the frozen IterStep /
-                        // IterValue opcodes (same as `for-of` and array patterns):
-                        // stage the step result in a temp because JumpIfFalse
-                        // pops, and feed `[iter, result]` to IterValue so a
-                        // value-getter abrupt can mark `[[Done]]`. Stack on
-                        // entry: [arr].
-                        compile_expr(src, func, ctx); // [arr, src]
-                        func.emit_bare(Opcode::GetIterator); // [arr, iter]
-                        let it = func.locals.intern("<spread-it>");
-                        let step = func.locals.intern("<spread-step>");
-                        func.emit(Instruction::new(Opcode::StaLocal, it)); // [arr]
+                        // IterValue opcodes (same as `for-of` and array
+                        // patterns): iter@base+1 / step@base+2 钉住跨回边，
+                        // value 覆写 step 槽后 ArrayPush。
+                        let iter = func.freereg();
+                        compile_expr(src, func, ctx); // src@iter
+                        func.e2(Opcode::GetIterator, iter, iter); // 覆写
+                        let step = func.reserve(1);
                         let ls = func.here();
-                        func.emit(Instruction::new(Opcode::LdaLocal, it)); // [arr, iter]
-                        func.emit_bare(Opcode::IterStep); // [arr, result | false]
-                        func.emit(Instruction::new(Opcode::StaLocal, step)); // [arr]
-                        func.emit(Instruction::new(Opcode::LdaLocal, step)); // [arr, r]
-                        let le = emit_placeholder(func, Opcode::JumpIfFalse); // [arr] (done)
-                        func.emit(Instruction::new(Opcode::LdaLocal, it)); // [arr, iter]
-                        func.emit(Instruction::new(Opcode::LdaLocal, step)); // [arr, iter, result]
-                        func.emit_bare(Opcode::IterValue); // [arr, value]
-                        func.emit_bare(Opcode::ArrayPush); // [arr]
+                        func.e2(Opcode::IterStep, step, iter); // result|false@step
+                        let le = emit_jump_placeholder(func, Opcode::JumpIfFalse, step);
+                        func.e3(Opcode::IterValue, step, iter, step); // value 覆写
+                        func.e2(Opcode::ArrayPush, base, step);
                         emit_jump(func, Opcode::Jump, ls);
-                        patch(func, le, func.here()); // [arr]
+                        patch(func, le, func.here());
+                        func.free_to(iter); // iter/step 释放
                     }
                 }
             }
+            func.free_to(base + 1); // 数组值保留@base
         }
         Expr::Object { props, .. } => {
-            func.emit_bare(Opcode::NewObject);
+            // obj@base 钉住；value/key 瞬态于其上。
+            let base = func.freereg();
+            func.e1(Opcode::NewObject, base);
+            func.produced(base);
             for p in props {
                 match &p.value {
                     ObjectPropValue::Spread(source) => {
-                        // Frozen CopyDataProperties contract: [target, source,
-                        // excluded] -> [target]. Object spread passes an empty
-                        // exclusion list (object rest is the only caller with
-                        // non-empty exclusions).
-                        compile_expr(source, func, ctx); // [target, source]
-                        func.emit(Instruction::new(Opcode::NewArray, 0)); // [target, source, []]
-                        func.emit_bare(Opcode::CopyDataProperties); // [target]
+                        // Frozen CopyDataProperties contract:
+                        // (dst, target, source, excluded) — dst overwrites
+                        // target. Object spread passes an empty exclusion list
+                        // (object rest is the only caller with non-empty
+                        // exclusions).
+                        let src = func.freereg();
+                        compile_expr(source, func, ctx); // src@base+1
+                        let ex = func.freereg(); // base+2
+                        func.e3(Opcode::NewArray, ex, ex, 0);
+                        func.produced(ex);
+                        func.e4(Opcode::CopyDataProperties, base, base, src, ex);
+                        func.free_to(src);
                     }
                     ObjectPropValue::Expr(value) => {
                         let proto_setter = !p.computed
@@ -213,43 +261,43 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                             // ProtoSetterDefinition is not a property write:
                             // it mutates the literal's [[Prototype]] when the
                             // RHS is Object/null and leaves no own "__proto__".
-                            func.emit_bare(Opcode::Dup);
-                            compile_expr(value, func, ctx);
-                            func.emit_bare(Opcode::SetObjectPrototype);
+                            let v = func.freereg();
+                            compile_expr(value, func, ctx); // v@base+1
+                            func.e2(Opcode::SetObjectPrototype, base, v);
+                            func.free_to(v);
                         } else if p.computed {
                             // KV order: a computed property name evaluates and
-                            // ToPropertyKeys the key BEFORE the value
-                            // (§13.2.5.5: ComputedPropertyName step 3 runs
-                            // ToPropertyKey, then the value is evaluated). Stash
-                            // the converted key in a temp via PrepareMemberRef,
-                            // then CreateDataProperty reuses it (ToPropertyKey
-                            // is idempotent, so the user conversion runs once).
-                            let key_slot = fresh_temp(func, "objlit-key");
-                            func.emit_bare(Opcode::Dup); // [obj, obj]
-                            compile_prop_key_push(&p.key, true, func, ctx); // [obj, obj, key]
-                            func.emit(Instruction::new(Opcode::PrepareMemberRef, key_slot));
-                            // [obj, obj]
-                            compile_expr(value, func, ctx); // [obj, obj, value]
-                            func.emit_bare(Opcode::Swap); // [obj, value, obj]
-                            func.emit(Instruction::new(Opcode::LdaLocal, key_slot));
-                            // [obj, value, obj, key]
+                            // ToPropertyKeys the key BEFORE the value (§13.2.5.5
+                            // step 3 runs ToPropertyKey, then the value is
+                            // evaluated). The converted key is stashed in a ref
+                            // entry via PrepareMemberRef and re-materialized
+                            // with LdaRefKey for the define (user conversion
+                            // runs exactly once).
+                            let key = func.freereg(); // base+1
+                            compile_prop_key_push(&p.key, true, func, ctx); // raw key
+                            let ref_id = func.alloc_ref();
+                            func.e2(Opcode::PrepareMemberRef, ref_id, key);
+                            let v = func.freereg(); // base+2
+                            compile_expr(value, func, ctx);
+                            let k = func.freereg(); // base+3：转换后 key
+                            func.e2(Opcode::LdaRefKey, k, ref_id);
+                            func.produced(k);
                             // A computed property key names an anonymous
                             // function value at runtime (SetFunctionName with
                             // the computed key, including Symbol `[desc]`).
-                            func.emit_bare(Opcode::DefineObjectPropertyNamed); // [obj]
+                            func.e3(Opcode::DefineObjectPropertyComputed, base, k, v);
+                            func.free_to(key);
                         } else {
-                            func.emit_bare(Opcode::Dup);
                             // NamedEvaluation for a property value that is an
-                            // anonymous function/class/arrow (13.2.5.5 step 6.a).
-                            let prop_name = static_prop_key_name(&p.key);
-                            if let Some(name) = &prop_name {
-                                compile_named_evaluation(value, name, func, ctx);
-                            } else {
-                                compile_expr(value, func, ctx);
-                            }
-                            func.emit_bare(Opcode::Swap);
-                            compile_prop_key_push(&p.key, false, func, ctx);
-                            func.emit_bare(Opcode::DefineDataProperty);
+                            // anonymous function/class/arrow (13.2.5.5 step
+                            // 6.a). 静态名一条指令：key 直取常量池。
+                            let v = func.freereg(); // base+1
+                            let prop_name = static_prop_key_name(&p.key)
+                                .expect("non-computed keys have a static name");
+                            compile_named_evaluation(value, &prop_name, func, ctx);
+                            let k = ctx.constants.intern_str(&prop_name);
+                            func.e3(Opcode::DefineObjectPropertyNamed, base, v, k);
+                            func.free_to(v);
                         }
                     }
                     ObjectPropValue::Method(method) => {
@@ -284,10 +332,12 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                             ctx,
                         );
                         ctx.functions[id as usize - 1].is_method = true;
-                        func.emit_bare(Opcode::Dup);
-                        func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
-                        func.emit_bare(Opcode::Swap);
-                        compile_prop_key_push(&p.key, p.computed, func, ctx);
+                        let v = func.freereg(); // base+1
+                        func.e2(Opcode::LdaFunction, v, id as u16);
+                        func.produced(v);
+                        let k = func.freereg(); // base+2
+                        compile_prop_key_push(&p.key, p.computed, func, ctx); // key@k
+                        // （computed=false 时静态 Ident/String/Number 均物化为常量）
                         let opcode = match p.kind {
                             js_syntax::ast::expr::ObjectPropKind::Get => Opcode::DefineObjectGetter,
                             js_syntax::ast::expr::ObjectPropKind::Set => Opcode::DefineObjectSetter,
@@ -295,35 +345,42 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                                 Opcode::DefineObjectMethod
                             }
                         };
-                        func.emit_bare(opcode);
+                        func.e3(opcode, base, k, v); // a=obj, b=key, c=value
+                        func.free_to(v);
                     }
                 }
             }
+            func.free_to(base + 1); // obj 值保留@base
         }
         Expr::Member(m) => {
             if has_optional_chain(expr) {
                 compile_optional_chain(expr, func, ctx);
             } else if matches!(m.object.as_ref(), Expr::Super(_)) {
-                let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
-                    .expect("super member target must prepare");
-                load_prepared_assignment(&target, func, ctx);
+                // super.x 读：this 先读（TDZ 序），superbase/key 钉住，
+                // GetSuperProp dst 覆写 this 槽。
+                let base = func.freereg();
+                func.e1(Opcode::LdaThis, base);
+                func.produced(base);
+                let sb = base + 1;
+                func.e1(Opcode::LdaSuperBase, sb);
+                func.produced(sb);
+                let k = base + 2;
+                compile_super_key_reg(&m.property, k, func, ctx);
+                func.e4(Opcode::GetSuperProp, base, sb, base, k); // key 转换写回 k
+                func.free_to(base + 1);
             } else {
-                compile_expr(&m.object, func, ctx);
-                if let MemberProp::Private(name) = &m.property {
-                    let private = ctx.private_name_constant(name, m.span);
-                    func.emit(Instruction::new(Opcode::GetPrivate, private));
-                } else {
-                    compile_member_key_push(&m.property, func, ctx);
-                    let ic = func.alloc_ic();
-                    func.emit(Instruction::new(Opcode::GetProp, ic));
-                }
+                let w = func.freereg();
+                compile_expr(&m.object, func, ctx); // obj@w
+                emit_member_read(w, &m.property, m.span, func, ctx); // 覆写 w
             }
         }
         Expr::New(n) => {
-            compile_expr(&n.callee, func, ctx);
+            let base = func.freereg();
+            compile_expr(&n.callee, func, ctx); // callee@base
             if n.args.iter().any(|arg| matches!(arg, CallArg::Spread(_))) {
-                compile_argument_list(&n.args, func, ctx);
-                func.emit_bare(Opcode::NewWithArgumentList);
+                compile_argument_list(&n.args, func, ctx); // list@base+1
+                func.e3(Opcode::NewWithArgumentList, base, base, base + 1);
+                func.free_to(base + 1);
                 func.annotate_since(start_pc, expr.span());
                 return;
             }
@@ -336,33 +393,43 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                             expr.span(),
                             "spread in `new` is not supported yet",
                         ));
-                        func.emit_bare(Opcode::LdaUndefined);
+                        let w = func.freereg();
+                        func.e1(Opcode::LdaUndefined, w);
+                        func.produced(w);
                     }
                 }
                 count += 1;
             }
-            func.emit(Instruction::new(Opcode::New, count));
+            func.e3(Opcode::New, base, base, count); // dst 覆写 callee 槽
+            func.free_to(base + 1);
         }
         Expr::Conditional {
             test, cons, alt, ..
         } => {
+            // test@w；cons/alt 均覆写 w（分支汇合同寄存器）。
+            let w = func.freereg();
             compile_expr(test, func, ctx);
-            let jf = emit_placeholder(func, Opcode::JumpIfFalse);
+            let jf = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
+            func.free_to(w);
             compile_expr(cons, func, ctx);
             let je = emit_placeholder(func, Opcode::Jump);
             patch(func, jf, func.here());
+            func.free_to(w);
             compile_expr(alt, func, ctx);
             patch(func, je, func.here());
         }
         Expr::Sequence { exprs, .. } => {
+            // 每个子表达式覆写同槽，只有最后一个的值留下。
+            let w = func.freereg();
             for (index, expression) in exprs.iter().enumerate() {
-                compile_expr(expression, func, ctx);
+                compile_expr(expression, func, ctx); // 覆写 w
                 if index + 1 != exprs.len() {
-                    func.emit_bare(Opcode::Pop);
+                    func.free_to(w);
                 }
             }
             if exprs.is_empty() {
-                func.emit_bare(Opcode::LdaUndefined);
+                func.e1(Opcode::LdaUndefined, w);
+                func.produced(w);
             }
         }
         Expr::Assign {
@@ -372,9 +439,10 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
             // assignment path (which requires a preparable target): same
             // evaluate-then-throw semantics as every other operator.
             if let AssignTarget::Call(call_expr) = left {
-                compile_expr(call_expr, func, ctx);
-                func.emit_bare(Opcode::Pop);
-                func.emit_bare(Opcode::ThrowCallTarget);
+                let w = func.freereg();
+                compile_expr(call_expr, func, ctx); // callee 已运行（副作用）
+                func.e1(Opcode::ThrowCallTarget, w);
+                func.free_to(w);
                 func.annotate_since(start_pc, expr.span());
                 return;
             }
@@ -388,9 +456,10 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                 // side effects, then throw ReferenceError. The RHS is never
                 // evaluated (the reference fails before assignment evaluation).
                 AssignTarget::Call(call_expr) => {
+                    let w = func.freereg();
                     compile_expr(call_expr, func, ctx);
-                    func.emit_bare(Opcode::Pop);
-                    func.emit_bare(Opcode::ThrowCallTarget);
+                    func.e1(Opcode::ThrowCallTarget, w);
+                    func.free_to(w);
                 }
                 AssignTarget::Ident {
                     name,
@@ -398,54 +467,53 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                     ..
                 } => {
                     if *op == AssignOp::Assign {
-                        let target = prepare_assign_target(left, func, ctx)
+                        let mut target = prepare_assign_target(left, func, ctx)
                             .expect("identifier assignment target must prepare");
                         // NamedEvaluation: `f = function(){}` applies SetFunctionName
                         // with the identifier name (13.15.4 step 1.e, IsIdentifierRef
                         // is true for an identifier assignment target). A
                         // parenthesized target `(f) = …` is not an IdentifierRef,
                         // so no name is inferred.
+                        let _ = &mut target;
                         if !*parenthesized {
                             compile_named_evaluation(right, name, func, ctx);
                         } else {
                             compile_expr(right, func, ctx);
                         }
-                        func.emit_bare(Opcode::Dup);
+                        // put 读 r[freereg-1] 不消耗 —— 赋值表达式值天然保留
+                        // （栈机的 Dup 消失）。
                         put_prepared_assignment(target, func, ctx);
                     } else {
                         // Compound: resolve the Reference once, load, op=, then
                         // write through the same Environment Record.
-                        let target = prepare_assign_target(left, func, ctx)
+                        let mut target = prepare_assign_target(left, func, ctx)
                             .expect("identifier assignment target must prepare");
-                        load_prepared_assignment(&target, func, ctx);
-                        compile_expr(right, func, ctx);
-                        emit_binop(compound_to_binop(*op), func);
-                        func.emit_bare(Opcode::Dup);
-                        put_prepared_assignment(target, func, ctx);
+                        load_prepared_assignment(&mut target, func, ctx); // old@w
+                        compile_expr(right, func, ctx); // rhs@w+1
+                        emit_binop(compound_to_binop(*op), func.freereg() - 2, func);
+                        put_prepared_assignment(target, func, ctx); // 值@freereg-1
                     }
                 }
                 AssignTarget::Member(m) => {
                     if *op == AssignOp::Assign {
                         // BKR: evaluate the Reference (object then key) BEFORE the
                         // RHS, then PutValue. The prepared-target machinery
-                        // evaluates object/key into temporaries in spec order and
-                        // reloads them for the put, so side effects run
-                        // base → key(-expr) → RHS, with the base null-check and
-                        // the key's ToPropertyKey firing at PutValue (after the
-                        // RHS) — matching `a()[b()] = c()` ⇒ a,b,c,b.toString.
+                        // evaluates object/key into pinned registers in spec
+                        // order and reloads them for the put, so side effects
+                        // run base → key(-expr) → RHS, with the base null-check
+                        // and the key's ToPropertyKey firing at PutValue (after
+                        // the RHS) — matching `a()[b()] = c()` ⇒ a,b,c,b.toString.
                         let _ = m;
                         let target = prepare_assign_target(left, func, ctx)
                             .expect("member assignment target must prepare");
-                        compile_expr(right, func, ctx); // [v]
-                        func.emit_bare(Opcode::Dup); // [v, v]
-                        put_prepared_assignment(target, func, ctx); // [v]
+                        compile_expr(right, func, ctx); // 值@freereg-1
+                        put_prepared_assignment(target, func, ctx); // 值保持
                     } else {
-                        let target = prepare_assign_target(left, func, ctx)
+                        let mut target = prepare_assign_target(left, func, ctx)
                             .expect("member assignment target must prepare");
-                        load_prepared_assignment(&target, func, ctx);
-                        compile_expr(right, func, ctx);
-                        emit_binop(compound_to_binop(*op), func);
-                        func.emit_bare(Opcode::Dup);
+                        load_prepared_assignment(&mut target, func, ctx); // old@w
+                        compile_expr(right, func, ctx); // rhs@w+1
+                        emit_binop(compound_to_binop(*op), func.freereg() - 2, func);
                         put_prepared_assignment(target, func, ctx);
                     }
                 }
@@ -453,11 +521,14 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                     if *op != AssignOp::Assign {
                         unreachable!("destructuring targets only permit simple assignment");
                     }
-                    compile_expr(right, func, ctx);
+                    let w = func.freereg();
+                    compile_expr(right, func, ctx); // 值@w
                     // Assignment expressions preserve the RHS value while the
-                    // pattern consumes a second copy.
-                    func.emit_bare(Opcode::Dup);
+                    // pattern consumes "a second copy": the pattern consumes
+                    // r[freereg-1] per its contract, then the value is
+                    // re-presented in r_w (栈机的 Dup 消失).
                     lower_pattern(pattern, PatternMode::PutValue, func, ctx);
+                    func.produced(w);
                 }
             }
         }
@@ -472,14 +543,22 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                 Expr::Super(_) => {
                     // GetNewTarget/GetSuperConstructor precede argument-list
                     // evaluation; IsConstructor/Construct follow it.
-                    func.emit_bare(Opcode::PrepareSuperCall);
+                    // staging：[this, newTarget, superConstructor, args...]
+                    // ——this@base 由 PrepareSuperCall 双写 [base+1, base+2]，
+                    // args 于 [base+3..)。CallSuper 的 b=base+1。
+                    let base = func.freereg();
+                    func.e1(Opcode::LdaThis, base);
+                    func.produced(base); // this 先读（TDZ 序）
+                    func.e1(Opcode::PrepareSuperCall, base + 1); // [newTarget, superConstructor]
+                    func.produced(base + 2);
                     if call
                         .args
                         .iter()
                         .any(|arg| matches!(arg, CallArg::Spread(_)))
                     {
-                        compile_argument_list(&call.args, func, ctx);
-                        func.emit_bare(Opcode::CallSuperWithArgumentList);
+                        compile_argument_list(&call.args, func, ctx); // list@base+3
+                        func.e3(Opcode::CallSuperWithArgumentList, base, base + 1, base + 3);
+                        func.free_to(base + 1);
                         func.annotate_since(start_pc, expr.span());
                         return;
                     }
@@ -492,48 +571,65 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                                     expr.span(),
                                     "spread arguments are not supported yet",
                                 ));
-                                func.emit_bare(Opcode::LdaUndefined);
+                                let w = func.freereg();
+                                func.e1(Opcode::LdaUndefined, w);
+                                func.produced(w);
                             }
                         }
                         count += 1;
                     }
-                    func.emit(Instruction::new(Opcode::CallSuper, count));
+                    func.e3(Opcode::CallSuper, base, base + 1, count); // dst 覆写 this 槽
+                    func.free_to(base + 1);
                 }
                 Expr::Member(m) => {
-                    if has_optional_chain(transparent_callee(call.callee.as_ref())) {
-                        compile_optional_chain_as_callee(
-                            transparent_callee(call.callee.as_ref()),
-                            func,
-                            ctx,
-                        );
-                    } else if matches!(m.object.as_ref(), Expr::Super(_)) {
-                        let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
-                            .expect("super call target must prepare");
-                        let receiver = prepared_super_receiver(&target);
-                        // CallMethod needs the captured actualThis below the
-                        // method value. The super get itself consumes another
-                        // copy from the captured Reference.
-                        func.emit(Instruction::new(Opcode::LdaLocal, receiver));
-                        load_prepared_assignment(&target, func, ctx);
-                    } else {
-                        compile_expr(&m.object, func, ctx); // [obj]
-                        func.emit_bare(Opcode::Dup); // [obj, obj]
-                        if let MemberProp::Private(name) = &m.property {
-                            let private = ctx.private_name_constant(name, m.span);
-                            func.emit(Instruction::new(Opcode::GetPrivate, private));
+                    // 三条子路径统一约定：this@`this_reg`、callee@`callee_reg`
+                    // == this_reg+1（连续，供 CallMethod staging 直用）。
+                    let (this_reg, callee_reg) =
+                        if has_optional_chain(transparent_callee(call.callee.as_ref())) {
+                            // 链作 callee：链尾 [this@v-1, callee@v]。
+                            compile_optional_chain_as_callee(
+                                transparent_callee(call.callee.as_ref()),
+                                func,
+                                ctx,
+                            );
+                            let v = func.freereg() - 1; // callee 槽
+                            (v - 1, v)
+                        } else if matches!(m.object.as_ref(), Expr::Super(_)) {
+                            // super.m(args)：专用序列——this@P（TDZ 序）、
+                            // superbase@P+1、key@P+2、GetSuperProp dst=P+1 覆写
+                            // superbase 作 callee，key 释放后 args 从 P+2 连续。
+                            let base = func.freereg();
+                            func.e1(Opcode::LdaThis, base);
+                            func.produced(base);
+                            let sb = base + 1;
+                            func.e1(Opcode::LdaSuperBase, sb);
+                            func.produced(sb);
+                            let k = base + 2;
+                            compile_super_key_reg(&m.property, k, func, ctx);
+                            func.e4(Opcode::GetSuperProp, base + 1, sb, base, k); // callee 覆写 superbase
+                            func.free_to(k); // args 区从 base+2 起
+                            (base, base + 1)
                         } else {
-                            compile_member_key_push(&m.property, func, ctx); // [obj, obj, key]
-                            let ic = func.alloc_ic();
-                            func.emit(Instruction::new(Opcode::GetProp, ic)); // [obj, method]
-                        }
-                    }
+                            let base = func.freereg();
+                            compile_expr(&m.object, func, ctx); // this=obj@base
+                            emit_member_read(base + 1, &m.property, m.span, func, ctx); // callee@base+1
+                            (base, base + 1)
+                        };
                     if call
                         .args
                         .iter()
                         .any(|arg| matches!(arg, CallArg::Spread(_)))
                     {
-                        compile_argument_list(&call.args, func, ctx);
-                        func.emit_bare(Opcode::CallMethodWithArgumentList);
+                        compile_argument_list(&call.args, func, ctx); // list@callee_reg+1
+                        let list = func.freereg() - 1;
+                        func.e4(
+                            Opcode::CallMethodWithArgumentList,
+                            callee_reg,
+                            this_reg,
+                            callee_reg,
+                            list,
+                        ); // dst 覆写 callee 槽
+                        func.free_to(callee_reg + 1);
                         func.annotate_since(start_pc, expr.span());
                         return;
                     }
@@ -547,11 +643,16 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                                 expr.span(),
                                 "spread arguments are not supported yet",
                             ));
-                            func.emit_bare(Opcode::LdaUndefined);
+                            let w = func.freereg();
+                            func.e1(Opcode::LdaUndefined, w);
+                            func.produced(w);
                             count += 1;
                         }
                     }
-                    func.emit(Instruction::new(Opcode::CallMethod, count));
+                    // staging [this, callee, args...]：args 已从 callee_reg+1
+                    // 连续落位。
+                    func.e3(Opcode::CallMethod, callee_reg, this_reg, count); // dst 覆写 callee 槽
+                    func.free_to(callee_reg + 1);
                 }
                 _ => compile_value_call(call, func, ctx),
             }
@@ -569,7 +670,9 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                 func,
                 ctx,
             );
-            func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
+            let w = func.freereg();
+            func.e2(Opcode::LdaFunction, w, id as u16);
+            func.produced(w);
         }
         Expr::Arrow(a) => {
             let body = match &a.body {
@@ -579,7 +682,9 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
             let id = compile_function_value(
                 a.span, None, None, &a.params, body, true, a.is_async, false, func, ctx,
             );
-            func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
+            let w = func.freereg();
+            func.e2(Opcode::LdaFunction, w, id as u16);
+            func.produced(w);
         }
         Expr::Class(c) => {
             compile_class_definition(
@@ -592,24 +697,40 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
                 ctx,
             );
         }
-        Expr::This { .. } => func.emit_bare(Opcode::LdaThis),
-        Expr::NewTarget(_) => func.emit_bare(Opcode::LdaNewTarget),
+        Expr::This { .. } => {
+            let w = func.freereg();
+            func.e1(Opcode::LdaThis, w);
+            func.produced(w);
+        }
+        Expr::NewTarget(_) => {
+            let w = func.freereg();
+            func.e1(Opcode::LdaNewTarget, w);
+            func.produced(w);
+        }
         Expr::Yield { arg, delegate, .. } => {
-            // Push the operand (undefined only for plain `yield`), then let the
-            // VM suspend directly or enter the persistent delegation machine.
+            // 交出 r[b]，挂起；恢复值写回 r[a]（典型 a==b 原地）。
+            let w = func.freereg();
             match arg {
-                Some(e) => compile_expr(e, func, ctx),
-                None => func.emit_bare(Opcode::LdaUndefined),
+                Some(e) => compile_expr(e, func, ctx), // 交出值@w
+                None => {
+                    func.e1(Opcode::LdaUndefined, w);
+                    func.produced(w);
+                }
             }
-            func.emit_bare(if *delegate {
-                Opcode::YieldStar
-            } else {
-                Opcode::Yield
-            });
+            func.e2(
+                if *delegate {
+                    Opcode::YieldStar
+                } else {
+                    Opcode::Yield
+                },
+                w,
+                w,
+            );
         }
         Expr::Await { arg, .. } => {
-            compile_expr(arg, func, ctx);
-            func.emit_bare(Opcode::Await);
+            let w = func.freereg();
+            compile_expr(arg, func, ctx); // 被等待值@w
+            func.e2(Opcode::Await, w, w); // fulfillment 覆写
         }
         Expr::ImportCall {
             source,
@@ -620,9 +741,9 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
             // Resolve the static ModuleRequest (specifier + phase + attributes)
             // when the source is a string literal, and record it so the host can
             // preload the correct typed record. The `DynamicImport` opcode
-            // carries the request INDEX (not the specifier) so two imports of the
-            // same specifier with different attributes resolve to distinct Module
-            // Records — the full ModuleRequest is the identity (TC39). A
+            // carries the request INDEX (not the specifier) so two imports of
+            // the same specifier with different attributes resolve to distinct
+            // Module Records — the full ModuleRequest is the identity (TC39). A
             // non-literal source has no static request; the sentinel index
             // `u16::MAX` asks the host to resolve its runtime string value.
             let request_index = match source.as_ref() {
@@ -645,24 +766,35 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
             // ToString(specifier) and then validates/reads the already-evaluated
             // options object, so every abrupt after promise creation rejects
             // that Promise rather than throwing synchronously.
-            compile_expr(source, func, ctx);
-            if let Some(opts) = options.as_deref() {
-                compile_expr(opts, func, ctx);
+            let base = func.freereg();
+            compile_expr(source, func, ctx); // specifier@base
+            let opts = base + 1;
+            if let Some(o) = options.as_deref() {
+                compile_expr(o, func, ctx);
             } else {
-                func.emit_bare(Opcode::LdaUndefined);
+                func.e1(Opcode::LdaUndefined, opts);
+                func.produced(opts);
             }
             let opcode = match phase {
                 js_syntax::ImportPhase::Eval => Opcode::DynamicImport,
                 js_syntax::ImportPhase::Source => Opcode::DynamicImportSource,
                 js_syntax::ImportPhase::Defer => Opcode::DynamicImportDefer,
             };
-            func.emit(Instruction::new(opcode, request_index));
+            match opcode {
+                Opcode::DynamicImportSource => func.e3(opcode, base, base, request_index),
+                _ => func.e4(opcode, base, base, opts, request_index),
+            }
         }
-        Expr::ImportMeta(_) => func.emit_bare(Opcode::GetImportMeta),
+        Expr::ImportMeta(_) => {
+            let w = func.freereg();
+            func.e1(Opcode::GetImportMeta, w);
+            func.produced(w);
+        }
         Expr::Regex { pattern, flags, .. } => {
             // Length-prefix the exact UTF-16 payload: a sentinel cannot
             // represent arbitrary RegExp source because U+0000 (and lone
             // surrogates) are valid pattern code units.
+            let w = func.freereg();
             let mut combined = format!("{}:", pattern.len())
                 .encode_utf16()
                 .collect::<Vec<_>>();
@@ -671,24 +803,75 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut C
             let idx = ctx
                 .constants
                 .intern_str(js_syntax::Utf16String::from_code_units(combined));
-            func.emit(Instruction::new(Opcode::NewRegex, idx));
+            func.e2(Opcode::NewRegex, w, idx);
+            func.produced(w);
         }
         _ => {
             ctx.errors.push(Diagnostic::error(
                 expr.span(),
                 "this expression kind is not supported yet",
             ));
-            func.emit_bare(Opcode::LdaUndefined);
+            let w = func.freereg();
+            func.e1(Opcode::LdaUndefined, w);
+            func.produced(w);
         }
     }
     func.annotate_since(start_pc, expr.span());
+}
+
+/// `obj.prop` 读：把 `r[obj_reg]` 处的对象替换为属性值（dst 覆写 obj 槽）。
+/// 静态 `.name` 走 GetNamedProp 融合（key 直取常量池，无 LdaConst）。
+pub(crate) fn emit_member_read(
+    obj_reg: u16,
+    prop: &MemberProp,
+    span: js_syntax::Span,
+    func: &mut FuncEmitter,
+    ctx: &mut CompilerCtx,
+) {
+    match prop {
+        MemberProp::Private(name) => {
+            let private = ctx.private_name_constant(name, span);
+            func.e3(Opcode::GetPrivate, obj_reg, obj_reg, private);
+        }
+        MemberProp::Ident(name) => {
+            let k = ctx.constants.intern_str(name);
+            func.e3(Opcode::GetNamedProp, obj_reg, obj_reg, k);
+        }
+        MemberProp::Computed(e) => {
+            let k = func.freereg();
+            compile_expr(e, func, ctx); // key@k
+            func.e3(Opcode::GetProp, obj_reg, obj_reg, k);
+            func.free_to(k);
+        }
+    }
+}
+
+/// super 成员的 key 物化到指定寄存器 `k`（computed 求值 / 静态名常量）。
+/// 发射于 superbase 之后、GetSuperProp 之前；key 转换由 GetSuperProp 写回。
+fn compile_super_key_reg(
+    prop: &MemberProp,
+    k: u16,
+    func: &mut FuncEmitter,
+    ctx: &mut CompilerCtx,
+) {
+    match prop {
+        MemberProp::Ident(name) | MemberProp::Private(name) => {
+            let idx = ctx.constants.intern_str(name);
+            func.e2(Opcode::LdaConst, k, idx);
+            func.produced(k);
+        }
+        MemberProp::Computed(e) => {
+            debug_assert_eq!(func.freereg(), k);
+            compile_expr(e, func, ctx); // key@k
+        }
+    }
 }
 
 /// Compile a non-property CallExpression. Kept outside `compile_expr` so the
 /// latter's recursive stack frame does not retain all call-lowering locals at
 /// every expression depth (deep class/initializer trees otherwise approach the
 /// default Rust test-thread stack limit).
-pub(crate) fn compile_value_call(call: &CallExpr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+pub(crate) fn compile_value_call(call: &CallExpr, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     // A call through an Object Environment Record created by `with` uses
     // WithBaseObject() as its `this` value. Preserve that Environment Reference
     // rather than compiling the identifier as a plain value and calling with
@@ -701,11 +884,14 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut BytecodeFunction, c
         }
         _ => None,
     };
+    let base = func.freereg();
     if let Some(name) = dynamic_name {
-        let name = ctx.constants.intern_str(name);
-        func.emit(Instruction::new(Opcode::GetNameForCall, name));
+        let k = ctx.constants.intern_str(name);
+        // GetNameForCall 双写 [this, callee] = [base, base+1]。
+        func.e2(Opcode::GetNameForCall, base, k);
+        func.produced(base + 1);
     } else {
-        compile_expr(&call.callee, func, ctx);
+        compile_expr(&call.callee, func, ctx); // callee@base
     }
 
     if call
@@ -713,7 +899,8 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut BytecodeFunction, c
         .iter()
         .any(|arg| matches!(arg, CallArg::Spread(_)))
     {
-        compile_argument_list(&call.args, func, ctx);
+        compile_argument_list(&call.args, func, ctx); // list@base+1（或 base+2）
+        let list = func.freereg() - 1;
         let opcode = if dynamic_name.is_some() {
             Opcode::CallMethodWithArgumentList
         } else if matches!(
@@ -724,10 +911,19 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut BytecodeFunction, c
         } else {
             Opcode::CallWithArgumentList
         };
-        if opcode == Opcode::CallDirectEvalWithArgumentList {
+        if matches!(
+            opcode,
+            Opcode::CallDirectEval | Opcode::CallDirectEvalWithArgumentList
+        ) {
             record_direct_eval_environment(func, ctx);
         }
-        func.emit_bare(opcode);
+        match opcode {
+            // [this, callee] 连续于 [base, base+1]，list@base+2。
+            Opcode::CallMethodWithArgumentList => {
+                func.e4(opcode, base, base, base + 1, list)
+            }
+            _ => func.e3(opcode, base, base, list), // callee@base，list@base+1
+        }
         return;
     }
 
@@ -740,7 +936,9 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut BytecodeFunction, c
                     call.span,
                     "spread arguments are not supported yet",
                 ));
-                func.emit_bare(Opcode::LdaUndefined);
+                let w = func.freereg();
+                func.e1(Opcode::LdaUndefined, w);
+                func.produced(w);
             }
         }
         count += 1;
@@ -758,7 +956,8 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut BytecodeFunction, c
     if opcode == Opcode::CallDirectEval {
         record_direct_eval_environment(func, ctx);
     }
-    func.emit(Instruction::new(opcode, count));
+    func.e3(opcode, base, base, count); // dst 覆写 callee 槽
+    func.free_to(base + 1);
 }
 
 pub(crate) fn transparent_callee(expression: &Expr) -> &Expr {
@@ -776,131 +975,161 @@ pub(crate) fn has_optional_chain(expression: &Expr) -> bool {
     }
 }
 
+/// 可选链节点的产出形态：值@`value_reg`，且若为 Member 形态，`this` 在
+/// `value_reg - 1`（连续 [this, callee]，供 CallMethod staging 直用）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OptionalChainStack {
-    Value,
-    Reference,
+pub(crate) struct ChainTail {
+    /// 链结果（或外层调用的 callee）所在寄存器。
+    pub value_reg: u16,
 }
 
-pub(crate) fn compile_optional_chain(expression: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+pub(crate) fn compile_optional_chain(expression: &Expr, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     compile_optional_chain_with_reference(expression, func, ctx, false);
 }
 
 pub(crate) fn compile_optional_chain_as_callee(
     expression: &Expr,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     compile_optional_chain_with_reference(expression, func, ctx, true);
 }
 
+/// 链布局：链头值@`base`（由链头表达式产出），此后每一步：
+/// - Member：optional 检查读当前值槽 `v`（JumpIfNullish 占位）；属性值产
+///   `v+1`（obj=v，保留 v 作 this）——`[this, callee]` 连续。
+/// - Call：optional 检查读 callee 槽；args 从 callee+1 连续；
+///   `CallMethod dst=v+1`（结果覆写 callee槽，this 留死值）。
+/// 尾归一：结果槽 = 尾节点的 value_reg；短路路径在该槽 LdaUndefined
+/// （值用）；preserve_reference（作外层 callee）时 Member 尾天然
+/// [this, value]，Call 尾在 this 槽覆写 undefined。
 pub(crate) fn compile_optional_chain_with_reference(
     expression: &Expr,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     preserve_reference: bool,
 ) {
-    let mut nullish_jumps: Vec<(u16, usize)> = Vec::new();
-    let stack = compile_optional_chain_node(expression, func, ctx, &mut nullish_jumps);
-    if stack == OptionalChainStack::Reference && !preserve_reference {
-        // A MemberExpression leaves its base below the value so an enclosing
-        // CallExpression can preserve `this`. A chain used as a value discards
-        // that Reference base.
-        func.emit_bare(Opcode::Swap);
-        func.emit_bare(Opcode::Pop);
-    }
+    let base = func.freereg();
+    let mut nullish_jumps: Vec<u16> = Vec::new();
+    let tail = compile_optional_chain_node(expression, func, ctx, &mut nullish_jumps, base);
+    let v = tail.value_reg;
     let completed = emit_placeholder(func, Opcode::Jump);
-    let mut exits = Vec::new();
-    for (jump, stack_values) in nullish_jumps {
+    let mut nullish_exit_jumps: Vec<u16> = Vec::new();
+    for jump in nullish_jumps {
         patch(func, jump, func.here());
-        for _ in 0..stack_values {
-            func.emit_bare(Opcode::Pop);
-        }
+        // 短路：?. 之后的链整体放弃，结果槽置 undefined。
         if preserve_reference {
-            func.emit_bare(Opcode::LdaUndefined);
+            // this 槽（Call 尾的死 this / Member 尾的真实 this —— 均覆写
+            // undefined；短路后调用 undefined() 抛 TypeError，this 无所谓）。
+            func.e1(Opcode::LdaUndefined, v - 1);
         }
-        func.emit_bare(Opcode::LdaUndefined);
-        exits.push(emit_placeholder(func, Opcode::Jump));
+        func.e1(Opcode::LdaUndefined, v);
+        func.produced(v);
+        if preserve_reference {
+            func.produced(v - 1);
+        }
+        let exit = emit_placeholder(func, Opcode::Jump);
+        nullish_exit_jumps.push(exit);
     }
     let end = func.here();
     patch(func, completed, end);
-    for exit in exits {
+    for exit in nullish_exit_jumps {
         patch(func, exit, end);
     }
+    // 值用：结果@v（freereg=v+1）；preserve 场景外层直接读 [v-1, v]。
+    func.free_to(v + 1);
 }
 
 pub(crate) fn compile_optional_chain_node(
     expression: &Expr,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
-    nullish_jumps: &mut Vec<(u16, usize)>,
-) -> OptionalChainStack {
+    nullish_jumps: &mut Vec<u16>,
+    base: u16,
+) -> ChainTail {
     match expression {
         Expr::Member(member) => {
             if matches!(member.object.as_ref(), Expr::Super(_)) {
-                let target = prepare_assignment_target(
-                    &Pat::Member(Box::new(member.as_ref().clone())),
-                    func,
-                    ctx,
-                )
-                .expect("super optional-chain target must prepare");
-                let receiver = prepared_super_receiver(&target);
-                func.emit(Instruction::new(Opcode::LdaLocal, receiver));
-                load_prepared_assignment(&target, func, ctx);
-                return OptionalChainStack::Reference;
+                // super.m?.…：super 读序列产 [this=receiver@v, method@v+1]。
+                let v = base;
+                func.e1(Opcode::LdaThis, v);
+                func.produced(v);
+                let sb = v + 1;
+                func.e1(Opcode::LdaSuperBase, sb);
+                func.produced(sb);
+                let k = v + 2;
+                compile_super_key_reg(&member.property, k, func, ctx);
+                func.e4(Opcode::GetSuperProp, v + 1, sb, v, k); // method@v+1
+                func.free_to(v + 2); // key 释放；[this, callee] 连续
+                return ChainTail { value_reg: v + 1 };
             }
 
-            let object_stack = if has_optional_chain(member.object.as_ref()) {
-                compile_optional_chain_node(member.object.as_ref(), func, ctx, nullish_jumps)
+            // 链头（非链内递归）落到 base；链内上一步的值在递归返回的槽。
+            let v = if has_optional_chain(member.object.as_ref()) {
+                compile_optional_chain_node(member.object.as_ref(), func, ctx, nullish_jumps, base)
+                    .value_reg
             } else {
-                compile_expr(member.object.as_ref(), func, ctx);
-                OptionalChainStack::Value
+                compile_expr(member.object.as_ref(), func, ctx); // 值@base
+                base
             };
-            if object_stack == OptionalChainStack::Reference {
-                func.emit_bare(Opcode::Swap);
-                func.emit_bare(Opcode::Pop);
-            }
             if member.optional {
-                func.emit_bare(Opcode::Dup);
-                nullish_jumps.push((emit_placeholder(func, Opcode::JumpIfNullish), 1));
+                nullish_jumps.push(emit_jump_placeholder(func, Opcode::JumpIfNullish, v));
             }
-
-            // Retain the base below the property value. This is the Reference
-            // record needed if the next chain node is a call.
-            func.emit_bare(Opcode::Dup);
-            if let MemberProp::Private(name) = &member.property {
-                let private = ctx.private_name_constant(name, member.span);
-                func.emit(Instruction::new(Opcode::GetPrivate, private));
-            } else {
-                compile_member_key_push(&member.property, func, ctx);
-                let ic = func.alloc_ic();
-                func.emit(Instruction::new(Opcode::GetProp, ic));
+            // 属性值产 v+1（保留 v 作 this / 死值）。
+            func.produced(v + 1);
+            match &member.property {
+                MemberProp::Private(name) => {
+                    let private = ctx.private_name_constant(name, member.span);
+                    func.e3(Opcode::GetPrivate, v + 1, v, private);
+                }
+                MemberProp::Ident(name) => {
+                    let k = ctx.constants.intern_str(name);
+                    func.e3(Opcode::GetNamedProp, v + 1, v, k);
+                }
+                MemberProp::Computed(e) => {
+                    let k = func.freereg(); // v+2
+                    compile_expr(e, func, ctx);
+                    func.e3(Opcode::GetProp, v + 1, v, k);
+                    func.free_to(k);
+                }
             }
-            OptionalChainStack::Reference
+            ChainTail { value_reg: v + 1 }
         }
         Expr::Call(call) => {
-            let callee_stack = if has_optional_chain(call.callee.as_ref()) {
-                compile_optional_chain_node(call.callee.as_ref(), func, ctx, nullish_jumps)
-            } else if let Expr::Member(member) = transparent_callee(call.callee.as_ref()) {
-                compile_optional_chain_node(
-                    &Expr::Member(Box::new(member.as_ref().clone())),
-                    func,
-                    ctx,
-                    nullish_jumps,
-                )
-            } else {
-                compile_expr(call.callee.as_ref(), func, ctx);
-                OptionalChainStack::Value
+            // 链上的 Call 节点：callee 经 compile_optional_chain_node 的
+            // Member 分支产 [this@callee_reg-1, callee@callee_reg]；非
+            // Member 的链尾/纯值 callee@callee_reg（无 this）。
+            let (callee_reg, method_form) = match transparent_callee(call.callee.as_ref()) {
+                Expr::Member(_) => {
+                    // has_optional_chain 与否都走 node（Member 分支产 Reference
+                    // 形态）。
+                    let t = compile_optional_chain_node(
+                        call.callee.as_ref(),
+                        func,
+                        ctx,
+                        nullish_jumps,
+                        base,
+                    );
+                    (t.value_reg, true)
+                }
+                _ if has_optional_chain(call.callee.as_ref()) => {
+                    let t = compile_optional_chain_node(
+                        call.callee.as_ref(),
+                        func,
+                        ctx,
+                        nullish_jumps,
+                        base,
+                    );
+                    (t.value_reg, false)
+                }
+                _ => {
+                    compile_expr(call.callee.as_ref(), func, ctx); // 值@base
+                    (base, false)
+                }
             };
 
             if call.optional {
-                func.emit_bare(Opcode::Dup);
-                let stack_values = if callee_stack == OptionalChainStack::Reference {
-                    2
-                } else {
-                    1
-                };
-                nullish_jumps.push((emit_placeholder(func, Opcode::JumpIfNullish), stack_values));
+                nullish_jumps.push(emit_jump_placeholder(func, Opcode::JumpIfNullish, callee_reg));
             }
 
             let spread = call
@@ -908,8 +1137,9 @@ pub(crate) fn compile_optional_chain_node(
                 .iter()
                 .any(|argument| matches!(argument, CallArg::Spread(_)));
             if spread {
-                compile_argument_list(&call.args, func, ctx);
-                let opcode = if callee_stack == OptionalChainStack::Reference {
+                compile_argument_list(&call.args, func, ctx); // list@freereg-1
+                let list = func.freereg() - 1;
+                let opcode = if method_form {
                     Opcode::CallMethodWithArgumentList
                 } else if !call.optional
                     && matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
@@ -919,31 +1149,51 @@ pub(crate) fn compile_optional_chain_node(
                 } else {
                     Opcode::CallWithArgumentList
                 };
-                func.emit_bare(opcode);
-            } else {
-                for argument in &call.args {
-                    match argument {
-                        CallArg::Expr(expression) => compile_expr(expression, func, ctx),
-                        CallArg::Spread(_) => unreachable!("spread was handled above"),
-                    }
+                match opcode {
+                    // [this@callee_reg-1, callee@callee_reg] 连续。
+                    Opcode::CallMethodWithArgumentList => func.e4(
+                        opcode,
+                        callee_reg,
+                        callee_reg - 1,
+                        callee_reg,
+                        list,
+                    ),
+                    _ => func.e3(opcode, callee_reg, callee_reg, list),
                 }
-                let opcode = if callee_stack == OptionalChainStack::Reference {
-                    Opcode::CallMethod
-                } else if !call.optional
-                    && matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
-                {
-                    record_direct_eval_environment(func, ctx);
-                    Opcode::CallDirectEval
-                } else {
-                    Opcode::Call
-                };
-                func.emit(Instruction::new(opcode, call.args.len() as u16));
+                func.free_to(callee_reg + 1);
+                // 结果覆写 callee 槽：保持「值@callee_reg」不变式。
+                return ChainTail { value_reg: callee_reg };
             }
-            OptionalChainStack::Value
+            let argc = call.args.len() as u16;
+            for argument in &call.args {
+                match argument {
+                    CallArg::Expr(expression) => compile_expr(expression, func, ctx),
+                    CallArg::Spread(_) => unreachable!("spread was handled above"),
+                }
+            }
+            let opcode = if method_form {
+                Opcode::CallMethod
+            } else if !call.optional
+                && matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
+            {
+                record_direct_eval_environment(func, ctx);
+                Opcode::CallDirectEval
+            } else {
+                Opcode::Call
+            };
+            match opcode {
+                // staging [this, callee, args...]：this=callee_reg-1。
+                Opcode::CallMethod | Opcode::CallDirectEval => {
+                    func.e3(opcode, callee_reg, callee_reg - 1, argc);
+                }
+                _ => func.e3(opcode, callee_reg, callee_reg, argc),
+            }
+            func.free_to(callee_reg + 1);
+            ChainTail { value_reg: callee_reg }
         }
         _ => {
-            compile_expr(expression, func, ctx);
-            OptionalChainStack::Value
+            compile_expr(expression, func, ctx); // 值@base
+            ChainTail { value_reg: base }
         }
     }
 }
@@ -953,12 +1203,13 @@ pub(crate) fn compile_optional_chain_node(
 pub(crate) fn compile_named_evaluation(
     expr: &Expr,
     inferred_name: &str,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     match expr {
         Expr::Paren { expr, .. } => compile_named_evaluation(expr, inferred_name, func, ctx),
         Expr::Function(function) if function.name.is_none() => {
+            // compile_function_value 已把 inferred_name 传给函数的 name。
             let id = compile_function_value(
                 function.span,
                 Some(inferred_name),
@@ -971,7 +1222,9 @@ pub(crate) fn compile_named_evaluation(
                 func,
                 ctx,
             );
-            func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
+            let w = func.freereg();
+            func.e2(Opcode::LdaFunction, w, id as u16);
+            func.produced(w);
         }
         Expr::Arrow(arrow) => {
             let body = match &arrow.body {
@@ -992,7 +1245,9 @@ pub(crate) fn compile_named_evaluation(
                 func,
                 ctx,
             );
-            func.emit(Instruction::new(Opcode::LdaFunction, id as u16));
+            let w = func.freereg();
+            func.e2(Opcode::LdaFunction, w, id as u16);
+            func.produced(w);
         }
         Expr::Class(class) if class.name.is_none() => {
             compile_class_definition(
@@ -1011,7 +1266,7 @@ pub(crate) fn compile_named_evaluation(
 
 /// `typeof` is the one identifier operation that does not call GetValue for an
 /// unresolvable reference. Encode that distinction directly in bytecode.
-pub(crate) fn compile_typeof(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+pub(crate) fn compile_typeof(arg: &Expr, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     if let Expr::Paren { expr, .. } = arg {
         compile_typeof(expr, func, ctx);
         return;
@@ -1019,28 +1274,43 @@ pub(crate) fn compile_typeof(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut 
     if let Expr::Ident { name, .. } = arg {
         let reference = ctx.resolve_var(name);
         if ctx.uses_dynamic_name(&reference) {
-            let name = ctx.constants.intern_str(name);
-            func.emit(Instruction::new(Opcode::TypeofName, name));
+            let w = func.freereg();
+            let k = ctx.constants.intern_str(name);
+            func.e2(Opcode::TypeofName, w, k);
+            func.produced(w);
             return;
         }
         if name != "undefined" && matches!(reference, VarRef::Global) {
-            let name = ctx.constants.intern_str(name);
-            func.emit(Instruction::new(Opcode::TypeofGlobal, name));
+            let w = func.freereg();
+            let k = ctx.constants.intern_str(name);
+            func.e2(Opcode::TypeofGlobal, w, k);
+            func.produced(w);
             return;
         }
     }
+    let w = func.freereg();
     compile_expr(arg, func, ctx);
-    func.emit_bare(Opcode::Typeof);
+    func.e2(Opcode::Typeof, w, w); // 覆写
 }
 
-pub(crate) fn compile_lit(lit: &Lit, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+pub(crate) fn compile_lit(lit: &Lit, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
+    let w = func.freereg();
     match lit {
-        Lit::Null(_) => func.emit_bare(Opcode::LdaNull),
-        Lit::Boolean(_, b) => func.emit_bare(if *b {
-            Opcode::LdaTrue
-        } else {
-            Opcode::LdaFalse
-        }),
+        Lit::Null(_) => {
+            func.e1(Opcode::LdaNull, w);
+            func.produced(w);
+        }
+        Lit::Boolean(_, b) => {
+            func.e1(
+                if *b {
+                    Opcode::LdaTrue
+                } else {
+                    Opcode::LdaFalse
+                },
+                w,
+            );
+            func.produced(w);
+        }
         Lit::Number(_, n, _) => {
             // Integral literals that fit in i32 take the integer fast path;
             // everything else is stored as a float.
@@ -1053,27 +1323,32 @@ pub(crate) fn compile_lit(lit: &Lit, func: &mut BytecodeFunction, ctx: &mut Comp
             } else {
                 ctx.constants.intern_num(*n)
             };
-            func.emit(Instruction::new(Opcode::LdaConst, idx));
+            func.e2(Opcode::LdaConst, w, idx);
+            func.produced(w);
         }
         Lit::String(_, s, _, _) => {
             let idx = ctx.constants.intern_str(s);
-            func.emit(Instruction::new(Opcode::LdaConst, idx));
+            func.e2(Opcode::LdaConst, w, idx);
+            func.produced(w);
         }
         Lit::BigInt(_, raw) => {
             let idx = ctx.constants.intern_bigint(raw);
-            func.emit(Instruction::new(Opcode::LdaConst, idx));
+            func.e2(Opcode::LdaConst, w, idx);
+            func.produced(w);
         }
         Lit::TemplateString { cooked, raw, .. } => {
             let value = cooked.as_ref().unwrap_or(raw);
             let idx = ctx.constants.intern_str(value);
-            func.emit(Instruction::new(Opcode::LdaConst, idx));
+            func.e2(Opcode::LdaConst, w, idx);
+            func.produced(w);
         }
         Lit::Regex { span, .. } => {
             ctx.errors.push(Diagnostic::error(
                 *span,
                 "this literal kind is not supported yet",
             ));
-            func.emit_bare(Opcode::LdaUndefined);
+            func.e1(Opcode::LdaUndefined, w);
+            func.produced(w);
         }
     }
 }
@@ -1081,33 +1356,32 @@ pub(crate) fn compile_lit(lit: &Lit, func: &mut BytecodeFunction, ctx: &mut Comp
 pub(crate) fn compile_tagged_template(
     tag: &Expr,
     template: &Expr,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
+    // staging：方法形式 [this@base, callee@base+1, template_obj, ...exprs]。
     let method_call = match tag {
         Expr::Member(member) if matches!(member.object.as_ref(), Expr::Super(_)) => {
-            let target = prepare_assignment_target(&Pat::Member(member.clone()), func, ctx)
-                .expect("super tagged-template target must prepare");
-            let receiver = prepared_super_receiver(&target);
-            func.emit(Instruction::new(Opcode::LdaLocal, receiver));
-            load_prepared_assignment(&target, func, ctx);
+            let base = func.freereg();
+            func.e1(Opcode::LdaThis, base);
+            func.produced(base);
+            let sb = base + 1;
+            func.e1(Opcode::LdaSuperBase, sb);
+            func.produced(sb);
+            let k = base + 2;
+            compile_super_key_reg(&member.property, k, func, ctx);
+            func.e4(Opcode::GetSuperProp, base + 1, sb, base, k); // callee@base+1
+            func.free_to(k); // args 区从 base+2
             true
         }
         Expr::Member(member) => {
-            compile_expr(&member.object, func, ctx);
-            func.emit_bare(Opcode::Dup);
-            if let MemberProp::Private(name) = &member.property {
-                let private = ctx.private_name_constant(name, member.span);
-                func.emit(Instruction::new(Opcode::GetPrivate, private));
-            } else {
-                compile_member_key_push(&member.property, func, ctx);
-                let ic = func.alloc_ic();
-                func.emit(Instruction::new(Opcode::GetProp, ic));
-            }
+            let base = func.freereg();
+            compile_expr(&member.object, func, ctx); // this@base
+            emit_member_read(base + 1, &member.property, member.span, func, ctx); // callee@base+1
             true
         }
         _ => {
-            compile_expr(tag, func, ctx);
+            compile_expr(tag, func, ctx); // callee@freereg-1
             false
         }
     };
@@ -1130,109 +1404,115 @@ pub(crate) fn compile_tagged_template(
                 template.span(),
                 "tagged template operand is not a template literal",
             ));
-            func.emit_bare(Opcode::LdaUndefined);
+            let w = func.freereg();
+            func.e1(Opcode::LdaUndefined, w);
+            func.produced(w);
             return;
         }
     };
     let site = func.template_sites.len() as u16;
     func.template_sites
         .push(crate::module::TemplateSite { cooked, raw });
-    func.emit(Instruction::new(Opcode::GetTemplateObject, site));
+    let w = func.freereg();
+    func.e2(Opcode::GetTemplateObject, w, site);
+    func.produced(w);
     for expression in expressions {
         compile_expr(expression, func, ctx);
     }
     let argc = expressions.len() as u16 + 1;
-    func.emit(Instruction::new(
-        if method_call {
-            Opcode::CallMethod
-        } else {
-            Opcode::Call
-        },
-        argc,
-    ));
+    if method_call {
+        // staging [this, callee, template_obj, ...exprs]：callee@w-1、this@w-2。
+        func.e3(Opcode::CallMethod, w - 1, w - 2, argc); // dst 覆写 callee
+        func.free_to(w - 1);
+    } else {
+        // callee@w-1；args（template_obj 起）已从 w 连续落位。
+        func.e3(Opcode::Call, w - 1, w - 1, argc); // dst 覆写 callee
+        func.free_to(w);
+    }
 }
 
 pub(crate) fn compile_argument_list(
     arguments: &[CallArg],
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
-    func.emit(Instruction::new(Opcode::NewArray, 0));
+    // 参数数组@freereg（保留为产出值）；元素/迭代器瞬态于其上。
+    let arr = func.freereg();
+    func.e3(Opcode::NewArray, arr, arr, 0);
+    func.produced(arr);
     for argument in arguments {
         match argument {
             CallArg::Expr(expression) => {
-                compile_expr(expression, func, ctx);
-                func.emit_bare(Opcode::ArrayPush);
+                let w = func.freereg();
+                compile_expr(expression, func, ctx); // v@w
+                func.e2(Opcode::ArrayPush, arr, w);
+                func.free_to(w);
             }
             CallArg::Spread(expression) => {
                 // Spread consumes an iterable via the iterator protocol. We
                 // append each value to the argument array; on completion the
                 // iterator is exhausted (IterStep returned false), so no extra
-                // close is needed on the normal path.
+                // close is needed on the normal path. iter/step 钉住。
+                let iter = func.freereg();
                 compile_expr(expression, func, ctx);
-                func.emit_bare(Opcode::GetIterator);
-                let iterator = fresh_temp(func, "argument-iterator");
-                let step = fresh_temp(func, "spread-step");
-                func.emit(Instruction::new(Opcode::StaLocal, iterator));
+                func.e2(Opcode::GetIterator, iter, iter); // 覆写
+                let step = func.reserve(1);
                 let next = func.here();
-                func.emit(Instruction::new(Opcode::LdaLocal, iterator));
-                func.emit_bare(Opcode::IterStep); // [arr, result | false]
-                func.emit(Instruction::new(Opcode::StaLocal, step)); // [arr]
-                func.emit(Instruction::new(Opcode::LdaLocal, step)); // [arr, result | false]
-                                                                     // JumpIfFalse pops its operand; reload the saved result below.
-                let completed = emit_placeholder(func, Opcode::JumpIfFalse); // [arr]
-                                                                             // IterValue new contract: [iterRecord, result] -> [value].
-                func.emit(Instruction::new(Opcode::LdaLocal, iterator)); // [arr, iterRecord]
-                func.emit(Instruction::new(Opcode::LdaLocal, step)); // [arr, iterRecord, result]
-                func.emit_bare(Opcode::IterValue); // [arr, value]
-                func.emit_bare(Opcode::ArrayPush); // [arr]
+                func.e2(Opcode::IterStep, step, iter); // result|false@step
+                let completed = emit_jump_placeholder(func, Opcode::JumpIfFalse, step);
+                func.e3(Opcode::IterValue, step, iter, step); // value 覆写
+                func.e2(Opcode::ArrayPush, arr, step);
                 emit_jump(func, Opcode::Jump, next);
-                patch(func, completed, func.here()); // [arr]
+                patch(func, completed, func.here());
+                func.free_to(iter);
             }
         }
     }
 }
 
 /// Emit the opcode(s) for a binary operator. Negated comparisons are lowered as
-/// the positive comparison followed by a logical `!`.
-pub(crate) fn emit_binop(op: BinOp, func: &mut BytecodeFunction) {
+/// the positive comparison followed by a logical `!`. 结果覆写 `dst` 槽
+/// （lhs 位置），freereg 收敛到 dst+1。
+pub(crate) fn emit_binop(op: BinOp, dst: u16, func: &mut FuncEmitter) {
     use BinOp::*;
+    let rhs = dst + 1;
     match op {
-        Add => func.emit_bare(Opcode::Add),
-        Sub => func.emit_bare(Opcode::Sub),
-        Mul => func.emit_bare(Opcode::Mul),
-        Div => func.emit_bare(Opcode::Div),
-        Mod => func.emit_bare(Opcode::Mod),
-        Exp => func.emit_bare(Opcode::Exp),
-        Eq => func.emit_bare(Opcode::Eq),
+        Add => func.e3(Opcode::Add, dst, dst, rhs),
+        Sub => func.e3(Opcode::Sub, dst, dst, rhs),
+        Mul => func.e3(Opcode::Mul, dst, dst, rhs),
+        Div => func.e3(Opcode::Div, dst, dst, rhs),
+        Mod => func.e3(Opcode::Mod, dst, dst, rhs),
+        Exp => func.e3(Opcode::Exp, dst, dst, rhs),
+        Eq => func.e3(Opcode::Eq, dst, dst, rhs),
         NotEq => {
-            func.emit_bare(Opcode::Eq);
-            func.emit_bare(Opcode::Not);
+            func.e3(Opcode::Eq, dst, dst, rhs);
+            func.e2(Opcode::Not, dst, dst);
         }
-        StrictEq => func.emit_bare(Opcode::StrictEq),
+        StrictEq => func.e3(Opcode::StrictEq, dst, dst, rhs),
         StrictNotEq => {
-            func.emit_bare(Opcode::StrictEq);
-            func.emit_bare(Opcode::Not);
+            func.e3(Opcode::StrictEq, dst, dst, rhs);
+            func.e2(Opcode::Not, dst, dst);
         }
-        Lt => func.emit_bare(Opcode::Lt),
-        Le => func.emit_bare(Opcode::Le),
-        Gt => func.emit_bare(Opcode::Gt),
-        Ge => func.emit_bare(Opcode::Ge),
-        BitAnd => func.emit_bare(Opcode::BitAnd),
-        BitOr => func.emit_bare(Opcode::BitOr),
-        BitXor => func.emit_bare(Opcode::BitXor),
-        Shl => func.emit_bare(Opcode::Shl),
-        Shr => func.emit_bare(Opcode::Shr),
-        Ushr => func.emit_bare(Opcode::Ushr),
-        Instanceof => func.emit_bare(Opcode::Instanceof),
-        In => func.emit_bare(Opcode::In),
+        Lt => func.e3(Opcode::Lt, dst, dst, rhs),
+        Le => func.e3(Opcode::Le, dst, dst, rhs),
+        Gt => func.e3(Opcode::Gt, dst, dst, rhs),
+        Ge => func.e3(Opcode::Ge, dst, dst, rhs),
+        BitAnd => func.e3(Opcode::BitAnd, dst, dst, rhs),
+        BitOr => func.e3(Opcode::BitOr, dst, dst, rhs),
+        BitXor => func.e3(Opcode::BitXor, dst, dst, rhs),
+        Shl => func.e3(Opcode::Shl, dst, dst, rhs),
+        Shr => func.e3(Opcode::Shr, dst, dst, rhs),
+        Ushr => func.e3(Opcode::Ushr, dst, dst, rhs),
+        Instanceof => func.e3(Opcode::Instanceof, dst, dst, rhs),
+        In => func.e3(Opcode::In, dst, dst, rhs),
         // These normally arrive as `Expr::Logical` and are lowered with
-        // control flow. Keep explicit opcodes here so malformed AST input can
-        // never silently acquire arithmetic semantics.
-        And => func.emit_bare(Opcode::LogicalAnd),
-        Or => func.emit_bare(Opcode::LogicalOr),
-        NullishCoal => func.emit_bare(Opcode::NullishCoal),
+        // control flow (LogicalAnd/LogicalOr died with the stack machine).
+        // Nop keeps malformed AST input from silently acquiring arithmetic
+        // semantics; the rhs slot stays as the expression value.
+        And | Or => func.e0(Opcode::Nop),
+        NullishCoal => func.e3(Opcode::NullishCoal, dst, dst, rhs),
     }
+    func.free_to(dst + 1);
 }
 
 /// Lower `delete` according to the kind of Reference produced by its operand.
@@ -1240,7 +1520,8 @@ pub(crate) fn emit_binop(op: BinOp, func: &mut BytecodeFunction) {
 /// configurable; an unresolvable/global reference is handled without first
 /// performing `GetValue`, and a non-reference expression evaluates only for
 /// side effects before producing `true`.
-pub(crate) fn compile_delete(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+pub(crate) fn compile_delete(arg: &Expr, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
+    let w = func.freereg();
     match arg {
         // Parentheses preserve the Reference produced by their operand. In
         // particular, `delete (missing)` must not perform GetValue first and
@@ -1248,41 +1529,70 @@ pub(crate) fn compile_delete(arg: &Expr, func: &mut BytecodeFunction, ctx: &mut 
         Expr::Paren { expr, .. } => compile_delete(expr, func, ctx),
         Expr::Member(member) => {
             if matches!(member.object.as_ref(), Expr::Super(_)) {
-                let target = prepare_assignment_target(&Pat::Member(member.clone()), func, ctx)
-                    .expect("deleted super target must prepare");
-                emit_prepared_super_reference(&target, func);
-                func.emit_bare(Opcode::DeleteSuperProp);
+                // super[key] delete：求值后拒绝（TypeError）。
+                // receiver 先读（TDZ 序），superbase/key 随后。
+                func.e1(Opcode::LdaThis, w);
+                func.produced(w);
+                let sb = w + 1;
+                func.e1(Opcode::LdaSuperBase, sb);
+                func.produced(sb);
+                let k = w + 2;
+                compile_super_key_reg(&member.property, k, func, ctx);
+                func.e3(Opcode::DeleteSuperProp, sb, w, k); // a=base,b=receiver,c=key
+                func.free_to(sb);
             } else {
-                compile_expr(&member.object, func, ctx);
-                compile_member_key_push(&member.property, func, ctx);
-                func.emit_bare(if ctx.current_strict() {
-                    Opcode::DeletePropStrict
-                } else {
-                    Opcode::DeleteProp
-                });
+                compile_expr(&member.object, func, ctx); // obj@w
+                match &member.property {
+                    MemberProp::Ident(name) => {
+                        // 静态名融合：a=dst（覆写 obj）, b=obj, c=const。
+                        let k = ctx.constants.intern_str(name);
+                        let op = if ctx.current_strict() {
+                            Opcode::DeleteNamedPropStrict
+                        } else {
+                            Opcode::DeleteNamedProp
+                        };
+                        func.e3(op, w, w, k);
+                    }
+                    prop => {
+                        let k = func.freereg();
+                        compile_member_key_push(prop, func, ctx); // key@k
+                        let op = if ctx.current_strict() {
+                            Opcode::DeletePropStrict
+                        } else {
+                            Opcode::DeleteProp
+                        };
+                        func.e3(op, w, w, k);
+                        func.free_to(k);
+                    }
+                }
             }
         }
         Expr::Ident { name, .. } => match ctx.resolve_var(name) {
             _ if ctx.var_target_is_eval_outer() && ctx.eval_outer_var_names.contains(name) => {
-                let name = ctx.constants.intern_str(name);
-                func.emit(Instruction::new(Opcode::DeleteGlobal, name));
+                let k = ctx.constants.intern_str(name);
+                func.e2(Opcode::DeleteGlobal, w, k);
+                func.produced(w);
             }
             reference if ctx.uses_dynamic_name(&reference) => {
-                let name = ctx.constants.intern_str(name);
-                func.emit(Instruction::new(Opcode::DeleteName, name));
+                let k = ctx.constants.intern_str(name);
+                func.e2(Opcode::DeleteName, w, k);
+                func.produced(w);
             }
             VarRef::Local { .. } | VarRef::Upvalue(_) | VarRef::GlobalLexical => {
-                func.emit_bare(Opcode::LdaFalse)
+                func.e1(Opcode::LdaFalse, w);
+                func.produced(w);
             }
             VarRef::Global => {
-                let name = ctx.constants.intern_str(name);
-                func.emit(Instruction::new(Opcode::DeleteGlobal, name));
+                let k = ctx.constants.intern_str(name);
+                func.e2(Opcode::DeleteGlobal, w, k);
+                func.produced(w);
             }
         },
         _ => {
-            compile_expr(arg, func, ctx);
-            func.emit_bare(Opcode::Pop);
-            func.emit_bare(Opcode::LdaTrue);
+            compile_expr(arg, func, ctx); // 求副作用
+            func.free_to(w);
+            func.e1(Opcode::LdaTrue, w);
+            func.produced(w);
         }
     }
 }
@@ -1301,12 +1611,16 @@ pub(crate) fn target_is_reference(pat: &Pat) -> bool {
     }
 }
 
-/// Evaluate the Reference part of a destructuring leaf without fetching or
-/// writing its value. This implements the ordering required by
+/// Evaluate the Reference part of a destructuring/assignment leaf without
+/// fetching or writing its value. This implements the ordering required by
 /// Keyed/IteratorDestructuringAssignmentEvaluation.
+///
+/// 寄存器契约：object/key/base 钉住在 prepare 点的 [freereg..) 区（跨 RHS
+/// 副作用存活），调用方负责在值消费完后释放（语句边界 free_to 或 discard
+/// 形态的显式复位）。
 pub(crate) fn prepare_assignment_target(
     pat: &Pat,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) -> Option<PreparedAssignmentTarget> {
     match pat {
@@ -1316,32 +1630,30 @@ pub(crate) fn prepare_assignment_target(
         }
         Pat::Member(member) => {
             if matches!(member.object.as_ref(), Expr::Super(_)) {
-                let receiver = fresh_temp(func, "super-ref-receiver");
                 // SuperProperty evaluation obtains actualThis before the key
                 // expression. In a derived constructor this is the TDZ check:
                 // a missing `super()` throws before any key side effect.
-                func.emit_bare(Opcode::LdaThis);
-                func.emit(Instruction::new(Opcode::StaLocal, receiver));
-
-                let key = fresh_temp(func, "destr-ref-super-key");
-                compile_member_key_push(&member.property, func, ctx);
-                func.emit(Instruction::new(Opcode::StaLocal, key));
-
+                // 布局：receiver@P, key@P+1, superbase@P+2（求值序 this →
+                // key → base；SetSuperProp 四独立槽，无连续性要求）。
+                let receiver = func.freereg();
+                func.e1(Opcode::LdaThis, receiver);
+                func.produced(receiver);
+                let key = func.freereg();
+                compile_member_key_push(&member.property, func, ctx); // raw key
                 // MakeSuperPropertyReference calls GetSuperBase after the key
                 // expression, but GetValue/PutValue call ToPropertyKey later.
                 // Snapshot the base at precisely that boundary.
-                let base = fresh_temp(func, "super-ref-base");
-                func.emit_bare(Opcode::LdaSuperBase);
-                func.emit(Instruction::new(Opcode::StaLocal, base));
+                let base = func.freereg();
+                func.e1(Opcode::LdaSuperBase, base);
+                func.produced(base);
                 return Some(PreparedAssignmentTarget::Super {
                     base,
                     receiver,
                     key,
                 });
             }
-            let object = fresh_temp(func, "destr-ref-object");
-            compile_expr(&member.object, func, ctx);
-            func.emit(Instruction::new(Opcode::StaLocal, object));
+            let object = func.freereg();
+            compile_expr(&member.object, func, ctx); // obj@object
             if let MemberProp::Private(name) = &member.property {
                 let private_name = ctx.private_name_constant(name, member.span);
                 Some(PreparedAssignmentTarget::Private {
@@ -1349,69 +1661,83 @@ pub(crate) fn prepare_assignment_target(
                     private_name,
                 })
             } else {
-                let key = fresh_temp(func, "destr-ref-key");
-                compile_member_key_push(&member.property, func, ctx);
-                func.emit(Instruction::new(Opcode::StaLocal, key));
-                Some(PreparedAssignmentTarget::Property { object, key })
+                let key = func.freereg();
+                compile_member_key_push(&member.property, func, ctx); // raw key@key
+                Some(PreparedAssignmentTarget::Property {
+                    object,
+                    key,
+                    converted: None,
+                })
             }
         }
         Pat::Array { .. } | Pat::Object { .. } => None,
     }
 }
 
+/// 把 prepared Reference 的值写入目标。值在 `r[freereg-1]`，**读不消耗**
+/// （赋值表达式的值就是它）。prepared 钉住区不在此释放（调用方管理）。
 pub(crate) fn put_prepared_assignment(
     target: PreparedAssignmentTarget,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
+    let w = func.freereg() - 1;
     match target {
-        PreparedAssignmentTarget::Ident(name) => store_ident(&name, func, ctx),
+        PreparedAssignmentTarget::Ident(name) => {
+            // store_ident 读 r[freereg-1] 契约一致。
+            store_ident(&name, func, ctx);
+        }
         PreparedAssignmentTarget::DynamicIdent { reference } => {
-            func.emit(Instruction::new(Opcode::PutNameRef, reference));
+            func.e2(Opcode::PutNameRef, reference, w);
         }
         PreparedAssignmentTarget::Private {
             object,
             private_name,
         } => {
-            func.emit(Instruction::new(Opcode::LdaLocal, object));
-            func.emit(Instruction::new(Opcode::SetPrivate, private_name));
+            func.e3(Opcode::SetPrivate, object, private_name, w);
         }
-        PreparedAssignmentTarget::Property { object, key } => {
-            // `SetProp` pops `[value, object, key]`, null-checks the base and
-            // ToPropertyKeys the key. For a destructuring/assignment put the key
-            // temp holds the RAW property-key expression value, so this is the
-            // point at which the user conversion runs (PutValue timing). For a
-            // compound put the temp was already converted by the preceding
-            // `GetMemberRef`; ToPropertyKey is idempotent on a String/Symbol, so
-            // the user conversion still runs exactly once.
-            func.emit(Instruction::new(Opcode::LdaLocal, object));
-            func.emit(Instruction::new(Opcode::LdaLocal, key));
-            let ic = func.alloc_ic();
-            func.emit(Instruction::new(
-                if ctx.current_strict() {
-                    Opcode::SetPropStrict
-                } else {
-                    Opcode::SetProp
-                },
-                ic,
-            ));
+        PreparedAssignmentTarget::Property {
+            object,
+            key,
+            converted,
+        } => {
+            // `SetProp` null-checks the base and ToPropertyKeys the key. For a
+            // destructuring/assignment put the key register holds the RAW
+            // property-key expression value, so this is the point at which the
+            // user conversion runs (PutValue timing). For a compound put the
+            // key was already converted by the preceding `GetMemberRef`
+            // (ToPropertyKey is idempotent on a String/Symbol, so the user
+            // conversion still runs exactly once).
+            let op = if ctx.current_strict() {
+                Opcode::SetPropStrict
+            } else {
+                Opcode::SetProp
+            };
+            match converted {
+                Some(ref_id) => {
+                    // 物化转换后 key 到临时槽再 SetProp。
+                    let k = func.freereg();
+                    func.e2(Opcode::LdaRefKey, k, ref_id);
+                    func.produced(k);
+                    func.e3(op, object, k, w);
+                    func.free_to(k);
+                }
+                None => func.e3(op, object, key, w),
+            }
         }
         PreparedAssignmentTarget::Super {
             base,
             receiver,
             key,
         } => {
-            func.emit(Instruction::new(Opcode::LdaLocal, base));
-            func.emit(Instruction::new(Opcode::LdaLocal, receiver));
-            func.emit(Instruction::new(Opcode::LdaLocal, key));
-            func.emit_bare(Opcode::SetSuperProp);
+            func.e4(Opcode::SetSuperProp, base, receiver, key, w);
         }
     }
 }
 
 pub(crate) fn prepare_assign_target(
     target: &AssignTarget,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) -> Option<PreparedAssignmentTarget> {
     match target {
@@ -1423,44 +1749,54 @@ pub(crate) fn prepare_assign_target(
     }
 }
 
+/// 读取 prepared Reference 的当前值 → `r[freereg]`（produced）。复合赋值的
+/// key 转换在此发生（PrepareMemberRef + GetMemberRef，RHS 之前 —— §13.15.3
+/// EvaluatePropertyAccessWithExpressionKey），转换后 key 存 ref 条目并记进
+/// target（put 用 LdaRefKey 物化，用户转换恰一次跨 get+set）。
 pub(crate) fn load_prepared_assignment(
-    target: &PreparedAssignmentTarget,
-    func: &mut BytecodeFunction,
+    target: &mut PreparedAssignmentTarget,
+    func: &mut FuncEmitter,
     _ctx: &mut CompilerCtx,
 ) {
+    let w = func.freereg();
     match target {
         PreparedAssignmentTarget::Ident(name) => load_ident(name, func, _ctx),
         PreparedAssignmentTarget::DynamicIdent { reference } => {
-            func.emit(Instruction::new(Opcode::GetNameRef, *reference));
+            func.e2(Opcode::GetNameRef, w, *reference);
+            func.produced(w);
         }
         PreparedAssignmentTarget::Private {
             object,
             private_name,
         } => {
-            func.emit(Instruction::new(Opcode::LdaLocal, *object));
-            func.emit(Instruction::new(Opcode::GetPrivate, *private_name));
+            func.e3(Opcode::GetPrivate, w, *object, *private_name);
+            func.produced(w);
         }
-        PreparedAssignmentTarget::Property { object, key } => {
-            func.emit(Instruction::new(Opcode::LdaLocal, *object));
-            func.emit(Instruction::new(Opcode::LdaLocal, *key));
-            func.emit(Instruction::new(Opcode::GetMemberRef, *key));
+        PreparedAssignmentTarget::Property {
+            object,
+            key,
+            converted,
+        } => {
+            let ref_id = func.alloc_ref();
+            func.e2(Opcode::PrepareMemberRef, ref_id, *key); // 转换恰一次
+            func.e3(Opcode::GetMemberRef, w, *object, ref_id); // null 检查 + Get
+            func.produced(w);
+            *converted = Some(ref_id);
         }
         PreparedAssignmentTarget::Super {
             base,
             receiver,
             key,
         } => {
-            func.emit(Instruction::new(Opcode::LdaLocal, *base));
-            func.emit(Instruction::new(Opcode::LdaLocal, *receiver));
-            func.emit(Instruction::new(Opcode::LdaLocal, *key));
-            func.emit(Instruction::new(Opcode::GetSuperProp, *key));
+            func.e4(Opcode::GetSuperProp, w, *base, *receiver, *key); // key 转换写回
+            func.produced(w);
         }
     }
 }
 
 pub(crate) fn prepare_identifier_target(
     name: &str,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) -> PreparedAssignmentTarget {
     let resolved = ctx.resolve_var(name);
@@ -1468,24 +1804,25 @@ pub(crate) fn prepare_identifier_target(
     // declarative Reference in its bytecode operand. Runtime retention is only
     // needed when an object/dynamic Environment Record participates, or for a
     // Global Object Record whose property can disappear between GetValue and
-    // PutValue.
+    // PutValue. Name refs live in the function-scoped ref table (ref_id 空间
+    // 与寄存器/局部槽分离)，不占寄存器。
     if !ctx.uses_dynamic_name(&resolved)
         && (!matches!(resolved, VarRef::Global) || ctx.is_declared_global_object_binding(name))
     {
         return PreparedAssignmentTarget::Ident(name.to_string());
     }
-    let reference = fresh_temp(func, "name-ref");
-    let name = ctx.constants.intern_str(name);
-    func.emit(Instruction::new(Opcode::LdaConst, name));
-    func.emit(Instruction::new(
+    let ref_id = func.alloc_ref();
+    let k = ctx.constants.intern_str(name);
+    func.e2(
         if ctx.current_strict() {
             Opcode::PrepareNameRefStrict
         } else {
             Opcode::PrepareNameRef
         },
-        reference,
-    ));
-    PreparedAssignmentTarget::DynamicIdent { reference }
+        ref_id,
+        k,
+    );
+    PreparedAssignmentTarget::DynamicIdent { reference: ref_id }
 }
 
 pub(crate) fn assignment_target_name(target: &AssignTarget) -> Option<String> {
@@ -1500,32 +1837,36 @@ pub(crate) fn assignment_target_name(target: &AssignTarget) -> Option<String> {
     }
 }
 
+/// `&&=`/`||=`/`??=`：lhs@w 载入 → 短路检查（读 w）→ rhs 覆写 w → put。
+/// 短路路径的值 = lhs（留在 w）。
 pub(crate) fn compile_logical_assignment(
     op: AssignOp,
     left: &AssignTarget,
     right: &Expr,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
-    let Some(target) = prepare_assign_target(left, func, ctx) else {
+    let Some(mut target) = prepare_assign_target(left, func, ctx) else {
         ctx.errors.push(Diagnostic::error(
             right.span(),
             "logical assignment requires a simple assignment target",
         ));
-        func.emit_bare(Opcode::LdaUndefined);
+        let w = func.freereg();
+        func.e1(Opcode::LdaUndefined, w);
+        func.produced(w);
         return;
     };
-    load_prepared_assignment(&target, func, ctx);
-    func.emit_bare(Opcode::Dup);
+    load_prepared_assignment(&mut target, func, ctx); // lhs@w
+    let w = func.freereg() - 1;
 
     let short_circuit = match op {
-        AssignOp::And => Some(emit_placeholder(func, Opcode::JumpIfFalse)),
-        AssignOp::Or => Some(emit_placeholder(func, Opcode::JumpIfTrue)),
+        AssignOp::And => Some(emit_jump_placeholder(func, Opcode::JumpIfFalse, w)),
+        AssignOp::Or => Some(emit_jump_placeholder(func, Opcode::JumpIfTrue, w)),
         AssignOp::Nullish => None,
         _ => unreachable!("non-logical assignment passed to logical lowering"),
     };
     let nullish_rhs = if op == AssignOp::Nullish {
-        Some(emit_placeholder(func, Opcode::JumpIfNullish))
+        Some(emit_jump_placeholder(func, Opcode::JumpIfNullish, w))
     } else {
         None
     };
@@ -1534,14 +1875,13 @@ pub(crate) fn compile_logical_assignment(
     if let Some(jump) = nullish_rhs {
         patch(func, jump, rhs_start);
     }
-    func.emit_bare(Opcode::Pop);
+    func.free_to(w); // rhs 覆写 w
     if let Some(name) = assignment_target_name(left) {
         compile_named_evaluation(right, &name, func, ctx);
     } else {
         compile_expr(right, func, ctx);
     }
-    func.emit_bare(Opcode::Dup);
-    put_prepared_assignment(target, func, ctx);
+    put_prepared_assignment(target, func, ctx); // 值@freereg-1=w
     let end = func.here();
     if let Some(jump) = short_circuit {
         patch(func, jump, end);
@@ -1551,31 +1891,34 @@ pub(crate) fn compile_logical_assignment(
     }
 }
 
-/// Push a member property key onto the stack as a Value (string for `.x`,
-/// evaluated expr for `[e]`).
-pub(crate) fn compile_member_key_push(prop: &MemberProp, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+/// 产出 member 属性 key 到 `r[freereg]`（computed 求值 / 静态名常量）。
+pub(crate) fn compile_member_key_push(prop: &MemberProp, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
+    let w = func.freereg();
     match prop {
         MemberProp::Ident(n) | MemberProp::Private(n) => {
             let idx = ctx.constants.intern_str(n);
-            func.emit(Instruction::new(Opcode::LdaConst, idx));
+            func.e2(Opcode::LdaConst, w, idx);
+            func.produced(w);
         }
         MemberProp::Computed(e) => compile_expr(e, func, ctx),
     }
 }
 
-/// Push an object-literal property key (string for ident/string/number, or the
-/// evaluated computed expr).
+/// 产出对象字面量属性 key（string/number 常量或 computed 求值）到
+/// `r[freereg]`。
 pub(crate) fn compile_prop_key_push(
     key: &js_syntax::ast::pat::PropKey,
     computed: bool,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     use js_syntax::ast::pat::PropKey;
+    let w = func.freereg();
     match key {
         PropKey::Ident(n) | PropKey::String(n) | PropKey::Private(n) => {
             let idx = ctx.constants.intern_str(n);
-            func.emit(Instruction::new(Opcode::LdaConst, idx));
+            func.e2(Opcode::LdaConst, w, idx);
+            func.produced(w);
         }
         PropKey::Number(n) => {
             let idx = if n.fract() == 0.0
@@ -1587,7 +1930,8 @@ pub(crate) fn compile_prop_key_push(
             } else {
                 ctx.constants.intern_num(*n)
             };
-            func.emit(Instruction::new(Opcode::LdaConst, idx));
+            func.e2(Opcode::LdaConst, w, idx);
+            func.produced(w);
         }
         PropKey::Computed(e) => {
             let _ = computed;
@@ -1606,11 +1950,13 @@ pub(crate) fn expr_is_call_target(expr: &Expr) -> bool {
     }
 }
 
+/// `++`/`--`。值契约：表达式结果@r_w（prefix=新值、postfix=旧值）；
+/// postfix 的新值在 w+1（put 存新值）。
 pub(crate) fn compile_update(
     op: UpdateOp,
     prefix: bool,
     arg: &Expr,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     span: js_syntax::Span,
 ) {
@@ -1622,70 +1968,73 @@ pub(crate) fn compile_update(
         UpdateOp::Inc => Opcode::Inc,
         UpdateOp::Dec => Opcode::Dec,
     };
-    let emit_delta = |func: &mut BytecodeFunction| {
-        func.emit_bare(arith);
-    };
     // Annex B web-compat (`f()++` / `++f()`): evaluate the call, then throw
     // ReferenceError (the ToNumeric/store never happens).
     if expr_is_call_target(arg) {
-        compile_expr(arg, func, ctx);
-        func.emit_bare(Opcode::Pop);
-        func.emit_bare(Opcode::ThrowCallTarget);
+        let w = func.freereg();
+        compile_expr(arg, func, ctx); // callee 已运行（副作用）
+        func.e1(Opcode::ThrowCallTarget, w);
+        func.free_to(w);
         return;
     }
     match arg {
         Expr::Paren { expr, .. } => compile_update(op, prefix, expr, func, ctx, span),
         Expr::Ident { name, .. } => {
-            let target = prepare_identifier_target(name, func, ctx);
-            load_prepared_assignment(&target, func, ctx);
+            let mut target = prepare_identifier_target(name, func, ctx);
+            load_prepared_assignment(&mut target, func, ctx); // old@w
+            let w = func.freereg() - 1;
             // §13.4.1.3 step 5 / §13.4.2.4 step 5: ToNumeric the operand ONCE
-            // here, before the postfix `Dup`, so the postfix "old value" is the
-            // converted primitive (1n), not the raw object. `Inc`/`Dec` then
-            // delta it without re-converting — valueOf runs exactly once, here.
-            func.emit_bare(Opcode::ToNumeric);
+            // here, before the postfix result split, so the postfix "old
+            // value" is the converted primitive (1n), not the raw object.
+            // `Inc`/`Dec` then delta it without re-converting — valueOf runs
+            // exactly once, here.
+            func.e2(Opcode::ToNumeric, w, w); // numeric old 覆写
             if prefix {
-                emit_delta(func);
-                func.emit_bare(Opcode::Dup);
-                put_prepared_assignment(target, func, ctx);
+                func.e2(arith, w, w); // new 覆写：表达式值 = 新值@w
+                put_prepared_assignment(target, func, ctx); // 存 w
             } else {
-                func.emit_bare(Opcode::Dup);
-                emit_delta(func);
-                put_prepared_assignment(target, func, ctx);
+                let nw = w + 1;
+                func.e2(arith, nw, w); // new@w+1；旧值留 w 作表达式值
+                func.produced(nw);
+                put_prepared_assignment(target, func, ctx); // 存 w+1（freereg-1）
             }
         }
         Expr::Member(m) => {
-            let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
+            let mut target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
                 .expect("member update target must prepare");
-            load_prepared_assignment(&target, func, ctx);
-            // Same as the identifier case: ToNumeric once, before the Dup, so
-            // `o.p++` yields the converted primitive and calls the getter's
-            // valueOf exactly once.
-            func.emit_bare(Opcode::ToNumeric);
+            load_prepared_assignment(&mut target, func, ctx); // old@w
+            let w = func.freereg() - 1;
+            // Same as the identifier case: ToNumeric once, so `o.p++` yields
+            // the converted primitive and calls the getter's valueOf exactly
+            // once.
+            func.e2(Opcode::ToNumeric, w, w);
             if prefix {
-                emit_delta(func);
-                func.emit_bare(Opcode::Dup);
+                func.e2(arith, w, w);
                 put_prepared_assignment(target, func, ctx);
             } else {
-                func.emit_bare(Opcode::Dup);
-                emit_delta(func);
+                let nw = w + 1;
+                func.e2(arith, nw, w);
+                func.produced(nw);
                 put_prepared_assignment(target, func, ctx);
             }
         }
         _ => {
             ctx.errors
                 .push(Diagnostic::error(span, "invalid update target"));
-            func.emit_bare(Opcode::LdaUndefined);
+            let w = func.freereg();
+            func.e1(Opcode::LdaUndefined, w);
+            func.produced(w);
         }
     }
 }
 
 /// Compile an expression whose value is immediately discarded (an expression
 /// statement in a non-`<main>` body). For assignments and updates — the two
-/// shapes whose value-preserving form pays a `Dup` … `Pop` round-trip per
-/// evaluation — emit the side-effect-only form: the stored value goes straight
-/// to the target and nothing is left on the operand stack. Everything else
-/// falls back to the ordinary form plus `Pop`.
-pub(crate) fn compile_expr_discard(expr: &Expr, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+/// shapes whose value-preserving form keeps the value register alive past the
+/// store — emit the side-effect-only form and reset the watermark to the
+/// pre-prepare level (no pinned-register residue). Everything else falls back
+/// to the ordinary form plus a watermark reset.
+pub(crate) fn compile_expr_discard(expr: &Expr, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     let start_pc = func.code.len();
     match expr {
         Expr::Assign {
@@ -1694,16 +2043,18 @@ pub(crate) fn compile_expr_discard(expr: &Expr, func: &mut BytecodeFunction, ctx
             // Annex B web-compat (`f() = g()`): identical evaluate-then-throw
             // path, value irrelevant.
             AssignTarget::Call(call_expr) => {
+                let w = func.freereg();
                 compile_expr(call_expr, func, ctx);
-                func.emit_bare(Opcode::Pop);
-                func.emit_bare(Opcode::ThrowCallTarget);
+                func.e1(Opcode::ThrowCallTarget, w);
+                func.free_to(w);
             }
             // Logical assignments short-circuit around the store; their
             // value-preserving lowering is already minimal — keep it.
             AssignTarget::Ident { name, parenthesized, .. }
                 if !matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) =>
             {
-                let target = prepare_assign_target(left, func, ctx)
+                let base = func.freereg();
+                let mut target = prepare_assign_target(left, func, ctx)
                     .expect("identifier assignment target must prepare");
                 if *op == AssignOp::Assign {
                     // NamedEvaluation still applies in discard position.
@@ -1713,33 +2064,37 @@ pub(crate) fn compile_expr_discard(expr: &Expr, func: &mut BytecodeFunction, ctx
                         compile_expr(right, func, ctx);
                     }
                 } else {
-                    load_prepared_assignment(&target, func, ctx);
+                    load_prepared_assignment(&mut target, func, ctx);
                     compile_expr(right, func, ctx);
-                    emit_binop(compound_to_binop(*op), func);
+                    emit_binop(compound_to_binop(*op), func.freereg() - 2, func);
                 }
                 put_prepared_assignment(target, func, ctx);
+                func.free_to(base);
             }
             AssignTarget::Member(_)
                 if !matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) =>
             {
-                let target = prepare_assign_target(left, func, ctx)
+                let base = func.freereg();
+                let mut target = prepare_assign_target(left, func, ctx)
                     .expect("member assignment target must prepare");
                 if *op == AssignOp::Assign {
                     compile_expr(right, func, ctx);
                 } else {
-                    load_prepared_assignment(&target, func, ctx);
+                    load_prepared_assignment(&mut target, func, ctx);
                     compile_expr(right, func, ctx);
-                    emit_binop(compound_to_binop(*op), func);
+                    emit_binop(compound_to_binop(*op), func.freereg() - 2, func);
                 }
                 put_prepared_assignment(target, func, ctx);
+                func.free_to(base);
             }
             AssignTarget::Pat(pattern) if *op == AssignOp::Assign => {
                 compile_expr(right, func, ctx);
                 lower_pattern(pattern, PatternMode::PutValue, func, ctx);
             }
             _ => {
+                let w = func.freereg();
                 compile_expr(expr, func, ctx);
-                func.emit_bare(Opcode::Pop);
+                func.free_to(w);
             }
         },
         Expr::Update {
@@ -1751,18 +2106,20 @@ pub(crate) fn compile_expr_discard(expr: &Expr, func: &mut BytecodeFunction, ctx
             compile_update_discard(*op, arg, func, ctx, expr.span());
         }
         _ => {
+            let w = func.freereg();
             compile_expr(expr, func, ctx);
-            func.emit_bare(Opcode::Pop);
+            func.free_to(w);
         }
     }
     func.annotate_since(start_pc, expr.span());
 }
 
 /// Side-effect-only `++`/`--`: load, ToNumeric (valueOf once), delta, store.
+/// prepared 钉住区在 put 后整体复位。
 fn compile_update_discard(
     op: UpdateOp,
     arg: &Expr,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     span: js_syntax::Span,
 ) {
@@ -1771,35 +2128,42 @@ fn compile_update_discard(
         UpdateOp::Dec => Opcode::Dec,
     };
     if expr_is_call_target(arg) {
+        let w = func.freereg();
         compile_expr(arg, func, ctx);
-        func.emit_bare(Opcode::Pop);
-        func.emit_bare(Opcode::ThrowCallTarget);
+        func.e1(Opcode::ThrowCallTarget, w);
+        func.free_to(w);
         return;
     }
+    let base = func.freereg();
     match arg {
         Expr::Paren { expr, .. } => compile_update_discard(op, expr, func, ctx, span),
         Expr::Ident { .. } => {
             if let Expr::Ident { name, .. } = arg {
-                let target = prepare_identifier_target(name, func, ctx);
-                load_prepared_assignment(&target, func, ctx);
-                func.emit_bare(Opcode::ToNumeric);
-                func.emit_bare(arith);
+                let mut target = prepare_identifier_target(name, func, ctx);
+                load_prepared_assignment(&mut target, func, ctx);
+                let w = func.freereg() - 1;
+                func.e2(Opcode::ToNumeric, w, w);
+                func.e2(arith, w, w);
                 put_prepared_assignment(target, func, ctx);
             }
         }
         Expr::Member(m) => {
-            let target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
+            let mut target = prepare_assignment_target(&Pat::Member(m.clone()), func, ctx)
                 .expect("member update target must prepare");
-            load_prepared_assignment(&target, func, ctx);
-            func.emit_bare(Opcode::ToNumeric);
-            func.emit_bare(arith);
+            load_prepared_assignment(&mut target, func, ctx);
+            let w = func.freereg() - 1;
+            func.e2(Opcode::ToNumeric, w, w);
+            func.e2(arith, w, w);
             put_prepared_assignment(target, func, ctx);
         }
         _ => {
             ctx.errors
                 .push(Diagnostic::error(span, "invalid update target"));
-            func.emit_bare(Opcode::LdaUndefined);
+            let w = func.freereg();
+            func.e1(Opcode::LdaUndefined, w);
+            func.produced(w);
         }
     }
+    func.free_to(base);
     let _ = span;
 }

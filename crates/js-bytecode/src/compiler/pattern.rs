@@ -1,7 +1,7 @@
 //! 模式编译域：绑定名声明/retag、数组/对象解构 lower、模式收集（阶段 5 从原 compiler.rs 机械搬出；阶段 10 寄存器化——模式临时值从 fresh_temp 局部改为钉住寄存器）
 
 
-use super::*
+use super::*;
 
 
 
@@ -486,11 +486,13 @@ pub(crate) fn lower_pattern_value(
             func.e1(Opcode::LdaUndefined, tmp);
             func.produced(tmp);
             func.e3(Opcode::StrictEq, w, w, tmp);
-            func.free_to(w + 1);
+            func.free_to(tmp);
             let keep = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
             // NamedEvaluation precedence: the object property key wins over a
             // nested leaf name. Within a nested array default the leaf name
             // is used instead (handled by lower_pattern's Assignment arm).
+            // 默认表达式结果覆写 r_w（比较值已消费）。
+            func.free_to(w);
             let inferred = key_inferred_name
                 .map(|s| s.to_string())
                 .or_else(|| pattern_leaf_name(left));

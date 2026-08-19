@@ -367,7 +367,7 @@ fn compile_program_inner(
     main_emitter.emit_at(Instruction::a(Opcode::LoadCompletionValue, w), program.span);
     main_emitter.produced(w);
     main_emitter.emit_at(Instruction::a(Opcode::Return, w), program.span);
-    let main = main_emitter.finish();
+    let mut main = main_emitter.finish();
 
     main.upvalues = ctx
         .scopes
@@ -549,6 +549,7 @@ fn compile_function_value(
     }
     nested.param_count = params.len() as u16;
 
+    let mut nested = FuncEmitter::new(nested);
     let has_parameter_expressions = params.iter().any(parameter_has_expressions);
     if !has_parameter_expressions {
         if let FunctionBody::Block(stmts) = &body {
@@ -576,7 +577,6 @@ fn compile_function_value(
     // implicit `arguments` are the same binding).
     declare_arguments_binding(&mut nested, is_arrow, ctx);
     capture_visible_environment(ctx);
-    let mut nested = FuncEmitter::new(nested);
 
     // Destructure pattern parameters at function entry: each scratch slot
     // holds the passed argument; spread its contents into the inner bindings.
@@ -982,11 +982,12 @@ fn lower_pattern(pat: &Pat, mode: PatternMode, func: &mut FuncEmitter, ctx: &mut
             func.e1(Opcode::LdaUndefined, tmp);
             func.produced(tmp);
             func.e3(Opcode::StrictEq, w, w, tmp);
-            func.free_to(w + 1);
+            func.free_to(tmp);
             let keep = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
             // NamedEvaluation: anonymous function/class/arrow defaults take the
             // inferred binding name from the outer pattern, not the literal.
-            // 默认表达式结果落 r_w（覆写"是 undefined"的比较值）。
+            // 默认表达式结果覆写 r_w（"是 undefined"的比较值已消费）。
+            func.free_to(w);
             if let Some(inferred) = pattern_leaf_name(left) {
                 compile_named_evaluation(right, &inferred, func, ctx);
             } else {
@@ -1065,7 +1066,7 @@ fn store_leaf_value(
     ident_name: &str,
     mode: PatternMode,
     prepared: Option<PreparedAssignmentTarget>,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     match mode {
@@ -1089,6 +1090,10 @@ fn store_leaf_value(
 /// A Reference Record lowered into stable temporary slots. Destructuring must
 /// evaluate a non-pattern target before reading the source property/iterator,
 /// while PutValue happens afterwards.
+/// 阶段 10 寄存器化：`object`/`key`/`base`/`receiver` 字段从 fresh_temp 局部
+/// 槽改为**钉住寄存器号**（prepare 时求值落位、跨 RHS 副作用存活）；
+/// `DynamicIdent::reference` 是函数级 ref 条目 id（与寄存器/局部槽分离的
+/// 计数器空间）。
 #[derive(Clone)]
 enum PreparedAssignmentTarget {
     Ident(String),
@@ -1102,21 +1107,18 @@ enum PreparedAssignmentTarget {
     Property {
         object: u16,
         key: u16,
+        /// 复合赋值：load 时的 PrepareMemberRef ref 条目 id（转换后 key）。
+        /// None = key 寄存器仍是 raw 值（PutValue 时刻才转换）。
+        converted: Option<u16>,
     },
     /// A captured Super Reference. `receiver` is resolved before the computed
     /// key expression; `base` is snapped afterwards but before ToPropertyKey.
+    /// 寄存器布局（求值序 this → key → base）：receiver@P, key@P+1, base@P+2。
     Super {
         base: u16,
         receiver: u16,
         key: u16,
     },
-}
-
-fn prepared_super_receiver(target: &PreparedAssignmentTarget) -> u16 {
-    match target {
-        PreparedAssignmentTarget::Super { receiver, .. } => *receiver,
-        _ => unreachable!("expected a prepared super Reference"),
-    }
 }
 
 fn fresh_temp(func: &mut BytecodeFunction, purpose: &str) -> u16 {
@@ -3165,7 +3167,7 @@ mod tests {
                 .iter()
                 .filter(|instruction| instruction.op == opcode)
                 .filter_map(
-                    |instruction| match module.constants.get(instruction.operand).data() {
+                    |instruction| match module.constants.get(instruction.b).data() {
                         js_runtime::value::ValueData::String(name) => {
                             Some(name.as_str().to_string())
                         }
@@ -3199,7 +3201,7 @@ mod tests {
                     Opcode::GetGlobalObject | Opcode::SetGlobalObject
                 ) {
                     let js_runtime::value::ValueData::String(name) =
-                        module.constants.get(instruction.operand).data()
+                        module.constants.get(instruction.b).data()
                     else {
                         continue;
                     };
