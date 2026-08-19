@@ -570,21 +570,20 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                 Expr::Super(_) => {
                     // GetNewTarget/GetSuperConstructor precede argument-list
                     // evaluation; IsConstructor/Construct follow it.
-                    // staging：[this, newTarget, superConstructor, args...]
-                    // ——this@base 由 PrepareSuperCall 双写 [base+1, base+2]，
-                    // args 于 [base+3..)。CallSuper 的 b=base+1。
+                    // staging：[newTarget, superConstructor] 由 PrepareSuperCall
+                    // 双写 [base, base+1]，args 于 [base+2..)。CallSuper 的
+                    // b=base。无 this 槽——箭头内 super() 读词法 this 是 TDZ
+                    //（构造器 this 由 BindThisValue 在 super() 内部建立）。
                     let base = func.freereg();
-                    func.e1(Opcode::LdaThis, base);
-                    func.produced(base); // this 先读（TDZ 序）
-                    func.e1(Opcode::PrepareSuperCall, base + 1); // [newTarget, superConstructor]
-                    func.produced(base + 2);
+                    func.e1(Opcode::PrepareSuperCall, base); // [newTarget, superConstructor]
+                    func.produced(base + 1);
                     if call
                         .args
                         .iter()
                         .any(|arg| matches!(arg, CallArg::Spread(_)))
                     {
-                        compile_argument_list(&call.args, func, ctx); // list@base+3
-                        func.e3(Opcode::CallSuperWithArgumentList, base, base + 1, base + 3);
+                        compile_argument_list(&call.args, func, ctx); // list@base+2
+                        func.e3(Opcode::CallSuperWithArgumentList, base, base, base + 2);
                         func.free_to(base + 1);
                         func.annotate_since(start_pc, expr.span());
                         return;
@@ -605,7 +604,7 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                         }
                         count += 1;
                     }
-                    func.e3(Opcode::CallSuper, base, base + 1, count); // dst 覆写 this 槽
+                    func.e3(Opcode::CallSuper, base, base, count); // dst 覆写 staging 首槽
                     func.free_to(base + 1);
                 }
                 Expr::Member(m) => {
