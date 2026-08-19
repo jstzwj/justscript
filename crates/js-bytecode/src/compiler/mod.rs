@@ -14,7 +14,7 @@ use crate::constant::ConstantPool;
 use crate::module::{
     BytecodeFunction, BytecodeModule, EvalBinding, EvalBindingSource, EvalEnvironmentSite,
 };
-use crate::opcode::{Instruction, Opcode};
+use crate::reg::{Instruction, Opcode};
 use js_diagnostics::{DiagResult, Diagnostic};
 use js_syntax::ast::expr::{
     AssignTarget, CallArg, CallExpr, Expr, MemberExpr, MemberProp, ObjectPropKind, ObjectPropValue,
@@ -34,6 +34,107 @@ pub use expr::*;
 mod stmt;
 pub use stmt::*;
 pub use class::*;
+
+// ---------------------------------------------------------------------------
+// FuncEmitter：寄存器线性分配发射器（阶段 10）
+// ---------------------------------------------------------------------------
+
+/// 编译一个函数期间的发射状态：[`BytecodeFunction`] + Lua 式 freereg
+/// 线性分配器。
+///
+/// **compile_expr 契约**：进入时读 `let w = f.freereg()`；表达式结果落在
+/// `r_w`；返回时 `freereg == w + 1`（恰好多一个——结果值）。语句把
+/// 表达式值消费/丢弃后显式 `f.free_to(base)` 复位。`Deref`/`DerefMut`
+/// 透传 `BytecodeFunction`，`f.locals`/`f.here()`/`f.annotate_since` 等
+/// 非发射调用零改动；`ctx.declare_local(&mut f, …)` 等纯表操作经
+/// deref 强制转换继续可用。
+pub(crate) struct FuncEmitter {
+    func: BytecodeFunction,
+    freereg: u16,
+    high_water: u16,
+    next_ref_id: u16,
+}
+
+impl std::ops::Deref for FuncEmitter {
+    type Target = BytecodeFunction;
+    fn deref(&self) -> &BytecodeFunction {
+        &self.func
+    }
+}
+impl std::ops::DerefMut for FuncEmitter {
+    fn deref_mut(&mut self) -> &mut BytecodeFunction {
+        &mut self.func
+    }
+}
+
+impl FuncEmitter {
+    pub(crate) fn new(func: BytecodeFunction) -> FuncEmitter {
+        FuncEmitter { func, freereg: 0, high_water: 0, next_ref_id: 0 }
+    }
+
+    /// 当前表达式结果应落到的寄存器号（不推进 freereg）。
+    pub(crate) fn freereg(&self) -> u16 {
+        self.freereg
+    }
+
+    /// 显式复位 freereg（语句边界丢弃表达式值；分支汇合对齐）。
+    pub(crate) fn free_to(&mut self, w: u16) {
+        self.freereg = w;
+    }
+
+    /// 预留 `n` 个寄存器（调用 staging / 多值暂存），返回首寄存器号。
+    pub(crate) fn reserve(&mut self, n: u16) -> u16 {
+        let base = self.freereg;
+        self.freereg = base + n;
+        if self.freereg > self.high_water {
+            self.high_water = self.freereg;
+        }
+        base
+    }
+
+    /// 记录一个结果寄存器已产出（freereg = r + 1；高水位追踪）。
+    pub(crate) fn produced(&mut self, r: u16) {
+        self.freereg = r + 1;
+        if self.freereg > self.high_water {
+            self.high_water = self.freereg;
+        }
+    }
+
+    /// 分配一个 binding-reference id（`PrepareMemberRef`/`PrepareNameRef`
+    /// 家族的函数级命名空间）。
+    pub(crate) fn alloc_ref(&mut self) -> u16 {
+        let id = self.next_ref_id;
+        self.next_ref_id += 1;
+        id
+    }
+
+    /// 编译收尾：高水位与 ref 计数收敛进字节码函数。
+    pub(crate) fn finish(mut self) -> BytecodeFunction {
+        if self.freereg > self.high_water {
+            self.high_water = self.freereg;
+        }
+        self.func.register_count = self.high_water;
+        self.func.ref_count = self.next_ref_id;
+        self.func
+    }
+
+    // ---- 发射快捷（全部走 DUMMY span，由 annotate_since 兜底） ----
+    pub(crate) fn e0(&mut self, op: Opcode) {
+        self.func.emit(Instruction::new(op));
+    }
+    pub(crate) fn e1(&mut self, op: Opcode, a: u16) {
+        self.func.emit(Instruction::a(op, a));
+    }
+    pub(crate) fn e2(&mut self, op: Opcode, a: u16, b: u16) {
+        self.func.emit(Instruction::ab(op, a, b));
+    }
+    pub(crate) fn e3(&mut self, op: Opcode, a: u16, b: u16, c: u16) {
+        self.func.emit(Instruction::abc(op, a, b, c));
+    }
+    pub(crate) fn e4(&mut self, op: Opcode, a: u16, b: u16, c: u16, d: u16) {
+        self.func.emit(Instruction::abcd(op, a, b, c, d));
+    }
+}
 
 /// Compile a parsed [`Program`] into a [`BytecodeModule`].
 pub fn compile_program(program: &Program) -> DiagResult<BytecodeModule> {
@@ -257,12 +358,16 @@ fn compile_program_inner(
         }
     }
 
-    compile_block(&program.body, &mut main, &mut ctx, true);
+    let mut main_emitter = FuncEmitter::new(main);
+    compile_block(&program.body, &mut main_emitter, &mut ctx, true);
 
     // Script/eval completion is VM control state, not an accidental operand-
     // stack residue. Empty completion maps to undefined at the host boundary.
-    main.emit_bare_at(Opcode::LoadCompletionValue, program.span);
-    main.emit_bare_at(Opcode::Return, program.span);
+    let w = main_emitter.freereg();
+    main_emitter.emit_at(Instruction::a(Opcode::LoadCompletionValue, w), program.span);
+    main_emitter.produced(w);
+    main_emitter.emit_at(Instruction::a(Opcode::Return, w), program.span);
+    let main = main_emitter.finish();
 
     main.upvalues = ctx
         .scopes
@@ -471,6 +576,7 @@ fn compile_function_value(
     // implicit `arguments` are the same binding).
     declare_arguments_binding(&mut nested, is_arrow, ctx);
     capture_visible_environment(ctx);
+    let mut nested = FuncEmitter::new(nested);
 
     // Destructure pattern parameters at function entry: each scratch slot
     // holds the passed argument; spread its contents into the inner bindings.
@@ -514,12 +620,15 @@ fn compile_function_value(
     match &body {
         FunctionBody::Block(stmts) => {
             compile_function_stmt_list_body(stmts, &mut nested, ctx);
-            nested.emit_bare(Opcode::LdaUndefined);
-            nested.emit_bare(Opcode::Return);
+            let w = nested.freereg();
+            nested.e1(Opcode::LdaUndefined, w);
+            nested.produced(w);
+            nested.e1(Opcode::Return, w);
         }
         FunctionBody::Expr(e) => {
             compile_expr(e, &mut nested, ctx);
-            nested.emit_bare(Opcode::Return);
+            let w = nested.freereg() - 1;
+            nested.e1(Opcode::Return, w);
         }
     }
 
@@ -557,13 +666,13 @@ fn compile_function_value(
     ctx.strict_stack.pop();
     ctx.function_with_bases.pop();
     ctx.function_dispose_bases.pop();
-    ctx.functions[id as usize - 1] = nested;
+    ctx.functions[id as usize - 1] = nested.finish();
     id
 }
 
 fn compile_direct_function_initializers(
     body: &[Stmt],
-    function: &mut BytecodeFunction,
+    function: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     // Reverse scan implements the spec's last-declaration-wins rule for
@@ -605,8 +714,11 @@ fn compile_direct_function_initializers(
             .as_deref()
             .expect("direct function declaration has a name");
         let slot = ctx.declare_local(function, name);
-        function.emit(Instruction::new(Opcode::LdaFunction, id as u16));
-        function.emit(Instruction::new(Opcode::StaLocal, slot));
+        let w = function.freereg();
+        function.e2(Opcode::LdaFunction, w, id as u16);
+        function.produced(w);
+        function.e2(Opcode::StaLocal, slot, w);
+        function.free_to(w);
     }
 }
 
@@ -679,7 +791,7 @@ fn parameter_has_expressions(param: &Pat) -> bool {
 /// frame slots model those records while retaining O(1) local access.
 fn preallocate_function_body_bindings(
     body: &[Stmt],
-    function: &mut BytecodeFunction,
+    function: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     separate_from_parameters: bool,
 ) {
@@ -712,8 +824,11 @@ fn preallocate_function_body_bindings(
             // FunctionDeclarationInstantiation copies a same-named parameter
             // value into the fresh body var binding before evaluating the body.
             if let Some(parameter_slot) = parameter_slot {
-                function.emit(Instruction::new(Opcode::LdaLocal, parameter_slot));
-                function.emit(Instruction::new(Opcode::StaLocal, body_slot));
+                let w = function.freereg();
+                function.e2(Opcode::LdaLocal, w, parameter_slot);
+                function.produced(w);
+                function.e2(Opcode::StaLocal, body_slot, w);
+                function.free_to(w);
             }
         } else {
             // `var arguments` 的声明名按 spec ContainsArguments 计入
@@ -828,49 +943,56 @@ enum PatternMode {
 /// shared binding-pattern walker initializes its inner binding.
 fn lower_parameter_patterns(
     parameters: &[(u16, &Pat)],
-    function: &mut BytecodeFunction,
+    function: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     for (scratch, pattern) in parameters {
+        let w = function.freereg();
         if let Pat::Rest { arg, .. } = pattern {
-            function.emit(Instruction::new(Opcode::LdaRestArgs, *scratch));
+            function.e2(Opcode::LdaRestArgs, w, *scratch);
+            function.produced(w);
             lower_pattern(arg, PatternMode::InitializeBinding, function, ctx);
         } else {
-            function.emit(Instruction::new(Opcode::LdaLocal, *scratch));
+            function.e2(Opcode::LdaLocal, w, *scratch);
+            function.produced(w);
             lower_pattern(pattern, PatternMode::InitializeBinding, function, ctx);
         }
     }
 }
 
-/// The unified recursive pattern walker. The value to bind/assign is on top of
-/// the stack on entry; the walker consumes it.
-fn lower_pattern(pat: &Pat, mode: PatternMode, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+/// The unified recursive pattern walker. The value to bind/assign is in
+/// `r[freereg-1]` on entry; the walker consumes it（freereg -= 1）。
+fn lower_pattern(pat: &Pat, mode: PatternMode, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     match pat {
         // --- leaves -------------------------------------------------------
         Pat::Ident { name, .. } => store_leaf_value(name, mode, None, func, ctx),
         Pat::Member(_) => {
-            // PutValue path: evaluate the Reference now (the value is already on
-            // the stack above any reference temporaries). For binding mode this
-            // is a parser error and never reached.
+            // PutValue path: evaluate the Reference now（值已在自身寄存器，
+            // 引用临时值用其上方区）. For binding mode this is a parser
+            // error and never reached.
             let prepared = prepare_assignment_target(pat, func, ctx)
                 .expect("member assignment target must prepare");
             put_prepared_assignment(prepared, func, ctx);
         }
         // --- default / rest wrappers -------------------------------------
         Pat::Assignment { left, right, .. } => {
-            // `value === undefined ? default : value`
-            func.emit_bare(Opcode::Dup);
-            func.emit_bare(Opcode::LdaUndefined);
-            func.emit_bare(Opcode::StrictEq);
-            let keep = emit_placeholder(func, Opcode::JumpIfFalse);
-            func.emit_bare(Opcode::Pop);
+            // `value === undefined ? default : value`——比较结果覆写值槽。
+            let w = func.freereg() - 1;
+            let tmp = func.freereg();
+            func.e1(Opcode::LdaUndefined, tmp);
+            func.produced(tmp);
+            func.e3(Opcode::StrictEq, w, w, tmp);
+            func.free_to(w + 1);
+            let keep = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
             // NamedEvaluation: anonymous function/class/arrow defaults take the
             // inferred binding name from the outer pattern, not the literal.
+            // 默认表达式结果落 r_w（覆写"是 undefined"的比较值）。
             if let Some(inferred) = pattern_leaf_name(left) {
                 compile_named_evaluation(right, &inferred, func, ctx);
             } else {
                 compile_expr(right, func, ctx);
             }
+            debug_assert_eq!(func.freereg(), w + 1);
             patch(func, keep, func.here());
             lower_pattern(left, mode, func, ctx);
         }
@@ -993,22 +1115,6 @@ enum PreparedAssignmentTarget {
 fn prepared_super_receiver(target: &PreparedAssignmentTarget) -> u16 {
     match target {
         PreparedAssignmentTarget::Super { receiver, .. } => *receiver,
-        _ => unreachable!("expected a prepared super Reference"),
-    }
-}
-
-/// Push the captured `[base, receiver, key]` components of a Super Reference.
-fn emit_prepared_super_reference(target: &PreparedAssignmentTarget, func: &mut BytecodeFunction) {
-    match target {
-        PreparedAssignmentTarget::Super {
-            base,
-            receiver,
-            key,
-        } => {
-            func.emit(Instruction::new(Opcode::LdaLocal, *base));
-            func.emit(Instruction::new(Opcode::LdaLocal, *receiver));
-            func.emit(Instruction::new(Opcode::LdaLocal, *key));
-        }
         _ => unreachable!("expected a prepared super Reference"),
     }
 }
@@ -1388,26 +1494,36 @@ fn collect_for_lexical_slots(
     out
 }
 
-fn load_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+fn load_ident(name: &str, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
+    let w = func.freereg();
     if name == "arguments" {
         note_arguments_observation(ctx);
     }
     if name == "undefined" {
-        func.emit_bare(Opcode::LdaUndefined);
+        func.e1(Opcode::LdaUndefined, w);
+        func.produced(w);
         return;
     }
     let reference = ctx.resolve_var(name);
     if ctx.uses_dynamic_name(&reference) {
         let idx = ctx.constants.intern_str(name);
-        func.emit(Instruction::new(Opcode::GetName, idx));
+        func.e2(Opcode::GetName, w, idx);
+        func.produced(w);
         return;
     }
     match reference {
-        VarRef::Local { slot, .. } => func.emit(Instruction::new(Opcode::LdaLocal, slot)),
-        VarRef::Upvalue(idx) => func.emit(Instruction::new(Opcode::LdaUpvalue, idx)),
+        VarRef::Local { slot, .. } => {
+            func.e2(Opcode::LdaLocal, w, slot);
+            func.produced(w);
+        }
+        VarRef::Upvalue(idx) => {
+            func.e2(Opcode::LdaUpvalue, w, idx);
+            func.produced(w);
+        }
         VarRef::GlobalLexical => {
             let idx = ctx.constants.intern_str(name);
-            func.emit(Instruction::new(Opcode::GetGlobalLexical, idx));
+            func.e2(Opcode::GetGlobalLexical, w, idx);
+            func.produced(w);
         }
         VarRef::Global => {
             let idx = ctx.constants.intern_str(name);
@@ -1416,7 +1532,8 @@ fn load_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
             } else {
                 Opcode::GetGlobal
             };
-            func.emit(Instruction::new(opcode, idx));
+            func.e2(opcode, w, idx);
+            func.produced(w);
         }
     }
 }
@@ -1898,29 +2015,31 @@ pub(crate) fn expr_may_capture(expr: &Expr) -> bool {
     }
 }
 
-fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+fn store_ident(name: &str, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     if name == "arguments" {
         note_arguments_observation(ctx);
     }
+    let src = func.freereg() - 1;
     let reference = ctx.resolve_var(name);
     if ctx.uses_dynamic_name(&reference) {
         let idx = ctx.constants.intern_str(name);
-        func.emit(Instruction::new(
+        func.e2(
             if ctx.current_strict() {
                 Opcode::SetNameStrict
             } else {
                 Opcode::SetName
             },
             idx,
-        ));
+            src,
+        );
         return;
     }
     match reference {
-        VarRef::Local { slot, .. } => func.emit(Instruction::new(Opcode::StaLocal, slot)),
-        VarRef::Upvalue(idx) => func.emit(Instruction::new(Opcode::StaUpvalue, idx)),
+        VarRef::Local { slot, .. } => func.e2(Opcode::StaLocal, slot, src),
+        VarRef::Upvalue(idx) => func.e2(Opcode::StaUpvalue, idx, src),
         VarRef::GlobalLexical => {
             let idx = ctx.constants.intern_str(name);
-            func.emit(Instruction::new(Opcode::SetGlobalLexical, idx));
+            func.e2(Opcode::SetGlobalLexical, idx, src);
         }
         VarRef::Global => {
             let idx = ctx.constants.intern_str(name);
@@ -1930,11 +2049,11 @@ fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
             // (`set_static_name`) enforces the strict check. Sloppy mode keeps
             // `SetGlobal` to preserve legacy global-property creation.
             if ctx.is_declared_global_object_binding(name) {
-                func.emit(Instruction::new(Opcode::SetGlobalObject, idx));
+                func.e2(Opcode::SetGlobalObject, idx, src);
             } else if ctx.current_strict() {
-                func.emit(Instruction::new(Opcode::SetNameStrict, idx));
+                func.e2(Opcode::SetNameStrict, idx, src);
             } else {
-                func.emit(Instruction::new(Opcode::SetGlobal, idx));
+                func.e2(Opcode::SetGlobal, idx, src);
             }
         }
     }
@@ -1945,10 +2064,11 @@ fn store_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
 /// `InitializeBinding` opcodes (`InitLocal`/`InitUpvalue`), which write through
 /// a TDZ slot exactly once — this is the path that finalizes a `let`/`const`
 /// initializer and a destructuring binding pattern.
-fn store_binding_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut CompilerCtx) {
+fn store_binding_ident(name: &str, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     if name == "arguments" {
         note_arguments_observation(ctx);
     }
+    let src = func.freereg() - 1;
     match ctx.resolve_var(name) {
         VarRef::Local { slot, .. } => {
             let kind = func
@@ -1979,54 +2099,70 @@ fn store_binding_ident(name: &str, func: &mut BytecodeFunction, ctx: &mut Compil
                 crate::local::BindingKind::Var
                 | crate::local::BindingKind::Parameter
                 | crate::local::BindingKind::FunctionName => {
-                    func.emit(Instruction::new(Opcode::StaLocal, slot));
+                    func.e2(Opcode::StaLocal, slot, src);
                 }
                 crate::local::BindingKind::Let | crate::local::BindingKind::Const => {
-                    func.emit(Instruction::new(Opcode::InitLocal, slot));
+                    func.e2(Opcode::InitLocal, slot, src);
                 }
             }
         }
         VarRef::Upvalue(idx) => {
             if ctx.var_target_is_eval_outer() && ctx.eval_outer_var_names.contains(name) {
-                func.emit(Instruction::new(Opcode::StaUpvalue, idx));
+                func.e2(Opcode::StaUpvalue, idx, src);
             } else {
-                func.emit(Instruction::new(Opcode::InitUpvalue, idx));
+                func.e2(Opcode::InitUpvalue, idx, src);
             }
         }
         VarRef::GlobalLexical => {
             let idx = ctx.constants.intern_str(name);
-            func.emit(Instruction::new(Opcode::InitGlobalLexical, idx));
+            func.e2(Opcode::InitGlobalLexical, idx, src);
         }
         VarRef::Global => {
             let idx = ctx.constants.intern_str(name);
-            func.emit(Instruction::new(Opcode::SetGlobal, idx));
+            func.e2(Opcode::SetGlobal, idx, src);
         }
     }
 }
 
 /// Bind (or look up) a local slot for a binding pattern. Only simple identifier
 /// patterns are supported for the milestone.
-fn emit_placeholder(func: &mut BytecodeFunction, op: Opcode) -> u16 {
+fn emit_placeholder(func: &mut FuncEmitter, op: Opcode) -> u16 {
     let idx = func.here();
-    func.emit(Instruction::new(op, 0));
+    func.e0(op);
     idx
 }
 
-fn emit_jump(func: &mut BytecodeFunction, op: Opcode, target: u16) {
-    func.emit(Instruction::new(op, target));
+/// 条件跳转占位（目标占 0，条件寄存器 `cond`；patch 写 `.a`）。
+fn emit_jump_placeholder(func: &mut FuncEmitter, op: Opcode, cond: u16) -> u16 {
+    let idx = func.here();
+    func.e2(op, 0, cond);
+    idx
 }
 
-fn patch(func: &mut BytecodeFunction, at: u16, target: u16) {
-    func.code[at as usize].operand = target;
+fn emit_jump(func: &mut FuncEmitter, op: Opcode, target: u16) {
+    func.e1(op, target);
 }
 
-fn patch_control_jump(func: &mut BytecodeFunction, at: u16, target: u16) {
+fn patch(func: &mut FuncEmitter, at: u16, target: u16) {
+    func.code[at as usize].a = target;
+}
+
+fn patch_control_jump(func: &mut FuncEmitter, at: u16, target: u16) {
     let instruction = func.code[at as usize];
     if instruction.op == Opcode::AbruptJump {
-        func.abrupt_jumps[instruction.operand as usize].target_pc = target;
+        func.abrupt_jumps[instruction.a as usize].target_pc = target;
     } else {
-        debug_assert_eq!(instruction.op, Opcode::Jump);
-        func.code[at as usize].operand = target;
+        debug_assert!(
+            matches!(
+                instruction.op,
+                Opcode::Jump
+                    | Opcode::JumpIfFalse
+                    | Opcode::JumpIfTrue
+                    | Opcode::JumpIfNullish
+            ),
+            "control jump patch on non-jump opcode"
+        );
+        func.code[at as usize].a = target;
     }
 }
 
@@ -2546,7 +2682,7 @@ impl CompilerCtx {
     /// functions (those own their own scopes).
     fn enter_block_in_func(
         &mut self,
-        func: &mut BytecodeFunction,
+        func: &mut FuncEmitter,
         lexical: &[(String, crate::local::BindingKind)],
     ) {
         self.scopes.push(Scope::default());
@@ -2569,10 +2705,7 @@ impl CompilerCtx {
         // the declarator share one cell. Emitting in source order is fine — the
         // cells are independent.
         for (slot, kind) in renewed {
-            func.emit(Instruction::new(
-                Opcode::RenewLocal,
-                crate::pack_renew_local(slot, kind),
-            ));
+            func.e2(Opcode::RenewLocal, slot, kind.as_u8() as u16);
         }
     }
 
@@ -2585,7 +2718,7 @@ impl CompilerCtx {
     /// via the upvalue it registered). Guarded so a stray `leave_block` at
     /// function exit (where a function frame is on top) does not corrupt the
     /// chain.
-    fn leave_block(&mut self, func: &mut BytecodeFunction) {
+    fn leave_block(&mut self, func: &mut FuncEmitter) {
         if self.scopes.last().is_some_and(|top| !top.is_function) {
             let scope = self.scopes.pop().unwrap();
             for (name, prior) in scope.prior_local_mappings.into_iter().rev() {
@@ -2840,7 +2973,7 @@ impl CompilerCtx {
     }
     /// Pop the current frame, patching `break` jumps to `break_target` and
     /// `continue` jumps to `continue_target`.
-    fn pop_loop(&mut self, func: &mut BytecodeFunction, break_target: u16, continue_target: u16) {
+    fn pop_loop(&mut self, func: &mut FuncEmitter, break_target: u16, continue_target: u16) {
         if let Some(frame) = self.loops.pop() {
             for at in frame.breaks {
                 patch_control_jump(func, at, break_target);
@@ -2859,7 +2992,7 @@ impl CompilerCtx {
         });
     }
 
-    fn pop_label(&mut self, func: &mut BytecodeFunction, break_target: u16) {
+    fn pop_label(&mut self, func: &mut FuncEmitter, break_target: u16) {
         if let Some(frame) = self.labels.pop() {
             for at in frame.breaks {
                 patch_control_jump(func, at, break_target);
@@ -2880,14 +3013,14 @@ impl CompilerCtx {
     /// done, so the frame's `try_stack` and `disposable_scopes` stay balanced and
     /// no handler is orphaned (which would otherwise cause an unrelated later
     /// throw to re-enter the dispose sequence on an empty scope).
-    fn emit_dispose_unwind(&mut self, func: &mut BytecodeFunction, count: usize) {
+    fn emit_dispose_unwind(&mut self, func: &mut FuncEmitter, count: usize) {
         for _ in 0..count {
-            func.emit_bare(Opcode::TryEnd);
-            func.emit_bare(Opcode::DisposeResources);
+            func.e0(Opcode::TryEnd);
+            func.e0(Opcode::DisposeResources);
         }
     }
 
-    fn emit_break(&mut self, func: &mut BytecodeFunction, label: Option<&str>) -> bool {
+    fn emit_break(&mut self, func: &mut FuncEmitter, label: Option<&str>) -> bool {
         // `break` targets the nearest enclosing loop (or labelled statement).
         // Whether the target is a loop or a label, a `break` must inline-unwind
         // the disposable scopes opened between the target's boundary and the
@@ -2953,7 +3086,7 @@ impl CompilerCtx {
         }
         true
     }
-    fn emit_continue(&mut self, func: &mut BytecodeFunction, label: Option<&str>) -> bool {
+    fn emit_continue(&mut self, func: &mut FuncEmitter, label: Option<&str>) -> bool {
         // `continue` only targets iteration statements (a labelled continue to a
         // non-iteration statement is rejected by the caller).
         let (dispose_count, handler_boundary) = {
@@ -2988,7 +3121,7 @@ impl CompilerCtx {
         true
     }
 
-    fn emit_control_jump(&mut self, func: &mut BytecodeFunction, handler_count: usize) -> u16 {
+    fn emit_control_jump(&mut self, func: &mut FuncEmitter, handler_count: usize) -> u16 {
         if handler_count == 0 {
             emit_placeholder(func, Opcode::Jump)
         } else {
@@ -2998,7 +3131,7 @@ impl CompilerCtx {
                 handler_count: handler_count as u16,
             });
             let at = func.here();
-            func.emit(Instruction::new(Opcode::AbruptJump, index));
+            func.e1(Opcode::AbruptJump, index);
             at
         }
     }

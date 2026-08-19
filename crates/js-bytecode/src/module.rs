@@ -2,7 +2,7 @@
 
 use crate::constant::ConstantPool;
 use crate::local::LocalTable;
-use crate::opcode::Instruction;
+use crate::reg::Instruction;
 use js_syntax::SourceFile;
 use js_syntax::Span;
 use std::sync::Arc;
@@ -66,6 +66,13 @@ pub struct BytecodeFunction {
     pub function_length: u16,
     /// The flat instruction list. Jump operands are indices into this vec.
     pub code: Vec<Instruction>,
+    /// 寄存器文件宽度（表达式临时值/调用 staging/异常落点/恢复落点；
+    /// 编译期 freereg 高水位收敛值）。帧入口按此分配并填充 undefined
+    /// （GC 扫描安全）。
+    pub register_count: u16,
+    /// binding-reference 条目数（`PrepareMemberRef`/`PrepareNameRef` 家族
+    /// 的函数级 ref-id 空间收敛值；verify 以此校验 `Ref` 操作数）。
+    pub ref_count: u16,
     /// Source span for each instruction in [`Self::code`].
     pub source_map: Vec<Span>,
     /// Local slot table (names → slot index).
@@ -110,8 +117,7 @@ pub struct BytecodeFunction {
     /// True only for a Script/eval `<main>` body, whose statement completion
     /// value is observable (script result / eval return). Ordinary function
     /// bodies never are — their `Return` supplies the value — so the compiler
-    /// downgrades completion bookkeeping there (`SetCompletionValue` → `Pop`,
-    /// elides `SetCompletionUndefined`).
+    /// downgrades completion bookkeeping there (elides the completion stores).
     pub is_script_main: bool,
     /// Exception-handler specs, indexed by `TryBegin`'s operand.
     pub handlers: Vec<HandlerSpec>,
@@ -141,50 +147,7 @@ pub struct BytecodeFunction {
     /// binding. The VM initializes it to the callee before parameter
     /// initialization. Declarations and inferred names leave this as `None`.
     pub function_name_slot: Option<u16>,
-    /// 属性 IC 槽位数（阶段 9b）：编译器为每个 `GetProp`/`SetProp`
-    /// （含 `SetPropStrict`）站点分配的 [`Self::feedback`] 下标总数。
-    /// verify 以此校验 `OperandKind::Ic` 操作数。
-    pub ic_slots: u16,
-    /// 属性 inline-cache 反馈向量（per 函数字节码，全闭包共享——
-    /// 缓存内容只依赖对象 shape，与闭包状态无关）。`alloc_ic` 编译期
-    /// 同步增长（长度恒等于 `ic_slots`）；`Cell` 读是纯内存读，热路径
-    /// 探测无需 RefCell 借用计数。
-    pub feedback: Vec<std::cell::Cell<IcEntry>>,
 }
-
-/// 单个属性访问站点的 inline-cache 条目。纯 `Copy` 数据（无 GC 边，
-/// 挂在 GC 图外的 `BytecodeModule`）。
-///
-/// 命中条件（dispatch 快臂）：对象是 plain object、处于 hidden-class
-/// 快形态、`shape == 对象 shape 地址` 且 `key == 当前 key 的驻留
-/// 指针`。shape 永生 + non-moving ⇒ 地址即身份、条目永不失效；
-/// 动态 computed key（不驻留、每次新指针）天然退化为 miss →
-/// megamorphic。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IcEntry {
-    /// 缓存的 shape 堆地址。`0` = 空槽（未填）；`1` = megamorphic
-    /// （该站点见过 ≥3 个 shape，永久放弃，直接走慢路径）。
-    pub shape: usize,
-    /// 命中时 key 的驻留 `JsString` 指针地址（computed 动态串的
-    /// 身份不稳定，靠它挡住"同 shape 不同 key"的错位读写）。
-    pub key: usize,
-    /// key 在对象 shape entries 中的槽位下标（`slots` 下标）。
-    pub slot: u16,
-    /// 连续 miss 计数（填充/命中清零；到
-    /// [`MEGAMORPHIC_THRESHOLD`] 升 megamorphic）。
-    pub misses: u8,
-    /// transition 态（StoreIC 属性新增缓存）：写入前对象的 shape 地址
-    /// （"触发"shape）。命中 = 对象处于该 shape 且 key 指针匹配 →
-    /// 沿既有转移边 `slots.push` + 换 shape，跳过完整插入路径。
-    /// `0` = 无；`1` = 该态放弃。与 own 态（`shape`）并存——构造站点
-    /// 反复触发 transition，更新站点反复 own 命中。
-    pub trans_from: usize,
-    /// transition 态的 key 驻留指针（与 `key` 同源，但两态独立填充）。
-    pub trans_key: usize,
-}
-
-/// 连续 miss 次数达到该值即把站点标记 megamorphic。
-pub const MEGAMORPHIC_THRESHOLD: u8 = 3;
 
 #[derive(Debug, Clone, Default)]
 pub struct TemplateSite {
@@ -200,6 +163,9 @@ pub struct HandlerSpec {
     pub catch_pc: Option<u16>,
     /// `finally` clause entry pc, if any.
     pub finally_pc: Option<u16>,
+    /// catch 入口的异常落点寄存器（编译期为 try 块记录的 catch 形参
+    /// 寄存器）。运行时 `registers[catch_reg] = thrown` 后跳 catch_pc。
+    pub catch_reg: u16,
 }
 
 /// A control-flow jump that leaves `handler_count` active protected regions.
@@ -219,6 +185,8 @@ impl BytecodeFunction {
             param_count,
             function_length: param_count,
             code: Vec::new(),
+            register_count: 0,
+            ref_count: 0,
             source_map: Vec::new(),
             locals: LocalTable::new(param_count),
             upvalues: Vec::new(),
@@ -238,19 +206,7 @@ impl BytecodeFunction {
             prologue_end: 0,
             arguments_object_slot: None,
             function_name_slot: None,
-            ic_slots: 0,
-            feedback: Vec::new(),
         }
-    }
-
-    /// 为一个属性访问站点分配 IC 槽位下标（编译期，阶段 9b）。
-    /// 反馈槽同步物化（默认空条目），运行时只读写不增删。
-    pub fn alloc_ic(&mut self) -> u16 {
-        let slot = self.ic_slots;
-        self.ic_slots += 1;
-        self.feedback
-            .push(std::cell::Cell::new(IcEntry::default()));
-        slot
     }
 
     pub fn emit(&mut self, ins: Instruction) {
@@ -262,15 +218,6 @@ impl BytecodeFunction {
     pub fn emit_at(&mut self, ins: Instruction, span: Span) {
         self.code.push(ins);
         self.source_map.push(span);
-    }
-
-    /// Emit a bare (no-operand) instruction.
-    pub fn emit_bare(&mut self, op: crate::opcode::Opcode) {
-        self.emit(Instruction::bare(op));
-    }
-
-    pub fn emit_bare_at(&mut self, op: crate::opcode::Opcode, span: Span) {
-        self.emit_at(Instruction::bare(op), span);
     }
 
     /// Associate unannotated instructions emitted since `start_pc` with
