@@ -12,9 +12,11 @@
 
 pub mod compiler;
 pub mod constant;
+pub mod disasm;
 pub mod local;
 pub mod module;
 pub mod opcode;
+pub mod reg;
 pub mod verify;
 
 pub use compiler::{
