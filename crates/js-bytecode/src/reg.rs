@@ -876,10 +876,12 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
             e.staging = Some((1, 2, 2));
             e.writes[0] = Some(0);
         }
-        // [args...]（无 callee 寄存器——super 隐式）；c == u16::MAX 时
-        // 转发 frame.arguments，无 staging。
+        // [base]=newTarget, [base+1]=superConstructor（PrepareSuperCall 产），
+        // 参数于 [base+2..base+2+argc)（skip 2）；c == u16::MAX 转发
+        // frame.arguments（无 staging）。
         Opcode::CallSuper => {
-            e.staging = Some((1, 0, 2));
+            e.staging = Some((1, 2, 2));
+            e.reads[3] = Some(1); // base 与 base+1 恒读（newTarget/superCtor）
             e.writes[0] = Some(0);
         }
         Opcode::CallWithArgumentList | Opcode::CallDirectEvalWithArgumentList

@@ -1,5 +1,4 @@
-//! 类编译域：CompiledClass、类定义/求值、字段/方法/静态块发射（阶段 5 从原 compiler.rs 机械搬出）
-
+//! 类编译域：CompiledClass、类定义/求值、字段/方法/静态块发射（阶段 5 从原 compiler.rs 机械搬出；阶段 10 寄存器化）
 
 
 use super::*;
@@ -23,7 +22,7 @@ pub(crate) fn compile_class_definition(
     display_name: Option<&str>,
     members: &[js_syntax::ast::expr::ClassMember],
     superclass: Option<&Expr>,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     // Every part of ClassDefinition is strict mode code, including heritage
@@ -151,11 +150,16 @@ pub(crate) fn compile_class_value(
     }
     declare_arguments_binding(&mut ctor, false, ctx);
     capture_visible_environment(ctx);
+    let mut ctor = FuncEmitter::new(ctor);
 
     if superclass.is_some() && !has_constructor {
-        ctor.emit_bare(Opcode::PrepareSuperCall);
-        ctor.emit(Instruction::new(Opcode::CallSuper, u16::MAX));
-        ctor.emit_bare(Opcode::Pop);
+        // 合成派生默认构造器：转发全部实参调 super。PrepareSuperCall 写
+        // r0=newTarget, r1=superConstructor；this 落 r0（VM 对构造器返回
+        // undefined 时自动回退 this，此值仅为对齐协议）。
+        ctor.e1(Opcode::PrepareSuperCall, 0);
+        ctor.e3(Opcode::CallSuper, 0, 0, u16::MAX);
+        ctor.produced(0);
+        ctor.free_to(0);
     }
 
     // Destructure pattern parameters at function entry, mirroring
@@ -175,8 +179,10 @@ pub(crate) fn compile_class_value(
 
     // User constructor body.
     compile_stmt_list_body(&ctor_body, &mut ctor, ctx);
-    ctor.emit_bare_at(Opcode::LdaUndefined, span);
-    ctor.emit_bare_at(Opcode::Return, span);
+    let w = ctor.freereg();
+    ctor.emit_at(Instruction::a(Opcode::LdaUndefined, w), span);
+    ctor.produced(w);
+    ctor.emit_at(Instruction::a(Opcode::Return, w), span);
     ctor.annotate_since(0, span);
 
     let upvalues = ctx
@@ -187,6 +193,7 @@ pub(crate) fn compile_class_value(
         .iter()
         .map(|b| b.spec)
         .collect();
+    let mut ctor = ctor.finish();
     ctor.upvalues = upvalues;
     ctor.upvalue_names = ctx
         .scopes
@@ -215,24 +222,30 @@ pub(crate) fn compile_class_value(
     let instance_initializer = has_instance_fields.then(|| {
         let initializer_id = (ctx.functions.len() + 1) as u32;
         ctx.functions.push(BytecodeFunction::default());
-        let mut initializer = BytecodeFunction::new(span, "<class-instance-initializer>", 0);
+        let initializer = BytecodeFunction::new(span, "<class-instance-initializer>", 0);
         initializer.is_strict = true;
         ctx.scopes.push(Scope::function());
         ctx.function_dispose_bases.push(ctx.dispose_depth);
         capture_visible_environment(ctx);
+        let mut initializer = FuncEmitter::new(initializer);
         for (member_index, member) in members.iter().enumerate() {
             if member.static_ {
                 continue;
             }
             if let ClassMemberValue::Field(field) = &member.value {
+                // 每字段：value@r0（或 undefined），this@r1，定义后复位。
                 match field {
                     Some(expression) => {
                         compile_expr(expression, &mut initializer, ctx);
                         emit_field_function_name(expression, member, &mut initializer, ctx);
                     }
-                    None => initializer.emit_bare(Opcode::LdaUndefined),
+                    None => {
+                        initializer.e1(Opcode::LdaUndefined, 0);
+                        initializer.produced(0);
+                    }
                 }
-                initializer.emit_bare(Opcode::LdaThis);
+                initializer.e1(Opcode::LdaThis, 1);
+                initializer.produced(1);
                 emit_class_element_definition(
                     member,
                     computed_indices[member_index],
@@ -240,18 +253,22 @@ pub(crate) fn compile_class_value(
                     ctx,
                     false,
                 );
+                initializer.free_to(0);
             }
         }
-        initializer.emit_bare_at(Opcode::LdaUndefined, span);
-        initializer.emit_bare_at(Opcode::Return, span);
+        let w = initializer.freereg();
+        initializer.emit_at(Instruction::a(Opcode::LdaUndefined, w), span);
+        initializer.produced(w);
+        initializer.emit_at(Instruction::a(Opcode::Return, w), span);
         initializer.annotate_since(0, span);
+        let mut initializer = initializer.finish();
         initializer.upvalues = ctx
             .scopes
             .last()
             .unwrap()
             .upvalues
             .iter()
-            .map(|binding| binding.spec)
+            .map(|b| b.spec)
             .collect();
         initializer.upvalue_names = ctx
             .scopes
@@ -270,18 +287,19 @@ pub(crate) fn compile_class_value(
     let has_static_elements = members.iter().any(|member| {
         member.static_
             || matches!(member.value, ClassMemberValue::StaticBlock(_))
-            || matches!(member.value, ClassMemberValue::Method(_))
+            || matches!(&member.value, ClassMemberValue::Method(_))
                 && (member.static_ || !matches!(member.kind, ClassMemberKind::Constructor))
     });
     let static_initializer = has_static_elements.then(|| {
         let initializer_id = (ctx.functions.len() + 1) as u32;
         ctx.functions.push(BytecodeFunction::default());
-        let mut initializer = BytecodeFunction::new(span, "<class-static-initializer>", 0);
+        let initializer = BytecodeFunction::new(span, "<class-static-initializer>", 0);
         initializer.is_strict = true;
         ctx.scopes.push(Scope::function());
         ctx.function_dispose_bases.push(ctx.dispose_depth);
 
         capture_visible_environment(ctx);
+        let mut initializer = FuncEmitter::new(initializer);
 
         let mut class_methods = Vec::new();
         let mut static_blocks = vec![None; members.len()];
@@ -335,8 +353,11 @@ pub(crate) fn compile_class_value(
             }
         }
         for (member, computed_key, method_id) in class_methods {
-            initializer.emit(Instruction::new(Opcode::LdaFunction, method_id as u16));
-            initializer.emit_bare(Opcode::LdaThis);
+            // fn@r0, this@r1，定义后复位。
+            initializer.e2(Opcode::LdaFunction, 0, method_id as u16);
+            initializer.produced(0);
+            initializer.e1(Opcode::LdaThis, 1);
+            initializer.produced(1);
             if member.static_ {
                 emit_class_element_definition(member, computed_key, &mut initializer, ctx, true);
             } else {
@@ -351,9 +372,13 @@ pub(crate) fn compile_class_value(
                             compile_expr(expression, &mut initializer, ctx);
                             emit_field_function_name(expression, member, &mut initializer, ctx);
                         }
-                        None => initializer.emit_bare(Opcode::LdaUndefined),
+                        None => {
+                            initializer.e1(Opcode::LdaUndefined, 0);
+                            initializer.produced(0);
+                        }
                     }
-                    initializer.emit_bare(Opcode::LdaThis);
+                    initializer.e1(Opcode::LdaThis, 1);
+                    initializer.produced(1);
                     emit_class_element_definition(
                         member,
                         computed_indices[member_index],
@@ -361,28 +386,35 @@ pub(crate) fn compile_class_value(
                         ctx,
                         false,
                     );
+                    initializer.free_to(0);
                 }
                 ClassMemberValue::StaticBlock(_) => {
                     let block_id = static_blocks[member_index]
                         .expect("every static block has a compiled body");
-                    initializer.emit_bare(Opcode::LdaThis);
-                    initializer.emit(Instruction::new(Opcode::LdaFunction, block_id as u16));
-                    initializer.emit(Instruction::new(Opcode::CallMethod, 0));
-                    initializer.emit_bare(Opcode::Pop);
+                    // this@r0, callee@r1, CallMethod(argc=0)，结果弃置。
+                    initializer.e1(Opcode::LdaThis, 0);
+                    initializer.produced(0);
+                    initializer.e2(Opcode::LdaFunction, 1, block_id as u16);
+                    initializer.produced(1);
+                    initializer.e3(Opcode::CallMethod, 0, 0, 0);
+                    initializer.free_to(0);
                 }
                 _ => {}
             }
         }
-        initializer.emit_bare_at(Opcode::LdaUndefined, span);
-        initializer.emit_bare_at(Opcode::Return, span);
+        let w = initializer.freereg();
+        initializer.emit_at(Instruction::a(Opcode::LdaUndefined, w), span);
+        initializer.produced(w);
+        initializer.emit_at(Instruction::a(Opcode::Return, w), span);
         initializer.annotate_since(0, span);
+        let mut initializer = initializer.finish();
         initializer.upvalues = ctx
             .scopes
             .last()
             .unwrap()
             .upvalues
             .iter()
-            .map(|binding| binding.spec)
+            .map(|b| b.spec)
             .collect();
         initializer.upvalue_names = ctx
             .scopes
@@ -412,7 +444,7 @@ pub(crate) fn compile_class_value(
 pub(crate) fn emit_field_function_name(
     expression: &Expr,
     member: &js_syntax::ast::expr::ClassMember,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     let expression = match expression {
@@ -436,16 +468,21 @@ pub(crate) fn emit_field_function_name(
         _ => return,
     };
     let name = ctx.constants.intern_str(name);
-    func.emit(Instruction::new(Opcode::SetFunctionName, name));
+    // 原地命名：值在 r[freereg-1]。
+    let w = func.freereg() - 1;
+    func.e2(Opcode::SetFunctionName, w, name);
 }
 
+/// 实例方法定义。输入 staging：`fn@r0, this@r1`（调用方布置），定义后
+/// 复位 freereg=0。方法装到 `this.prototype` 上。
 pub(crate) fn emit_instance_method_definition(
     member: &js_syntax::ast::expr::ClassMember,
     computed_key: Option<u16>,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
     use js_syntax::ast::expr::ClassMemberKind;
+    // fn@0, this@1。
     if let js_syntax::ast::pat::PropKey::Private(name) = &member.key {
         let private = ctx.private_name_constant(name, member.span);
         let opcode = match member.kind {
@@ -453,26 +490,35 @@ pub(crate) fn emit_instance_method_definition(
             ClassMemberKind::Set => Opcode::DefinePrivateSetterTemplate,
             _ => Opcode::DefinePrivateMethodTemplate,
         };
-        func.emit(Instruction::new(opcode, private));
+        // a=obj(this=r1), b=私有名常量, c=fn(r0)。
+        func.e3(opcode, 1, private, 0);
+        func.free_to(0);
         return;
     }
 
     let prototype = ctx.constants.intern_str("prototype");
-    func.emit(Instruction::new(Opcode::LdaConst, prototype));
-    let ic = func.alloc_ic();
-    func.emit(Instruction::new(Opcode::GetProp, ic));
-    emit_class_element_key(member, computed_key, func, ctx);
-    func.emit_bare(match member.kind {
-        ClassMemberKind::Get => Opcode::DefineGetter,
-        ClassMemberKind::Set => Opcode::DefineSetter,
-        _ => Opcode::DefineMethod,
-    });
+    // this(r1) → prototype（覆写 r1）。
+    func.e3(Opcode::GetNamedProp, 1, 1, prototype);
+    emit_class_element_key(member, computed_key, func, ctx); // key@r2
+    func.e3(
+        match member.kind {
+            ClassMemberKind::Get => Opcode::DefineGetter,
+            ClassMemberKind::Set => Opcode::DefineSetter,
+            _ => Opcode::DefineMethod,
+        },
+        1, // a=obj=prototype
+        2, // b=key
+        0, // c=fn
+    );
+    func.free_to(0);
 }
 
+/// 字段/静态元素定义。输入 staging：`value@r0, this@r1`，定义后复位
+/// freereg=0。
 pub(crate) fn emit_class_element_definition(
     member: &js_syntax::ast::expr::ClassMember,
     computed_key: Option<u16>,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
     method: bool,
 ) {
@@ -485,81 +531,98 @@ pub(crate) fn emit_class_element_definition(
             _ if method => Opcode::DefinePrivateMethod,
             _ => Opcode::DefinePrivate,
         };
-        func.emit(Instruction::new(opcode, private));
+        // a=obj(this=r1), b=私有名常量, c=value(r0)。
+        func.e3(opcode, 1, private, 0);
     } else {
-        emit_class_element_key(member, computed_key, func, ctx);
-        func.emit_bare(match member.kind {
-            ClassMemberKind::Get => Opcode::DefineGetter,
-            ClassMemberKind::Set => Opcode::DefineSetter,
-            _ if method => Opcode::DefineMethod,
-            _ => Opcode::DefineDataProperty,
-        });
+        emit_class_element_key(member, computed_key, func, ctx); // key@r2
+        func.e3(
+            match member.kind {
+                ClassMemberKind::Get => Opcode::DefineGetter,
+                ClassMemberKind::Set => Opcode::DefineSetter,
+                _ if method => Opcode::DefineMethod,
+                _ => Opcode::DefineDataProperty,
+            },
+            1, // a=obj=this
+            2, // b=key
+            0, // c=value
+        );
     }
+    func.free_to(0);
 }
 
+/// 类元素 key → 寄存器 `r[freereg]`（freereg+1）。
 pub(crate) fn emit_class_element_key(
     member: &js_syntax::ast::expr::ClassMember,
     computed_key: Option<u16>,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
+    let w = func.freereg();
     if let Some(index) = computed_key {
-        func.emit(Instruction::new(Opcode::LoadClassFieldKey, index));
+        func.e2(Opcode::LoadClassFieldKey, w, index);
     } else {
         compile_prop_key_push(&member.key, member.computed, func, ctx);
     }
+    func.produced(w);
 }
 
+/// 类求值序（寄存器版）。设进入 freereg=w：
+/// superclass?→r_w；ctor 函数值→r_{w+1}（类值）；instance initializer →
+/// r_{w+2} 记录；SetClassHeritage；激活私有环境；computed keys 依次
+/// r_{w+2} 追加；内名 InitLocal；静态初始化器经 CallMethod(this=类) 执行；
+/// 类值留存 r_{w+1}（freereg=w+2）。
 pub(crate) fn emit_class_value(
     class: CompiledClass,
     superclass: Option<&Expr>,
     inner_name_slot: Option<u16>,
-    func: &mut BytecodeFunction,
+    func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
+    let base = func.freereg();
     if let Some(superclass) = superclass {
-        compile_expr(superclass, func, ctx);
+        compile_expr(superclass, func, ctx); // → r_base
     }
-    func.emit(Instruction::new(
-        Opcode::LdaFunction,
-        class.constructor as u16,
-    ));
+    let class_reg = if superclass.is_some() { base + 1 } else { base };
+    func.e2(Opcode::LdaFunction, class_reg, class.constructor as u16);
+    func.produced(class_reg);
     if let Some(initializer) = class.instance_initializer {
-        func.emit(Instruction::new(Opcode::LdaFunction, initializer as u16));
-        func.emit_bare(Opcode::SetClassInstanceInitializer);
+        let init_reg = class_reg + 1;
+        func.e2(Opcode::LdaFunction, init_reg, initializer as u16);
+        func.produced(init_reg);
+        func.e2(Opcode::SetClassInstanceInitializer, class_reg, init_reg);
+        func.free_to(class_reg + 1);
     }
     if superclass.is_some() {
-        func.emit_bare(Opcode::SetClassHeritage);
+        func.e2(Opcode::SetClassHeritage, class_reg, base);
     }
-    func.emit_bare(Opcode::ActivateClassPrivateEnvironment);
+    func.e1(Opcode::ActivateClassPrivateEnvironment, class_reg);
     ctx.private_scopes.push(class.private_scope);
     for expression in &class.computed_keys {
-        // `DefineClassFieldKey` is stack-neutral on the class: it pops the key
-        // AND the class, sets the field on the class, then pushes the class
-        // back. So we must NOT `Dup` the class here — a `Dup` would leak one
-        // extra class copy per computed key, desynchronizing the operand stack.
-        // That leak was masked by stores that consume a single value, but it
-        // desynchronizes any surrounding prepared Reference and can surface as
-        // a spurious assignment error for `C = class { [k]... }`.
+        // key → r[class_reg+1]，追加进类的定义期 key 表（类值不动）。
         compile_expr(expression, func, ctx);
-        func.emit_bare(Opcode::DefineClassFieldKey);
+        let key_reg = func.freereg() - 1;
+        func.e2(Opcode::DefineClassFieldKey, class_reg, key_reg);
+        func.free_to(class_reg + 1);
     }
     ctx.private_scopes.pop();
     if let Some(slot) = inner_name_slot {
         // ClassDefinitionEvaluation initializes the immutable inner name only
         // after heritage and computed keys have been evaluated, but before
-        // static fields and blocks run. Keep the class on the stack for both
-        // the static initializer and the surrounding declaration/expression.
-        func.emit_bare(Opcode::Dup);
-        func.emit(Instruction::new(Opcode::InitLocal, slot));
+        // static fields and blocks run. 类值留在 class_reg，无 Dup。
+        func.e2(Opcode::InitLocal, slot, class_reg);
     }
     if let Some(initializer) = class.static_initializer {
-        func.emit_bare(Opcode::Dup);
-        func.emit(Instruction::new(Opcode::LdaFunction, initializer as u16));
-        func.emit(Instruction::new(Opcode::CallMethod, 0));
-        func.emit_bare(Opcode::Pop);
+        // this=类(class_reg), callee@class_reg+1，CallMethod 结果弃置
+        //（覆写 callee 槽）。
+        let callee = class_reg + 1;
+        func.e2(Opcode::LdaFunction, callee, initializer as u16);
+        func.produced(callee);
+        func.e3(Opcode::CallMethod, callee, class_reg, 0);
+        func.free_to(class_reg + 1);
     }
-    func.emit_bare(Opcode::DeactivateClassPrivateEnvironment);
+    func.e0(Opcode::DeactivateClassPrivateEnvironment);
+    // 类值 = r_class_reg。
+    func.free_to(class_reg + 1);
 }
 
 /// Compile one class static block as its own strict, method-like function.
@@ -573,7 +636,7 @@ pub(crate) fn compile_class_static_block(
 ) -> u32 {
     let id = (ctx.functions.len() + 1) as u32;
     ctx.functions.push(BytecodeFunction::default());
-    let mut block = BytecodeFunction::new(span, "<class-static-block>", 0);
+    let block = BytecodeFunction::new(span, "<class-static-block>", 0);
     block.is_strict = true;
     block.is_method = true;
 
@@ -584,17 +647,21 @@ pub(crate) fn compile_class_static_block(
     preallocate_function_body_bindings(body, &mut block, ctx, false);
     capture_visible_environment(ctx);
 
+    let mut block = FuncEmitter::new(block);
     compile_stmt_list_body(body, &mut block, ctx);
-    block.emit_bare_at(Opcode::LdaUndefined, span);
-    block.emit_bare_at(Opcode::Return, span);
+    let w = block.freereg();
+    block.emit_at(Instruction::a(Opcode::LdaUndefined, w), span);
+    block.produced(w);
+    block.emit_at(Instruction::a(Opcode::Return, w), span);
     block.annotate_since(0, span);
+    let mut block = block.finish();
     block.upvalues = ctx
         .scopes
         .last()
         .unwrap()
         .upvalues
         .iter()
-        .map(|binding| binding.spec)
+        .map(|b| b.spec)
         .collect();
     block.upvalue_names = ctx
         .scopes
