@@ -1402,6 +1402,8 @@ impl Interpreter {
         if !code.is_null() {
             frame.set_stored_code(code, self.resolve_frame_code(code)?);
         }
+        // native 驱动（GenNext 等）的落点继承——complete_return/suspend 交付用。
+        frame.ret_dst = self.native_ret_dst.last().copied().unwrap_or(0);
         frame.pc = pc;
         frame.locals = locals;
         frame.upvalues = upvalues;
@@ -1654,6 +1656,8 @@ impl Interpreter {
         if !code.is_null() {
             frame.set_stored_code(code, self.resolve_frame_code(code)?);
         }
+        // native 驱动（GenNext 等）的落点继承——complete_return/suspend 交付用。
+        frame.ret_dst = self.native_ret_dst.last().copied().unwrap_or(0);
         frame.pc = pc;
         frame.locals = locals;
         frame.upvalues = upvalues;

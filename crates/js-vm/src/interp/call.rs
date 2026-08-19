@@ -576,15 +576,17 @@ impl Interpreter {
         // callee, the call-depth limit, or a missing module. Route it through
         // the same handler path as a step-time throw so an enclosing try/catch
         // catches it exactly once (no pending-error side channel).
-        // native 回调语境（GenNext/concat 内部 call_value 等）下 caller 帧的
-        // ret_dst 是它自己上一次被调时的旧值——正确落点在 native_ret_dst 栈顶。
-        let ret_dst = self
-            .native_ret_dst
-            .last()
-            .copied()
-            .unwrap_or_else(|| self.frames.last().map(|f| f.ret_dst).unwrap_or(0));
-        let invoke_result =
-            self.invoke(modules, callee, args, this, is_construct, new_target, ret_dst);
+        // call_value 是 native/迭代器协议的内部调用——无真实寄存器落点，
+        // 结果经 scratch_value 暂存（u16::MAX 哨兵 dst），尾部读取。
+        let invoke_result = self.invoke(
+            modules,
+            callee,
+            args,
+            this,
+            is_construct,
+            new_target,
+            u16::MAX,
+        );
         self.activate_realm(caller_realm)?;
         if let Err(e) = invoke_result {
             if let Err(e) = self.handle_exception(modules, e, target) {
@@ -614,14 +616,7 @@ impl Interpreter {
         }
         // The callee's return value was delivered into the caller's
         // ret_dst register by complete_return.
-        let value = {
-            let frame = self.top();
-            frame
-                .registers
-                .get(frame.ret_dst as usize)
-                .cloned()
-                .unwrap_or_else(Value::undefined)
-        };
+        let value = std::mem::take(&mut self.scratch_value);
         if host_frame {
             self.pop_frame();
         }
@@ -714,10 +709,14 @@ impl Interpreter {
                     proxy.handler,
                 )?
             };
-            let frame = self.top();
-            let idx = ret_dst as usize;
-            if idx < frame.registers.len() {
-                frame.registers[idx] = result;
+            if ret_dst == u16::MAX {
+                self.scratch_value = result;
+            } else {
+                let frame = self.top();
+                let idx = ret_dst as usize;
+                if idx < frame.registers.len() {
+                    frame.registers[idx] = result;
+                }
             }
             return Ok(());
         }
@@ -822,15 +821,19 @@ impl Interpreter {
                 new_target,
             )
         };
-        self.native_ret_dst.pop();
+
         self.activate_realm(caller_realm)?;
         match result {
             Ok(NativeResult::Value(value)) => {
                 self.error_trace = prior_trace;
-                let frame = self.top();
-                let idx = ret_dst as usize;
-                if idx < frame.registers.len() {
-                    frame.registers[idx] = value;
+                if ret_dst == u16::MAX {
+                    self.scratch_value = value;
+                } else {
+                    let frame = self.top();
+                    let idx = ret_dst as usize;
+                    if idx < frame.registers.len() {
+                        frame.registers[idx] = value;
+                    }
                 }
             }
             Ok(NativeResult::ResumeGenerator(generator, kind, argument)) => {
@@ -858,8 +861,14 @@ impl Interpreter {
                     self.suspend_async_generator_return_request(modules, argument)?;
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.native_ret_dst.pop();
+                return Err(error);
+            }
         }
+        // 延迟 pop：ResumeGenerator/Async 的驱动循环里生成器挂起/完成要经
+        // native_ret_dst 栈顶继承落点（上面所有 Ok 分支完成后才到这里）。
+        self.native_ret_dst.pop();
         Ok(())
     }
 
@@ -953,9 +962,10 @@ impl Interpreter {
                     this,
                 )?;
                 let object = self.generator_instance_object(&f, func.is_async);
-                let frame = self.top();
-                frame.registers[ret_dst as usize] =
-                    Value::generator_with_object(Gc::new(state), object);
+                self.deliver_caller_value(
+                    ret_dst,
+                    Value::generator_with_object(Gc::new(state), object),
+                );
                 return Ok(());
             }
             // Non-simple parameters (destructuring / defaults / rest): run the
@@ -1005,12 +1015,11 @@ impl Interpreter {
             if self.frames.len() >= target {
                 self.checkin_generator_start(gen.clone(), end);
                 let generator_object = self.generator_instance_object(&f, func.is_async);
-                let frame = self.top();
-                let dst = frame.ret_dst as usize;
-                if dst < frame.registers.len() {
-                    frame.registers[dst] =
-                        Value::generator_with_object(gen, generator_object);
-                }
+                let dst = self.native_ret_dst.last().copied().unwrap_or(ret_dst);
+                self.deliver_caller_value(
+                    dst,
+                    Value::generator_with_object(gen, generator_object),
+                );
             }
             return Ok(());
         }

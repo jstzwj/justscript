@@ -450,6 +450,8 @@ pub(crate) fn lower_object_pattern(
                 );
                 // For an identifier leaf we want to write the result object
                 // into the binding/reference; for a nested pattern we recurse.
+                // rest 对象@target_obj 呈现为"值"（freereg-1 契约）。
+                func.free_to(target_obj + 1);
                 lower_pattern_value(arg, prepared, mode, None, func, ctx);
                 func.free_to(target_obj);
             }

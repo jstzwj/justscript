@@ -964,6 +964,9 @@ impl Interpreter {
         let mut frame = CallFrame::for_module(None, 0, eval_bytecode.main.span);
         frame.registers =
             vec![Value::undefined(); eval_bytecode.main.register_count as usize];
+        // eval_value 的驱动结果经 scratch 传递（调用方读 scratch；CallDirectEval
+        // 臂随后写自己的 dst 槽）。
+        frame.ret_dst = u16::MAX;
         frame.realm_id = Some(self.realm_id);
         frame.set_stored_code(eval_code_id, eval_bytecode.clone());
         // An eval body runs in the global scope only when its declarations
@@ -1047,18 +1050,7 @@ impl Interpreter {
             }
         }
         // 被调帧的 Return 已把值写进 caller 的 ret_dst 寄存器。
-        let dst = self
-            .native_ret_dst
-            .last()
-            .copied()
-            .or_else(|| self.frames.last().map(|f| f.ret_dst))
-            .unwrap_or(0);
-        let value = self
-            .top()
-            .registers
-            .get(dst as usize)
-            .cloned()
-            .unwrap_or_else(Value::undefined);
+        let value = std::mem::take(&mut self.scratch_value);
         Ok(value)
     }
 

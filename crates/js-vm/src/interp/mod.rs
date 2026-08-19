@@ -307,6 +307,9 @@ pub struct Interpreter {
     /// 栈——invoke_native 压入、返回弹出；生成器完成/挂起交付与续体
     /// checkout 帧从中继承返回落点（native 无帧，callee 侧无从读取）。
     pub(crate) native_ret_dst: Vec<u16>,
+    /// `ret_dst == u16::MAX`（call_value 的内部调用：native 回调/迭代器协议，
+    /// 无真实寄存器落点）时的结果暂存——call_value 尾部读取。
+    pub(crate) scratch_value: Value,
     /// 缓存建立时看到的 epoch(见 `push_frame` 的注释)。
     step_cached_epoch: u64,
     step_module: *const BytecodeModule,
@@ -441,6 +444,7 @@ impl Interpreter {
             step_frame_key: (usize::MAX, usize::MAX),
             step_epoch: 0,
             native_ret_dst: Vec::new(),
+            scratch_value: Value::undefined(),
             step_cached_epoch: 1,
             step_module: std::ptr::null(),
             step_code: std::ptr::null(),

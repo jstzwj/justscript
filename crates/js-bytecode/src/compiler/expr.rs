@@ -1522,7 +1522,8 @@ pub(crate) fn emit_binop(op: BinOp, dst: u16, func: &mut FuncEmitter) {
         Shr => func.e3(Opcode::Shr, dst, dst, rhs),
         Ushr => func.e3(Opcode::Ushr, dst, dst, rhs),
         Instanceof => func.e3(Opcode::Instanceof, dst, dst, rhs),
-        In => func.e3(Opcode::In, dst, dst, rhs),
+        // In 专有形态：a ← r[c](key) in r[b](obj)——与统一二元序相反。
+        In => func.e3(Opcode::In, dst, rhs, dst),
         // These normally arrive as `Expr::Logical` and are lowered with
         // control flow (LogicalAnd/LogicalOr died with the stack machine).
         // Nop keeps malformed AST input from silently acquiring arithmetic

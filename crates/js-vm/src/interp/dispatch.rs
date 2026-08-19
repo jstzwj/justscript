@@ -431,7 +431,7 @@ impl Interpreter {
                         // span), and a manual `$262.gc()` request merely
                         // executes up to POLL_INTERVAL instructions later —
                         // unobservable from JS.
-                        self.poll_countdown -= 1;
+                        self.poll_countdown = self.poll_countdown.saturating_sub(1);
                         if self.poll_countdown == 0 {
                             self.poll_countdown = POLL_INTERVAL;
                             js_runtime::gc::heap::maybe_collect();
@@ -696,6 +696,10 @@ impl Interpreter {
     /// ——caller 自己的 ret_dst 字段是 caller 上一次被调时的旧值，不可用。
     /// 收敛全部原 `caller.stack.push` 散点。
     pub(crate) fn deliver_caller_value(&mut self, dst: u16, value: Value) {
+        if dst == u16::MAX {
+            self.scratch_value = value;
+            return;
+        }
         if let Some(caller) = self.frames.last_mut() {
             let idx = dst as usize;
             if idx < caller.registers.len() {
