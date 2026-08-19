@@ -855,6 +855,9 @@ impl Interpreter {
             }
             Ok(NativeResult::ResumeAsyncGenerator(generator, kind, argument, promise)) => {
                 self.error_trace = prior_trace;
+                // `.next()` 立即返回 pending promise（体由请求队列/reaction
+                // 异步推进）；交付到本次调用的 ret_dst。
+                self.deliver_caller_value(ret_dst, Value::object(promise.clone()));
                 self.checkout_generator(generator, kind, argument.clone())?;
                 self.top().async_generator_promise = Some(promise);
                 if kind == GeneratorResumeKind::Return {
