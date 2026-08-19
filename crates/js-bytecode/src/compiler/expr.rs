@@ -151,6 +151,7 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                     }
                 }
                 func.e3(Opcode::NewArray, base, base, count);
+                func.produced(base); // 空数组时无元素 produced，dst 写即记录
                 func.free_to(base + 1);
                 func.annotate_since(start_pc, expr.span());
                 return;
