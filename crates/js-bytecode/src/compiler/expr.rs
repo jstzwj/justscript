@@ -785,7 +785,9 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                 js_syntax::ImportPhase::Defer => Opcode::DynamicImportDefer,
             };
             match opcode {
-                Opcode::DynamicImportSource => func.e3(opcode, base, base, request_index),
+                Opcode::DynamicImportSource => {
+                    func.e4(opcode, base, base, 0, request_index)
+                }
                 _ => func.e4(opcode, base, base, opts, request_index),
             }
         }

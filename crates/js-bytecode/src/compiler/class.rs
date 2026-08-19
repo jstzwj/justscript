@@ -353,15 +353,25 @@ pub(crate) fn compile_class_value(
             }
         }
         for (member, computed_key, method_id) in class_methods {
-            // fn@r0, this@r1，定义后复位。
-            initializer.e2(Opcode::LdaFunction, 0, method_id as u16);
-            initializer.produced(0);
+            // fn@r0, this@r1，定义后复位。私有实例元素走 Template 变体
+            //（c=函数 id，免物化）；先探 key 形态。
+            let is_private = matches!(&member.key, js_syntax::ast::pat::PropKey::Private(_));
+            if !(is_private && !member.static_) {
+                initializer.e2(Opcode::LdaFunction, 0, method_id as u16);
+                initializer.produced(0);
+            }
             initializer.e1(Opcode::LdaThis, 1);
             initializer.produced(1);
             if member.static_ {
                 emit_class_element_definition(member, computed_key, &mut initializer, ctx, true);
             } else {
-                emit_instance_method_definition(member, computed_key, &mut initializer, ctx);
+                emit_instance_method_definition(
+                    member,
+                    computed_key,
+                    method_id,
+                    &mut initializer,
+                    ctx,
+                );
             }
         }
         for (member_index, member) in members.iter().enumerate() {
@@ -478,6 +488,7 @@ pub(crate) fn emit_field_function_name(
 pub(crate) fn emit_instance_method_definition(
     member: &js_syntax::ast::expr::ClassMember,
     computed_key: Option<u16>,
+    method_id: u32,
     func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
@@ -490,9 +501,9 @@ pub(crate) fn emit_instance_method_definition(
             ClassMemberKind::Set => Opcode::DefinePrivateSetterTemplate,
             _ => Opcode::DefinePrivateMethodTemplate,
         };
-        // a=obj(this=r1), b=私有名常量, c=fn(r0)。
-        func.e3(opcode, 1, private, 0);
-        func.free_to(0);
+        // a=obj(this=r1), b=私有名常量, c=函数 id（Template 变体）。
+        func.e3(opcode, 1, private, method_id as u16);
+        func.free_to(1);
         return;
     }
 
@@ -612,12 +623,13 @@ pub(crate) fn emit_class_value(
         func.e2(Opcode::InitLocal, slot, class_reg);
     }
     if let Some(initializer) = class.static_initializer {
-        // this=类(class_reg), callee@class_reg+1，CallMethod 结果弃置
-        //（覆写 callee 槽）。
+        // this=类(class_reg), callee@class_reg+1；dst=callee 槽（类值在
+        // this 槽必须存活——InitLocal/SetGlobal 随后读它）。
         let callee = class_reg + 1;
         func.e2(Opcode::LdaFunction, callee, initializer as u16);
         func.produced(callee);
-        func.e3(Opcode::CallMethod, class_reg, class_reg, 0);
+        func.e3(Opcode::CallMethod, callee, class_reg, 0);
+        func.free_to(callee);
         func.free_to(class_reg + 1);
     }
     func.e0(Opcode::DeactivateClassPrivateEnvironment);

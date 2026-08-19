@@ -216,10 +216,15 @@ pub(crate) fn lower_array_pattern(
             let inner = inner_opt.expect("non-hole element has inner pat");
             // IterValue 携带 record（value getter 突然完成时标 [[Done]]）。
             func.e3(Opcode::IterValue, step, iter, step); // value 覆写 step
+            // 值@step 按"freereg-1"契约呈现（prepared/ready 钉住区在上方，
+            // 调用前压水位，调用后恢复——梯子仍需 prepared 区存活）。
+            let saved_water = func.freereg();
+            func.free_to(step + 1);
             // Pass the prepared Reference through so PutValue reuses it instead
             // of re-evaluating the target. For nested patterns / binding mode
             // `prepared` is None and this falls back to the shared walker.
             lower_pattern_value(inner, prepared, mode, None, func, ctx);
+            func.free_to(saved_water);
         }
     }
 
@@ -487,9 +492,11 @@ pub(crate) fn lower_pattern_value(
             let tmp = func.freereg();
             func.e1(Opcode::LdaUndefined, tmp);
             func.produced(tmp);
-            func.e3(Opcode::StrictEq, w, w, tmp);
+            // 比较结果落 tmp（值槽 w 保持——"非 undefined"跳过路径的原值
+            // 不能被比较结果污染）。
+            func.e3(Opcode::StrictEq, tmp, w, tmp);
+            let keep = emit_jump_placeholder(func, Opcode::JumpIfFalse, tmp);
             func.free_to(tmp);
-            let keep = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
             // NamedEvaluation precedence: the object property key wins over a
             // nested leaf name. Within a nested array default the leaf name
             // is used instead (handled by lower_pattern's Assignment arm).

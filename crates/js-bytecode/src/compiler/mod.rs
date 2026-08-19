@@ -981,9 +981,11 @@ fn lower_pattern(pat: &Pat, mode: PatternMode, func: &mut FuncEmitter, ctx: &mut
             let tmp = func.freereg();
             func.e1(Opcode::LdaUndefined, tmp);
             func.produced(tmp);
-            func.e3(Opcode::StrictEq, w, w, tmp);
+            // 比较结果落 tmp（值槽 w 保持——"非 undefined"跳过路径的原值
+            // 不能被比较结果污染）。
+            func.e3(Opcode::StrictEq, tmp, w, tmp);
             func.free_to(tmp);
-            let keep = emit_jump_placeholder(func, Opcode::JumpIfFalse, w);
+            let keep = emit_jump_placeholder(func, Opcode::JumpIfFalse, tmp);
             // NamedEvaluation: anonymous function/class/arrow defaults take the
             // inferred binding name from the outer pattern, not the literal.
             // 默认表达式结果覆写 r_w（"是 undefined"的比较值已消费）。

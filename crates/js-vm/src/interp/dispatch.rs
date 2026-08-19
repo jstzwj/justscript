@@ -877,6 +877,9 @@ impl Interpreter {
             }
             Opcode::GetIterator => {
                 let v = self.top().registers[ins.b as usize].clone();
+                if std::env::var_os("JST_DEBUG_GI").is_some() {
+                    eprintln!("[GetIterator] b=r{} v={:?}", ins.b, v);
+                }
                 let record = self.get_iterator_record(modules, v, false)?;
                 self.top().registers[ins.a as usize] = iterator_record_value(record);
             }

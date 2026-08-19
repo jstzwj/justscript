@@ -1559,12 +1559,15 @@ pub(crate) fn compile_for_in(
             }
         }
     }
-    let base = func.reserve(5);
-    let object = base;
-    let src = base + 1;
-    let len = base + 2;
-    let idx = base + 3;
-    let key = base + 4;
+    // 先求枚举对象（值落 freereg 处），再钉住 [src..key] 区。
+    let object_base = func.freereg();
+    compile_expr(right, func, ctx); // 对象值@object_base
+    let object = object_base;
+    func.reserve(4);
+    let src = object + 1;
+    let len = object + 2;
+    let idx = object + 3;
+    let key = object + 4;
     // Annex B (B.3.7) sloppy `for (var a = init in obj)`: the initializer runs
     // exactly once, BEFORE the enumerated expression is evaluated, assigning
     // over the hoisted `var` binding (which each enumerated key then replaces).
@@ -1586,7 +1589,6 @@ pub(crate) fn compile_for_in(
             }
         }
     }
-    compile_expr(right, func, ctx); // expr@object
     func.e2(Opcode::ObjectKeys, src, object); // key 快照数组@src（object 保留）
     let len_k = ctx.constants.intern_str("length");
     func.e3(Opcode::GetNamedProp, len, src, len_k); // len = src.length
@@ -1662,7 +1664,7 @@ pub(crate) fn compile_for_in(
             catch_reg: 0,
         };
         ctx.dispose_depth -= 1;
-        func.free_to(base);
+        func.free_to(object);
         ctx.leave_block(func);
         return;
     }
@@ -1681,6 +1683,6 @@ pub(crate) fn compile_for_in(
     let end = func.here();
     ctx.pop_loop(func, end, update_target);
     patch(func, jmp_end, end);
-    func.free_to(base);
+    func.free_to(object);
     ctx.leave_block(func);
 }
