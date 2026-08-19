@@ -932,6 +932,8 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut FuncEmitter, ctx: &
             }
             _ => func.e3(opcode, base, base, list), // callee@base，list@base+1
         }
+        // dst=base 单槽占位——表达式值契约复位（数组元素/参数 staging 连续）。
+        func.free_to(base + 1);
         return;
     }
 

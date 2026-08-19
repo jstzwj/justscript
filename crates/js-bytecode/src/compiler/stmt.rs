@@ -726,7 +726,7 @@ pub(crate) fn compile_decl(
             } else {
                 c.name.as_ref().map(|name| ctx.declare_lexical(func, name))
             };
-            let w = func.freereg();
+            let base = func.freereg();
             compile_class_definition(
                 c.span,
                 c.name.as_deref(),
@@ -735,7 +735,8 @@ pub(crate) fn compile_decl(
                 c.superclass.as_deref(),
                 func,
                 ctx,
-            ); // class value@r_w
+            );
+            let w = func.freereg() - 1; // class value@r_w
             if let Some(name) = &c.name {
                 // Class bindings are lexical (`let`-like: TDZ until evaluation).
                 // A top-level Script class lives in the realm's `global_lexical`
@@ -804,7 +805,7 @@ pub(crate) fn compile_default_decl(
             }
         }
         Decl::Class(class) if class.name.is_none() => {
-            let w = func.freereg();
+            let base = func.freereg();
             compile_class_definition(
                 class.span,
                 None,
@@ -813,10 +814,11 @@ pub(crate) fn compile_default_decl(
                 class.superclass.as_deref(),
                 func,
                 ctx,
-            ); // class@r_w
+            );
+            let w = func.freereg() - 1; // class@r_w
             let slot = ctx.declare_lexical(func, crate::module::DEFAULT_EXPORT_LOCAL);
             func.e2(Opcode::InitLocal, slot, w);
-            func.free_to(w);
+            func.free_to(base);
         }
         _ => compile_decl(decl, func, ctx, module_level),
     }
