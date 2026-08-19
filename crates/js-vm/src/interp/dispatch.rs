@@ -2510,7 +2510,15 @@ impl Interpreter {
             }
             Opcode::PrepareMemberRef => {
                 // a=ref_id, b=key_reg：ToPropertyKey 恰一次存进 member_keys
-                // ref 条目（复合成员赋值跨 get+set 复用）。
+                // ref 条目（复合成员赋值跨 get+set 复用）。base 恒在 key 槽
+                // 下方（prepare 布局 obj@P/key@P+1）——null 检查先于 key 转换
+                //（`null[k] += r` 抛 TypeError，不跑 toString）。
+                let base = self.top().registers[ins.b as usize - 1].clone();
+                if base.is_nullish() {
+                    return Err(InterpError::Throw(type_error(
+                        "Cannot read properties of null or undefined (preparing property key)",
+                    )));
+                }
                 let key = self.top().registers[ins.b as usize].clone();
                 let converted = self.to_property_key_value(modules, key)?;
                 let frame = self.top();
