@@ -1373,16 +1373,18 @@ impl Interpreter {
             })?;
         let await_id = self.next_async_continuation;
         self.next_async_continuation += 1;
-        // 交付落点：bytecode 直调语境读被弹 async 帧自身的 ret_dst（invoke
-        // 记录的 Call a 槽）；native 驱动语境（drain_jobs 的内部 call_value）
-        // 读栈顶。pop 前取——帧弹出后 caller 的 ret_dst 是它自己的旧值。
+        // 交付落点：被弹 async 帧自身的 ret_dst。bytecode 直调语境是 caller
+        // Call 指令的 a 槽；call_value/invoke(MAX) 驱动语境（native 回调内部
+        // 再入，如 Function.prototype.call 驱动 async fn）是 MAX → 写 scratch
+        // 栈顶层（该次 call_value 的返回值）。不得 fallback native_ret_dst
+        // 栈顶：那会把挂起 promise 直写最外层调用槽，随后外层 invoke_native
+        // 的 NativeResult::Value 分支又用（空的）call_value 返回值覆写同一
+        // 槽——`.call()` 调用的 async 函数首个 await 后返回 undefined 的根因。
         let dst = self
             .frames
             .last()
             .map(|f| f.ret_dst)
-            .filter(|d| *d != u16::MAX)
-            .or_else(|| self.native_ret_dst.last().copied())
-            .unwrap_or(0);
+            .unwrap_or(u16::MAX);
         let frame = self.pop_frame().expect("awaiting frame");
         self.suspended_async.insert(
             await_id,

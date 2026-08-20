@@ -814,6 +814,11 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                 }
                 _ => func.e4(opcode, base, base, opts, request_index),
             }
+            // promise 落 a=base 呈现（消费方取 freereg()-1 = base）。漏标
+            // 会使值槽停在 opts（undefined），`const p = import(...)` 的 p
+            // 变 undefined（dynamic-import 128 fail 的根因）。
+            func.produced(base);
+            func.free_to(base + 1);
         }
         Expr::ImportMeta(_) => {
             let w = func.freereg();
