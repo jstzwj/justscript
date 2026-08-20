@@ -1075,8 +1075,19 @@ pub(crate) fn compile_optional_chain_with_reference(
     for exit in nullish_exit_jumps {
         patch(func, exit, end);
     }
-    // 值用：结果@v（freereg=v+1）；preserve 场景外层直接读 [v-1, v]。
-    func.free_to(v + 1);
+    // 值用：结果归位到链头槽 base（梯子中间步只存在于求值期间）。调用参
+    // 数 staging 假定 args 连续 [base+1..)，梯子形（每步 v+1）会让参数值
+    // 漂移到 staging 区之外——`print(11, obj?.arr?.[i])` 的第二参拿到链
+    // 中间值的根因。preserve_reference（作外层 callee 的 [this, callee]
+    // 形态）不归位。
+    if preserve_reference {
+        func.free_to(v + 1);
+    } else {
+        if v != base {
+            func.e2(Opcode::Mov, base, v);
+        }
+        func.free_to(base + 1);
+    }
 }
 
 pub(crate) fn compile_optional_chain_node(
@@ -1141,9 +1152,12 @@ pub(crate) fn compile_optional_chain_node(
             let (callee_reg, method_form) = match transparent_callee(call.callee.as_ref()) {
                 Expr::Member(_) => {
                     // has_optional_chain 与否都走 node（Member 分支产 Reference
-                    // 形态）。
+                    // 形态）。传剥掉 Paren 的 callee——node 无 Paren 分支，
+                    // 传 Paren 会落兜底 compile_expr（dst 覆写 obj 槽），
+                    // [this, callee] 形态丢失（`(a.b)?.()` 的 this 槽被邻
+                    // 居表达式占用的根因）。
                     let t = compile_optional_chain_node(
-                        call.callee.as_ref(),
+                        transparent_callee(call.callee.as_ref()),
                         func,
                         ctx,
                         nullish_jumps,
@@ -1153,7 +1167,7 @@ pub(crate) fn compile_optional_chain_node(
                 }
                 _ if has_optional_chain(call.callee.as_ref()) => {
                     let t = compile_optional_chain_node(
-                        call.callee.as_ref(),
+                        transparent_callee(call.callee.as_ref()),
                         func,
                         ctx,
                         nullish_jumps,
