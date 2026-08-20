@@ -1912,6 +1912,7 @@ pub(crate) fn compile_logical_assignment(
     func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
+    let entry = func.freereg();
     let Some(mut target) = prepare_assign_target(left, func, ctx) else {
         ctx.errors.push(Diagnostic::error(
             right.span(),
@@ -1954,6 +1955,13 @@ pub(crate) fn compile_logical_assignment(
     }
     if let Some(jump) = non_nullish_end {
         patch(func, jump, end);
+    }
+    // member 目标的值槽（w）漂到 prepare 钉住区之上——Mov 归位到语句入口
+    // base（与普通赋值同款；调用参数 staging 期望值落 base，不归位则
+    // Call 拿到 prepare 的 obj 槽）。ident 目标 w == base 天然成立。
+    if w != entry {
+        func.e2(Opcode::Mov, entry, w);
+        func.free_to(entry + 1);
     }
 }
 

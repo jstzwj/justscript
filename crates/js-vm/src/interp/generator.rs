@@ -327,6 +327,10 @@ impl Interpreter {
                 // loop already advanced the pc past it), so the pushed-back
                 // remainder scope is disposed.
                 self.top().pc = self.top().pc.saturating_sub(1);
+                // 交付落点 = 被弹 async 帧自身 ret_dst（同 suspend_async_await：
+                // MAX → scratch 层）。fallback native_ret_dst 栈顶会盲写 caller
+                // 的 r0（`await using` 的 async fn 调用结果丢失的根因）。
+                let dispose_frame_ret_dst = self.top().ret_dst;
                 let mut frame = self.pop_frame().expect("async disposer frame");
                 let pending = frame.pending_control.take();
                 self.suspended_async.insert(
@@ -345,8 +349,7 @@ impl Interpreter {
                     },
                 );
                 crate::builtins::register_await_reaction(self, &awaited, await_id)?;
-                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
-                self.deliver_caller_value(dst, Value::object(result_promise));
+                self.deliver_caller_value(dispose_frame_ret_dst, Value::object(result_promise));
                 return Ok(Step::More);
             }
             let Some(method) = record.method else {

@@ -643,8 +643,22 @@ impl Interpreter {
                 // close never does (the replayed `DisposeResources` / the
                 // following finally reads no value here).
                 if push_result {
-                    let dst = self.frames.last().map(|f| f.ret_dst).unwrap_or(0);
-                    self.deliver_caller_value(dst, value.clone());
+                    // 注入槽 = 挂起指令（pc-1，Await）的 a 槽。旧实现读
+                    // 模块帧的 ret_dst——模块帧没有 caller，ret_dst 是无
+                    // 意义值（常为 0），顶层 `class { [await k]() {} }` 的
+                    // class@r0 被恢复值覆写 → DefineClassFieldKey 报
+                    // "computed class key target is not a function"。
+                    let dst = self
+                        .frames
+                        .last()
+                        .map(|f| Self::frame_slot_a(modules, f, -1))
+                        .unwrap_or(0);
+                    if let Some(frame) = self.frames.last_mut() {
+                        let idx = dst as usize;
+                        if idx < frame.registers.len() {
+                            frame.registers[idx] = value.clone();
+                        }
+                    }
                 }
                 self.route_await_completion(modules, &site, push_result, value, false, 0)?;
             }
