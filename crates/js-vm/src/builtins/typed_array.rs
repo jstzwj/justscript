@@ -427,16 +427,15 @@ pub fn typed_array_copy_within(
         ),
         _ => length,
     };
-    let mut count = end.saturating_sub(start).min(length.saturating_sub(target));
-    if count == 0 {
-        return Ok(NativeResult::Value(this.clone()));
-    }
-
+    // ES2022+ 22.2.3.5 step 10: 参数转换（可经 valueOf detach）之后**无条件**
+    // 重查 detach/OOB——count==0 也抛（coerced-values-*-detached 断言的主
+    // 语义；旧实现的检查在 count==0 早退之后，no-throw 通过）。
     let current_length = view.current_length().ok_or_else(|| {
         InterpError::Throw(type_error_value(
             "TypedArray became detached or out of bounds during argument conversion",
         ))
     })?;
+    let mut count = end.saturating_sub(start).min(length.saturating_sub(target));
     count = count
         .min(current_length.saturating_sub(start))
         .min(current_length.saturating_sub(target));

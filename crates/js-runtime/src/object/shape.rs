@@ -167,6 +167,11 @@ pub(crate) fn transition(parent: &Gc<ShapeRef>, key: &str) -> Option<Gc<ShapeRef
         .transitions
         .borrow_mut()
         .insert(fingerprint, child.clone());
+    // old→young 转移边必须过写屏障：parent 已晋升而 child 在 nursery 时，
+    // minor 只经 remembered set 穿透发现 young 引用——裸 insert 的边对
+    // minor 不可见，child 被误回收（copyWithin 大数组样本 shape::transition
+    // 的 String eq SEGV 根因）。parent 是 young 则屏障无操作（minor 全扫）。
+    crate::gc::heap::write_barrier(parent.header_ptr());
     Some(child)
 }
 
