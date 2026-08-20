@@ -398,10 +398,16 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
         }
         Expr::New(n) => {
             let base = func.freereg();
-            compile_expr(&n.callee, func, ctx); // callee@base
+            compile_expr(&n.callee, func, ctx);
+            // callee 槽 = 求值后的值槽（freereg-1）。多数 callee 单槽落
+            // base，但 `new class extends P {...}(args)` 的 class 表达式产
+            // [superclass, class] 双槽——callee@base+1。b 用 base 会 new
+            // 到 superclass（匿名 class 自定义 constructor 被跳过的根因）。
+            let callee_slot = func.freereg() - 1;
             if n.args.iter().any(|arg| matches!(arg, CallArg::Spread(_))) {
-                compile_argument_list(&n.args, func, ctx); // list@base+1
-                func.e3(Opcode::NewWithArgumentList, base, base, base + 1);
+                compile_argument_list(&n.args, func, ctx); // list@callee+1
+                let list = func.freereg() - 1;
+                func.e3(Opcode::NewWithArgumentList, callee_slot, callee_slot, list);
                 func.free_to(base + 1);
                 func.annotate_since(start_pc, expr.span());
                 return;
@@ -422,7 +428,11 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                 }
                 count += 1;
             }
-            func.e3(Opcode::New, base, base, count); // dst 覆写 callee 槽
+            func.e3(Opcode::New, callee_slot, callee_slot, count); // dst 覆写 callee 槽
+            if callee_slot != base {
+                // class 双槽 callee：结果 Mov 回语句入口 base（staging 契约）。
+                func.e2(Opcode::Mov, base, callee_slot);
+            }
             func.free_to(base + 1);
         }
         Expr::Conditional {
