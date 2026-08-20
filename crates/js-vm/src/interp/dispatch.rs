@@ -61,6 +61,17 @@ fn fast_opcode(op: Opcode) -> bool {
             | Opcode::SetNamedPropStrict
             | Opcode::GetMemberRef
             | Opcode::Mov
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::Shr
+            | Opcode::Ushr
+            | Opcode::Neg
+            | Opcode::Not
+            | Opcode::Typeof
+            | Opcode::ToString
+            | Opcode::JumpIfNullish
     )
 }
 
@@ -387,6 +398,65 @@ impl Interpreter {
                                 break 'fast Some(Err(InterpError::Throw(type_error(
                                     "property assignment failed",
                                 ))));
+                            }
+                        }
+                        Opcode::BitAnd => match self
+                            .op_numeric_binary(modules, NumericBinOp::BitAnd, ins.a, ins.b, ins.c)
+                        {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::BitOr => match self
+                            .op_numeric_binary(modules, NumericBinOp::BitOr, ins.a, ins.b, ins.c)
+                        {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::BitXor => match self
+                            .op_numeric_binary(modules, NumericBinOp::BitXor, ins.a, ins.b, ins.c)
+                        {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Shl => match self
+                            .op_numeric_binary(modules, NumericBinOp::Shl, ins.a, ins.b, ins.c)
+                        {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Shr => match self
+                            .op_numeric_binary(modules, NumericBinOp::Shr, ins.a, ins.b, ins.c)
+                        {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Ushr => match self
+                            .op_numeric_binary(modules, NumericBinOp::Ushr, ins.a, ins.b, ins.c)
+                        {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Neg => match self.op_numeric_unary(modules, UnaryOp::Neg, ins.a, ins.b)
+                        {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::Not => {
+                            let v = frame.registers[ins.b as usize].clone();
+                            frame.registers[ins.a as usize] = Value::boolean(!is_truthy(&v));
+                        }
+                        Opcode::Typeof => {
+                            let v = frame.registers[ins.b as usize].clone();
+                            frame.registers[ins.a as usize] = typeof_(v);
+                        }
+                        Opcode::ToString => match self.op_to_string(modules, ins.a, ins.b) {
+                            Ok(()) => {}
+                            Err(e) => break 'fast Some(Err(e)),
+                        },
+                        Opcode::JumpIfNullish => {
+                            if frame.registers[ins.b as usize].is_nullish() {
+                                frame.pc = ins.a as usize;
+                                continue;
                             }
                         }
                         Opcode::Mov => {
