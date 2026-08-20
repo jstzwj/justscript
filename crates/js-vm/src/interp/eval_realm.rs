@@ -1034,23 +1034,33 @@ impl Interpreter {
             let function = self.function_value(&eval_bytecode, None, function_id)?;
             self.set_static_name(&eval_bytecode, &name, Value::function(function), false)?;
         }
+        // eval 帧的驱动结果经 scratch 栈传递（见 call_value_mode 的分层说
+        // 明——eval 体内嵌套 call_value 不能抽空本层）。
+        self.scratch_stack.push(Value::undefined());
         while self.frames.len() > caller_depth {
             match self.step(enclosing_modules) {
                 Ok(Step::More) => {}
-                Ok(Step::Done(value)) => return Ok(value),
+                Ok(Step::Done(value)) => {
+                    self.scratch_stack.pop();
+                    return Ok(value);
+                }
                 Ok(Step::Suspend(_)) => {
+                    self.scratch_stack.pop();
                     return Err(InterpError::Internal(
                         "await is not supported in classic eval code".into(),
                     ))
                 }
                 Err(error) => match self.handle_exception(enclosing_modules, error, caller_depth) {
                     Ok(()) => {}
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        self.scratch_stack.pop();
+                        return Err(error);
+                    }
                 },
             }
         }
         // 被调帧的 Return 已把值写进 caller 的 ret_dst 寄存器。
-        let value = std::mem::take(&mut self.scratch_value);
+        let value = self.scratch_stack.pop().unwrap_or_else(Value::undefined);
         Ok(value)
     }
 

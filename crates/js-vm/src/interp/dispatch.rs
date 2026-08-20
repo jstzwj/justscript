@@ -696,13 +696,21 @@ impl Interpreter {
         }
     }
 
+    /// 写 scratch 栈顶层（u16::MAX 哨兵 dst 的结果交付）。无监听层时丢弃
+    /// （MAX 只在 call_value/eval_value 驱动语境出现，二者必有层）。
+    pub(crate) fn set_scratch(&mut self, value: Value) {
+        if let Some(slot) = self.scratch_stack.last_mut() {
+            *slot = value;
+        }
+    }
+
     /// 弹帧后的统一返回值交付：写 caller 的 `registers[dst]`。`dst` 是**被
     /// 弹帧**的 `ret_dst`（它作为被调者时由 invoke 记录的 Call 指令 a 槽）
     /// ——caller 自己的 ret_dst 字段是 caller 上一次被调时的旧值，不可用。
     /// 收敛全部原 `caller.stack.push` 散点。
     pub(crate) fn deliver_caller_value(&mut self, dst: u16, value: Value) {
         if dst == u16::MAX {
-            self.scratch_value = value;
+            self.set_scratch(value);
             return;
         }
         if let Some(caller) = self.frames.last_mut() {

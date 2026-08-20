@@ -959,7 +959,7 @@ impl Interpreter {
         //（continuation 注入端写同槽）。
         let value = {
             let frame = self.frames.last().expect("generator frame");
-            let dst = Self::frame_slot_a(modules, frame, 0);
+            let dst = Self::frame_slot_a(modules, frame, -1);
             frame.registers[dst as usize].clone()
         };
         let is_async = generator.borrow().is_async;
@@ -985,7 +985,7 @@ impl Interpreter {
                     }
                     let dst = {
                         let frame = self.frames.last().expect("generator frame");
-                        Self::frame_slot_a(modules, frame, 0)
+                        Self::frame_slot_a(modules, frame, -1)
                     };
                     self.top().registers[dst as usize] = val;
                     Ok(Step::More)
@@ -1024,7 +1024,7 @@ impl Interpreter {
                     }
                     let dst = {
                         let frame = self.frames.last().expect("generator frame");
-                        Self::frame_slot_a(modules, frame, 0)
+                        Self::frame_slot_a(modules, frame, -1)
                     };
                     self.top().registers[dst as usize] = value;
                     return Ok(Step::More);
@@ -1286,9 +1286,18 @@ impl Interpreter {
         let target_depth = self.frames.len();
         let mut frame = self.checkout_generator_frame(generator.clone())?;
         frame.async_generator_promise = request_promise;
-        // Await 的恢复值落 r[code[pc-1].a]（挂起时 pc 已前进一条）。
+        // Await 的恢复值落 r[code[pc-1].a]（挂起时 pc 已前进一条）。例外：
+        // yield* 的 delegate 挂起是 repeat 形态——pc 已回退指向 YieldStar
+        // 自身，注入落 YieldStar 的 a 槽（resume_yield_star_site 以 delta 0
+        // 读取同一槽）。
+        let inject_delta = match &site {
+            js_runtime::value::AsyncGeneratorAwaitSite::DelegateResult { .. }
+            | js_runtime::value::AsyncGeneratorAwaitSite::DelegateValue { .. }
+            | js_runtime::value::AsyncGeneratorAwaitSite::CloseResult { .. } => 0,
+            _ => -1,
+        };
         {
-            let dst = Self::frame_slot_a(modules, &frame, -1);
+            let dst = Self::frame_slot_a(modules, &frame, inject_delta);
             let idx = dst as usize;
             if idx < frame.registers.len() {
                 frame.registers[idx] = argument.clone();

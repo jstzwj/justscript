@@ -577,7 +577,10 @@ impl Interpreter {
         // the same handler path as a step-time throw so an enclosing try/catch
         // catches it exactly once (no pending-error side channel).
         // call_value 是 native/迭代器协议的内部调用——无真实寄存器落点，
-        // 结果经 scratch_value 暂存（u16::MAX 哨兵 dst），尾部读取。
+        // 结果经 scratch 栈顶层暂存（u16::MAX 哨兵 dst），尾部 pop。驱动
+        // 循环中被调帧可能嵌套再入 call_value（如 await 的 species getter /
+        // Promise 构造器），栈式分层使各层返回值互不覆写。
+        self.scratch_stack.push(Value::undefined());
         let invoke_result = self.invoke(
             modules,
             callee,
@@ -590,6 +593,7 @@ impl Interpreter {
         self.activate_realm(caller_realm)?;
         if let Err(e) = invoke_result {
             if let Err(e) = self.handle_exception(modules, e, target) {
+                self.scratch_stack.pop();
                 if host_frame {
                     self.clear_frames();
                 }
@@ -606,6 +610,7 @@ impl Interpreter {
                 Err(e) => match self.handle_exception(modules, e, target) {
                     Ok(()) => {} // caught inside the callee
                     Err(e) => {
+                        self.scratch_stack.pop();
                         if host_frame {
                             self.clear_frames();
                         }
@@ -616,7 +621,7 @@ impl Interpreter {
         }
         // The callee's return value was delivered into the caller's
         // ret_dst register by complete_return.
-        let value = std::mem::take(&mut self.scratch_value);
+        let value = self.scratch_stack.pop().unwrap_or_else(Value::undefined);
         if host_frame {
             self.pop_frame();
         }
@@ -710,7 +715,7 @@ impl Interpreter {
                 )?
             };
             if ret_dst == u16::MAX {
-                self.scratch_value = result;
+                self.set_scratch(result);
             } else {
                 let frame = self.top();
                 let idx = ret_dst as usize;
@@ -827,7 +832,7 @@ impl Interpreter {
             Ok(NativeResult::Value(value)) => {
                 self.error_trace = prior_trace;
                 if ret_dst == u16::MAX {
-                    self.scratch_value = value;
+                    self.set_scratch(value);
                 } else {
                     let frame = self.top();
                     let idx = ret_dst as usize;

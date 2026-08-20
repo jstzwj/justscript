@@ -1572,7 +1572,8 @@ impl Interpreter {
                 "iterator method is not callable",
             )));
         }
-        self.call_value(modules, method, vec![argument], iterator.clone())
+        let result = self.call_value(modules, method, vec![argument], iterator.clone())?;
+        Ok(result)
     }
 
     /// Route a settled await's result per its [`AsyncAwaitSite`]. The SINGLE
