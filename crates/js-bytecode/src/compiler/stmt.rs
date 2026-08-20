@@ -1642,6 +1642,7 @@ pub(crate) fn compile_for_in(
         let w = func.freereg();
         let one = ctx.constants.intern_int(1);
         func.e2(Opcode::LdaConst, w, one);
+        func.produced(w); // 同普通分支：high_water 记录，防越界。
         func.e3(Opcode::Add, idx, idx, w);
         func.free_to(w);
         emit_jump(func, Opcode::Jump, start);
@@ -1679,6 +1680,8 @@ pub(crate) fn compile_for_in(
     let w = func.freereg();
     let one = ctx.constants.intern_int(1);
     func.e2(Opcode::LdaConst, w, one);
+    func.produced(w); // high_water 记录（free_to 只回退指针）——漏标使
+    // register_count 少 1，循环尾 LdaConst 越界（for-in try 体样本根因）。
     func.e3(Opcode::Add, idx, idx, w);
     func.free_to(w);
     emit_jump(func, Opcode::Jump, start);

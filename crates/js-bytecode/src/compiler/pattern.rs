@@ -216,10 +216,16 @@ pub(crate) fn lower_array_pattern(
             let inner = inner_opt.expect("non-hole element has inner pat");
             // IterValue 携带 record（value getter 突然完成时标 [[Done]]）。
             func.e3(Opcode::IterValue, step, iter, step); // value 覆写 step
-            // 值@step 按"freereg-1"契约呈现（prepared/ready 钉住区在上方，
-            // 调用前压水位，调用后恢复——梯子仍需 prepared 区存活）。
+            // 值 Mov 到 prepared/ready 钉住区之上呈现：直接压水位到 step+1
+            // 会使 lower 的临时区（默认值比较 tmp 等）从钉住区首槽起算，
+            // 覆写 prepared 的 obj 槽（`[{}.y = 42]` 的 setter 丢失根因）。
             let saved_water = func.freereg();
-            func.free_to(step + 1);
+            if saved_water > step + 1 {
+                func.e2(Opcode::Mov, saved_water, step);
+                func.produced(saved_water);
+            } else {
+                func.free_to(step + 1);
+            }
             // Pass the prepared Reference through so PutValue reuses it instead
             // of re-evaluating the target. For nested patterns / binding mode
             // `prepared` is None and this falls back to the shared walker.

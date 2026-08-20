@@ -970,9 +970,18 @@ fn lower_pattern(pat: &Pat, mode: PatternMode, func: &mut FuncEmitter, ctx: &mut
             // PutValue path: evaluate the Reference now（值已在自身寄存器，
             // 引用临时值用其上方区）. For binding mode this is a parser
             // error and never reached.
+            // 进入时值槽快照：本 walker 的值先于 prepare 存在（for-in/for-of
+            // 的循环 key、解构元素值都在低槽），prepare 钉住区会越过它向上
+            // 分配——put 的 freereg-1 约定读不到。prepare 后 Mov 提升到水
+            // 位顶端，put 后回退到进入值槽（"consumes it" 契约保持）。
+            let value_src = func.freereg() - 1;
             let prepared = prepare_assignment_target(pat, func, ctx)
                 .expect("member assignment target must prepare");
+            let dst = func.freereg();
+            func.e2(Opcode::Mov, dst, value_src);
+            func.produced(dst);
             put_prepared_assignment(prepared, func, ctx);
+            func.free_to(value_src);
         }
         // --- default / rest wrappers -------------------------------------
         Pat::Assignment { left, right, .. } => {
