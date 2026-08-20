@@ -287,10 +287,16 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                             func.produced(k);
                             // A computed property key names an anonymous
                             // function value at runtime (SetFunctionName with
-                            // the computed key, including Symbol `[desc]`).
-                            func.e3(Opcode::DefineObjectPropertyComputed, base, k, v);
+                            // the computed key, including Symbol `[desc]`)——
+                            // 仅 IsAnonymousFunctionDefinition（`(0, f)` 不取）。
+                            let op = if is_anonymous_function_definition(value) {
+                                Opcode::DefineObjectPropertyComputed
+                            } else {
+                                Opcode::DefineDataProperty
+                            };
+                            func.e3(op, base, k, v);
                             func.free_to(key);
-                        } else {
+                        } else if is_anonymous_function_definition(value) {
                             // NamedEvaluation for a property value that is an
                             // anonymous function/class/arrow (13.2.5.5 step
                             // 6.a). 静态名一条指令：key 直取常量池。
@@ -301,6 +307,19 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                             let k = ctx.constants.intern_str(&prop_name);
                             func.e3(Opcode::DefineObjectPropertyNamed, base, v, k);
                             func.free_to(v);
+                        } else {
+                            // 非 IsAnonymousFunctionDefinition（`(0, f)` 逗号
+                            // 序列等）：普通数据属性，运行期不取名。
+                            let k = func.freereg(); // base+1
+                            let prop_name = static_prop_key_name(&p.key)
+                                .expect("non-computed keys have a static name");
+                            let idx = ctx.constants.intern_str(&prop_name);
+                            func.e2(Opcode::LdaConst, k, idx);
+                            func.produced(k);
+                            let v = func.freereg(); // base+2
+                            compile_expr(value, func, ctx);
+                            func.e3(Opcode::DefineDataProperty, base, k, v);
+                            func.free_to(k);
                         }
                     }
                     ObjectPropValue::Method(method) => {
@@ -1265,6 +1284,20 @@ pub(crate) fn compile_optional_chain_node(
 
 /// Compile the specification's NamedEvaluation operation. The transparent
 /// parenthesis recursion is significant for `export default (function() {})`.
+
+/// ECMA-262 IsAnonymousFunctionDefinition：剥掉纯 Paren 后是匿名函数/
+/// 箭头/类表达式（NamedEvaluation 会取名）。`(0, function(){})` 这类
+/// 逗号序列不是——对象属性对其**不**应用 SetFunctionName（fn-name-cover）。
+pub(crate) fn is_anonymous_function_definition(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren { expr, .. } => is_anonymous_function_definition(expr),
+        Expr::Function(f) => f.name.is_none(),
+        Expr::Arrow(_) => true,
+        Expr::Class(c) => c.name.is_none(),
+        _ => false,
+    }
+}
+
 pub(crate) fn compile_named_evaluation(
     expr: &Expr,
     inferred_name: &str,
