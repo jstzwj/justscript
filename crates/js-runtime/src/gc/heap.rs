@@ -67,7 +67,7 @@ const PAGE_SIZE: usize = 256 << 10;
 /// 步进超过此值的对象不进 nursery(避免页碎片),直接老年代逐对象分配。
 const LARGE_STRIDE: usize = PAGE_SIZE / 8;
 /// nursery 自上次 minor GC 的分配字节数达到此值 → 触发 minor。
-const NURSERY_LIMIT: usize = 4 << 20;
+const NURSERY_LIMIT: usize = 32 << 20;
 /// young 对象存活 minor GC 轮数达到此值 → 晋升。
 const PROMO_AGE: u8 = 2;
 /// 页 live 字节占比达到此比例(%)→ 整页晋升(page promotion)。
