@@ -960,9 +960,6 @@ impl Interpreter {
             }
             Opcode::GetIterator => {
                 let v = self.top().registers[ins.b as usize].clone();
-                if std::env::var_os("JST_DEBUG_GI").is_some() {
-                    eprintln!("[GetIterator] b=r{} v={:?}", ins.b, v);
-                }
                 let record = self.get_iterator_record(modules, v, false)?;
                 self.top().registers[ins.a as usize] = iterator_record_value(record);
             }
@@ -1133,9 +1130,6 @@ impl Interpreter {
             Opcode::AsyncIterClose => {
                 // record = r[a] — AsyncIteratorClose, completion-aware;
                 // the return() result is AWAITED (replay-on-resume pattern).
-                if std::env::var_os("JST_DEBUG_GEN").is_some() {
-                    eprintln!("[AsyncIterClose] opcode");
-                }
                 let record = self.top().registers[ins.a as usize].clone();
                 return self.async_iter_close(modules, record);
             }
@@ -2172,12 +2166,6 @@ impl Interpreter {
                     && self.is_current_realm_eval(&callee);
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
-                    if std::env::var_os("JST_DEBUG_EVAL").is_some() {
-                        eprintln!(
-                            "[DirectEvalList] argc={} input={:?} callee={:?}",
-                            ins.c, input, callee
-                        );
-                    }
                     let site_pc = self.top().pc.saturating_sub(1) as u32;
                     let value = self.eval_value(modules, input, true, Some(site_pc))?;
                     self.top().registers[ins.a as usize] = value;
