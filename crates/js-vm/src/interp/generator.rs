@@ -445,11 +445,12 @@ impl Interpreter {
     }
 
     pub(crate) fn complete_generator_request(&mut self, value: Value) -> Result<Step, InterpError> {
-        let (generator, promise) = {
+        let (generator, promise, frame_ret_dst) = {
             let frame = self.frames.last().expect("generator frame");
             (
                 frame.generator.clone().expect("generator frame owner"),
                 frame.async_generator_promise.clone(),
+                frame.ret_dst,
             )
         };
         {
@@ -459,6 +460,8 @@ impl Interpreter {
             state.delegate = None;
         }
         self.pop_frame();
+        // 交付落点 = 被弹帧自身 ret_dst（见 suspend_generator 的 gen_ret_dst
+        // 说明；MAX → scratch 栈顶层）。
         if let Some(promise) = promise {
             crate::builtins::fulfill_promise(self, promise.clone(), iter_result(value, true));
             self.take_active_request(&generator);
@@ -467,15 +470,13 @@ impl Interpreter {
             if self.frames.is_empty() {
                 Ok(Step::Done(result))
             } else {
-                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
-                self.deliver_caller_value(dst, result);
+                self.deliver_caller_value(frame_ret_dst, result);
                 Ok(Step::More)
             }
         } else if self.frames.is_empty() {
             Ok(Step::Done(Value::undefined()))
         } else {
-            let dst = self.native_ret_dst.last().copied().unwrap_or(0);
-            self.deliver_caller_value(dst, iter_result(value, true));
+            self.deliver_caller_value(frame_ret_dst, iter_result(value, true));
             Ok(Step::More)
         }
     }
@@ -521,6 +522,7 @@ impl Interpreter {
         let (
             generator,
             promise,
+            frame_ret_dst,
             pc,
             locals,
             registers,
@@ -547,6 +549,7 @@ impl Interpreter {
             (
                 generator,
                 frame.async_generator_promise.clone(),
+                frame.ret_dst,
                 frame.pc,
                 std::mem::take(&mut frame.locals),
                 std::mem::take(&mut frame.registers),
@@ -566,10 +569,13 @@ impl Interpreter {
                 frame.pending_control.take(),
             )
         };
-        let gen_ret_dst = self.native_ret_dst.last().copied().unwrap_or_else(|| {
-            // 非 native 驱动（bytecode 直驱的生成器帧）用自身 ret_dst。
-            0
-        });
+        // 挂起交付落点 = 被弹（生成器）帧自身的 ret_dst：bytecode 直驱语境
+        // 是 caller Call 指令的 a 槽；call_value/invoke_native(MAX) 驱动语境
+        // 是 MAX → deliver 写 scratch 栈顶层（该次调用的返回值）。旧实现读
+        // native_ret_dst 栈顶、空则 fallback 0——延迟 pop 之外的场景会把
+        // promise/iter_result 盲写进 caller 的 r0（for-await-of 外层 record
+        // 槽被覆写的根因）。
+        let gen_ret_dst = frame_ret_dst;
         {
             let mut state = generator.borrow_mut();
             state.pc = pc;
@@ -631,8 +637,7 @@ impl Interpreter {
                 if self.frames.is_empty() {
                     return Ok(Step::Done(Value::object(promise)));
                 }
-                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
-                self.deliver_caller_value(dst, Value::object(promise));
+                self.deliver_caller_value(gen_ret_dst, Value::object(promise));
                 Ok(Step::More)
             }
             SuspendYield::AsyncAwait(site) => {
@@ -682,9 +687,9 @@ impl Interpreter {
                 );
                 crate::builtins::register_await_reaction(self, &awaited, await_id)?;
                 // Leave the active request promise pending — the reaction
-                // completes it. Push the request promise to the caller.
-                let dst = self.native_ret_dst.last().copied().unwrap_or(0);
-                self.deliver_caller_value(dst, Value::object(promise));
+                // completes it. Push the request promise to the caller
+                // (gen_ret_dst = 被弹帧自身 ret_dst，MAX → scratch 层)。
+                self.deliver_caller_value(gen_ret_dst, Value::object(promise));
                 Ok(Step::More)
             }
         }
