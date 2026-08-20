@@ -498,6 +498,7 @@ impl Trace for GeneratorState {
         for r in self.binding_references.values() {
             r.trace(v);
         }
+        v.visit_value_slice(&self.member_keys);
         v.visit_opt_value(&self.statement_completion);
         v.visit_value(&self.this);
         if let Some(c) = &self.captured_this {

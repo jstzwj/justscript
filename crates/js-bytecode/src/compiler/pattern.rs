@@ -238,13 +238,15 @@ pub(crate) fn lower_array_pattern(
     // binding) and then falls through to handler `i+1`. The last handler
     // jumps to the close tail.
     let mut handler_starts: Vec<u16> = vec![0; n];
-    // First emit the finally (abrupt) handler so its PC is fixed. The VM enters
+    // The finally (abrupt) handler is emitted AFTER the ladder: the VM enters
     // it with `completion = Some(Throw(thrown))` pending（thrown 在
     // frame.completion，不在寄存器）; `IterClose` observes the pending throw
     // and suppresses any error from `return()`; `FinallyEnd` then re-raises.
-    let finally_pc = func.here();
-    func.e1(Opcode::IterClose, iter);
-    func.e0(Opcode::FinallyEnd);
+    // Emitted last, `FinallyEnd`'s static fall-through edge lands on the
+    // close tail (reads only the pre-defined `iter` slot) instead of the
+    // ladder's first handler — whose prepared-target reuse (guarded by the
+    // ready flag, r6 above) is dataflow-unreachable from the catch entry and
+    // would fail the must-defined verifier.
 
     // We emit one handler per position in order; each handler falls through
     // to the next, so only the last needs an explicit jump to the close.
@@ -307,6 +309,13 @@ pub(crate) fn lower_array_pattern(
     }
     // After the last handler, jump to the close tail.
     tail_jump_to_close = Some(emit_placeholder(func, Opcode::Jump));
+
+    // The finally (abrupt) handler, emitted after the ladder (see the layout
+    // comment at the ladder head). 异常直达此入口；FinallyEnd 重抛 pending
+    // completion，其静态 fall-through 边落到紧随的 close 尾（只读 iter）。
+    let finally_pc = func.here();
+    func.e1(Opcode::IterClose, iter);
+    func.e0(Opcode::FinallyEnd);
 
     let real_close_pc = func.here();
     // Reached only via the exhaustion ladder, which jumps out of the protected

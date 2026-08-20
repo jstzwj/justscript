@@ -488,7 +488,7 @@ impl Interpreter {
     /// (there is no yield value) and leaves `started` false so the first
     /// `.next()` runs the body from `prologue_end`.
     pub(crate) fn checkin_generator_start(&mut self, gen: Gc<GeneratorState>, prologue_end: usize) {
-        let frame = self.pop_frame().expect("generator prologue frame");
+        let mut frame = self.pop_frame().expect("generator prologue frame");
         let mut state = gen.borrow_mut();
         state.pc = prologue_end;
         state.locals = frame.locals;
@@ -497,7 +497,8 @@ impl Interpreter {
         state.dynamic_environment = frame.dynamic_environment;
         state.outer_dynamic_environments = frame.outer_dynamic_environments;
         state.with_environments = frame.with_environments;
-        state.binding_references = frame.binding_references;
+        state.binding_references = std::mem::take(&mut frame.binding_references);
+        state.member_keys = std::mem::take(&mut frame.member_keys);
         state.statement_completion = frame.statement_completion;
         state.private_brands = frame.private_brands;
         state.private_environment_stack = frame.private_environment_stack;
@@ -531,6 +532,7 @@ impl Interpreter {
             outer_dynamic_environments,
             with_environments,
             binding_references,
+            member_keys,
             statement_completion,
             private_brands,
             private_environment_stack,
@@ -558,6 +560,7 @@ impl Interpreter {
                 std::mem::take(&mut frame.outer_dynamic_environments),
                 std::mem::take(&mut frame.with_environments),
                 std::mem::take(&mut frame.binding_references),
+                std::mem::take(&mut frame.member_keys),
                 frame.statement_completion.take(),
                 std::mem::take(&mut frame.private_brands),
                 std::mem::take(&mut frame.private_environment_stack),
@@ -586,6 +589,7 @@ impl Interpreter {
             state.outer_dynamic_environments = outer_dynamic_environments;
             state.with_environments = with_environments;
             state.binding_references = binding_references;
+            state.member_keys = member_keys;
             state.statement_completion = statement_completion;
             state.private_brands = private_brands;
             state.private_environment_stack = private_environment_stack;
@@ -1368,6 +1372,7 @@ impl Interpreter {
             outer_dynamic_environments,
             with_environments,
             binding_references,
+            member_keys,
             statement_completion,
             private_brands,
             private_environment_stack,
@@ -1392,6 +1397,7 @@ impl Interpreter {
                 std::mem::take(&mut s.outer_dynamic_environments),
                 std::mem::take(&mut s.with_environments),
                 std::mem::take(&mut s.binding_references),
+                std::mem::take(&mut s.member_keys),
                 s.statement_completion.take(),
                 std::mem::take(&mut s.private_brands),
                 std::mem::take(&mut s.private_environment_stack),
@@ -1425,6 +1431,7 @@ impl Interpreter {
         frame.outer_dynamic_environments = outer_dynamic_environments;
         frame.with_environments = with_environments;
         frame.binding_references = binding_references;
+        frame.member_keys = member_keys;
         frame.statement_completion = statement_completion;
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;
@@ -1553,6 +1560,7 @@ impl Interpreter {
             outer_dynamic_environments: f.dynamic_environments.clone(),
             with_environments: f.with_environments.clone(),
             binding_references: HashMap::new(),
+            member_keys: Vec::new(),
             statement_completion: None,
             private_brands: f.private_brands.clone(),
             private_environment_stack: Vec::new(),
@@ -1601,6 +1609,7 @@ impl Interpreter {
             outer_dynamic_environments,
             with_environments,
             binding_references,
+            member_keys,
             statement_completion,
             private_brands,
             private_environment_stack,
@@ -1644,6 +1653,7 @@ impl Interpreter {
                 std::mem::take(&mut s.outer_dynamic_environments),
                 std::mem::take(&mut s.with_environments),
                 std::mem::take(&mut s.binding_references),
+                std::mem::take(&mut s.member_keys),
                 s.statement_completion.take(),
                 std::mem::take(&mut s.private_brands),
                 std::mem::take(&mut s.private_environment_stack),
@@ -1679,6 +1689,7 @@ impl Interpreter {
         frame.outer_dynamic_environments = outer_dynamic_environments;
         frame.with_environments = with_environments;
         frame.binding_references = binding_references;
+        frame.member_keys = member_keys;
         frame.statement_completion = statement_completion;
         frame.private_brands = private_brands;
         frame.private_environment_stack = private_environment_stack;

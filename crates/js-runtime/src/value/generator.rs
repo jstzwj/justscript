@@ -48,6 +48,10 @@ pub struct GeneratorState {
     /// Prepared identifier References that are live across a suspension in the
     /// RHS of an assignment/update expression.
     pub binding_references: HashMap<u16, BindingReference>,
+    /// 阶段 10：prepared member refs（PrepareMemberRef/PrepareSuperCall 钉住
+    /// 的 base/key 值，id 与 binding_references 同一计数器空间）。`x[yield]`
+    /// 的 computed key 在 prepare 与消费之间挂起时随帧整体换手。
+    pub member_keys: Vec<Value>,
     /// Most recent non-empty ECMAScript statement completion value. This VM
     /// control state survives suspension independently of the operand stack.
     pub statement_completion: Option<Value>,
