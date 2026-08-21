@@ -112,11 +112,120 @@ impl RegexProgram {
 
     fn run_pike(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
         for s in start..=tape.chars.len() {
-            if let Some(m) = self.pike_chars(tape, s, input) {
-                return Some(m);
+            // 懒捕获:主循环只跑纯 pc 线程定端点,捕获由 match_at 贪心
+            // 重放恢复(与 Pike 同一 leftmost-greedy 语义;V8 irregexp
+            // 同构——匹配成功后才有捕获)。端点校验不符(两引擎语义分歧
+            // 的兜底)则回退全 caps Pike 老路径,以现状语义为准。
+            if let Some(end) = self.pike_lazy_end(tape, s) {
+                if self.num_groups == 0 {
+                    let mut caps = vec![None; 2];
+                    caps[0] = Some(s);
+                    caps[1] = Some(end);
+                    return Some(build_match(input, tape, &caps));
+                }
+                if let Some(caps) = self.replay_captures(&tape.chars, s) {
+                    if caps.first() == Some(&Some(s)) && caps.get(1) == Some(&Some(end)) {
+                        return Some(build_match(input, tape, &caps));
+                    }
+                }
+                if let Some(m) = self.pike_chars_capturing(tape, s, input) {
+                    return Some(m);
+                }
+                continue;
             }
         }
         None
+    }
+
+    /// 无捕获线程的 Pike 主循环:clist/nlist 是纯 pc 列表(Save/
+    /// ClearCaptures 直通,不携带 caps),每字符步进零拷贝。返回匹配
+    /// 终点(tape 索引);优先级截断语义与 pike_chars_capturing 同构
+    /// (Match 后杀低优先级线程,高优先级线程继续贪心延伸)。
+    fn pike_lazy_end(&self, tape: &RegexTape, start: usize) -> Option<usize> {
+        let chars = &tape.chars[..];
+        let n = chars.len();
+        let vm = VmCtx {
+            insns: &self.insns,
+            chars,
+            n,
+            unicode: self.unicode,
+        };
+        let mut cvisited = take_visited(true, self.insns.len());
+        let mut nvisited = take_visited(false, self.insns.len());
+        let mut clist: Vec<usize> = Vec::new();
+        let mut nlist: Vec<usize> = Vec::new();
+        let mut accepted: Option<usize> = None;
+        let mut initial_match = false;
+        vm.add_lazy(0, &mut clist, &mut cvisited, start, &mut initial_match);
+        if initial_match {
+            accepted = Some(start);
+        }
+        for pos in start..n {
+            let c = chars[pos];
+            let mut next_match = false;
+            for &pc in &clist {
+                let target = match &self.insns[pc] {
+                    Insn::Char(ch, ignore_case)
+                        if char_eq(c, *ch, *ignore_case, self.unicode) =>
+                    {
+                        Some(pc + 1)
+                    }
+                    Insn::Class(ranges, neg, ignore_case)
+                        if class_matches(c, ranges, *neg, *ignore_case, self.unicode) =>
+                    {
+                        Some(pc + 1)
+                    }
+                    Insn::Dot(dotall) if *dotall || !is_regex_line_terminator(c) => Some(pc + 1),
+                    Insn::UnicodeProperty(ranges, negated, ignore_case, unicode_sets)
+                        if unicode_property_matches(
+                            c,
+                            ranges,
+                            *negated,
+                            *ignore_case,
+                            *unicode_sets,
+                        ) =>
+                    {
+                        Some(pc + 1)
+                    }
+                    _ => None,
+                };
+                if let Some(t) = target {
+                    vm.add_lazy(t, &mut nlist, &mut nvisited, pos + 1, &mut next_match);
+                }
+                if next_match {
+                    break;
+                }
+            }
+            if next_match {
+                accepted = Some(pos + 1);
+            }
+            std::mem::swap(&mut clist, &mut nlist);
+            nlist.clear();
+            std::mem::swap(&mut cvisited, &mut nvisited);
+            nvisited.fill(false);
+            if clist.is_empty() {
+                break;
+            }
+        }
+        return_visited(cvisited, true);
+        return_visited(nvisited, false);
+        accepted
+    }
+
+    /// 懒捕获重放:从匹配起点用 CPS 回溯模拟器(与 lookaround/backref
+    /// 路径共用)按 leftmost-greedy 优先序恢复完整捕获向量。端点由
+    /// 调用方与 Pike 端点比对校验。
+    fn replay_captures(&self, chars: &[RegexChar], start: usize) -> Option<Vec<Option<usize>>> {
+        let num_slots = (self.num_groups + 1) * 2;
+        let mut caps: Vec<Option<usize>> = vec![None; num_slots];
+        let origin = start;
+        let done = |p: usize, c: &mut Vec<Option<usize>>| -> Option<usize> {
+            c[0] = Some(origin);
+            c[1] = Some(p);
+            Some(p)
+        };
+        self.match_at(&self.ast, chars, start, &mut caps, &done)
+            .map(|_| caps)
     }
 
     /// Pike VM 快路径。阶段 6b(profile)分配优化:
@@ -126,7 +235,8 @@ impl RegexProgram {
     ///   池借用跨 `run` 安全。
     /// - 输入 ASCII / 非 unicode JsString 时 byte_of/utf16_of 退化为恒等映射
     ///   (`None`),省两条 O(n) Vec。
-    fn pike_chars(&self, tape: &RegexTape, start: usize, input: &str) -> Option<RegexMatch> {
+    /// 全 caps Pike 老路径(懒捕获端点校验分歧时的回退,语义基准)。
+    fn pike_chars_capturing(&self, tape: &RegexTape, start: usize, input: &str) -> Option<RegexMatch> {
         let chars = &tape.chars[..];
         let n = chars.len();
         let num_slots = (self.num_groups + 1) * 2;
@@ -863,6 +973,70 @@ struct VmCtx<'a> {
 }
 
 impl<'a> VmCtx<'a> {
+    /// 无捕获线程的 epsilon 展开(懒捕获主循环用):Save/ClearCaptures
+    /// 直通(捕获延迟到重放),Split 的 a 分支递归、b 分支转循环免栈。
+    fn add_lazy(
+        &self,
+        mut pc: usize,
+        list: &mut Vec<usize>,
+        visited: &mut [bool],
+        pos: usize,
+        matched: &mut bool,
+    ) {
+        loop {
+            if *matched || pc >= self.insns.len() || visited[pc] {
+                return;
+            }
+            visited[pc] = true;
+            match &self.insns[pc] {
+                Insn::Jmp(x) => pc = *x,
+                Insn::Split(a, b) => {
+                    self.add_lazy(*a, list, visited, pos, matched);
+                    pc = *b;
+                }
+                Insn::Save(_) | Insn::ClearCaptures(_) => pc += 1,
+                Insn::Match => {
+                    *matched = true;
+                    return;
+                }
+                Insn::Start(multiline) => {
+                    if pos == 0 || (*multiline && pos > 0 && self.chars[pos - 1].is('\n')) {
+                        pc += 1;
+                    } else {
+                        return;
+                    }
+                }
+                Insn::End(multiline) => {
+                    if pos == self.n
+                        || (*multiline && pos < self.n && self.chars[pos].is('\n'))
+                    {
+                        pc += 1;
+                    } else {
+                        return;
+                    }
+                }
+                Insn::WordB(ignore_case) => {
+                    if is_boundary(self.chars, pos, *ignore_case, self.unicode) {
+                        pc += 1;
+                    } else {
+                        return;
+                    }
+                }
+                Insn::NotWordB(ignore_case) => {
+                    if !is_boundary(self.chars, pos, *ignore_case, self.unicode) {
+                        pc += 1;
+                    } else {
+                        return;
+                    }
+                }
+                _ => {
+                    list.push(pc);
+                    return;
+                }
+            }
+        }
+    }
+
     fn add(
         &self,
         mut pc: usize,
