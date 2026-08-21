@@ -170,10 +170,19 @@ impl RegexProgram {
                     {
                         Some(pc + 1)
                     }
-                    Insn::Class(ranges, neg, ignore_case)
-                        if class_matches(c, ranges, *neg, *ignore_case, self.unicode) =>
-                    {
-                        Some(pc + 1)
+                    Insn::Class(ranges, neg, ignore_case, bitmap) => {
+                        if class_insn_matches(
+                            c,
+                            ranges,
+                            *neg,
+                            *ignore_case,
+                            *bitmap,
+                            self.unicode,
+                        ) {
+                            Some(pc + 1)
+                        } else {
+                            None
+                        }
                     }
                     Insn::Dot(dotall) if *dotall || !is_regex_line_terminator(c) => Some(pc + 1),
                     Insn::UnicodeProperty(ranges, negated, ignore_case, unicode_sets)
@@ -298,8 +307,15 @@ impl RegexProgram {
                             transition!(pc + 1);
                         }
                     }
-                    Insn::Class(ranges, neg, ignore_case) => {
-                        if class_matches(c, ranges, *neg, *ignore_case, self.unicode) {
+                    Insn::Class(ranges, neg, ignore_case, bitmap) => {
+                        if class_insn_matches(
+                            c,
+                            ranges,
+                            *neg,
+                            *ignore_case,
+                            *bitmap,
+                            self.unicode,
+                        ) {
                             transition!(pc + 1);
                         }
                     }
@@ -1564,6 +1580,32 @@ fn regex_char_eq(a: RegexChar, b: RegexChar, ignore_case: bool, unicode: bool) -
         RegexChar::Scalar(b) => char_eq(a, b, ignore_case, unicode),
         RegexChar::Surrogate(b) => a == RegexChar::Surrogate(b),
     }
+}
+
+/// `Insn::Class` 的位图快路径:ASCII 输入 O(1) 位查(编译期预计算),
+/// 非 ASCII / lone surrogate / unicode case 变体回退 `class_matches`
+/// 全语义。ASCII 的 ignore_case 即字母位互换(与 ASCII 的
+/// to_ascii_upper/lower 语义一致)。
+#[inline]
+fn class_insn_matches(
+    c: RegexChar,
+    ranges: &[(u32, u32)],
+    negated: bool,
+    ignore_case: bool,
+    bitmap: u128,
+    unicode: bool,
+) -> bool {
+    if let RegexChar::Scalar(ch) = c {
+        let cp = ch as u32;
+        if cp < 128 {
+            let mut hit = bitmap & (1u128 << cp) != 0;
+            if !hit && ignore_case && ch.is_ascii_alphabetic() {
+                hit = bitmap & (1u128 << (cp ^ 0x20)) != 0;
+            }
+            return hit != negated;
+        }
+    }
+    class_matches(c, ranges, negated, ignore_case, unicode)
 }
 
 fn class_matches(

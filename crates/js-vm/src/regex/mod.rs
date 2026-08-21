@@ -245,7 +245,11 @@ fn update_modifier(value: bool, add: u8, remove: u8, bit: u8) -> bool {
 #[derive(Debug, Clone)]
 pub enum Insn {
     Char(char, bool),
-    Class(Vec<(u32, u32)>, bool, bool),
+    /// 字符类:ranges + negated + ignore_case + **ASCII 位图**(编译期
+    /// 预计算,低 128 位每字符一 bit;ASCII 输入 O(1) 位查替代区间
+    /// 线性扫——class_matches 是懒捕获后的第 4 热点)。位图只覆盖
+    /// 精确命中;非 ASCII 或 case 变体回退 `class_matches` 全语义。
+    Class(Vec<(u32, u32)>, bool, bool, u128),
     Dot(bool),
     Start(bool),    // ^ (checks position)
     End(bool),      // $ (checks position)
@@ -257,6 +261,23 @@ pub enum Insn {
     Save(usize),
     ClearCaptures(Vec<usize>),
     Match,
+}
+
+impl Insn {
+    /// 编译 `Class` 指令并预计算 ASCII 位图(逐位置位,编译期一次)。
+    pub(crate) fn class(ranges: Vec<(u32, u32)>, negated: bool, ignore_case: bool) -> Self {
+        let mut bitmap: u128 = 0;
+        for &(lo, hi) in &ranges {
+            let lo = lo.max(0);
+            let hi = hi.min(127);
+            let mut cp = lo;
+            while cp <= hi {
+                bitmap |= 1u128 << cp;
+                cp += 1;
+            }
+        }
+        Insn::Class(ranges, negated, ignore_case, bitmap)
+    }
 }
 
 /// A compiled regex program (AST + optional NFA instructions + flags + groups).

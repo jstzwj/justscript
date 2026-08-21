@@ -33,7 +33,7 @@ impl Compiler {
                 self.emit(Insn::Dot(*dotall));
             }
             Ast::Class(r, n, ignore_case) => {
-                self.emit(Insn::Class(r.clone(), *n, *ignore_case));
+                self.emit(Insn::class(r.clone(), *n, *ignore_case));
             }
             Ast::Start(multiline) => {
                 self.emit(Insn::Start(*multiline));
@@ -57,7 +57,7 @@ impl Compiler {
             }
             Ast::UnicodeSet(set, ignore_case) => {
                 debug_assert!(set.strings.is_empty());
-                self.emit(Insn::Class(set.ranges.clone(), false, *ignore_case));
+                self.emit(Insn::class(set.ranges.clone(), false, *ignore_case));
             }
             Ast::Concat(parts) => {
                 for p in parts {
