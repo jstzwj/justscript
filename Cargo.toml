@@ -43,6 +43,9 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+# 全局分配器(仅 js-cli 二进制装载,库保持可嵌入):glibc malloc 家族在
+# 引擎分配+GC 析构 churn 下占 ~16%(Splay perf 画像,free 侧 ~8.7%)。
+mimalloc = { version = "0.1", default-features = false }
 temporal_rs = { version = "=0.2.4", default-features = false, features = ["compiled_data"] }
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 regex-syntax = { version = "0.8", default-features = false, features = ["unicode-gencat", "unicode-script"] }

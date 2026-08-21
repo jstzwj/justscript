@@ -5,6 +5,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use js_engine::{Engine, EngineConfig, EngineError, ExecutionMode};
 use js_syntax::ProgramKind;
 
+// 全局分配器:引擎的属性表/字符串/数组元素 churn + GC 析构 free 链在
+// glibc malloc 下占 ~16%(perf 画像);mimalloc 的 thread-local free list
+// 显著更快。只装在 CLI 二进制 —— js-runtime 保持可嵌入、不绑定分配器。
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "justscript",

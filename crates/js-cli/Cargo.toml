@@ -22,3 +22,4 @@ js-engine.workspace = true
 js-diagnostics.workspace = true
 js-syntax.workspace = true
 clap.workspace = true
+mimalloc.workspace = true
