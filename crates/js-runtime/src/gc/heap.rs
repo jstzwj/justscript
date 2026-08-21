@@ -74,6 +74,11 @@ const PROMO_AGE: u8 = 2;
 const PAGE_PROMO_RATIO: usize = 50;
 /// 老年代字节数达到此值 → 触发 major。
 const DEFAULT_MAJOR_THRESHOLD: usize = 32 << 20;
+/// 自适应 major 增长因子上限(回收率反馈调节,见 collect_major 步骤 5b)。
+const MAJOR_GROWTH_FACTOR_MAX: usize = 4;
+/// major 阈值硬顶:活集合单调增长的负载(Splay 建树期)下,自适应因子会
+/// 不断推迟 major,没有硬顶则 RSS 无界。`JUSTSCRIPT_GC_MAJOR_CAP_MB` 覆盖。
+const DEFAULT_MAJOR_THRESHOLD_CAP: usize = 512 << 20;
 
 // ===== 分配:nursery bump + 老年代逐对象 =====
 
@@ -620,6 +625,12 @@ pub struct GcHeap {
     pub(crate) allocated_since_minor: usize,
     /// 触发 major 的老年代字节阈值;`usize::MAX` = 永不自动触发。
     pub(crate) major_threshold: usize,
+    /// major 阈值硬顶(自适应因子推迟 major 的边界;防 RSS 失控)。
+    pub(crate) major_threshold_cap: usize,
+    /// 自适应 major 增长因子(2=基线,按上轮回收率反馈调节)。
+    /// `JUSTSCRIPT_GC_MAJOR_FACTOR` 钉死后不再自适应(回归一键回退)。
+    pub(crate) major_growth_factor: usize,
+    pub(crate) major_factor_pinned: bool,
     /// 诊断:累计回收对象数 / minor 轮数 / 晋升对象数 / 页晋升数。
     pub(crate) collected_count: usize,
     pub(crate) minor_count: usize,
@@ -646,6 +657,17 @@ impl GcHeap {
             old_bytes: 0,
             allocated_since_minor: 0,
             major_threshold,
+            major_threshold_cap: std::env::var("JUSTSCRIPT_GC_MAJOR_CAP_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|mb| mb.max(1) << 20)
+                .unwrap_or(DEFAULT_MAJOR_THRESHOLD_CAP),
+            major_growth_factor: std::env::var("JUSTSCRIPT_GC_MAJOR_FACTOR")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|f| (2..=MAJOR_GROWTH_FACTOR_MAX).contains(f))
+                .unwrap_or(2),
+            major_factor_pinned: std::env::var_os("JUSTSCRIPT_GC_MAJOR_FACTOR").is_some(),
             collected_count: 0,
             minor_count: 0,
             promoted_count: 0,
@@ -1128,10 +1150,33 @@ impl GcHeap {
         self.allocated_since_minor = 0;
         // 5b. 动态 major 阈值:活集合本身超过默认阈值时(长活大对象图,
         // 如数万实例的负载),固定 32MB 会让每次安全点都触发 major(major
-        // 不收缩活集合 → old_bytes 不变 → 风暴)。major 后按存活量的
-        // 2 倍重算(下限保持默认),使 major 只在显著增长后再次发生 ——
+        // 不收缩活集合 → old_bytes 不变 → 风暴)。按存活量乘增长因子
+        // 重算(下限保持默认),使 major 只在显著增长后再次发生 ——
         // 与 V8/JVM 的堆扩容启发式同构。
-        self.major_threshold = (self.old_bytes.saturating_mul(2)).max(DEFAULT_MAJOR_THRESHOLD);
+        //
+        // 增长因子自适应(回收率闭环):开环倍率对两种负载只能选一边 ——
+        // Splay 建树期活集合单调增长,2× 让 major 每次都赶在"还没东西
+        // 可死"时发生(实测 3 次零回收 major 白费 359ms);而固定 3×/
+        // 4× 在高死亡负载下又拖成大死堆(阶段 7 实验 304→221 回退)。
+        // 反馈调节:上轮回收率(reclaimed/covered,covered=回收+存活终态)
+        // < 5% → 因子翻倍(下次更晚);> 30% → 回落基线 2(及时回收);
+        // 阈值基数恒用存活量 —— 死堆不占余量,不会拖延高死亡负载。
+        if !self.major_factor_pinned {
+            let covered = reclaimed_bytes + self.old_bytes;
+            let ratio = reclaimed_bytes as f64 / covered.max(1) as f64;
+            self.major_growth_factor = if ratio < 0.05 {
+                (self.major_growth_factor * 2).min(MAJOR_GROWTH_FACTOR_MAX)
+            } else if ratio > 0.30 {
+                2
+            } else {
+                self.major_growth_factor
+            };
+        }
+        self.major_threshold = self
+            .old_bytes
+            .saturating_mul(self.major_growth_factor)
+            .min(self.major_threshold_cap)
+            .max(DEFAULT_MAJOR_THRESHOLD);
         // 6. 统计入账 + trace。
         let elapsed = started.elapsed();
         self.last_major = Some(GcPassStats {
