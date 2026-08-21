@@ -888,7 +888,12 @@ pub fn regexp_builtin_exec(
         let program = any
             .downcast::<crate::regex::RegexProgram>()
             .expect("cached program has the declared type");
-        (program.clone(), program.run_js_string(&input, start_utf16))
+        // tape 缓存:同输入反复 exec 免 O(n) 重建(阶段 12b profile:
+        // tape 分配是 exec 路径 malloc 份额的实锤来源)。thread-local
+        // 单槽,键含本对象句柄地址(Gc non-moving 稳定)。
+        let re_addr = obj_as_object(this).expect("checked above") as *const _ as usize;
+        let matched = program.run_js_string_cached(&input, start_utf16, re_addr);
+        (program, matched)
     };
     let matched = matched.filter(|result| {
         !sticky

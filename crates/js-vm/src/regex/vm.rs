@@ -29,6 +29,48 @@ impl RegexProgram {
         self.run_from_tape(input.as_str(), &tape, start_idx)
     }
 
+    /// [`Self::run_js_string`] 的带 tape 缓存变体:同输入反复 exec(bench/
+    /// split/replace 的常态)免 O(n) tape 重建。缓存为 thread-local 单槽
+    /// (键含正则对象身份 + 输入身份 + unicode)——**刻意不放 RegExpData**:
+    /// ExoticSlots 是函数对象(function_realm)的冷槽,任何尺寸增长都会
+    /// 撑大全部函数对象的分配(实测内嵌 32B 使 Encrypt -8%)。bench 形态
+    /// (少量正则对同串反复 exec)命中率极高;多正则/多输入场景 miss 时
+    /// 退化为无缓存的现状,零伤害。
+    pub fn run_js_string_cached(
+        &self,
+        input: &JsString,
+        start: usize,
+        re_obj_addr: usize,
+    ) -> Option<RegexMatch> {
+        thread_local! {
+            static TAPE_CACHE: std::cell::RefCell<
+                Option<((usize, usize, usize, bool), std::rc::Rc<RegexTape>)>,
+            > = const { std::cell::RefCell::new(None) };
+        }
+        let units = input.code_units();
+        let key = (
+            re_obj_addr,
+            units.as_ptr() as usize,
+            units.len(),
+            self.unicode,
+        );
+        let hit = TAPE_CACHE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, tape)| tape.clone())
+        });
+        if let Some(tape) = hit {
+            let start_idx = tape.start_index_utf16(start);
+            return self.run_from_tape(input.as_str(), &tape, start_idx);
+        }
+        let tape = std::rc::Rc::new(regex_tape_js_string(input, self.unicode));
+        let start_idx = tape.start_index_utf16(start);
+        let result = self.run_from_tape(input.as_str(), &tape, start_idx);
+        TAPE_CACHE.with(|slot| *slot.borrow_mut() = Some((key, tape)));
+        result
+    }
+
     fn run_from_tape(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
         if self.needs_backtrack {
             self.run_backtrack(input, tape, start)
