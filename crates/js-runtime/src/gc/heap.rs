@@ -516,6 +516,8 @@ pub struct GcPassStats {
     pub marked_bytes: usize,
     /// 本轮回收对象数。
     pub collected: usize,
+    /// 本轮回收字节(析构的 dead 对象 stride 和 —— 回收率/自适应阈值的口径)。
+    pub collected_bytes: usize,
     /// 本轮晋升对象数(promotion rate 指标)。
     pub promoted: usize,
     /// 本轮消费的 remembered set 大小(写屏障压力指标)。
@@ -553,12 +555,13 @@ fn trace_gc_pass(s: GcPassStats) {
         );
     }
     eprintln!(
-        "[gc:{kind}] pause={:.3}ms alloc={:.1}KiB marked={} objects / {:.1}KiB collected={} promoted={} remembered={}",
+        "[gc:{kind}] pause={:.3}ms alloc={:.1}KiB marked={} objects / {:.1}KiB collected={} / {:.1}KiB promoted={} remembered={}",
         s.pause.as_secs_f64() * 1e3,
         s.allocated as f64 / 1024.0,
         s.marked_objects,
         s.marked_bytes as f64 / 1024.0,
         s.collected,
+        s.collected_bytes as f64 / 1024.0,
         s.promoted,
         s.remembered,
     );
@@ -790,8 +793,9 @@ impl GcHeap {
         let collected_before = self.collected_count;
         let promoted_before = self.promoted_count;
         let old_pages = std::mem::take(&mut self.pages);
+        let mut reclaimed_bytes = 0usize;
         for page in old_pages {
-            self.settle_nursery_page(page);
+            reclaimed_bytes += self.settle_nursery_page(page);
         }
         // active 页失效(TLS 复位;下次分配开新页),分配计数重置。
         self.allocated_since_minor = 0;
@@ -829,6 +833,7 @@ impl GcHeap {
             marked_objects: stats.objects,
             marked_bytes: stats.bytes,
             collected,
+            collected_bytes: reclaimed_bytes,
             promoted,
             remembered: remembered_len,
             phase_clear_us: phase_clear.as_micros() as u64,
@@ -845,11 +850,12 @@ impl GcHeap {
     /// 子引用**对象就地晋升 —— young→young 写入无屏障,晋升持有 young
     /// 引用的对象会丢失 old→young 边(见模块文档)。页内全部存活对象
     /// 均为 old 时整页转老年代;全死页释放;否则冻结保留在 nursery。
-    fn settle_nursery_page(&mut self, page: Page) {
+    fn settle_nursery_page(&mut self, page: Page) -> usize {
         let base = page.base.as_ptr() as usize;
         // 第一遍:析构 dead,收集存活(偏移),计算 live 字节。
         let mut live: Vec<usize> = Vec::new();
         let mut live_bytes = 0usize;
+        let mut dead_bytes = 0usize;
         let mut off = 0;
         let used = page.used.get();
         while off < used {
@@ -867,6 +873,7 @@ impl GcHeap {
                 live_bytes += hdr.stride();
             } else {
                 self.collected_count += 1;
+                dead_bytes += hdr.stride();
                 unsafe {
                     GcHeader::drop_in_place(NonNull::new_unchecked((base + off) as *mut GcHeader))
                 };
@@ -876,7 +883,7 @@ impl GcHeap {
         }
         if live_bytes == 0 {
             page.dealloc();
-            return;
+            return dead_bytes;
         }
         // 第二遍:age+1、晋升决策。
         let promo_by_ratio = live_bytes * 100 >= page.cap * PAGE_PROMO_RATIO;
@@ -920,6 +927,7 @@ impl GcHeap {
             self.old_bytes += live_bytes;
             self.old_pages.push(page);
         }
+        dead_bytes
     }
 
     // ===== major GC =====
@@ -990,13 +998,16 @@ impl GcHeap {
             r.borrow_mut().clear();
         });
         // 1. clear:全堆复位白。
+        let t = std::time::Instant::now();
         for p in self.pages.iter().chain(self.old_pages.iter()) {
             p.for_each(|h| h.mark_white());
         }
         for h in &self.old_allocations {
             unsafe { h.as_ref() }.mark_white();
         }
+        let phase_clear = t.elapsed();
         // 2. mark(两遍):精确根标 1 → 栈扫描标 STACK_ONLY(3)。
+        let t = std::time::Instant::now();
         let mut queue: Vec<NonNull<GcHeader>> = Vec::new();
         let mut stats = MarkStats { objects: 0, bytes: 0 };
         visit_precise_roots_stats(&mut queue, /* minor */ false, Some(&mut stats));
@@ -1012,7 +1023,9 @@ impl GcHeap {
             conservative_stack_scan(self, &mut visitor, false);
         }
         drain_mark_queue(&mut stack_queue, 3, false);
+        let phase_mark = t.elapsed();
         // 2.5 弱边处理(全堆语义:死 = 未被精确根标记)。
+        let t = std::time::Instant::now();
         let pending = self.process_weak_edges(false);
         if !pending.is_empty() {
             PENDING_FINALIZATION.with(|p| p.borrow_mut().extend(pending));
@@ -1022,14 +1035,17 @@ impl GcHeap {
             w.borrow_mut()
                 .retain(|hdr| unsafe { hdr.as_ref() }.is_marked());
         });
+        let phase_weak = t.elapsed();
         // 2.7 诊断(SPLAY 泄漏调查):按 trace_fn(类型擦除入口,每类型唯一)
         // 统计强可达对象。fn 地址经 addr2line/nm 反解类型名。
         if std::env::var_os("JUSTSCRIPT_GC_HISTO").is_some() {
             self.debug_live_histogram();
         }
         // 3. sweep。
+        let t = std::time::Instant::now();
         let collected_before = self.collected_count;
         let promoted_before = self.promoted_count;
+        let mut reclaimed_bytes = 0usize;
         // 3a. 老年代逐对象:dead → 析构 + 释放;live → 复位白。
         let all = std::mem::take(&mut self.old_allocations);
         let mut kept = Vec::with_capacity(all.len());
@@ -1042,6 +1058,7 @@ impl GcHeap {
             } else {
                 self.collected_count += 1;
                 // 记账:分配时按 rounded stride 入账,回收时等量减。
+                reclaimed_bytes += hdr.stride();
                 self.old_bytes = self.old_bytes.saturating_sub(hdr.stride());
                 unsafe { GcHeader::drop_in_place(h) };
                 unsafe { GcHeader::dealloc(h) };
@@ -1067,6 +1084,7 @@ impl GcHeap {
                     h.mark_dead();
                 }
             });
+            reclaimed_bytes += dead_bytes;
             self.old_bytes = self.old_bytes.saturating_sub(dead_bytes);
             if live_bytes == 0 {
                 page.dealloc();
@@ -1078,6 +1096,7 @@ impl GcHeap {
         let pages = std::mem::take(&mut self.pages);
         for page in pages {
             let mut live_bytes = 0usize;
+            let mut dead_bytes = 0usize;
             page.for_each(|h| {
                 if h.is_marked() {
                     live_bytes += h.stride();
@@ -1087,11 +1106,13 @@ impl GcHeap {
                     }
                     h.mark_white();
                 } else {
+                    dead_bytes += h.stride();
                     self.collected_count += 1;
                     unsafe { GcHeader::drop_in_place(NonNull::from(h)) };
                     h.mark_dead();
                 }
             });
+            reclaimed_bytes += dead_bytes;
             if live_bytes == 0 {
                 page.dealloc();
             } else {
@@ -1099,6 +1120,7 @@ impl GcHeap {
                 self.old_bytes += live_bytes;
             }
         }
+        let phase_sweep = t.elapsed();
         // 5. bump 指针失效(remembered 已在开头消费);nursery 页已全部
         // 转正/释放,分配计数一并清零(minor 触发条件不残留 major 前的量)。
         BUMP_TOP.with(|t| t.set(0));
@@ -1119,13 +1141,14 @@ impl GcHeap {
             marked_objects: stats.objects,
             marked_bytes: stats.bytes,
             collected: self.collected_count - collected_before,
+            collected_bytes: reclaimed_bytes,
             promoted: self.promoted_count - promoted_before,
             remembered: remembered_len,
-            // major 阶段未细分:整体记入 settle 列。
-            phase_clear_us: 0,
-            phase_mark_us: 0,
-            phase_weak_us: 0,
-            phase_settle_us: elapsed.as_micros() as u64,
+            phase_clear_us: phase_clear.as_micros() as u64,
+            phase_mark_us: phase_mark.as_micros() as u64,
+            phase_weak_us: phase_weak.as_micros() as u64,
+            // major 口径:settle 列 = sweep(析构+释放+晋升)。
+            phase_settle_us: phase_sweep.as_micros() as u64,
         });
         self.total_gc_time += elapsed;
         trace_gc_pass(self.last_major.unwrap());
