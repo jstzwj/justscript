@@ -72,6 +72,10 @@ fn fast_opcode(op: Opcode) -> bool {
             | Opcode::Typeof
             | Opcode::ToString
             | Opcode::JumpIfNullish
+            // 实证负优化(2026-08 阶段 12a):NewObject/NewArray/ArrayPush
+            // 三臂入快集 geomean 120.2→115.0——NewArray 臂大(对象构造
+            // 内联展开),快循环代码膨胀 icache 变差;慢路径的语义优化
+            // (elements 直建/append 稳态快路径)才是纯收益,快集不加。
     )
 }
 
@@ -2398,7 +2402,12 @@ impl Interpreter {
                 self.top().registers[ins.a as usize] = value;
             }
             Opcode::NewArray => {
-                // a=dst, b=staging base, c=count。
+                // a=dst, b=staging base, c=count。元素直装 `elements` 稠密
+                // 向量(旧实现逐元素 properties.insert:每索引一次 String 堆
+                // 分配+哈希插入,且首次 ArrayPush 时 set_dense_element 还会
+                // resize hole 前缀造成 elements/properties 双存)。编译器侧
+                // 常规字面量(无 hole/spread)才用元素装载形态;hole/spread
+                // 路径恒为 NewArray(0),不依赖装载语义。
                 let base = ins.b as usize;
                 let n = ins.c as usize;
                 let args: Vec<Value> =
@@ -2409,12 +2418,7 @@ impl Interpreter {
                     obj.class = "Array";
                     obj.set_is_exotic_array(true);
                     obj.proto = self.array_prototype();
-                    for (i, v) in args.iter().enumerate() {
-                        obj.properties.insert(
-                            i.to_string(),
-                            js_runtime::object::PropertyDescriptor::data(v.clone()),
-                        );
-                    }
+                    obj.elements = Some(args);
                     obj.insert_string_property(
                         "length".to_string(),
                         js_runtime::object::PropertyDescriptor::data_with(

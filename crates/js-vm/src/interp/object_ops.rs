@@ -3304,34 +3304,53 @@ pub(crate) fn array_append(arr: &Value, v: Value) {
         return;
     };
     let mut b = handle.borrow_mut();
-    // Append position is the LOGICAL length (`length` property): dense
-    // `elements` may lag it (lazily materialized prefix), and the gap fill
-    // inside `set_dense_element` materializes the hole span up to it.
-    let len = b
-        .properties
-        .get("length")
-        .and_then(|d| match d {
-            js_runtime::object::PropertyDescriptor::Data { value, .. } => Some(value.clone()),
-            _ => None,
-        })
-        .and_then(|v| match v.data() {
+    // 稳态快路径:`elements` 与逻辑 length 同步(常规 push 场景)→ 直接
+    // push + 更新 length,一次哈希访问搞定(旧路径 get+set_dense_element
+    // 内部再 get_mut,两次哈希)。失配(elements 滞后于懒物化前缀/字典
+    // 降级)走原全语义路径。
+    let dense_len = b.elements.as_deref().map_or(0, <[Value]>::len);
+    let logical = b.properties.get("length").and_then(|d| match d {
+        js_runtime::object::PropertyDescriptor::Data { value, .. } => match value.data() {
             ValueData::Integer(i) => Some(*i as usize),
             ValueData::Number(n) => Some(*n as usize),
             _ => None,
-        })
-        .unwrap_or(0);
-    if b.set_dense_element(len, v.clone()) {
+        },
+        _ => None,
+    });
+    if let Some(len) = logical {
+        if len == dense_len {
+            // 稳态:elements 与逻辑 length 同步 → 直接 push。
+            b.elements.get_or_insert_with(Vec::new).push(v);
+            if let Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) =
+                b.properties.get_mut("length")
+            {
+                *value = array_length_value((dense_len + 1) as u32);
+            }
+            return;
+        }
+        // elements 滞后(懒物化前缀)或 length 被写大:走全语义路径。
+        if b.set_dense_element(len, v.clone()) {
+            return;
+        }
+        b.insert_string_property(
+            len.to_string(),
+            js_runtime::object::PropertyDescriptor::data(v),
+        );
+        if let Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) =
+            b.properties.get_mut("length")
+        {
+            *value = array_length_value((len + 1) as u32);
+        }
+        return;
+    }
+    // 无 length 属性(非数组误用):按索引 0 追加,保持旧行为。
+    if b.set_dense_element(0, v.clone()) {
         return;
     }
     b.insert_string_property(
-        len.to_string(),
+        "0".to_string(),
         js_runtime::object::PropertyDescriptor::data(v),
     );
-    if let Some(js_runtime::object::PropertyDescriptor::Data { value, .. }) =
-        b.properties.get_mut("length")
-    {
-        *value = array_length_value((len + 1) as u32);
-    }
 }
 
 /// Borrow the `JsObject` handle from an object Value, if it is one.
