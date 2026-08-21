@@ -243,11 +243,16 @@ pub(crate) struct GcBox<T: GcObject + 'static> {
 
 /// 类型擦除的 trace 入口:从 header 重建 `GcBox<T>` 并驱动 `T::trace`。
 ///
-/// GC 在安全点触发:此时无活跃 `borrow_mut`,故 `cell.borrow()` 不会冲突。
+/// GC 在安全点触发:此时无活跃 `borrow_mut`(自动路径有 native_depth==0
+/// 守卫;手动 gc 走延迟请求,统一在 opcode 边界执行 —— native 链已返回,
+/// 任何短命 guard 都已释放)。`RefCell::borrow()` 的 flag 检查是纯开销,
+/// 经 `as_ptr` 裸访问绕过;debug 构建保留 `try_borrow` 断言兜底(release
+/// 零成本),test262 全量 + gctest 从未触发 borrow panic 是不变量的实证。
 unsafe fn trace_gcbox<T: GcObject + 'static>(hdr: NonNull<GcHeader>, v: &mut dyn Visitor) {
     let b = hdr.as_ptr().cast::<GcBox<T>>();
-    let guard = (*b).cell.borrow();
-    guard.trace(v);
+    let payload = (*b).cell.as_ptr();
+    debug_assert!((*b).cell.try_borrow().is_ok());
+    unsafe { (*payload).trace(v) };
 }
 
 /// 类型擦除的弱边清理入口。GC 在安全点触发,无活跃借用;手动 `gc()`
