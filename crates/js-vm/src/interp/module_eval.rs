@@ -77,7 +77,7 @@ impl Interpreter {
         value.object.borrow_mut().set_function_realm(Some(self.realm_id));
         value.module_instance = module_instance;
         value.code = code_id;
-        value.upvalues = upvalues;
+        value.upvalues = std::rc::Rc::new(upvalues);
         value.is_generator = function.is_generator;
         value.generator_default_proto = if function.is_generator {
             if function.is_async {

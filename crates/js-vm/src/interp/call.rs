@@ -725,8 +725,12 @@ impl Interpreter {
             }
             return Ok(());
         }
+        // 借用而非 clone:`JsFunction` 的 derive(Clone) 是深拷贝(name String
+        // + upvalues/dynamic_environments/with_environments 三个 Vec,~5 次
+        // malloc),曾占调用路径 ~1.2% 画像。下方两条路径对 f 只有读访问
+        // (native 经 `&function` 转发,bytecode 见其函数体),无需所有权。
         let f = match callee.as_function() {
-            Some(f) => f.clone(),
+            Some(f) => f,
             None => {
                 return Err(InterpError::Throw(type_error(if is_construct {
                     "value is not a constructor"
@@ -759,10 +763,16 @@ impl Interpreter {
         }
         // Native (builtin) function: run it and handle the result.
         if let Some(nid) = f.native {
+            // native 可重入 interpreter(call_fallback → call_value_mode 的
+            // `as_function_mut` 对 this/callee 做类上下文传播),运行时读借
+            // 用必须先释放 —— 这里退回一次深拷贝(native 调用频次远低于
+            // bytecode 调用,与改造前持平)。
+            let owned = JsFunction::clone(&f);
+            drop(f);
             return self.invoke_native_function(
                 modules,
                 nid,
-                f,
+                &owned,
                 args,
                 this,
                 is_construct,
@@ -773,7 +783,7 @@ impl Interpreter {
         }
         self.invoke_bytecode_function(
             modules,
-            callee,
+            callee.clone(),
             f,
             args,
             this,
@@ -789,7 +799,7 @@ impl Interpreter {
         &mut self,
         modules: &BytecodeGraph<'_>,
         native_id: u16,
-        function: JsFunction,
+        function: &JsFunction,
         args: Vec<Value>,
         this: Value,
         is_construct: bool,
@@ -885,7 +895,7 @@ impl Interpreter {
         &mut self,
         modules: &BytecodeGraph<'_>,
         callee: Value,
-        f: JsFunction,
+        f: js_runtime::gc::GcRef<'_, JsFunction>,
         args: Vec<Value>,
         this: Value,
         is_construct: bool,
@@ -969,7 +979,11 @@ impl Interpreter {
                     args,
                     this,
                 )?;
-                let object = self.generator_instance_object(&f, func.is_async);
+                let object = self.generator_instance_object(
+                    &f.object,
+                    f.generator_default_proto.as_ref(),
+                    func.is_async,
+                );
                 self.deliver_caller_value(
                     ret_dst,
                     Value::generator_with_object(Gc::new(state), object),
@@ -994,6 +1008,12 @@ impl Interpreter {
             self.checkout_generator(gen.clone(), GeneratorResumeKind::Next, Value::undefined())?;
             let target = self.frames.len();
             let end = prologue_end as usize;
+            // prologue 帧执行期间不得持有对函数 GC box 的运行时借用(默认
+            // 值表达式可经类上下文传播路径 `as_function_mut` 同一函数):
+            // 先快照 generator 对象构造所需句柄,再显式释放。
+            let f_object = f.object.clone();
+            let f_default_proto = f.generator_default_proto.clone();
+            drop(f);
             while self.frames.len() >= target {
                 if self.frames.last().is_some_and(|fr| fr.pc >= end) {
                     break;
@@ -1022,7 +1042,11 @@ impl Interpreter {
             // finish before GetPrototypeFromConstructor observes that value.
             if self.frames.len() >= target {
                 self.checkin_generator_start(gen.clone(), end);
-                let generator_object = self.generator_instance_object(&f, func.is_async);
+                let generator_object = self.generator_instance_object(
+                    &f_object,
+                    f_default_proto.as_ref(),
+                    func.is_async,
+                );
                 let dst = self.native_ret_dst.last().copied().unwrap_or(ret_dst);
                 self.deliver_caller_value(
                     dst,
@@ -1093,7 +1117,10 @@ impl Interpreter {
                 func.name.as_str(),
                 "<class-instance-initializer>" | "<class-static-initializer>"
             );
-        nf.private_brands = f.private_brands;
+        // 空 HashMap 的 clone 零分配;仅品牌类函数(罕见)付一次真拷贝。
+        if !f.private_brands.is_empty() {
+            nf.private_brands = f.private_brands.clone();
+        }
         // frame 侧懒化:None 直到有类字段 key 的函数被调用;Rc 引用计数
         // 传递(与函数对象共享同一 Vec,class 后续 push 仍可见)。
         nf.class_field_keys = Some(f.class_field_keys.clone());

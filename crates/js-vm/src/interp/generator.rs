@@ -1489,13 +1489,17 @@ impl Interpreter {
     /// Create the ordinary object identity for a generator invocation.
     /// GetPrototypeFromConstructor uses the function's public `.prototype`
     /// when it is an object and otherwise the defining realm's intrinsic.
+    ///
+    /// 参数是 `object`/`default_proto` 而非整个 `&JsFunction`:调用方
+    /// (generator prologue 路径)须在跑帧前释放对函数 GC box 的借用,
+    /// 这里只消费可提前快照的两个句柄。
     pub(crate) fn generator_instance_object(
         &self,
-        function: &JsFunction,
+        function_object: &js_runtime::object::JsObject,
+        default_proto: Option<&js_runtime::object::JsObject>,
         is_async: bool,
     ) -> js_runtime::object::JsObject {
-        let public_prototype = function
-            .object
+        let public_prototype = function_object
             .borrow()
             .properties
             .get("prototype")
@@ -1503,7 +1507,7 @@ impl Interpreter {
                 PropertyDescriptor::Data { value, .. } => obj_as_object(value).cloned(),
                 PropertyDescriptor::Accessor { .. } => None,
             });
-        let prototype = public_prototype.or_else(|| function.generator_default_proto.clone());
+        let prototype = public_prototype.or_else(|| default_proto.cloned());
         let object = js_runtime::object::ObjectData::new_handle();
         {
             let mut data = object.borrow_mut();

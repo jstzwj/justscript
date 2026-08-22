@@ -996,7 +996,7 @@ impl Interpreter {
                 .collect();
             frame.with_environments = caller.with_environments.clone();
         }
-        frame.upvalues = eval_bytecode
+        frame.upvalues = std::rc::Rc::new(eval_bytecode
             .main
             .upvalues
             .iter()
@@ -1016,7 +1016,7 @@ impl Interpreter {
                         ))
                     })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?);
         self.push_frame(frame);
         // EvalDeclarationInstantiation hoists function declarations into the
         // caller's VariableEnvironment. Instantiate them only after the eval

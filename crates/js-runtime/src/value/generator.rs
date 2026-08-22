@@ -37,7 +37,8 @@ pub struct GeneratorState {
     /// rebuilt when a generator frame is checked out (the live object is not
     /// itself serialised across suspension).
     pub arguments: Vec<Value>,
-    pub upvalues: Vec<Cell>,
+    /// `Rc` 共享(与 CallFrame/JsFunction 同源;checkout/checkin 间指针传递)。
+    pub upvalues: std::rc::Rc<Vec<Cell>>,
     /// This invocation's extensible VariableEnvironment plus the captured
     /// outer chain, innermost first. Sloppy direct eval adds bindings here.
     /// 懒分配：普通帧终生 None（见 CallFrame::dynamic_environment）。

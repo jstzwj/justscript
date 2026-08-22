@@ -337,7 +337,9 @@ pub struct JsFunction {
     pub code: crate::code::CodeId,
     pub id: u32,
     pub param_count: u16,
-    pub upvalues: Vec<Cell>,
+    /// `Rc` 共享给每次调用的 CallFrame(免每调用一次 Vec 深拷贝);
+    /// 构造后不再变异(捕获在函数创建时定型)。
+    pub upvalues: std::rc::Rc<Vec<Cell>>,
     /// Declarative Environment Records visible at function creation,
     /// innermost first. A fresh own record is created for each invocation.
     pub dynamic_environments: Vec<DynamicEnvironment>,
@@ -468,7 +470,7 @@ impl JsFunction {
             code: crate::code::CodeId::NULL,
             id,
             param_count,
-            upvalues: Vec::new(),
+            upvalues: std::rc::Rc::new(Vec::new()),
             dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
             this_cell: None,

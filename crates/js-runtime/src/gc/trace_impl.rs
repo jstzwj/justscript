@@ -393,7 +393,7 @@ impl Trace for DataViewData {
 impl Trace for JsFunction {
     fn trace(&self, v: &mut dyn Visitor) {
         v.visit_object(&self.object);
-        for c in &self.upvalues {
+        for c in self.upvalues.iter() {
             v.visit_cell(c);
         }
         for e in &self.dynamic_environments {
@@ -485,7 +485,7 @@ impl Trace for GeneratorState {
         }
         v.visit_value_slice(&self.registers);
         v.visit_value_slice(&self.arguments);
-        for c in &self.upvalues {
+        for c in self.upvalues.iter() {
             v.visit_cell(c);
         }
         if let Some(env) = &self.dynamic_environment {

@@ -1689,7 +1689,7 @@ fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
         v.visit_cell(c);
     }
     v.visit_value_slice(&frame.arguments);
-    for c in &frame.upvalues {
+    for c in frame.upvalues.iter() {
         v.visit_cell(c);
     }
     if let Some(env) = &frame.dynamic_environment {

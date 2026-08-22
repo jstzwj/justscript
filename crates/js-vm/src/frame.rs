@@ -96,7 +96,9 @@ pub struct CallFrame {
     /// Original arguments supplied to this invocation.
     pub arguments: Vec<Value>,
     /// Cells captured from the enclosing environment (closures).
-    pub upvalues: Vec<Cell>,
+    /// `Rc` 共享自 `JsFunction.upvalues`(阶段 13:每闭包调用一次 Vec 深拷贝
+    /// 占调用路径 ~0.5% 画像;Cell 内部自带共享语义,多帧共享同一数组安全)。
+    pub upvalues: std::rc::Rc<Vec<Cell>>,
     /// Extensible VariableEnvironment for sloppy direct eval declarations.
     /// 本帧自己的动态环境（sloppy 直接 eval 写入的名字）。绝大多数帧
     /// （无 eval/with 的普通调用）终生为空 —— 懒分配：`None` 直到
@@ -235,7 +237,7 @@ impl CallFrame {
             pc: 0,
             locals: Vec::new(),
             arguments: Vec::new(),
-            upvalues: Vec::new(),
+            upvalues: std::rc::Rc::new(Vec::new()),
             dynamic_environment: None,
             outer_dynamic_environments: Vec::new(),
             with_environments: Vec::new(),

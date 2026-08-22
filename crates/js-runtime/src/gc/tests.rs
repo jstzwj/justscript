@@ -64,7 +64,7 @@ fn self_cycle_is_collected() {
 fn closure_cell_cycle_is_collected() {
     let cell = Cell::uninitialized(true);
     let mut f = JsFunction::new("f", 0, 0);
-    f.upvalues.push(cell.clone());
+    f.upvalues = std::rc::Rc::new(vec![cell.clone()]);
     let function = Value::function(f);
     cell.initialize(function).ok();
     let before = GcHeap::allocation_count();
