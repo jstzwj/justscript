@@ -18,8 +18,8 @@
 
 use crate::gc::{Gc, GcObject, Trace, Visitor};
 use js_syntax::Utf16String;
+use rustc_hash::{FxHasher, FxHashMap};
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
@@ -168,7 +168,10 @@ impl JsString {
 thread_local! {
     /// 键为 `(len, content_hash)`:命中路径零分配(只算哈希查表);哈希
     /// 碰撞用内容比对兜底 —— 碰撞时宁可退化为新分配,绝不错误共享。
-    static INTERN: RefCell<HashMap<(usize, u64), JsString>> = RefCell::new(HashMap::new());
+    /// 查表哈希用 FxHash:std SipHash 曾占全套件 ~2%(RandomState
+    /// ::hash_one + SipHash::write,2026-08-22 profile)。
+    static INTERN: RefCell<FxHashMap<(usize, u64), JsString>> =
+        RefCell::new(FxHashMap::default());
 }
 
 thread_local! {
@@ -203,9 +206,8 @@ fn ensure_intern_root() {
 /// 指针短路 + 常量保活)。运行期临时字符串(split 元素等)勿驻留,避免
 /// 表膨胀。
 pub fn intern_units(code_units: &[u16]) -> JsString {
-    use std::hash::DefaultHasher;
     ensure_intern_root();
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     code_units.hash(&mut hasher);
     let key = (code_units.len(), hasher.finish());
     INTERN.with(|table| {
@@ -237,8 +239,8 @@ const SMALL_INTERN_MAX_LEN: usize = 24;
 const SMALL_INTERN_CAP: usize = 2048;
 
 thread_local! {
-    static SMALL_INTERN: RefCell<HashMap<(usize, u64), JsString>> =
-        RefCell::new(HashMap::new());
+    static SMALL_INTERN: RefCell<FxHashMap<(usize, u64), JsString>> =
+        RefCell::new(FxHashMap::default());
     static SMALL_INTERN_ROOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

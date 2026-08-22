@@ -49,9 +49,28 @@ pub struct ShapeRef {
     /// 完整 key 表（插入序）。约定：shape 形态下全部属性均为默认
     /// data 属性（T,T,T），attr 不在 shape 里表达。
     pub entries: Vec<String>,
+    /// `entries` 的平行指纹表（`key_fingerprint`，构造时填充）：
+    /// 属性查找从"n 次 String memcmp"退化为"1 次 hash + n 次 u64
+    /// 比较 + 命中处一次内容校验"（碰撞极少且被校验兜底）。共享
+    /// shape 全体对象摊销这份内存。
+    entry_prints: Vec<u64>,
     /// 转移边：key 的 64 位 hash 指纹 → 子 shape。指纹碰撞由
     /// `entries.last()` 内容校验兜底（见 [`transition`]）。
     transitions: RefCell<FxHashMap<u64, Gc<ShapeRef>>>,
+}
+
+impl ShapeRef {
+    /// `key` 在 `entries` 中的下标。指纹先行：u64 数组线性扫（SIMD
+    /// 友好、无堆访问），命中处一次 String 比较校验防指纹碰撞；
+    /// 指纹确定性保证 entries 命中 ⇒ 指纹必命中，无漏报。
+    pub(crate) fn position(&self, key: &str) -> Option<usize> {
+        let fp = key_fingerprint(key);
+        self.entry_prints
+            .iter()
+            .enumerate()
+            .find(|&(i, &p)| p == fp && self.entries[i] == key)
+            .map(|(i, _)| i)
+    }
 }
 
 impl Trace for ShapeRef {
@@ -95,6 +114,7 @@ pub(crate) fn root_shape() -> Gc<ShapeRef> {
             SHAPE_COUNT.with(|count| count.set(count.get() + 1));
             Gc::new(ShapeRef {
                 entries: Vec::new(),
+                entry_prints: Vec::new(),
                 transitions: RefCell::new(FxHashMap::default()),
             })
         })
@@ -156,8 +176,12 @@ pub(crate) fn transition(parent: &Gc<ShapeRef>, key: &str) -> Option<Gc<ShapeRef
         let mut entries = Vec::with_capacity(parent_ref.entries.len() + 1);
         entries.extend(parent_ref.entries.iter().cloned());
         entries.push(key.to_string());
+        let mut entry_prints = Vec::with_capacity(entries.len());
+        entry_prints.extend(parent_ref.entry_prints.iter().copied());
+        entry_prints.push(fingerprint);
         Gc::new(ShapeRef {
             entries,
+            entry_prints,
             transitions: RefCell::new(FxHashMap::default()),
         })
     };

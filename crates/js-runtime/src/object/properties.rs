@@ -84,7 +84,7 @@ impl<'a> Iterator for PropValues<'a> {
 }
 
 /// `keys()` 的三形态迭代器。Item 为 owned `String`：快形态的 key 存于
-/// 共享 shape 的驻留 `JsString`（迭代器无法持有 `Ref` 守卫的自引用），
+/// 共享 shape 的裸 `String`（迭代器无法持有 `Ref` 守卫的自引用），
 /// 只能物化；字典形态为统一签名一并 clone。`keys()` 仅枚举路径使用。
 pub enum PropKeys<'a> {
     Shape(std::vec::IntoIter<String>),
@@ -124,12 +124,9 @@ fn is_default_data(descriptor: &PropertyDescriptor) -> bool {
 impl Properties {
     pub fn get(&self, key: &str) -> Option<&PropertyDescriptor> {
         match &self.inner {
-            PropInner::Shape { shape, slots } => shape
-                .borrow()
-                .entries
-                .iter()
-                .position(|k| k.as_str() == key)
-                .and_then(|slot| slots.get(slot)),
+            PropInner::Shape { shape, slots } => {
+                shape.borrow().position(key).and_then(|slot| slots.get(slot))
+            }
             PropInner::Large(map) => map.get(key),
             PropInner::Small(list) => list.iter().find(|(k, _)| k == key).map(|(_, d)| d),
         }
@@ -138,11 +135,7 @@ impl Properties {
     pub fn get_mut(&mut self, key: &str) -> Option<&mut PropertyDescriptor> {
         match &mut self.inner {
             PropInner::Shape { shape, slots } => {
-                let slot = shape
-                    .borrow()
-                    .entries
-                    .iter()
-                    .position(|k| k.as_str() == key)?;
+                let slot = shape.borrow().position(key)?;
                 slots.get_mut(slot)
             }
             PropInner::Large(map) => map.get_mut(key),
@@ -164,11 +157,7 @@ impl Properties {
         // `&mut self.inner` 借用结束点之后，NLL 允许。
         let handled = match &mut self.inner {
             PropInner::Shape { shape, slots } => {
-                let existing = shape
-                    .borrow()
-                    .entries
-                    .iter()
-                    .position(|k| k.as_str() == key);
+                let existing = shape.borrow().position(key.as_str());
                 match existing {
                     Some(slot) if default_data => {
                         return Some(std::mem::replace(&mut slots[slot], descriptor));
@@ -228,7 +217,7 @@ impl Properties {
         // shape 的 append-only 转移表无法表达删除：命中则降级字典再删
         // （miss 不降级，保持快形态）。
         if let PropInner::Shape { shape, .. } = &self.inner {
-            if !shape.borrow().entries.iter().any(|k| k.as_str() == key) {
+            if shape.borrow().position(key).is_none() {
                 return None;
             }
             self.to_dict();
@@ -245,11 +234,7 @@ impl Properties {
 
     pub fn contains_key(&self, key: &str) -> bool {
         match &self.inner {
-            PropInner::Shape { shape, .. } => shape
-                .borrow()
-                .entries
-                .iter()
-                .any(|k| k.as_str() == key),
+            PropInner::Shape { shape, .. } => shape.borrow().position(key).is_some(),
             PropInner::Large(map) => map.contains_key(key),
             PropInner::Small(list) => list.iter().any(|(k, _)| k == key),
         }
@@ -317,11 +302,7 @@ impl Properties {
     /// 返回 `None`——继承属性与 getter 场景一律不缓存）。
     pub fn shape_key_slot(&self, key: &str) -> Option<usize> {
         match &self.inner {
-            PropInner::Shape { shape, .. } => shape
-                .borrow()
-                .entries
-                .iter()
-                .position(|k| k.as_str() == key),
+            PropInner::Shape { shape, .. } => shape.borrow().position(key),
             _ => None,
         }
     }
