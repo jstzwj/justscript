@@ -647,6 +647,11 @@ pub struct GcHeap {
     pub(crate) minor_count: usize,
     pub(crate) promoted_count: usize,
     pub(crate) page_promoted_count: usize,
+    /// mark 工作队列的跨轮复用槽(take → clear → 排空后放回):每轮
+    /// `Vec::new()` 从零 grow 的扩容拷贝曾占全套件画像 ~1.2%
+    /// (`RawVec::grow_one`,2026-08-22 profile)。queue 与 stack_queue
+    /// 串行使用,共用一槽。
+    pub(crate) mark_scratch: Vec<NonNull<GcHeader>>,
     /// Phase 3 画像:最近一轮 minor/major 的画像与累计 GC 暂停。
     pub(crate) last_minor: Option<GcPassStats>,
     pub(crate) last_major: Option<GcPassStats>,
@@ -686,6 +691,7 @@ impl GcHeap {
             last_major: None,
             total_gc_time: std::time::Duration::ZERO,
             page_promoted_count: 0,
+            mark_scratch: Vec::new(),
         }
     }
 
@@ -778,7 +784,8 @@ impl GcHeap {
         // (不依赖可达性):old→old→young 链的中间 old 非 dirty 不追,
         // dirty A 的 young 引用只能经 remembered 穿透发现。
         let t = std::time::Instant::now();
-        let mut queue: Vec<NonNull<GcHeader>> = Vec::new();
+        let mut queue = std::mem::take(&mut self.mark_scratch);
+        queue.clear();
         let mut stats = MarkStats { objects: 0, bytes: 0 };
         visit_precise_roots_stats(&mut queue, true, Some(&mut stats));
         REMEMBERED.with(|r| {
@@ -795,17 +802,20 @@ impl GcHeap {
         });
         drain_mark_queue_stats(&mut queue, 1, true, Some(&mut stats));
         // 2b. 保守栈扫描(nursery 地址表):命中标 STACK_ONLY(3)。
-        let mut stack_queue: Vec<NonNull<GcHeader>> = Vec::new();
+        // queue 已排空(len=0,容量保留),复用作栈扫描队列。
+        debug_assert!(queue.is_empty());
         {
             let mut visitor = MarkingVisitor {
-                queue: &mut stack_queue,
+                queue: &mut queue,
                 mark_value: 3,
                 minor: true,
                 stats: None,
             };
             conservative_stack_scan(self, &mut visitor, true);
         }
-        drain_mark_queue(&mut stack_queue, 3, true);
+        drain_mark_queue(&mut queue, 3, true);
+        debug_assert!(queue.is_empty());
+        self.mark_scratch = queue; // 容量跨轮保留
         phase_mark = t.elapsed();
         // 3. 弱边处理:目标 = young 且未标(含 STACK_ONLY)。
         let t = std::time::Instant::now();
@@ -842,7 +852,8 @@ impl GcHeap {
         // 子引用由各自对象的同款检查覆盖)。无 young 子引用的才复位
         // dirty 并移出 —— 稳态下边随目标晋升自然消亡。
         REMEMBERED.with(|r| {
-            let mut keep: Vec<NonNull<GcHeader>> = Vec::new();
+            let mut keep: Vec<NonNull<GcHeader>> =
+                Vec::with_capacity(r.borrow().len());
             for hdr in std::mem::take(&mut *r.borrow_mut()) {
                 let h = unsafe { hdr.as_ref() };
                 h.mark_white();
@@ -886,7 +897,8 @@ impl GcHeap {
     fn settle_nursery_page(&mut self, page: Page) -> usize {
         let base = page.base.as_ptr() as usize;
         // 第一遍:析构 dead,收集存活(偏移),计算 live 字节。
-        let mut live: Vec<usize> = Vec::new();
+        // (预分配半页对象数的下界,免每页从零 grow。)
+        let mut live: Vec<usize> = Vec::with_capacity(256);
         let mut live_bytes = 0usize;
         let mut dead_bytes = 0usize;
         let mut off = 0;
@@ -1041,21 +1053,24 @@ impl GcHeap {
         let phase_clear = t.elapsed();
         // 2. mark(两遍):精确根标 1 → 栈扫描标 STACK_ONLY(3)。
         let t = std::time::Instant::now();
-        let mut queue: Vec<NonNull<GcHeader>> = Vec::new();
+        let mut queue = std::mem::take(&mut self.mark_scratch);
+        queue.clear();
         let mut stats = MarkStats { objects: 0, bytes: 0 };
         visit_precise_roots_stats(&mut queue, /* minor */ false, Some(&mut stats));
         drain_mark_queue_stats(&mut queue, 1, false, Some(&mut stats));
-        let mut stack_queue: Vec<NonNull<GcHeader>> = Vec::new();
+        // queue 已排空,复用作栈扫描队列(与 minor 同款跨轮容量保留)。
+        debug_assert!(queue.is_empty());
         {
             let mut visitor = MarkingVisitor {
-                queue: &mut stack_queue,
+                queue: &mut queue,
                 mark_value: 3,
                 minor: false,
                 stats: None,
             };
             conservative_stack_scan(self, &mut visitor, false);
         }
-        drain_mark_queue(&mut stack_queue, 3, false);
+        drain_mark_queue(&mut queue, 3, false);
+        self.mark_scratch = queue;
         let phase_mark = t.elapsed();
         // 2.5 弱边处理(全堆语义:死 = 未被精确根标记)。
         let t = std::time::Instant::now();
