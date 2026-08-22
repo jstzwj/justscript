@@ -98,6 +98,16 @@ impl ConstantPool {
         &self.items[idx as usize]
     }
 
+    /// 快解释器热路径用(`LdaConst` 每指令一次):索引由字节码发射器
+    /// 保证在界(`verify_module` 校验),免 per-access bounds check。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `idx` 在常量池界内(全部字节码必经
+    /// `verify_module`,编译器发射的常量索引满足此契约)。
+    pub unsafe fn get_unchecked(&self, idx: u16) -> &Value {
+        unsafe { self.items.get_unchecked(idx as usize) }
+    }
+
     /// Read-only access to all constants.
     pub fn items(&self) -> &[Value] {
         &self.items

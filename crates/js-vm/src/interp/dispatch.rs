@@ -128,6 +128,15 @@ impl Interpreter {
                     }
                     frame_realm_hoisted = frame_realm;
                 }
+                // 循环不变量的物理局部化:`step_code`/`step_code_len`/
+                // `step_module` 的 self 字段 load 是每条指令的固定税
+                // (self 存在可变借用,编译器无法把它们提升出循环)。
+                // epoch 检查保证快循环期间帧/代码缓存存续 —— 重入让位
+                // 后重新进入时会在此重取。
+                let step_code = self.step_code;
+                let step_code_len = self.step_code_len;
+                let step_module = self.step_module;
+                let frame_ptr = self.step_frame;
                 loop {
                     // 重入防护(必须每条检查,不能随其它不变量一起提升):
                     // 属性/数值 arm 可能跑用户代码(getter/valueOf →
@@ -140,8 +149,9 @@ impl Interpreter {
                     {
                         break 'fast None;
                     }
-                    // SAFETY: 不变量成立期间裸帧指针恒指当前栈顶帧。
-                    let frame: &mut CallFrame = unsafe { &mut *self.step_frame };
+                    // SAFETY: 不变量成立期间裸帧指针恒指当前栈顶帧
+                    // (epoch 检查通过 ⇒ 缓存存续 ⇒ 局部 frame_ptr 有效)。
+                    let frame: &mut CallFrame = unsafe { &mut *frame_ptr };
                     // 步数预算:与 step() 逐位一致(每条计数,每 1024 条抽查)。
                     self.steps = self.steps.saturating_add(1);
                     if self.steps & 0x3FF == 0 && self.steps > self.max_steps {
@@ -159,10 +169,10 @@ impl Interpreter {
                         }
                     }
                     let pc = frame.pc;
-                    if pc >= self.step_code_len {
+                    if pc >= step_code_len {
                         break 'fast Some(Ok(Step::Done(Value::undefined())));
                     }
-                    let ins = unsafe { *self.step_code.add(pc) };
+                    let ins = unsafe { *step_code.add(pc) };
                     // 冷 opcode 让位必须发生在 pc 前进之前 —— 否则 step()
                     // 会执行下一条,本条被静默跳过(实锤:`print(f())` 的
                     // GetGlobal 被吞,Call 拿到错位栈)。
@@ -171,13 +181,13 @@ impl Interpreter {
                     }
                     frame.pc = pc + 1;
                     // SAFETY: 帧级常量,缓存建立时已验证。
-                    let module: &BytecodeModule = unsafe { &*self.step_module };
+                    let module: &BytecodeModule = unsafe { &*step_module };
                     match ins.op {
                         // ---- 纯帧数据操作:经缓存的裸帧直访 ----
                         Opcode::LdaLocal => {
-                            let cell = &frame.locals[ins.b as usize];
+                            let cell = unsafe { frame.locals.get_unchecked(ins.b as usize) };
                             if let Some(v) = cell.get_inline() {
-                                frame.registers[ins.a as usize] = v;
+                                unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = v };
                             } else {
                                 // TDZ / Shared / Indirect:完整语义。注意不能用
                                 // `?` —— 那会直接从 dispatch 返回,绕过异常
@@ -186,12 +196,12 @@ impl Interpreter {
                                     Ok(v) => v,
                                     Err(e) => break 'fast Some(Err(binding_error_value(e))),
                                 };
-                                frame.registers[ins.a as usize] = v;
+                                unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = v };
                             }
                         }
                         Opcode::StaLocal => {
-                            let v = frame.registers[ins.b as usize].clone();
-                            let cell = &frame.locals[ins.a as usize];
+                            let v = unsafe { frame.registers.get_unchecked(ins.b as usize) }.clone();
+                            let cell = unsafe { frame.locals.get_unchecked(ins.a as usize) };
                             if !cell.set_inline_mutable(v.clone()) {
                                 if let Err(e) =
                                     cell.set_mutable_with_strict(v, self.step_strict)
@@ -201,13 +211,13 @@ impl Interpreter {
                             }
                         }
                         Opcode::LdaConst => {
-                            let v = module.constants.get(ins.b).clone();
-                            frame.registers[ins.a as usize] = v;
+                            let v = unsafe { module.constants.get_unchecked(ins.b) }.clone();
+                            unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = v };
                         }
-                        Opcode::LdaUndefined => frame.registers[ins.a as usize] = Value::undefined(),
-                        Opcode::LdaNull => frame.registers[ins.a as usize] = Value::null(),
-                        Opcode::LdaTrue => frame.registers[ins.a as usize] = Value::boolean(true),
-                        Opcode::LdaFalse => frame.registers[ins.a as usize] = Value::boolean(false),
+                        Opcode::LdaUndefined => unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = Value::undefined() },
+                        Opcode::LdaNull => unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = Value::null() },
+                        Opcode::LdaTrue => unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = Value::boolean(true) },
+                        Opcode::LdaFalse => unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = Value::boolean(false) },
                         Opcode::LdaThis => {
                             // 镜像 current_this:箭头捕获 this 优先,普通
                             // 帧走 this_binding。无用户代码,错误只能来自
@@ -227,17 +237,17 @@ impl Interpreter {
                                     }
                                 }
                             };
-                            frame.registers[ins.a as usize] = v;
+                            unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = v };
                         }
                         Opcode::Jump => frame.pc = ins.a as usize,
                         Opcode::JumpIfTrue => {
-                            let v = &frame.registers[ins.b as usize];
+                            let v = unsafe { frame.registers.get_unchecked(ins.b as usize) };
                             if is_truthy(v) {
                                 frame.pc = ins.a as usize;
                             }
                         }
                         Opcode::JumpIfFalse => {
-                            let v = &frame.registers[ins.b as usize];
+                            let v = unsafe { frame.registers.get_unchecked(ins.b as usize) };
                             if is_falsy(v) {
                                 frame.pc = ins.a as usize;
                             }
@@ -296,8 +306,8 @@ impl Interpreter {
                             Err(e) => break 'fast Some(Err(e)),
                         },
                         Opcode::GetNamedProp => {
-                            let obj = self.top().registers[ins.b as usize].clone();
-                            let key = match module.constants.get(ins.c).data() {
+                            let obj = unsafe { self.top().registers.get_unchecked(ins.b as usize) }.clone();
+                            let key = match unsafe { module.constants.get_unchecked(ins.c) }.data() {
                                 ValueData::String(k) => Value::string(k.as_str()),
                                 _ => Value::string(""),
                             };
@@ -310,11 +320,11 @@ impl Interpreter {
                                 Ok(v) => v,
                                 Err(e) => break 'fast Some(Err(e)),
                             };
-                            self.top().registers[ins.a as usize] = value;
+                            unsafe { *self.top().registers.get_unchecked_mut(ins.a as usize) = value };
                         }
                         Opcode::GetProp => {
-                            let key = self.top().registers[ins.c as usize].clone();
-                            let obj = self.top().registers[ins.b as usize].clone();
+                            let key = unsafe { self.top().registers.get_unchecked(ins.c as usize) }.clone();
+                            let obj = unsafe { self.top().registers.get_unchecked(ins.b as usize) }.clone();
                             if obj.is_nullish() {
                                 break 'fast Some(Err(InterpError::Throw(type_error(
                                     "Cannot read properties of null or undefined (reading property)",
@@ -328,13 +338,13 @@ impl Interpreter {
                                 Ok(v) => v,
                                 Err(e) => break 'fast Some(Err(e)),
                             };
-                            self.top().registers[ins.a as usize] = value;
+                            unsafe { *self.top().registers.get_unchecked_mut(ins.a as usize) = value };
                         }
                         Opcode::SetProp | Opcode::SetPropStrict => {
                             // a=obj, b=key, c=value（值寄存器保持存活）。
-                            let obj = self.top().registers[ins.a as usize].clone();
-                            let key = self.top().registers[ins.b as usize].clone();
-                            let value = self.top().registers[ins.c as usize].clone();
+                            let obj = unsafe { self.top().registers.get_unchecked(ins.a as usize) }.clone();
+                            let key = unsafe { self.top().registers.get_unchecked(ins.b as usize) }.clone();
+                            let value = unsafe { self.top().registers.get_unchecked(ins.c as usize) }.clone();
                             if obj.is_nullish() {
                                 break 'fast Some(Err(InterpError::Throw(type_error(
                                     "Cannot set properties of null or undefined (setting property)",
@@ -367,9 +377,9 @@ impl Interpreter {
                         }
                         Opcode::SetNamedProp | Opcode::SetNamedPropStrict => {
                             // a=obj, b=常量名, c=value。
-                            let obj = self.top().registers[ins.a as usize].clone();
-                            let value = self.top().registers[ins.c as usize].clone();
-                            let key = match module.constants.get(ins.b).data() {
+                            let obj = unsafe { self.top().registers.get_unchecked(ins.a as usize) }.clone();
+                            let value = unsafe { self.top().registers.get_unchecked(ins.c as usize) }.clone();
+                            let key = match unsafe { module.constants.get_unchecked(ins.b) }.data() {
                                 ValueData::String(k) => Value::string(k.as_str()),
                                 _ => Value::string(""),
                             };
@@ -446,31 +456,31 @@ impl Interpreter {
                             Err(e) => break 'fast Some(Err(e)),
                         },
                         Opcode::Not => {
-                            let v = frame.registers[ins.b as usize].clone();
-                            frame.registers[ins.a as usize] = Value::boolean(!is_truthy(&v));
+                            let v = unsafe { frame.registers.get_unchecked(ins.b as usize) }.clone();
+                            unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = Value::boolean(!is_truthy(&v)) };
                         }
                         Opcode::Typeof => {
-                            let v = frame.registers[ins.b as usize].clone();
-                            frame.registers[ins.a as usize] = typeof_(v);
+                            let v = unsafe { frame.registers.get_unchecked(ins.b as usize) }.clone();
+                            unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = typeof_(v) };
                         }
                         Opcode::ToString => match self.op_to_string(modules, ins.a, ins.b) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
                         Opcode::JumpIfNullish => {
-                            if frame.registers[ins.b as usize].is_nullish() {
+                            if unsafe { frame.registers.get_unchecked(ins.b as usize) }.is_nullish() {
                                 frame.pc = ins.a as usize;
                                 continue;
                             }
                         }
                         Opcode::Mov => {
-                            let v = frame.registers[ins.b as usize].clone();
-                            frame.registers[ins.a as usize] = v;
+                            let v = unsafe { frame.registers.get_unchecked(ins.b as usize) }.clone();
+                            unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = v };
                         }
                         Opcode::GetMemberRef => {
                             // a=dst, b=base, c=ref_id：null 检查 base、读 ref
                             // 条目已转换的 key、Get，值写 a。
-                            let obj = self.top().registers[ins.b as usize].clone();
+                            let obj = unsafe { self.top().registers.get_unchecked(ins.b as usize) }.clone();
                             let key = match self.top().member_keys.get(ins.c as usize) {
                                 Some(k) => k.clone(),
                                 None => break 'fast Some(Err(InterpError::Internal(
@@ -487,7 +497,7 @@ impl Interpreter {
                                 Ok(v) => v,
                                 Err(e) => break 'fast Some(Err(e)),
                             };
-                            self.top().registers[ins.a as usize] = value;
+                            unsafe { *self.top().registers.get_unchecked_mut(ins.a as usize) = value };
                         }
                         _ => break 'fast None,
                     }
