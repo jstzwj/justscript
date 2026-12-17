@@ -15,7 +15,7 @@
 //! - **可选链**：链值槽动态推进——Member 步产 `v+1`（保留 v 作 this），
 //!   Call 的 dst 落 `v+1`；尾节点统一结果槽由编译器回传，短路路径在
 //!   结果槽 `LdaUndefined`。
-//! - **super 调用专用序列**：this@P → superbase@P+1 → key@P+2 →
+//! - **super 调用专用序列**：this@P → key@P+2 → superbase@P+1 →
 //!   `GetSuperProp dst=P+1`（覆写 superbase 作 callee）→ `free_to(P+2)` →
 //!   args 从 P+2 连续 staging。
 
@@ -73,7 +73,7 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
             let w = func.freereg();
             compile_expr(left, func, ctx); // lhs@w
             if *op == BinOp::NullishCoal {
-                // `??`: lhs nullish → result is lhs (stays in r_w); else rhs.
+                // `??`: lhs nullish → evaluate rhs, otherwise keep lhs.
                 let rhs = emit_jump_placeholder(func, Opcode::JumpIfNullish, w);
                 let done = emit_placeholder(func, Opcode::Jump);
                 patch(func, rhs, func.here());
@@ -380,14 +380,7 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
             } else if matches!(m.object.as_ref(), Expr::Super(_)) {
                 // super.x 读：this 先读（TDZ 序），superbase/key 钉住，
                 // GetSuperProp dst 覆写 this 槽。
-                let base = func.freereg();
-                func.e1(Opcode::LdaThis, base);
-                func.produced(base);
-                let sb = base + 1;
-                func.e1(Opcode::LdaSuperBase, sb);
-                func.produced(sb);
-                let k = base + 2;
-                compile_super_key_reg(&m.property, k, func, ctx);
+                let (base, sb, k) = compile_super_reference(&m.property, func, ctx);
                 func.e4(Opcode::GetSuperProp, base, sb, base, k); // key 转换写回 k
                 func.free_to(base + 1);
             } else {
@@ -653,14 +646,7 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                             // super.m(args)：专用序列——this@P（TDZ 序）、
                             // superbase@P+1、key@P+2、GetSuperProp dst=P+1 覆写
                             // superbase 作 callee，key 释放后 args 从 P+2 连续。
-                            let base = func.freereg();
-                            func.e1(Opcode::LdaThis, base);
-                            func.produced(base);
-                            let sb = base + 1;
-                            func.e1(Opcode::LdaSuperBase, sb);
-                            func.produced(sb);
-                            let k = base + 2;
-                            compile_super_key_reg(&m.property, k, func, ctx);
+                            let (base, sb, k) = compile_super_reference(&m.property, func, ctx);
                             func.e4(Opcode::GetSuperProp, base + 1, sb, base, k); // callee 覆写 superbase
                             func.free_to(k); // args 区从 base+2 起
                             (base, base + 1)
@@ -893,6 +879,7 @@ pub(crate) fn emit_member_read(
     func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
+    let start_pc = func.code.len();
     func.produced(dst); // 值落位（high_water 收敛 register_count）
     match prop {
         MemberProp::Private(name) => {
@@ -910,27 +897,26 @@ pub(crate) fn emit_member_read(
             func.free_to(k);
         }
     }
+    // Attribute the property read to the member even when the surrounding
+    // call emits its callee directly into the argument staging area.
+    func.annotate_since(start_pc, span);
 }
 
-/// super 成员的 key 物化到指定寄存器 `k`（computed 求值 / 静态名常量）。
-/// 发射于 superbase 之后、GetSuperProp 之前；key 转换由 GetSuperProp 写回。
-fn compile_super_key_reg(
+/// Evaluate this before the computed key (derived-constructor TDZ), then
+/// snapshot the base before GetValue/PutValue converts the raw key. Reserve
+/// the base slot next to this so a method call can reuse it for the callee.
+fn compile_super_reference(
     prop: &MemberProp,
-    k: u16,
     func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
-) {
-    match prop {
-        MemberProp::Ident(name) | MemberProp::Private(name) => {
-            let idx = ctx.constants.intern_str(name);
-            func.e2(Opcode::LdaConst, k, idx);
-            func.produced(k);
-        }
-        MemberProp::Computed(e) => {
-            debug_assert_eq!(func.freereg(), k);
-            compile_expr(e, func, ctx); // key@k
-        }
-    }
+) -> (u16, u16, u16) {
+    let receiver = func.reserve(2);
+    let base = receiver + 1;
+    func.e1(Opcode::LdaThis, receiver);
+    let key = func.freereg();
+    compile_member_key_push(prop, func, ctx);
+    func.e1(Opcode::LdaSuperBase, base);
+    (receiver, base, key)
 }
 
 /// Compile a non-property CallExpression. Kept outside `compile_expr` so the
@@ -1130,14 +1116,7 @@ pub(crate) fn compile_optional_chain_node(
         Expr::Member(member) => {
             if matches!(member.object.as_ref(), Expr::Super(_)) {
                 // super.m?.…：super 读序列产 [this=receiver@v, method@v+1]。
-                let v = base;
-                func.e1(Opcode::LdaThis, v);
-                func.produced(v);
-                let sb = v + 1;
-                func.e1(Opcode::LdaSuperBase, sb);
-                func.produced(sb);
-                let k = v + 2;
-                compile_super_key_reg(&member.property, k, func, ctx);
+                let (v, sb, k) = compile_super_reference(&member.property, func, ctx);
                 func.e4(Opcode::GetSuperProp, v + 1, sb, v, k); // method@v+1
                 func.free_to(v + 2); // key 释放；[this, callee] 连续
                 return ChainTail { value_reg: v + 1 };
@@ -1155,23 +1134,7 @@ pub(crate) fn compile_optional_chain_node(
                 nullish_jumps.push(emit_jump_placeholder(func, Opcode::JumpIfNullish, v));
             }
             // 属性值产 v+1（保留 v 作 this / 死值）。
-            func.produced(v + 1);
-            match &member.property {
-                MemberProp::Private(name) => {
-                    let private = ctx.private_name_constant(name, member.span);
-                    func.e3(Opcode::GetPrivate, v + 1, v, private);
-                }
-                MemberProp::Ident(name) => {
-                    let k = ctx.constants.intern_str(name);
-                    func.e3(Opcode::GetNamedProp, v + 1, v, k);
-                }
-                MemberProp::Computed(e) => {
-                    let k = func.freereg(); // v+2
-                    compile_expr(e, func, ctx);
-                    func.e3(Opcode::GetProp, v + 1, v, k);
-                    func.free_to(k);
-                }
-            }
+            emit_member_read(v + 1, v, &member.property, member.span, func, ctx);
             ChainTail { value_reg: v + 1 }
         }
         Expr::Call(call) => {
@@ -1470,14 +1433,7 @@ pub(crate) fn compile_tagged_template(
     // staging：方法形式 [this@base, callee@base+1, template_obj, ...exprs]。
     let method_call = match tag {
         Expr::Member(member) if matches!(member.object.as_ref(), Expr::Super(_)) => {
-            let base = func.freereg();
-            func.e1(Opcode::LdaThis, base);
-            func.produced(base);
-            let sb = base + 1;
-            func.e1(Opcode::LdaSuperBase, sb);
-            func.produced(sb);
-            let k = base + 2;
-            compile_super_key_reg(&member.property, k, func, ctx);
+            let (base, sb, k) = compile_super_reference(&member.property, func, ctx);
             func.e4(Opcode::GetSuperProp, base + 1, sb, base, k); // callee@base+1
             func.free_to(k); // args 区从 base+2
             true
@@ -1640,13 +1596,7 @@ pub(crate) fn compile_delete(arg: &Expr, func: &mut FuncEmitter, ctx: &mut Compi
             if matches!(member.object.as_ref(), Expr::Super(_)) {
                 // super[key] delete：求值后拒绝（TypeError）。
                 // receiver 先读（TDZ 序），superbase/key 随后。
-                func.e1(Opcode::LdaThis, w);
-                func.produced(w);
-                let sb = w + 1;
-                func.e1(Opcode::LdaSuperBase, sb);
-                func.produced(sb);
-                let k = w + 2;
-                compile_super_key_reg(&member.property, k, func, ctx);
+                let (w, sb, k) = compile_super_reference(&member.property, func, ctx);
                 func.e3(Opcode::DeleteSuperProp, sb, w, k); // a=base,b=receiver,c=key
                 func.free_to(sb);
             } else {
@@ -1739,22 +1689,7 @@ pub(crate) fn prepare_assignment_target(
         }
         Pat::Member(member) => {
             if matches!(member.object.as_ref(), Expr::Super(_)) {
-                // SuperProperty evaluation obtains actualThis before the key
-                // expression. In a derived constructor this is the TDZ check:
-                // a missing `super()` throws before any key side effect.
-                // 布局：receiver@P, key@P+1, superbase@P+2（求值序 this →
-                // key → base；SetSuperProp 四独立槽，无连续性要求）。
-                let receiver = func.freereg();
-                func.e1(Opcode::LdaThis, receiver);
-                func.produced(receiver);
-                let key = func.freereg();
-                compile_member_key_push(&member.property, func, ctx); // raw key
-                // MakeSuperPropertyReference calls GetSuperBase after the key
-                // expression, but GetValue/PutValue call ToPropertyKey later.
-                // Snapshot the base at precisely that boundary.
-                let base = func.freereg();
-                func.e1(Opcode::LdaSuperBase, base);
-                func.produced(base);
+                let (receiver, base, key) = compile_super_reference(&member.property, func, ctx);
                 return Some(PreparedAssignmentTarget::Super {
                     base,
                     receiver,

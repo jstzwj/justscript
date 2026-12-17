@@ -836,16 +836,17 @@ mod tests {
         for pattern in ["(?<a>a)(?<a>a)", "(?<a>a)(?<b>b)(?<a>a)"] {
             assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
         }
-        // Dangling backreference (backwards and forwards). Unicode mode makes
-        // them errors; non-Unicode patterns fall back to the Annex B legacy
-        // literal reading of `\k` (B.1.4 web compat).
+        // A named group anywhere in the pattern disables Annex B's legacy
+        // identity escape for `\k`, including in forward references.
+        assert!(validate_pattern(r"\k<missing>", "").is_ok());
+        assert!(validate_pattern(r"\k<missing>", "u").is_err());
         for pattern in [
             "(?<a>a)\\k<ab>",
             "(?<ab>a)\\k<a>",
             "\\k<a>(?<ab>a)",
             "(?<a>.)\\k<b>",
         ] {
-            assert!(validate_pattern(pattern, "").is_ok(), "{pattern}");
+            assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
             assert!(validate_pattern(pattern, "u").is_err(), "{pattern}");
         }
         // Name character validity.

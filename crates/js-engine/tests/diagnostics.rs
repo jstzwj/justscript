@@ -104,10 +104,20 @@ fn run_and_execute_share_the_same_failure_taxonomy() {
     ));
 }
 
+#[cfg(not(feature = "jit"))]
 #[test]
-fn engine_fault_retains_the_current_instruction_location() {
+fn disabled_jit_retains_source_location() {
+    assert_backend_fault(ExecutionMode::Jit, false);
+}
+
+#[test]
+fn aot_fault_retains_source_location() {
+    assert_backend_fault(ExecutionMode::Aot, cfg!(feature = "aot"));
+}
+
+fn assert_backend_fault(mode: ExecutionMode, enabled: bool) {
     let mut engine = Engine::new(EngineConfig {
-        mode: ExecutionMode::Jit,
+        mode,
         ..EngineConfig::default()
     });
     let outcome = engine.execute_named("fault.js", "1 + 2;", ProgramKind::Script);
@@ -115,6 +125,12 @@ fn engine_fault_retains_the_current_instruction_location() {
         panic!("expected a structured engine fault");
     };
 
+    let reason = if enabled {
+        "not implemented"
+    } else {
+        "not enabled"
+    };
+    assert!(error.message.contains(reason), "{}", error.message);
     assert_eq!(error.source.as_ref().unwrap().name, "fault.js");
     assert_eq!(error.stack[0].function, "<main>");
     let site = error
@@ -140,4 +156,41 @@ fn successful_native_call_in_finally_preserves_original_stack() {
         .map(|frame| frame.function.as_str())
         .collect();
     assert_eq!(functions, ["inner", "outer", "<main>"]);
+}
+
+#[cfg(feature = "aot")]
+#[test]
+fn unsupported_aot_lowering_reports_the_instruction_span() {
+    let mut engine = Engine::new(EngineConfig {
+        mode: ExecutionMode::Aot,
+        ..EngineConfig::default()
+    });
+    let outcome = engine.execute_named("native.js", "1 + 2;\nconsole.log(3);", ProgramKind::Script);
+    let ExecutionOutcome::Failed(EngineError::Fault(error)) = outcome else {
+        panic!("expected a lowering error")
+    };
+    assert!(error.message.contains("GetNamedProp"), "{error}");
+    assert!(error.message.contains("pc "), "{error}");
+    assert_eq!(error.stack[0].function, "<main>");
+    assert_eq!(
+        error.span().snippet(&error.source.as_ref().unwrap().src),
+        Some("console.log")
+    );
+    assert!(error.to_string().contains("native.js:2:1"), "{error}");
+}
+
+#[cfg(feature = "aot")]
+#[test]
+fn invalid_target_is_an_engine_fault() {
+    let mut engine = Engine::new(EngineConfig {
+        mode: ExecutionMode::Aot,
+        target_triple: Some("not-a-target".into()),
+        ..EngineConfig::default()
+    });
+    let outcome = engine.execute_named("bad-target.js", "42", ProgramKind::Script);
+    let ExecutionOutcome::Failed(EngineError::Fault(error)) = outcome else {
+        panic!("expected a target error")
+    };
+    assert!(error.message.contains("target triple"), "{error}");
+    assert!(error.message.contains("not-a-target"), "{error}");
 }

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Stack-based bytecode + AST compiler for JustScript"
+description = "AST compiler, register bytecode, verifier and disassembler for JustScript"
 
 [dependencies]
 js-syntax.workspace = true

@@ -1,17 +1,18 @@
-//! The JustScript bytecode interpreter.
+//! The JustScript register bytecode interpreter.
 //!
-//! Executes a [`js_bytecode::BytecodeModule`] against a [`js_runtime`] realm.
-//! This is the *baseline* execution backend; the JIT and AOT backends in
-//! [`js_codegen`] are faster paths for hot code.
-//!
-//! **Skeleton state:** the dispatch loop and frame/stack types are in place;
-//! opcode semantics land incrementally.
+//! The VM runs verified modules in a JavaScript realm. It implements call
+//! frames, built-ins, generators and Promise jobs. It is the current execution
+//! backend and the semantic reference for future native compilation.
 
 pub mod builtins;
 pub mod dispose;
 pub mod error;
 pub mod frame;
 pub mod interp;
+#[cfg(feature = "jit")]
+mod jit;
+#[cfg(feature = "jit")]
+pub use jit::{JitFallback, JitStats};
 pub mod persistent;
 pub mod regex;
 

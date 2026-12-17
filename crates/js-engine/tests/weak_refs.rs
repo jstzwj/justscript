@@ -144,7 +144,7 @@ fn weak_collections_do_not_keep_keys_alive() {
 fn finalization_registry_cleanup_callback_fires_after_collection() {
     assert!(pass(
         "var got = null;\n\
-         var registry = new FinalizationRegistry(function (helds) { got = helds[0]; });\n\
+         var registry = new FinalizationRegistry(function (held) { got = held; });\n\
          (function () { registry.register({ tag: 1 }, 'payload'); })();\n\
          $262.gc();\n\
          assert.sameValue(got, 'payload');"
@@ -152,15 +152,16 @@ fn finalization_registry_cleanup_callback_fires_after_collection() {
 }
 
 #[test]
-fn finalization_registry_held_values_batched_into_one_call() {
-    // 同一 registry 的多个 cell 收敛为一次回调调用,收到整批数组。
+fn finalization_registry_delivers_each_held_value_once() {
     assert!(pass(
-        "var calls = 0; var batch = null;\n\
-         var registry = new FinalizationRegistry(function (helds) { calls++; batch = helds; });\n\
-         (function () { registry.register({}, 'a'); registry.register({}, 'b'); })();\n\
-         $262.gc();\n\
-         assert.sameValue(calls, 1);\n\
-         assert.compareArray(batch, ['a', 'b']);"
+        r#"
+        var values = [];
+        var registry = new FinalizationRegistry(function (held) { values.push(held); });
+        (function () { registry.register({}, 'a'); registry.register({}, 'b'); })();
+        $262.gc();
+        $262.gc();
+        assert.compareArray(values.sort(), ['a', 'b']);
+        "#,
     ));
 }
 

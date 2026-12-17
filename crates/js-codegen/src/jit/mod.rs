@@ -1,60 +1,105 @@
-//! The JIT backend: compile bytecode functions to native code in-process and
-//! obtain callable function pointers.
-//!
-//! **Skeleton state:** types and entry points are in place; actual
-//! `cranelift_jit::JITModule` usage lands incrementally.
+//! Compile one verified function at a time. Each artifact owns its executable
+//! allocation independently so an active entry survives cache changes.
 
-#![allow(unused_imports)]
-
-use crate::lower::{lower_function, LoweredFunction};
+pub use crate::CompileError as JitError;
+use crate::{abi::Entry, isa, lower_function, LoweredFunction};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{default_libcall_names, Linkage, Module};
 use js_bytecode::BytecodeModule;
 
-// Cranelift imports — intentionally unused in the skeleton (bodies are
-// `todo!()` to avoid coupling the skeleton to a specific Cranelift version).
-use cranelift_frontend::FunctionBuilder;
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module};
-
-/// Errors that can occur during JIT compilation.
-#[derive(Debug)]
-pub enum JitError {
-    Codegen(String),
-    /// A bytecode opcode is not yet supported by the lowering.
-    Unsupported(String),
-}
-
-/// A JIT-compiled module: holds the `JITModule` (keeping the code alive) and
-/// the symbol table mapping function index → native entry point.
 pub struct JitModule {
-    /// Human-readable name for diagnostics.
     pub name: String,
-    // TODO: hold the `JITModule` and a Vec<*mut u8> of entry points.
+    index: usize,
+    entry: Entry,
+    _memory: ExecutableMemory,
 }
 
-/// The JIT compiler driver.
+// Cranelift intentionally leaks executable pages on ordinary JITModule drop.
+// Own them from creation, including when definition or finalization fails.
+struct ExecutableMemory(Option<JITModule>);
+
+impl Drop for ExecutableMemory {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // SAFETY: the last owner is going away. All callers must retain
+            // the owner across the entire invocation, including JS reentry.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
 pub struct JitCompiler {
-    // TODO: hold the target ISA + shared runtime symbol table.
+    target: Result<isa::Target, isa::TargetError>,
 }
 
 impl JitCompiler {
-    /// Create a JIT compiler targeting the host.
     pub fn for_host() -> JitCompiler {
-        JitCompiler {}
+        JitCompiler {
+            target: isa::host_target(),
+        }
     }
 
-    /// Compile an entire module and return a [`JitModule`] that owns the code.
+    fn target(&self) -> Result<&isa::Target, JitError> {
+        self.target
+            .as_ref()
+            .map_err(|e| JitError::Target(e.clone()))
+    }
+
+    pub fn lower(
+        &self,
+        module: &BytecodeModule,
+        index: usize,
+    ) -> Result<LoweredFunction, JitError> {
+        lower_function(module, index, self.target()?.as_ref())
+            .map_err(|e| JitError::Lowering(Box::new(e)))
+    }
+
+    /// Compile only the script entry. Nested functions are selected separately.
     pub fn compile(&self, module: &BytecodeModule) -> Result<JitModule, JitError> {
-        // TODO: for each function, lower_function() + declare + define.
-        let _ = lower_function(&module.main);
+        self.compile_function(module, 0)
+    }
+
+    pub fn compile_function(
+        &self,
+        module: &BytecodeModule,
+        index: usize,
+    ) -> Result<JitModule, JitError> {
+        let lowered = self.lower(module, index)?;
+        let builder = JITBuilder::with_isa(self.target()?.clone(), default_libcall_names());
+        let mut memory = ExecutableMemory(Some(JITModule::new(builder)));
+        let jit = memory.0.as_mut().unwrap();
+        let error = |e: cranelift_module::ModuleError| {
+            JitError::Codegen(format!("JIT function {index} ({}): {e}", lowered.name))
+        };
+        let id = jit
+            .declare_function("entry", Linkage::Local, &lowered.ir.signature)
+            .map_err(error)?;
+        let mut context = jit.make_context();
+        context.func = lowered.ir;
+        jit.define_function(id, &mut context).map_err(error)?;
+        jit.finalize_definitions().map_err(error)?;
+        // SAFETY: lowering uses the host C ABI and the exact signature of
+        // abi::Entry. The module now owns finalized code at this address.
+        let entry =
+            unsafe { std::mem::transmute::<*const u8, Entry>(jit.get_finalized_function(id)) };
         Ok(JitModule {
-            name: "<main>".to_string(),
+            name: lowered.name,
+            index,
+            entry,
+            _memory: memory,
         })
     }
 }
 
 impl JitModule {
-    /// Look up the native entry pointer for a function by index.
-    pub fn entry(&self, _func_index: usize) -> Result<*mut u8, JitError> {
-        todo!("JitModule::entry — wire cranelift_jit::JITModule::get_finalized_function")
+    /// The entry can only be called while this module is alive, with its
+    /// original verified bytecode, initialized frame and host ABI.
+    pub fn entry(&self, func_index: usize) -> Result<Entry, JitError> {
+        if self.index != func_index {
+            return Err(JitError::Codegen(format!(
+                "no JIT entry for function {func_index}"
+            )));
+        }
+        Ok(self.entry)
     }
 }

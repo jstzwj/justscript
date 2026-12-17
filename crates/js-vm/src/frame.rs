@@ -92,6 +92,10 @@ pub struct CallFrame {
     /// (0 = top-level `<main>`).
     pub func_index: usize,
     pub pc: usize,
+    /// One-shot tier decision for a freshly prepared script or function.
+    /// A backedge to PC zero must never start another invocation.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_pending: bool,
     pub locals: Vec<Cell>,
     /// Original arguments supplied to this invocation.
     pub arguments: Vec<Value>,
@@ -235,6 +239,8 @@ impl CallFrame {
             code_source: FrameCodeSource::ModuleGraph,
             func_index,
             pc: 0,
+            #[cfg(feature = "jit")]
+            jit_pending: false,
             locals: Vec::new(),
             arguments: Vec::new(),
             upvalues: std::rc::Rc::new(Vec::new()),

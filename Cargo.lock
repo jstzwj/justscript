@@ -575,8 +575,9 @@ name = "js-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "js-diagnostics",
  "js-engine",
+ "js-parser",
+ "js-runtime",
  "js-syntax",
  "mimalloc",
 ]
@@ -593,6 +594,7 @@ dependencies = [
  "cranelift-object",
  "js-bytecode",
  "js-diagnostics",
+ "js-parser",
  "js-runtime",
  "js-syntax",
  "target-lexicon",
@@ -667,6 +669,7 @@ version = "0.1.0"
 dependencies = [
  "icu_properties",
  "js-bytecode",
+ "js-codegen",
  "js-diagnostics",
  "js-lexer",
  "js-parser",

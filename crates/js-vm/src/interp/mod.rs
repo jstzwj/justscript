@@ -1,10 +1,6 @@
-//! The dispatch loop.
-//!
-//! [`Interpreter::run_module`] pushes a frame for `<main>` and dispatches
-//! instructions until a `Return` unwinds to the top. Function calls push new
-//! frames; `Return` pops them and pushes the return value onto the caller's
-//! operand stack — so the whole call tree runs inside one flat loop, no Rust
-//! recursion.
+//! The dispatch loop executes instructions in the current call frame.
+//! Bytecode calls push new frames. A return writes its value to the caller's
+//! destination register and resumes execution in that frame.
 
 use crate::frame::CallFrame;
 use crate::ModuleStatus;
@@ -301,6 +297,8 @@ pub struct Interpreter {
     /// borrow checker 约束,序言内的 `activate_realm` 等 `&self` 调用
     /// 不再有借用冲突。
     step_frame: *mut CallFrame,
+    #[cfg(feature = "jit")]
+    jit_threshold: Option<u64>,
     step_frame_key: (usize, usize),
     step_epoch: u64,
     /// 阶段 10：native 调用（GenNext 等驱动生成器/续体的入口）的 ret_dst
@@ -408,6 +406,8 @@ const POLL_INTERVAL: u32 = 64;
 /// prevents a stack-overflow abort on deep (or runaway) recursion.
 const MAX_FRAMES: usize = 2000;
 
+#[cfg(feature = "native")]
+mod native;
 mod operators;
 mod dispatch;
 pub use dispatch::*;
@@ -428,6 +428,12 @@ pub use object_ops::*;
 pub use operators::*;
 
 impl Interpreter {
+    pub(crate) fn request_gc(&mut self) {
+        js_runtime::gc::heap::request_gc();
+        // Flush deferred requests and cleanup callbacks at the next safe point.
+        self.poll_countdown = 1;
+    }
+
     pub fn new(
         ctx: RealmContext,
         persistent: Rc<RefCell<crate::persistent::PersistentVmState>>,
@@ -442,6 +448,8 @@ impl Interpreter {
             realm_id,
             frames: Vec::new(),
             step_frame: std::ptr::null_mut(),
+            #[cfg(feature = "jit")]
+            jit_threshold: None,
             // 空帧的 as_ptr 是对齐 dangling(非 MAX),len 0 —— (MAX,MAX)
             // 不与任何真实键撞车,保证首步必重建。
             step_frame_key: (usize::MAX, usize::MAX),

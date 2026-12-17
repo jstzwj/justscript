@@ -123,6 +123,25 @@ impl ParserTokenStream {
         }
     }
 
+    /// Lexical constructs that can continue across a line break. A template
+    /// continuation token after a substitution need not start with a backtick.
+    pub(crate) fn unfinished_token(&self) -> Option<Span> {
+        let token = &self
+            .tokens
+            .iter()
+            .rev()
+            .find(|slot| !matches!(slot.token.kind, TokenKind::Eof))?
+            .token;
+        let text = token.span.snippet(&self.src)?;
+        let open = match token.kind {
+            TokenKind::Unknown('`') => true,
+            TokenKind::Unknown('/') => text.starts_with("/*"),
+            TokenKind::Unknown('\'' | '"') => text.ends_with("\\\n") || text.ends_with("\\\r\n"),
+            _ => false,
+        };
+        open.then_some(token.span)
+    }
+
     /// Mark the top-level context as a module (top-level `await` reserved;
     /// modules are always strict-mode).
     pub fn set_module(&mut self) {

@@ -1708,3 +1708,22 @@ fn relational_string_comparison_uses_utf16_code_units() {
         "#,
     ));
 }
+
+#[test]
+fn super_calls_read_the_base_after_the_computed_key() {
+    assert!(sync_pass(r#"
+        var first = { f() { return 0; } }, second = { f() { return this.id; } };
+        var obj = {
+            __proto__: first,
+            id: 42,
+            call() { return super[(Object.setPrototypeOf(obj, second), "f")](); },
+            optional() { return super[(Object.setPrototypeOf(obj, second), "f")]?.(); },
+            tag() { return super[(Object.setPrototypeOf(obj, second), "f")]`ok`; }
+        };
+        assert.sameValue(obj.call(), 42);
+        Object.setPrototypeOf(obj, first);
+        assert.sameValue(obj.optional(), 42);
+        Object.setPrototypeOf(obj, first);
+        assert.sameValue(obj.tag(), 42);
+    "#));
+}

@@ -16,13 +16,13 @@ use std::sync::Arc;
 /// The artifact produced by compiling a source program.
 ///
 /// - Always carries the parsed AST and the bytecode (the universal IR).
-/// - Carries native code only when JIT/AOT ran successfully.
+/// - JIT entries are retained separately by the engine under their CodeId.
 pub struct CompiledModule {
     pub source: Arc<SourceFile>,
     pub program: Program,
     pub bytecode: Rc<BytecodeModule>,
-    #[cfg(feature = "jit")]
-    pub native: Option<crate::pipeline::NativeArtifact>,
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    pub native: Option<crate::engine::NativeArtifact>,
 }
 
 impl CompiledModule {
@@ -35,7 +35,7 @@ impl CompiledModule {
             source,
             program,
             bytecode: Rc::new(bytecode),
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", feature = "aot"))]
             native: None,
         }
     }

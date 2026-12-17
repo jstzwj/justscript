@@ -1,29 +1,201 @@
-//! Shared bytecode → Cranelift IR lowering.
-//!
-//! [`lower_function`] builds the CLIR for one bytecode function. Both the JIT
-//! and AOT backends call it; the only difference is the *module* the function
-//! is declared in (`cranelift_jit::JITModule` vs `cranelift_object::ObjectModule`).
-//!
-//! **Skeleton state:** the entry point exists but emits no CLIR yet.
+//! Translate a verified register function into target-specific Cranelift IR.
+//! Function zero is the module entry. Positive indices match LdaFunction.
 
-use js_bytecode::BytecodeFunction;
+mod emit;
 
-/// The result of lowering one function: opaque to backends, which only care
-/// that it can be declared/defined in their module.
-pub struct LoweredFunction {
-    /// The function's source name (for debug info / symbol naming).
-    pub name: String,
-    /// Number of integer-sized value parameters in the lowered signature.
-    pub param_count: u16,
+use cranelift_codegen::{ir, isa::TargetIsa, verify_function};
+use js_bytecode::{verify_module, BytecodeFunction, BytecodeModule, Opcode, VerifyError};
+use js_syntax::{Loc, Span};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Support {
+    /// Native control flow or a native Number fast path with a VM slow path.
+    Native,
+    /// Execute exactly this bytecode instruction in the active VM frame.
+    Runtime,
+    Unsupported,
 }
 
-/// Lower `func` to Cranelift IR, ready to define in a Cranelift module.
-///
-/// TODO: build the `FunctionBuilder`, walk `func.code`, and emit CLIR per
-/// opcode, calling out to runtime helpers via C ABI for object/call ops.
-pub fn lower_function(func: &BytecodeFunction) -> LoweredFunction {
-    LoweredFunction {
+/// The admission policy for the shared lowering. New opcodes fail closed.
+pub fn support(op: Opcode) -> Support {
+    use Opcode::*;
+    match op {
+        Nop | LdaConst | Add | Sub | Mul | Div | Neg | Pos | Inc | Dec | ToNumeric | Eq
+        | StrictEq | Lt | Le | Gt | Ge | Jump | JumpIfTrue | JumpIfFalse | JumpIfNullish
+        | Return => Support::Native,
+
+        LdaUndefined
+        | LdaNull
+        | LdaTrue
+        | LdaFalse
+        | Mov
+        | LdaLocal
+        | StaLocal
+        | InitLocal
+        | RenewLocal
+        | SetCompletionValue
+        | SetCompletionUndefined
+        | LoadCompletionValue
+        | Mod
+        | Exp
+        | Not
+        | BitAnd
+        | BitOr
+        | BitXor
+        | BitNot
+        | Shl
+        | Shr
+        | Ushr
+        | Typeof
+        | Void
+        | NullishCoal
+        | ToString
+        | GetGlobal
+        | SetGlobal
+        | GetGlobalObject
+        | SetGlobalObject
+        | GetGlobalLexical
+        | SetGlobalLexical
+        | InitGlobalLexical
+        | TypeofGlobal => Support::Runtime,
+
+        _ => Support::Unsupported,
+    }
+}
+
+#[derive(Debug)]
+pub struct LoweredFunction {
+    pub index: usize,
+    pub name: String,
+    pub param_count: u16,
+    pub ir: ir::Function,
+}
+
+#[derive(Debug)]
+pub struct Site {
+    pub index: usize,
+    pub function: String,
+    pub pc: Option<usize>,
+    pub span: Span,
+    pub source: Option<(String, Loc)>,
+}
+
+impl fmt::Display for Site {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "function {} ({})", self.index, self.function)?;
+        if let Some(pc) = self.pc {
+            write!(f, " pc {pc}")?;
+        }
+        if let Some((name, loc)) = &self.source {
+            write!(f, " at {name}:{}:{}", loc.line, loc.column)
+        } else {
+            write!(f, " at bytes {}..{}", self.span.start.0, self.span.end.0)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum LowerError {
+    InvalidBytecode {
+        site: Site,
+        errors: Vec<VerifyError>,
+    },
+    MissingFunction(usize),
+    Unsupported {
+        site: Site,
+        opcode: Opcode,
+    },
+    InvalidIr {
+        site: Site,
+        message: String,
+    },
+}
+
+impl LowerError {
+    pub fn site(&self) -> Option<&Site> {
+        match self {
+            Self::InvalidBytecode { site, .. }
+            | Self::Unsupported { site, .. }
+            | Self::InvalidIr { site, .. } => Some(site),
+            Self::MissingFunction(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBytecode { site, errors } => {
+                write!(f, "{site}: invalid bytecode: {}", errors[0].message)
+            }
+            Self::MissingFunction(i) => write!(f, "missing bytecode function {i}"),
+            Self::Unsupported { site, opcode } => {
+                write!(f, "{site}: lowering for {opcode:?} is not implemented")
+            }
+            Self::InvalidIr { site, message } => {
+                write!(f, "{site}: invalid Cranelift IR: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LowerError {}
+
+fn function(module: &BytecodeModule, index: usize) -> Option<&BytecodeFunction> {
+    match index {
+        0 => Some(&module.main),
+        i => module.functions.get(i - 1),
+    }
+}
+
+fn site(module: &BytecodeModule, index: usize, pc: Option<usize>) -> Site {
+    let func = function(module, index).expect("verifier and lowering use module indices");
+    let span = pc
+        .and_then(|p| func.source_map.get(p))
+        .copied()
+        .unwrap_or(func.span);
+    Site {
+        index,
+        function: func.name.clone(),
+        pc,
+        span,
+        source: module
+            .source
+            .as_ref()
+            .map(|s| (s.name.clone(), s.loc(span.start))),
+    }
+}
+
+/// Verify the whole module before inspecting any operand, even if only one
+/// function was selected. Return only IR accepted by the target verifier.
+pub fn lower_function(
+    module: &BytecodeModule,
+    index: usize,
+    isa: &dyn TargetIsa,
+) -> Result<LoweredFunction, LowerError> {
+    verify_module(module).map_err(|errors| LowerError::InvalidBytecode {
+        site: site(module, errors[0].function, errors[0].pc),
+        errors,
+    })?;
+    let func = function(module, index).ok_or(LowerError::MissingFunction(index))?;
+    for (pc, ins) in func.code.iter().enumerate() {
+        if support(ins.op) == Support::Unsupported {
+            return Err(LowerError::Unsupported {
+                site: site(module, index, Some(pc)),
+                opcode: ins.op,
+            });
+        }
+    }
+    let ir = emit::translate(module, func, index, isa);
+    verify_function(&ir, isa).map_err(|errors| LowerError::InvalidIr {
+        site: site(module, index, None),
+        message: errors.to_string(),
+    })?;
+    Ok(LoweredFunction {
+        index,
         name: func.name.clone(),
         param_count: func.param_count,
-    }
+        ir,
+    })
 }

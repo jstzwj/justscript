@@ -1,0 +1,192 @@
+#![cfg(feature = "ir")]
+
+use cranelift_codegen::{verify_function, Context};
+use js_bytecode::{compile_program_with_source, BytecodeModule, Instruction, Opcode};
+use js_codegen::isa::{host_target, host_triple, named_target, TargetError};
+use js_codegen::{lower_function, LowerError};
+use js_syntax::SourceFile;
+use std::sync::Arc;
+
+fn compile(text: &str) -> BytecodeModule {
+    let ast = js_parser::parse_script(text).unwrap();
+    compile_program_with_source(&ast, Arc::new(SourceFile::new("sample.js", text))).unwrap()
+}
+
+#[test]
+fn host_and_explicit_targets_are_real_isas() {
+    let host = host_target().unwrap();
+    let explicit = named_target(&host_triple()).unwrap();
+    assert_eq!(host.triple(), explicit.triple());
+    assert_eq!(
+        host.pointer_type().bytes() as usize,
+        std::mem::size_of::<usize>()
+    );
+    for bad in [
+        "",
+        "garbage",
+        "x86_64",
+        "x86_64-unknown",
+        "bad-target-triple",
+    ] {
+        assert!(matches!(
+            named_target(bad),
+            Err(TargetError::InvalidTriple(_))
+        ));
+    }
+    assert!(matches!(
+        named_target("wasm32-unknown-wasi"),
+        Err(TargetError::Unavailable { .. })
+    ));
+}
+
+#[test]
+fn verified_clif_for_real_compiler_output() {
+    let target = host_target().unwrap();
+    let cases: &[(&str, usize, &[&str])] = &[
+        ("40 + 2", 0, &["f64const", "fadd", "call_indirect"]),
+        ("function add(a,b){return a+b}", 1, &["fadd"]),
+        (
+            "function branch(n){if(n<2)return 5;else return n*3}",
+            1,
+            &["fcmp lt", "fmul", "brif"],
+        ),
+        (
+            "function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}",
+            1,
+            &["fcmp lt", "fadd", "jump"],
+        ),
+        ("let n=0; while(n<4) n++; n", 0, &["fcmp lt", "fadd"]),
+        ("var n=4; while(n>0) n--; n", 0, &["fcmp gt", "fsub"]),
+        (
+            "function calc(a,b){return -(a-b)/b}",
+            1,
+            &["fneg", "fsub", "fdiv"],
+        ),
+        ("function choose(a,b){return (a ?? b) || 1}", 1, &["brif"]),
+    ];
+    for &(text, index, patterns) in cases {
+        let module = compile(text);
+        let result = lower_function(&module, index, target.as_ref()).unwrap();
+        assert_eq!(result.index, index);
+        verify_function(&result.ir, target.as_ref()).unwrap();
+        let ir = result.ir.display().to_string();
+        for pattern in patterns {
+            assert!(ir.contains(pattern), "missing {pattern} in {text}");
+        }
+        assert!(ir.contains("return "));
+        // The backend must also be able to legalize and encode this IR.
+        let mut context = Context::for_function(result.ir);
+        context
+            .compile(target.as_ref(), &mut Default::default())
+            .unwrap();
+    }
+}
+
+#[test]
+fn control_flow_handles_pc_zero_and_the_implicit_exit() {
+    let target = host_target().unwrap();
+    for code in [
+        vec![],
+        vec![Instruction::a(Opcode::Jump, 1)],
+        vec![Instruction::a(Opcode::Jump, 0)],
+        vec![
+            Instruction::a(Opcode::LdaTrue, 0),
+            Instruction::ab(Opcode::JumpIfTrue, 2, 0),
+        ],
+    ] {
+        let mut module = compile("1");
+        module.main.source_map = vec![module.main.span; code.len()];
+        module.main.code = code;
+        lower_function(&module, 0, target.as_ref()).unwrap();
+    }
+}
+
+#[test]
+fn verifier_checks_all_functions_before_lowering() {
+    let target = host_target().unwrap();
+    for bad in [
+        Instruction::a(Opcode::Jump, u16::MAX),
+        Instruction::a(Opcode::LdaTrue, u16::MAX),
+        Instruction::a(Opcode::Return, 0), // undefined on entry
+    ] {
+        let mut module = compile("function f(a){return a}");
+        module.functions[0].code[0] = bad;
+        let err = lower_function(&module, 0, target.as_ref()).unwrap_err();
+        let LowerError::InvalidBytecode { site, errors } = err else {
+            panic!("{err}")
+        };
+        assert_eq!((site.index, site.pc), (1, Some(0)));
+        assert_eq!(site.function, "f");
+        assert!(!errors.is_empty());
+    }
+}
+
+#[test]
+fn unsupported_opcode_retains_function_pc_and_source() {
+    let target = host_target().unwrap();
+    let module = compile("function read(obj) {\n  return obj.answer;\n}");
+    let err = lower_function(&module, 1, target.as_ref()).unwrap_err();
+    let LowerError::Unsupported { site, opcode } = &err else {
+        panic!("{err}")
+    };
+    assert_eq!(*opcode, Opcode::GetNamedProp);
+    assert_eq!(site.function, "read");
+    let pc = site.pc.unwrap();
+    assert_eq!(module.functions[0].code[pc].op, *opcode);
+    assert_eq!(site.span, module.functions[0].source_map[pc]);
+    assert!(
+        err.to_string()
+            .contains(&format!("pc {pc} at sample.js:2:10")),
+        "{err}"
+    );
+    assert!(matches!(
+        lower_function(&module, 2, target.as_ref()),
+        Err(LowerError::MissingFunction(2))
+    ));
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_lowers_selected_function() {
+    let module = compile("function add(a,b){return a+b}");
+    let add = js_codegen::JitCompiler::for_host()
+        .lower(&module, 1)
+        .unwrap();
+    assert_eq!((add.name.as_str(), add.param_count), ("add", 2));
+    assert!(add.ir.display().to_string().contains("fadd"));
+}
+
+#[cfg(feature = "aot")]
+#[test]
+fn aot_lowers_selected_function_and_propagates_bad_targets() {
+    use js_codegen::{AotCompiler, AotError};
+    let module = compile("function add(a,b){return a+b}");
+    let add = AotCompiler::new(host_triple()).lower(&module, 1).unwrap();
+    assert!(add.ir.display().to_string().contains("fadd"));
+    assert!(matches!(
+        AotCompiler::new("x86_64").lower(&module, 1),
+        Err(AotError::Target(TargetError::InvalidTriple(_)))
+    ));
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_artifacts_own_only_the_selected_verified_entry() {
+    use js_codegen::{JitCompiler, JitError};
+    let jit = JitCompiler::for_host();
+    let mut module = compile("function add(a,b){return a+b} add(40,2)");
+    // The caller's unsupported Call does not prevent independent compilation.
+    assert!(matches!(jit.compile(&module), Err(JitError::Lowering(e))
+        if matches!(*e, LowerError::Unsupported { opcode: Opcode::Call, .. })));
+    let add = jit.compile_function(&module, 1).unwrap();
+    assert!(add.entry(1).is_ok());
+    assert!(add.entry(0).is_err());
+    module.main.code[0] = Instruction::a(Opcode::Jump, u16::MAX);
+    assert!(
+        matches!(jit.compile_function(&module, 1), Err(JitError::Lowering(e))
+        if matches!(*e, LowerError::InvalidBytecode { .. }))
+    );
+    let main = jit.compile(&compile("40+2")).unwrap();
+    assert!(main.entry(0).is_ok());
+    assert!(main.entry(1).is_err());
+}

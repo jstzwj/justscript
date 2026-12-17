@@ -123,9 +123,8 @@ fn no_integer_index_shortcut_in_array_pattern() {
         for w in f.code.windows(2) {
             // The legacy bug was: LdaConst <int index>; GetProp. The new
             // lowering never pairs these for an array element.
-            let is_int_const =
-                matches!(w[0].op, Opcode::LdaConst) && int_consts.contains(&w[0].operand);
-            let bad = is_int_const && w[1].op == Opcode::GetProp;
+            let is_int_const = matches!(w[0].op, Opcode::LdaConst) && int_consts.contains(&w[0].b);
+            let bad = is_int_const && w[1].op == Opcode::GetProp && w[1].c == w[0].a;
             assert!(
                 !bad,
                 "array pattern still lowers via integer GetProp index; \
@@ -199,7 +198,7 @@ fn array_pattern_has_close_scope_with_finally_handler() {
         "array pattern must register a finally handler for IteratorClose"
     );
     // At least two IterClose sites: normal-completion close + abrupt (finally)
-    // close. The exhaustion tail adds another; rest paths add more.
+    // close. Exhaustion rejoins the normal path.
     let closes = count_op(&module, Opcode::IterClose);
     assert!(
         closes >= 2,
@@ -451,14 +450,14 @@ fn anonymous_default_initializer_uses_named_evaluation() {
 }
 
 /// Object-pattern anonymous default initializer also receives the inferred
-/// name from its key (`x` for `{ x: a = () => 0 }`).
+/// name from its binding (`a` for `{ x: a = () => 0 }`).
 #[test]
 fn object_anonymous_default_uses_named_evaluation() {
     let module = compile("var a; ({ x: a = () => 0 } = {});");
-    let has_named_x = module.functions.iter().any(|f| f.name == "x");
+    let has_named_a = module.functions.iter().any(|f| f.name == "a");
     assert!(
-        has_named_x,
-        "object-pattern anonymous default must receive the inferred name 'x' \
+        has_named_a,
+        "object-pattern anonymous default must receive the inferred name 'a' \
          via NamedEvaluation; functions: {:?}",
         module.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
@@ -497,73 +496,44 @@ fn elision_steps_without_reading_value() {
 }
 
 // ===========================================================================
-// IterValue new contract: [iterRecord, result] -> [value].
+// IterValue reads the record and step result from separate registers.
 // ===========================================================================
 
-/// Every `IterValue` must be preceded by two `LdaLocal` instructions loading
-/// the iterator record (below) and the step result (above). The frozen opcode
-/// contract is `[iterRecord, result] -> [value]` so the handler can mark
-/// `[[Done]]` on a value-getter abrupt. The two locals must be distinct
-/// (iterator vs. step result); assert that for every IterValue site across
-/// every function in the module.
 #[test]
-fn iter_value_emits_iter_record_below_result() {
+fn iter_value_uses_matching_record_and_step_result() {
     let module = compile(
-        "var a, b; [a, b] = [1, 2];\n\
-         for (const x of [3, 4]) { a; }\n\
-         function f([p, q]) { return p; }\n\
-         function g(...args) { return f(args); }",
+        "var a, b; [a, b] = [1, 2]; for (const x of [3, 4]) { a; }
+         function f([p, q]) { return p; }",
     );
-    let check_fn = |f: &js_bytecode::BytecodeFunction| {
-        for w in f.code.windows(3) {
-            if w[2].op == Opcode::IterValue {
-                assert_eq!(
-                    w[0].op,
-                    Opcode::LdaLocal,
-                    "IterValue must be preceded by LdaLocal <iterRecord> (below)"
-                );
-                assert_eq!(
-                    w[1].op,
-                    Opcode::LdaLocal,
-                    "IterValue must be preceded by LdaLocal <result> (above)"
-                );
-                assert_ne!(
-                    w[0].operand, w[1].operand,
-                    "IterValue's iterRecord and result locals must be distinct slots"
-                );
+    let mut sites = 0;
+    for f in std::iter::once(&module.main).chain(&module.functions) {
+        for (pc, value) in f.code.iter().enumerate() {
+            if value.op != Opcode::IterValue {
+                continue;
             }
+            sites += 1;
+            let step = f.code[..pc]
+                .iter()
+                .rev()
+                .find(|i| i.op == Opcode::IterStep)
+                .unwrap();
+            assert_ne!(step.a, step.b);
+            assert_eq!((value.b, value.c), (step.b, step.a));
         }
-    };
-    check_fn(&module.main);
-    for f in &module.functions {
-        check_fn(f);
     }
+    assert_eq!(sites, 5);
 }
 
-/// The legacy lowering emitted only `LdaLocal step; IterValue`. Pin that no
-/// `IterValue` is preceded by exactly one `LdaLocal` (the old shape) — there
-/// must always be two consecutive `LdaLocal` immediately before it.
 #[test]
-fn no_legacy_single_ldalocal_before_iter_value() {
+fn exhausted_step_skips_value_read() {
     let module = compile("var a; [a] = [1];");
-    let check_fn = |f: &js_bytecode::BytecodeFunction| {
-        for (i, ins) in f.code.iter().enumerate() {
-            if ins.op == Opcode::IterValue {
-                let prev1 = i.checked_sub(1).map(|j| f.code[j].op);
-                let prev2 = i.checked_sub(2).map(|j| f.code[j].op);
-                let legacy = prev1 == Some(Opcode::LdaLocal) && prev2 != Some(Opcode::LdaLocal);
-                assert!(
-                    !legacy,
-                    "IterValue at index {i} uses the legacy single-LdaLocal shape; \
-                     must use [LdaLocal iter, LdaLocal step, IterValue]"
-                );
-            }
-        }
-    };
-    check_fn(&module.main);
-    for f in &module.functions {
-        check_fn(f);
-    }
+    let code = &module.main.code;
+    let pc = code.iter().position(|i| i.op == Opcode::IterStep).unwrap();
+    let branch = code[pc + 1];
+    assert_eq!(branch.op, Opcode::JumpIfFalse);
+    assert_eq!(branch.b, code[pc].a);
+    assert_eq!(code[pc + 2].op, Opcode::IterValue);
+    assert!(branch.a as usize > pc + 2);
 }
 
 // ===========================================================================

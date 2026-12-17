@@ -26,6 +26,9 @@ pub struct EngineConfig {
     /// default bounds accidental infinite loops; conformance/stress hosts may
     /// raise it while retaining their own wall-clock timeout.
     pub max_steps: u64,
+    /// In JIT mode, compile an ordinary function on this invocation.
+    /// Zero and one both mean the first call. Script entries are always eager.
+    pub jit_threshold: u64,
 }
 
 impl Default for EngineConfig {
@@ -35,6 +38,7 @@ impl Default for EngineConfig {
             target_triple: None,
             emit_diagnostics: true,
             max_steps: 10_000_000,
+            jit_threshold: 16,
         }
     }
 }

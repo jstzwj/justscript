@@ -5,28 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Cranelift JIT + AOT backends for JustScript"
+description = "Shared Cranelift IR lowering for JustScript"
 
 [features]
 default = []
-# Just-in-time native compilation at runtime.
-jit = [
+ir = [
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",
-    "dep:cranelift-jit",
-    "dep:cranelift-module",
     "dep:cranelift-native",
     "dep:target-lexicon",
 ]
-# Ahead-of-time native compilation to object files.
-aot = [
-    "dep:cranelift-codegen",
-    "dep:cranelift-frontend",
-    "dep:cranelift-object",
-    "dep:cranelift-module",
-    "dep:cranelift-native",
-    "dep:target-lexicon",
-]
+jit = ["ir", "dep:cranelift-jit", "dep:cranelift-module"]
+aot = ["ir", "dep:cranelift-object", "dep:cranelift-module"]
 
 [dependencies]
 js-syntax.workspace = true
@@ -40,3 +30,10 @@ cranelift-module = { workspace = true, optional = true }
 cranelift-native = { workspace = true, optional = true }
 cranelift-object = { workspace = true, optional = true }
 target-lexicon = { workspace = true, optional = true }
+
+[dev-dependencies]
+js-parser.workspace = true
+
+[[example]]
+name = "ir"
+required-features = ["ir"]

@@ -18,7 +18,7 @@ fn regexp_constant_preserves_lone_surrogate_code_units() {
         .iter()
         .find(|instruction| instruction.op == Opcode::NewRegex)
         .expect("NewRegex")
-        .operand;
+        .b;
     let ValueData::String(encoded) = module.constants.get(operand).data() else {
         panic!("regexp constant must be a string");
     };

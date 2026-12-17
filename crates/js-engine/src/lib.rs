@@ -1,17 +1,8 @@
-//! The JustScript engine: the single top-level API users call.
+//! Embed JustScript in a Rust host.
 //!
-//! [`Engine`] ties the pipeline together:
-//! ```text
-//!   source --js_parser--> Program
-//!          --js_bytecode--> BytecodeModule
-//!          --[Interp]: js_vm::Interpreter
-//!           [Jit]:    js_codegen::jit
-//!           [Aot]:    js_codegen::aot
-//! ```
-//!
-//! The execution mode is chosen per [`Engine`] via [`EngineConfig`], so the
-//! same source can be run interpreted, JIT-compiled or AOT-compiled with no
-//! code changes at the call site.
+//! [`Engine`] compiles scripts to register bytecode and executes them with
+//! the interpreter or optional Cranelift JIT. Reusing an engine preserves
+//! its global environment, compiled functions and execution counters.
 
 pub mod config;
 pub mod module;
@@ -26,3 +17,6 @@ pub use module::{
 pub use engine::{Engine, EngineError, ExecOutcome, ExecutionOutcome, RunResult};
 
 pub use js_runtime::value::Value;
+
+#[cfg(feature = "jit")]
+pub use js_vm::{JitFallback, JitStats};

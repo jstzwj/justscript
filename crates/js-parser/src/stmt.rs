@@ -954,6 +954,12 @@ fn parse_try(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
         None
     };
     let end = tokens.span();
+    if handler.is_none() && finalizer.is_none() {
+        return Err(vec![Diagnostic::error(
+            end,
+            "expected `catch` or `finally` after `try`",
+        )]);
+    }
     Ok(Stmt::Try {
         span: Span::new(start.start, end.start),
         block: Box::new(block),

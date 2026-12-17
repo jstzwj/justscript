@@ -1,14 +1,8 @@
-//! The JustScript bytecode: a compact, stack-based instruction set that is the
-//! shared input format for both the interpreter ([`js_vm`]) and the JIT/AOT
-//! lowering ([`js_codegen`]).
+//! Compile JavaScript syntax trees to register bytecode.
 //!
-//! Pipeline role:
-//! ```text
-//! js_parser::Program --compiler--> BytecodeModule --[vm]|--[codegen]--> result
-//! ```
-//!
-//! The opcode set is deliberately small and orthogonal so that each opcode
-//! maps cleanly onto a small fragment of Cranelift IR.
+//! [`reg`] defines the instructions exported here. [`verify_module`] checks
+//! each function before execution. The [`opcode`] module preserves the
+//! previous stack instruction set for reference.
 
 pub mod compiler;
 pub mod constant;

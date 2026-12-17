@@ -1,0 +1,150 @@
+//! Execution-spanning state for tier selection. A CodeId is meaningful only
+//! inside its owning PersistentVmState. No JS values are cached here.
+
+use crate::{persistent::PersistentVmState, InterpError};
+use js_bytecode::{BytecodeModule, Opcode};
+use js_codegen::{JitCompiler, JitError, JitModule, LowerError};
+use js_runtime::code::CodeId;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Reasons for interpreting an entire invocation, decided before its first PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JitFallback {
+    Cold,
+    Unsupported { opcode: Opcode, pc: usize },
+    Constructor,
+    Async,
+    Generator,
+    Module,
+}
+
+/// Cumulative counters for one immutable bytecode function in this engine.
+#[derive(Debug, Clone)]
+pub struct JitStats {
+    pub code_id: CodeId,
+    pub function_index: usize,
+    pub name: String,
+    pub source: Option<String>,
+    pub calls: u64,
+    /// Eligible invocations seen, including those below the threshold.
+    pub heat: u64,
+    pub compilation_attempts: u64,
+    pub native_entries: u64,
+    pub interpreted_calls: u64,
+    pub fallbacks: Vec<(JitFallback, u64)>,
+    /// Non-number operations executed by the VM within native invocations.
+    pub numeric_slow_paths: u64,
+}
+
+struct Function {
+    stats: JitStats,
+    compiled: Option<Result<Rc<JitModule>, JitFallback>>,
+}
+
+impl Function {
+    fn fallback(&mut self, reason: JitFallback) {
+        let stats = &mut self.stats;
+        stats.interpreted_calls += 1;
+        if let Some((_, count)) = stats.fallbacks.iter_mut().find(|(r, _)| *r == reason) {
+            *count += 1;
+        } else {
+            stats.fallbacks.push((reason, 1));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct JitCache {
+    compiler: Option<JitCompiler>,
+    indices: HashMap<(CodeId, usize), usize>,
+    functions: Vec<Function>,
+}
+
+impl PersistentVmState {
+    /// Return counters in first-call order. Reading them does not reset heat.
+    pub fn jit_stats(&self) -> Vec<JitStats> {
+        self.jit.functions.iter().map(|f| f.stats.clone()).collect()
+    }
+}
+
+impl JitCache {
+    pub(crate) fn select(
+        &mut self,
+        module: &BytecodeModule,
+        code: CodeId,
+        index: usize,
+        threshold: u64,
+        special: Option<JitFallback>,
+    ) -> Result<Option<(usize, Rc<JitModule>)>, InterpError> {
+        debug_assert!(!code.is_null());
+        let slot = *self.indices.entry((code, index)).or_insert_with(|| {
+            let func = if index == 0 {
+                &module.main
+            } else {
+                &module.functions[index - 1]
+            };
+            let slot = self.functions.len();
+            self.functions.push(Function {
+                stats: JitStats {
+                    code_id: code,
+                    function_index: index,
+                    name: func.name.clone(),
+                    source: module.source.as_ref().map(|s| s.name.clone()),
+                    calls: 0,
+                    heat: 0,
+                    compilation_attempts: 0,
+                    native_entries: 0,
+                    interpreted_calls: 0,
+                    fallbacks: Vec::new(),
+                    numeric_slow_paths: 0,
+                },
+                compiled: None,
+            });
+            slot
+        });
+        let f = &mut self.functions[slot];
+        f.stats.calls += 1;
+        if let Some(reason) = special {
+            f.fallback(reason);
+            return Ok(None);
+        }
+        // Each new script normally has a single entry. Only ordinary function
+        // calls warm up. A constructor call must not poison ordinary calls.
+        f.stats.heat += 1;
+        if index != 0 && f.stats.heat < threshold && f.compiled.is_none() {
+            f.fallback(JitFallback::Cold);
+            return Ok(None);
+        }
+        if f.compiled.is_none() {
+            let compiler = self.compiler.get_or_insert_with(JitCompiler::for_host);
+            f.stats.compilation_attempts += 1;
+            f.compiled = Some(match compiler.compile_function(module, index) {
+                Ok(executable) => Ok(Rc::new(executable)),
+                Err(JitError::Lowering(err)) => match *err {
+                    LowerError::Unsupported { site, opcode } => Err(JitFallback::Unsupported {
+                        opcode,
+                        pc: site.pc.expect("opcode has a bytecode PC"),
+                    }),
+                    other => return Err(InterpError::Internal(format!("JIT: {other}"))),
+                },
+                Err(e) => return Err(InterpError::Internal(format!("JIT: {e}"))),
+            });
+        }
+        match f.compiled.as_ref().unwrap() {
+            Ok(executable) => Ok(Some((slot, Rc::clone(executable)))),
+            Err(reason) => {
+                f.fallback(*reason);
+                Ok(None)
+            }
+        }
+    }
+
+    pub(crate) fn entered(&mut self, slot: usize) {
+        self.functions[slot].stats.native_entries += 1;
+    }
+
+    pub(crate) fn record_slow_paths(&mut self, slot: usize, count: u64) {
+        self.functions[slot].stats.numeric_slow_paths += count;
+    }
+}

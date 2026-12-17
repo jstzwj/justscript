@@ -98,14 +98,9 @@ pub(crate) fn declare_pattern_names_kind(
 /// `IteratorBindingInitialization` / `IteratorDestructuringAssignmentEvaluation`
 /// over a real Iterator Record.
 ///
-/// 寄存器布局（P = 进入时 freereg，值在 r_{P-1}）：
-/// - `iter@P`：迭代记录（钉住，跨 TryBegin/梯子存活）。
-/// - `step@P+1`：每步结果/当前值（复用）。
-/// - `P+2..`：每个 prepared 元素的钉住区（object/key/ready flag），顺序增长，
-///   模式结束统一释放。
-///
-/// finally-only handler（thrown 在 frame.completion，不进寄存器）；每元素
-/// 耗尽分支 JumpIfFalse 读 step@P+1（不消耗）；耗尽梯子逐位绑 undefined。
+/// Keep the record live across all elements. Each element evaluates its
+/// reference once, then merges the live and exhausted paths into one value
+/// register above the reference. IterStep checks [[Done]] before calling next.
 pub(crate) fn lower_array_pattern(
     elements: &[Option<js_syntax::ast::pat::ArrayPatElement>],
     mode: PatternMode,
@@ -114,237 +109,57 @@ pub(crate) fn lower_array_pattern(
 ) {
     use js_syntax::ast::pat::ArrayPatElement;
 
-    let base = func.freereg() - 1; // 源值
+    let source = func.freereg() - 1;
     let iter = func.freereg();
-    func.e2(Opcode::GetIterator, iter, base); // iter@P
+    func.e2(Opcode::GetIterator, iter, source);
     func.produced(iter);
-    let step = func.freereg();
-    func.produced(step); // step@P+1（先占位，首写前由 IterStep 产）
-
-    // One handler protecting the whole element loop + rest. catch_pc closes
-    // the iterator and rethrows; the normal path closes via IterClose before
-    // TryEnd. finally_pc is None (FinallyEnd is not used here).
     let spec_idx = func.handlers.len() as u16;
     func.handlers.push(crate::module::HandlerSpec::default());
     func.e2(Opcode::TryBegin, spec_idx, 0);
 
-    // Only the final element may be a rest.
-    let rest_position = match elements.last() {
-        Some(Some(ArrayPatElement::Pat(Pat::Rest { .. }))) => Some(elements.len() - 1),
-        _ => None,
-    };
-
-    // For each non-rest element we may detect exhaustion at runtime. On
-    // exhaustion, every remaining non-rest element (this one included) must
-    // bind `undefined` WITHOUT another IterStep.
-    let n = elements.len();
-    let mut exh_branch: Vec<Option<u16>> = vec![None; n];
-    // The live and exhausted continuations are mutually exclusive at runtime,
-    // but both must compile against the same Reference evaluated before
-    // IteratorStep. In particular, re-evaluating a member target in the
-    // exhaustion ladder can repeat side effects or call a base expression that
-    // changed itself during the first evaluation.
-    let mut prepared_targets: Vec<Option<PreparedAssignmentTarget>> = vec![None; n];
-    let mut prepared_ready: Vec<Option<u16>> = vec![None; n];
-
-    for (i, element) in elements.iter().enumerate() {
-        // Trailing rest consumes the remainder (IterCollect drives the
-        // iterator to completion; no prior IterStep needed).
-        if Some(i) == rest_position {
-            let arg = match element {
-                Some(ArrayPatElement::Pat(Pat::Rest { arg, .. })) => arg,
-                _ => unreachable!("rest_position only set for a trailing Rest"),
-            };
-            // ECMA-262 13.15.5.5 AssignmentRestElement step 1: a non-pattern
-            // DestructuringAssignmentTarget's Reference is evaluated *before*
-            // the iterator is consumed (so a throw from a computed key, or a
-            // `yield` in a generator, raises before IterCollect runs).
-            let prepared = if mode == PatternMode::PutValue && target_is_reference(arg) {
-                prepare_assignment_target(arg, func, ctx)
-            } else {
-                None
-            };
-            func.e2(Opcode::IterCollect, step, iter); // 数组覆写 step 槽
-            func.produced(step);
-            lower_pattern_value(arg, prepared, mode, None, func, ctx);
+    for element in elements {
+        let Some(ArrayPatElement::Pat(pat)) = element else {
+            // An elision advances the iterator without reading result.value.
+            let scratch = func.reserve(1);
+            func.e2(Opcode::IterStep, scratch, iter);
+            func.free_to(scratch);
             continue;
-        }
-
-        let is_hole = matches!(element, None | Some(ArrayPatElement::Hole(_)));
-        // ECMA-262 13.15.5.5 AssignmentElement step 1: a non-pattern
-        // DestructuringAssignmentTarget's Reference is evaluated *before*
-        // IteratorStepValue. For member / private / super targets this means
-        // the base and (computed) key are evaluated before `next()` runs, so a
-        // throw from the key raises before the iterator is stepped (and the
-        // subsequent IteratorClose observes the pending throw).
-        // `prepare_assignment_target` returns None for nested array/object
-        // patterns (no Reference to evaluate) and for binding mode.
-        let inner_opt = if is_hole {
-            None
-        } else {
-            Some(match element {
-                Some(ArrayPatElement::Pat(p)) => p,
-                _ => unreachable!("non-hole element must be Pat"),
-            })
         };
-        let prepared = if mode == PatternMode::PutValue {
-            inner_opt.and_then(|inner| {
-                if target_is_reference(inner) {
-                    prepare_assignment_target(inner, func, ctx)
-                } else {
-                    None
-                }
-            })
+        let (target, rest) = match pat {
+            Pat::Rest { arg, .. } => (arg.as_ref(), true),
+            _ => (pat, false),
+        };
+        let prepared = if mode == PatternMode::PutValue && target_is_reference(target) {
+            prepare_assignment_target(target, func, ctx)
         } else {
             None
         };
-        prepared_targets[i] = prepared.clone();
-        if prepared.is_some() {
-            // ready flag 钉住（梯子读）。
-            let ready = func.freereg();
-            func.e1(Opcode::LdaTrue, ready);
-            func.produced(ready);
-            prepared_ready[i] = Some(ready);
-        }
-        // IteratorStep. On `false` (exhausted) jump to this element's handler.
-        // JumpIfFalse 读不消耗——step 结果留存供 IterValue。
-        func.e2(Opcode::IterStep, step, iter); // step ← result | false
-        exh_branch[i] = Some(emit_jump_placeholder(func, Opcode::JumpIfFalse, step));
-        if is_hole {
-            // Step only; do NOT IterValue.
+        let value = func.reserve(1);
+        if rest {
+            func.e2(Opcode::IterCollect, value, iter);
         } else {
-            let inner = inner_opt.expect("non-hole element has inner pat");
-            // IterValue 携带 record（value getter 突然完成时标 [[Done]]）。
-            func.e3(Opcode::IterValue, step, iter, step); // value 覆写 step
-            // 值 Mov 到 prepared/ready 钉住区之上呈现：直接压水位到 step+1
-            // 会使 lower 的临时区（默认值比较 tmp 等）从钉住区首槽起算，
-            // 覆写 prepared 的 obj 槽（`[{}.y = 42]` 的 setter 丢失根因）。
-            let saved_water = func.freereg();
-            if saved_water > step + 1 {
-                func.e2(Opcode::Mov, saved_water, step);
-                func.produced(saved_water);
-            } else {
-                func.free_to(step + 1);
-            }
-            // Pass the prepared Reference through so PutValue reuses it instead
-            // of re-evaluating the target. For nested patterns / binding mode
-            // `prepared` is None and this falls back to the shared walker.
-            lower_pattern_value(inner, prepared, mode, None, func, ctx);
-            func.free_to(saved_water);
+            func.e2(Opcode::IterStep, value, iter);
+            let exhausted = emit_jump_placeholder(func, Opcode::JumpIfFalse, value);
+            func.e3(Opcode::IterValue, value, iter, value);
+            let bind = emit_placeholder(func, Opcode::Jump);
+            patch(func, exhausted, func.here());
+            func.e1(Opcode::LdaUndefined, value);
+            patch(func, bind, func.here());
         }
+        lower_pattern_value(target, prepared, mode, None, func, ctx);
+        func.free_to(iter + 1);
     }
 
-    // Normal completion: close the iterator and exit the protected region.
     func.e1(Opcode::IterClose, iter);
-    func.e0(Opcode::TryEnd); // pop handler
-    let skip_exh_and_catch = emit_placeholder(func, Opcode::Jump);
+    func.e0(Opcode::TryEnd);
+    let done = emit_placeholder(func, Opcode::Jump);
 
-    // Per-position exhaustion handlers, emitted as a continuation ladder:
-    // handler `i` binds `undefined` for element `i` (when it's a real
-    // binding) and then falls through to handler `i+1`. The last handler
-    // jumps to the close tail.
-    let mut handler_starts: Vec<u16> = vec![0; n];
-    // The finally (abrupt) handler is emitted AFTER the ladder: the VM enters
-    // it with `completion = Some(Throw(thrown))` pending（thrown 在
-    // frame.completion，不在寄存器）; `IterClose` observes the pending throw
-    // and suppresses any error from `return()`; `FinallyEnd` then re-raises.
-    // Emitted last, `FinallyEnd`'s static fall-through edge lands on the
-    // close tail (reads only the pre-defined `iter` slot) instead of the
-    // ladder's first handler — whose prepared-target reuse (guarded by the
-    // ready flag, r6 above) is dataflow-unreachable from the catch entry and
-    // would fail the must-defined verifier.
-
-    // We emit one handler per position in order; each handler falls through
-    // to the next, so only the last needs an explicit jump to the close.
-    let mut tail_jump_to_close: Option<u16> = None;
-    for pos in 0..n {
-        // The previous handler's "fall through" is actually a Jump we patch
-        // to land here (continuation). Holes/rest have no jump slot.
-        handler_starts[pos] = func.here();
-        // If this is the rest position, binding undefined is wrong: the rest
-        // should collect [] (IterCollect on a done iterator yields []).
-        if Some(pos) == rest_position {
-            let arg = match &elements[pos] {
-                Some(ArrayPatElement::Pat(Pat::Rest { arg, .. })) => arg,
-                _ => unreachable!(),
-            };
-            func.e2(Opcode::IterCollect, step, iter);
-            func.produced(step);
-            lower_pattern(arg, mode, func, ctx);
-        } else {
-            let is_hole = matches!(&elements[pos], None | Some(ArrayPatElement::Hole(_)));
-            if !is_hole {
-                let inner = match &elements[pos] {
-                    Some(ArrayPatElement::Pat(p)) => p,
-                    _ => unreachable!(),
-                };
-                if let (Some(prepared), Some(ready)) =
-                    (prepared_targets[pos].clone(), prepared_ready[pos])
-                {
-                    // This continuation is shared by two paths. A direct
-                    // exhaustion jump from this element has already evaluated
-                    // its Reference; fallthrough from an earlier exhausted
-                    // element skipped the main-loop preparation instructions.
-                    // Distinguish those cases so every Reference is evaluated
-                    // exactly once and before its own default initializer.
-                    let prepare_here =
-                        emit_jump_placeholder(func, Opcode::JumpIfFalse, ready);
-
-                    func.e1(Opcode::LdaUndefined, step);
-                    func.produced(step);
-                    lower_pattern_value(inner, Some(prepared), mode, None, func, ctx);
-                    let next = emit_placeholder(func, Opcode::Jump);
-
-                    patch(func, prepare_here, func.here());
-                    let prepared_here = prepare_assignment_target(inner, func, ctx);
-                    func.e1(Opcode::LdaUndefined, step);
-                    func.produced(step);
-                    lower_pattern_value(inner, prepared_here, mode, None, func, ctx);
-                    patch(func, next, func.here());
-                } else {
-                    func.e1(Opcode::LdaUndefined, step);
-                    func.produced(step);
-                    lower_pattern_value(inner, None, mode, None, func, ctx);
-                }
-            }
-            // Holes bind nothing.
-        }
-        // Handlers are emitted back-to-back; fall-through suffices except
-        // from the last handler to the close.
-        let _ = tail_jump_to_close.take();
-    }
-    // After the last handler, jump to the close tail.
-    tail_jump_to_close = Some(emit_placeholder(func, Opcode::Jump));
-
-    // The finally (abrupt) handler, emitted after the ladder (see the layout
-    // comment at the ladder head). 异常直达此入口；FinallyEnd 重抛 pending
-    // completion，其静态 fall-through 边落到紧随的 close 尾（只读 iter）。
+    // On abrupt completion IterClose preserves the pending throw.
     let finally_pc = func.here();
     func.e1(Opcode::IterClose, iter);
     func.e0(Opcode::FinallyEnd);
-
-    let real_close_pc = func.here();
-    // Reached only via the exhaustion ladder, which jumps out of the protected
-    // element loop — pop the handler here so it does not leak past the pattern.
-    // IterClose is a documented no-op on a [[Done]] iterator.
-    func.e0(Opcode::TryEnd);
-    func.e1(Opcode::IterClose, iter);
-    let end_pc = func.here();
-    // 模式结束：释放全部钉住区。
+    patch(func, done, func.here());
     func.free_to(iter);
-
-    // Patch: skip the exhaustion+catch region on normal completion.
-    patch(func, skip_exh_and_catch, end_pc);
-    // Patch the last handler's tail jump to the close.
-    if let Some(jmp) = tail_jump_to_close {
-        patch(func, jmp, real_close_pc);
-    }
-    // Patch the per-element exhaustion detection jumps to their handlers.
-    for (i, ph) in exh_branch.iter().enumerate() {
-        if let Some(p) = ph {
-            patch(func, *p, handler_starts[i]);
-        }
-    }
 
     func.handlers[spec_idx as usize] = crate::module::HandlerSpec {
         catch_pc: None,

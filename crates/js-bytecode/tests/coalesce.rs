@@ -1,25 +1,7 @@
-//! Regression tests for the nullish coalescing operator `??`.
-//!
-//! Background: an earlier compiler build evaluated both operands of `??` and
-//! then dropped one with `Pop`, which corrupted the operand stack inside a
-//! computed class key (`vm: computed class key target is not a function`). The
-//! compiler now emits real short-circuit control flow that leaves exactly one
-//! completion value on the stack on both branches:
-//!
-//! ```text
-//! evaluate lhs
-//! Dup
-//! JumpIfNullish rhs   ; consumes the duplicate
-//! Jump done           ; non-nullish: lhs is the result
-//! rhs:
-//!   Pop               ; discard the original nullish lhs
-//!   evaluate rhs
-//! done:
-//! ```
-//!
-//! These tests pin both the structural lowering and the runtime semantics.
+//! Regression tests for nullish coalescing. Both branches must leave the
+//! result in the same register without disturbing computed class keys.
 
-use js_bytecode::{compile_program, verify_module, Instruction, Opcode};
+use js_bytecode::{compile_program, verify_module, Opcode};
 use js_runtime::{Value, ValueData};
 use js_vm::Interpreter;
 use std::rc::Rc;
@@ -42,55 +24,29 @@ fn as_i64(v: &Value) -> i64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Task 1 / 2a: bytecode shape for `??` preserves stack balance on both branches.
-// ---------------------------------------------------------------------------
-
-/// The compiled bytecode must match the canonical short-circuit shape with a
-/// `Dup` before the test and a `Pop` only on the nullish branch. This is a
-/// direct regression guard for the stack-balance bug that broke computed class
-/// keys.
 #[test]
 fn nullish_bytecode_shape_matches_canonical_lowering() {
     let prog = js_parser::parse("null ?? 7").expect("parse");
     let module = compile_program(&prog).expect("compile");
-    let code: Vec<Instruction> = module.main.code.clone();
-
-    let mut it = code.iter().enumerate();
-    let mut dup_at = None;
-    let mut jn_at = None;
-    let mut jmp_at = None;
-    let mut pop_at = None;
-    while let Some((pc, ins)) = it.next() {
-        match ins.op {
-            Opcode::Dup => dup_at = Some(pc),
-            Opcode::JumpIfNullish => jn_at = Some((pc, ins.operand)),
-            Opcode::Jump => jmp_at = Some((pc, ins.operand)),
-            Opcode::Pop => pop_at = Some(pc),
-            _ => {}
-        }
-    }
-
-    let dup = dup_at.expect("Dup must precede the test");
-    let (jn, jn_target) = jn_at.expect("JumpIfNullish must implement the test");
-    let (jmp, done_target) = jmp_at.expect("unconditional Jump must skip the rhs");
-    let pop = pop_at.expect("Pop must discard the lhs on the nullish branch");
-
-    // Dup immediately precedes JumpIfNullish.
-    assert_eq!(jn, dup + 1, "Dup must come right before JumpIfNullish");
-    // The unconditional Jump immediately follows the test.
-    assert_eq!(jmp, jn + 1, "Jump must come right after JumpIfNullish");
-    // The rhs branch begins where the test jumps: Pop discards the lhs there.
-    assert_eq!(jn_target, pop as u16, "JumpIfNullish must target the Pop");
-    // The fall-through (non-nullish) Jump skips over the rhs to `done`.
-    assert!(
-        done_target as usize > pop,
-        "non-nullish Jump must skip the rhs (Pop+evaluate) to reach done"
-    );
-    assert!(
-        done_target as usize <= code.len(),
-        "Jump target must be a valid pc"
-    );
+    verify_module(&module).expect("valid control flow");
+    let code = &module.main.code;
+    let pc = code
+        .iter()
+        .position(|ins| ins.op == Opcode::JumpIfNullish)
+        .unwrap();
+    let branch = code[pc];
+    let skip = code[pc + 1];
+    assert_eq!(code[pc - 1].op, Opcode::LdaNull);
+    assert_eq!(code[pc - 1].a, branch.b);
+    assert_eq!(skip.op, Opcode::Jump);
+    assert_eq!(branch.a as usize, pc + 2);
+    let rhs = code[branch.a as usize];
+    assert_eq!(rhs.op, Opcode::LdaConst);
+    assert_eq!(rhs.a, branch.b);
+    assert!(skip.a > branch.a);
+    let join = code[skip.a as usize];
+    assert_eq!(join.op, Opcode::SetCompletionValue);
+    assert_eq!(join.a, branch.b);
 }
 
 // ---------------------------------------------------------------------------
@@ -155,11 +111,11 @@ fn nullish_completion_is_lhs_when_non_nullish_rhs_when_nullish() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 2d: nested `??` stays stack balanced (a ?? b ?? c).
+// Task 2d: nested `??` preserves the result register (a ?? b ?? c).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn nested_coalesce_is_stack_balanced() {
+fn nested_coalesce_preserves_result() {
     // First non-nullish wins: undefined -> null -> 9.
     assert_eq!(as_i64(&run("undefined ?? null ?? 9")), 9);
     // The first operand is the result when non-nullish.

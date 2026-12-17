@@ -5,14 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Top-level JustScript engine API: source → AST → (bytecode | native) → run"
+description = "Embedding API, interpreter execution and module loading for JustScript"
 
 [features]
 default = ["interpret"]
 interpret = []
 # Pull in the Cranelift JIT/AOT backends (forwarded to js-codegen).
-jit = ["js-codegen/jit"]
-aot = ["js-codegen/aot"]
+jit = ["js-codegen/jit", "js-vm/jit"]
+aot = ["js-codegen/aot", "js-vm/native"]
 
 [dependencies]
 js-syntax.workspace = true

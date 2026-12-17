@@ -1,105 +1,86 @@
-# Bytecode Architecture
+# Bytecode architecture
 
-Status: Bytecode V1 foundation; interpreter is the reference backend.
+The compiler emits register bytecode. The interpreter executes it and provides
+the reference semantics for both Cranelift backends. See
+[the milestones](../MILESTONES.md) for native compilation work.
 
-## Goals
+## From source to execution
 
-The bytecode is the single executable contract shared by the interpreter, JIT
-and AOT. A program must have the same JavaScript semantics in every backend;
-native backends may optimize an opcode but may not reinterpret it.
+1. [Engine::compile_named](../crates/js-engine/src/engine.rs) registers the
+   source, parses a Script or Module, checks early errors and lowers the AST.
+2. The [compiler](../crates/js-bytecode/src/compiler/mod.rs) creates a
+   [BytecodeModule](../crates/js-bytecode/src/module.rs). It owns shared constants,
+   the entry function `main`, nested functions and declaration metadata. Function
+   index 0 selects the entry. Nested function indices start at 1.
+3. [verify_module](../crates/js-bytecode/src/verify.rs) checks the module and
+   every function before VM execution. Invalid bytecode produces an engine fault.
+4. The [interpreter](../crates/js-vm/src/interp/dispatch.rs) dispatches
+   instructions using the current call frame. Frequently executed instructions
+   have a fast path. The same VM handles calls, exceptions, suspension and
+   resumption.
 
-The design borrows four boundaries from Hermes:
+## Instruction format
 
-1. A compile-time bytecode module is immutable executable data plus metadata.
-2. Functions are addressed through a module function table with an explicit
-   entry function.
-3. Instructions have declared operand kinds; string, constant, function and
-   control-flow indices are never interchangeable by convention alone.
-4. A runtime module resolves bytecode-local identities to realm-local cells and
-   is the unit that future JIT code attaches to.
+Use the `Instruction` and `Opcode` types exported at the root of `js-bytecode`.
+They come from [reg.rs](../crates/js-bytecode/src/reg.rs). The older
+`js_bytecode::opcode` module describes the retired stack instruction set.
 
-JustScript V1 remains stack-based while language coverage is completed. A
-register conversion is deferred until measurements show that dispatch traffic
-or JIT lowering justifies it. Changing evaluation architecture while object,
-environment, completion and suspension semantics are still moving would hide
-semantic defects inside allocation changes.
+Each instruction contains an opcode and four `u16` fields named `a`, `b`, `c`
+and `d`. The opcode signature assigns each field a role. Unused fields must
+be zero. The following examples use `r` for the current frame's registers.
 
-## Layering
+| Instruction | Operation |
+| --- | --- |
+| `LdaConst a b` | Copy constant `b` to `r[a]`. |
+| `Add a b c` | Apply JavaScript addition to `r[b]` and `r[c]` and write `r[a]`. |
+| `GetNamedProp a b c` | Read the property named by constant `c` from `r[b]` into `r[a]`. |
+| `JumpIfNullish a b` | Jump to instruction index `a` if `r[b]` is null or undefined. The register retains its value. |
+| `Call a b c` | Call the function in `r[b]` with the next `c` registers as arguments. Write the return value to `r[a]`. |
+| `IterValue a b c` | Read the value of iterator result `r[c]` into `r[a]`. The iterator record in `r[b]` tracks abrupt completion. |
 
-```text
-AST + static semantics
-  -> bytecode compiler
-  -> verified BytecodeModule (immutable contract)
-  -> RuntimeModule (realm-bound strings/functions/modules/caches)
-  -> baseline interpreter
-  -> profiling + JIT for hot functions
-  -> AOT serialization/native object emission
-```
+The register verifier checks operand roles, table indices, branch targets,
+argument ranges and register bounds. Its control-flow analysis checks that
+each read has a definition on every incoming path. The module verifier also
+checks handler entries, upvalues, direct-eval metadata and source-map lengths.
+These checks protect assumptions made by the interpreter's fast paths.
 
-The interpreter remains normative: every new language feature lands there
-with Test262 coverage before JIT or AOT lowering is enabled for its opcodes.
-Unsupported native lowering falls back to the interpreter at a function or
-basic-block boundary; it must not return a placeholder value.
+`BYTECODE_FORMAT_VERSION` tracks the in-memory format. There is no stable
+on-disk bytecode format.
 
-## V1 Instruction Contract
+## Frames and lifetime
 
-`Instruction` currently uses one opcode and one `u16` immediate. Every opcode
-declares an `OperandKind`: none, constant, local, upvalue, function, jump,
-argument count or exception handler. `verify_module` checks those table and
-control-flow references before execution. A verification failure is an engine
-fault, never a JavaScript exception.
+A function's `register_count` determines the size of its
+[call frame](../crates/js-vm/src/frame.rs) register file. Slots start as
+`undefined`. The compiler reuses registers for temporary values, arguments
+and resume results. Locals and captured binding cells preserve lexical
+identity separately. A callee's `ret_dst` identifies the caller's return slot.
 
-Semantic operations have semantic opcodes. In particular `>>>`, `in`, `void`
-and the two forms of `delete` may not lower to `Shr`, `Add` or `Nop`. The same
-rule applies to future module, environment, Promise and class instructions.
+Each instruction has a parallel source span. Frames retain their defining
+source, including across module calls. A future [source map migration](multi-module-source-map.md)
+will combine source identity with file-local spans.
 
-V1 keeps source spans parallel to instructions. `SourceId` / `SourceMap` now
-assign stable identities to source snapshots, and runtime frames retain their
-own source across module calls. The remaining migration changes each bytecode
-entry to a compact cross-module `SourceSpan`; see `multi-module-source-map.md`.
+The engine shares a [persistent bytecode store](../crates/js-vm/src/persistent.rs)
+and realm between runs. This lets a function declared in one REPL entry run
+in a later entry. `CodeId` identifies retained bytecode within the engine.
+`ModuleInstanceId` distinguishes module instances and `RealmId` distinguishes
+realms. The [module loader](module-runtime.md) links live import and export
+cells before evaluation.
 
-## Required Runtime Structures
+## Native backend contract
 
-The next runtime layer introduces these records before adding feature opcodes:
+[JIT and AOT share one IR translator](cranelift.md). It verifies the entire
+module, checks the selected function for unsupported opcodes and verifies
+the generated Cranelift function for the target ISA. The IR keeps JS values
+in the VM and generates numeric fast paths and control flow. For dynamic
+operands the [VM adapter](../crates/js-vm/src/interp/native.rs) executes a
+single instruction with the original register file and binding cells.
 
-- `RuntimeModule`: the first implementation now owns verified bytecode,
-  import/export cells and link/evaluation state. Resolved string/property keys
-  and inline-cache storage remain future extensions.
-- `Environment`: declarative, function, module, object and global environment
-  records with mutable/immutable binding cells and TDZ state.
-- `Completion`: normal, return, throw, break and continue, so `finally`,
-  generators and async suspension do not depend on ad hoc VM fields.
-- `JobQueue`: Promise jobs and host jobs drained at script/module checkpoints.
-- `Executable`: interpreter entry plus optional JIT entry, tiering counters and
-  deoptimization/fallback metadata.
-
-## Migration Sequence
-
-1. Stabilize opcode metadata, verification and interpreter-only semantics.
-2. Add the first `RuntimeModule`, module graph and live import/export cells on
-   top of existing local cells; integrate source identities and cross-module
-   VM function dispatch.
-3. Replace the remaining flat local/global lookup with full environment records
-   and binding opcodes. This is still required for TDZ, direct eval and complete
-   strict/module semantics.
-4. **In progress:** `Await`, FIFO Promise reactions, async function wrapping,
-   top-level module state and the Test262 `$DONE` protocol are implemented for
-   synchronously drainable jobs. Suspended async frames and full Promise
-   resolution remain.
-5. Complete object internal methods, property descriptors, classes and Proxy;
-   lowering calls the same runtime abstract operations.
-6. Fill standard built-ins, typed memory and host APIs against the runtime
-   abstractions rather than VM-specific shortcuts.
-7. Add per-function profiling and JIT entries. Compile only verified bytecode;
-   fall back for unsupported opcodes.
-8. Add a versioned serialized bytecode format and AOT artifacts only after the
-   in-memory contract and module graph are stable.
-
-## Explicit Non-Goals For V1
-
-- No stable on-disk bytecode ABI yet.
-- No unsafe direct-threaded dispatch until the verifier and fuzzing corpus are
-  mature.
-- No JIT/AOT semantic implementation separate from runtime abstract
-  operations.
-- No aggregate Test262 percentage across the five conformance profiles.
+The [JIT cache](../crates/js-vm/src/jit.rs) uses the same `CodeId` and
+function index as the active frame. [VM dispatch](../crates/js-vm/src/interp/dispatch.rs)
+makes one decision per new script or ordinary function invocation. The
+native path shares the interpreter's local cells, registers, return routing,
+exception stack and budget. Unsupported functions keep executing in the VM.
+The [engine tests](../crates/js-engine/tests/jit.rs) assert native entries,
+operation slow paths and whole-function fallback counts independently.
+AOT object emission is pending. The [Test262 profiles](test262-conformance.md)
+continue to measure the interpreter.

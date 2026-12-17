@@ -118,3 +118,21 @@ fn var_binding_reference_is_resolved_before_source_get() {
          assert.sameValue(result, 3);"
     ));
 }
+
+#[test]
+fn exhausted_elements_keep_targets_across_defaults_and_rest() {
+    assert!(sync_pass(r#"
+        var events = [], out = {};
+        function target(k) { events.push(k); return k; }
+        function init() { events.push("init"); return 7; }
+        var source = {
+          [Symbol.iterator]() {
+            return { next() { events.push("next"); return { done: true }; } };
+          }
+        };
+        [out[target("a")], , out[target("b")] = init(), ...out[target("c")]] = source;
+        assert.compareArray(events, ["a", "next", "b", "init", "c"]);
+        assert.sameValue(out.b, 7);
+        assert.compareArray(out.c, []);
+    "#));
+}

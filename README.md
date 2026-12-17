@@ -1,102 +1,173 @@
 # JustScript
 
-A lightweight **JavaScript engine written in Rust**, designed from the ground up
-to support three execution modes:
+JustScript is a JavaScript engine written in Rust. It compiles source to
+register bytecode and runs it in a VM with an optional JIT. You can run a file, evaluate
+a string, use a persistent REPL or embed the engine in a Rust application.
 
-- **Interpreter** — a stack-based bytecode virtual machine.
-- **JIT** — just-in-time native compilation via [Cranelift].
-- **AOT** — ahead-of-time compilation to native object files via [Cranelift].
+| Mode | Current behavior |
+| --- | --- |
+| `interpret` (default) | Runs verified bytecode in the register VM. |
+| `jit` | With the feature enabled, [Cranelift] runs supported scripts and hot functions as native code. Other functions use the interpreter. |
+| `aot` | With the feature enabled, lowers the script entry to target [Cranelift] IR. Object emission is pending. |
 
-> Status: **early scaffold**. The module layout and public APIs are in place;
-> individual passes are being filled in incrementally.
+See [MILESTONES.md](MILESTONES.md) for the implementation plan and acceptance tests.
+
+## Quick start
+
+Use Rust via rustup. The repository selects nightly in
+[rust-toolchain.toml](rust-toolchain.toml). Run these commands from the workspace root.
+
+```bash
+cargo build --locked --workspace
+target/debug/justscript info
+target/debug/justscript eval '40 + 2'
+printf 'const double = x => x * 2; double(21)\n' > target/example.js
+target/debug/justscript run target/example.js --mode interpret
+```
+
+Both `eval` and `run` print the script completion value in the engine's debug
+format, here `Integer(42)`. The CLI parses files as classic scripts, including
+files with an `.mjs` extension. For ES modules use `Engine::run_module` with a
+`FileModuleLoader` or `MemoryModuleLoader`. See [module loading](docs/module-runtime.md).
+
+## Interactive use
+
+```bash
+target/debug/justscript repl
+```
+
+The `>` prompt starts an entry. The `...` prompt asks for another line when
+the parser needs more input. A complete entry runs as a script in the same
+global environment. Send EOF (Ctrl-D on Unix) to exit.
+
+```text
+> let n = 40
+undefined
+> function add(x) {
+...   return n + x
+... }
+undefined
+> add(2)
+42
+> throw 1
+Uncaught 1
+    at <main> (<repl:4>:1:1)
+> add(3)
+43
+```
+
+Piped input suppresses prompts. Results go to stdout and diagnostics go to
+stderr. A syntax error or uncaught exception ends the current entry and the
+session continues. EOF with a partial entry prints its diagnostic once.
+
+```bash
+printf 'let n = 40\nn + 2\nthrow 1\nn + 3\n' | target/debug/justscript repl
+```
+
+The VM checks an instruction budget of 10,000,000 steps per run.
+Use `--max-steps N` to change it. In the REPL each entry has its own budget.
+
+## Backend features
+
+### Run the JIT
+
+```bash
+cargo build --locked -p js-cli --features jit
+target/debug/justscript info
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'function add(a,b){return a+b} add("4",2); add(40,2)'
+```
+
+This prints `Integer(42)` on stdout. The statistics on stderr show two
+native entries for `add`, a single compilation attempt and one numeric
+slow path for the string argument. The script entry uses the interpreter
+because its `Call` instructions need VM dispatch.
+
+With `--mode jit`, `run`, `eval` and `repl` try to compile each script entry
+immediately. Ordinary functions warm up for 15 calls and compile on call 16.
+Use `--jit-threshold 1` to compile on the first call. Repeated calls share
+code and counters within one engine, including across REPL submissions.
+Rust hosts can set `EngineConfig::jit_threshold` and read `Engine::jit_stats()`.
+The [JIT guide](docs/cranelift.md#jit-execution) explains fallback reasons,
+code lifetime and the instruction budget.
+
+The interpreter remains the default. A build without `jit` rejects
+`--mode jit`. The `aot` feature supports IR inspection. Selecting
+`--mode aot` for a script reports a fault because object emission is pending.
+
+### Inspect Cranelift IR
+
+Both native features share an IR translator. To inspect a script or one of
+its functions without running it, pass the script and an optional function
+index. Index 0 selects the script and nested functions start at 1.
+
+```bash
+cargo run --locked -p js-codegen --features ir --example ir -- '40 + 2'
+cargo run --locked -p js-codegen --features ir --example ir -- 'function add(a,b){return a+b}' 1
+```
+
+The [Cranelift guide](docs/cranelift.md) lists supported opcodes, the VM
+calling convention and tests that run generated code in isolation.
 
 ## Architecture
 
-JustScript is organized as a Cargo **workspace** of focused crates, with strict
-acyclic dependencies (`js-syntax` is the leaf, `js-cli` is the root):
-
-```
-                  js-syntax  ◀──── shared by almost every crate
-                     ▲
-        ┌────────────┼─────────────┐
-   js-lexer   js-diagnostics   js-runtime
-        ▲          ▲               ▲
-        └────┐     │      ┌────────┘
-         js-parser │      │
-              ▲    │      │
-            js-bytecode
-                 ▲
-        ┌────────┴────────┐
-      js-vm          js-codegen  (Cranelift, features: jit / aot)
-                 ▲
-             js-engine
-                 ▲
-              js-cli
+```text
+JavaScript source → tokens → AST and early errors → register bytecode
+                                                         ↓
+                                                bytecode verifier
+                                                ↙               ↘
+                        interpreter ↔ runtime and GC      verified Cranelift IR
+                                           ↑                     ↓
+                                           └────────── JIT machine code
 ```
 
 | Crate | Responsibility |
 | --- | --- |
-| [`js-syntax`](crates/js-syntax) | Source positions, tokens, keywords, punctuators, AST. |
-| [`js-lexer`](crates/js-lexer) | Character stream cursor + tokenizer. |
-| [`js-diagnostics`](crates/js-diagnostics) | Span-aware diagnostics + `DiagResult`. |
-| [`js-parser`](crates/js-parser) | Recursive-descent + Pratt parser → AST. |
-| [`js-runtime`](crates/js-runtime) | `Value`, `Object`/`Shape`, GC, builtins, realm. |
-| [`js-bytecode`](crates/js-bytecode) | Opcode set, bytecode functions, AST → bytecode. |
-| [`js-vm`](crates/js-vm) | Bytecode interpreter / dispatch loop. |
-| [`js-codegen`](crates/js-codegen) | Cranelift JIT + AOT backends. |
-| [`js-engine`](crates/js-engine) | Top-level `Engine` API, execution-mode pipeline. |
-| [`js-cli`](crates/js-cli) | REPL + file runner (`--interpret` / `--jit` / `--aot`). |
+| [js-syntax](crates/js-syntax) | Source identities, spans, tokens and AST types. |
+| [js-lexer](crates/js-lexer) | ECMAScript tokenizer. |
+| [js-diagnostics](crates/js-diagnostics) | Structured diagnostics and source rendering. |
+| [js-parser](crates/js-parser) | Parsing, early errors and REPL input completeness. |
+| [js-runtime](crates/js-runtime) | Values, objects, shapes, binding cells, realms and garbage collection. |
+| [js-bytecode](crates/js-bytecode) | AST compiler, register instruction definitions, verifier and disassembler. |
+| [js-vm](crates/js-vm) | Interpreter, call frames, built-ins, regular expressions and Promise jobs. |
+| [js-codegen](crates/js-codegen) | Shared Cranelift IR translator, target configuration, JIT compiler and native calling convention. |
+| [js-engine](crates/js-engine) | Embedding API, execution modes, module loading and linking. |
+| [js-cli](crates/js-cli) | `justscript` binary with `run`, `eval`, `repl` and `info`. |
+| [js-test262](crates/js-test262) | Test262 front-end and runtime conformance runner. |
+
+The [bytecode architecture](docs/bytecode-architecture.md) describes the
+instruction format and the contract shared by execution backends.
 
 ### Diagnostics and execution failures
 
-Source identity and locations are retained through the complete pipeline:
+`Engine::run` returns a `Result`. `Engine::execute` exposes the same failures
+through `ExecutionOutcome`. The four `EngineError` variants are as follows.
 
-```text
-SourceFile -> tokens/AST Span -> DiagnosticReport
-                           \-> bytecode PC-to-Span map
-                                      \-> JsException | EngineFault + stack
-```
+- `Compile` contains parser, early-error or bytecode diagnostics with source locations.
+- `Module` covers host resolution, loading, linking and unsupported module operations.
+- `Exception` carries an uncaught JavaScript value, throw site and JavaScript call stack.
+- `Fault` reports an engine or backend failure with source and stack information when available.
 
-The public engine API uses one failure taxonomy:
+Bytecode maps instruction positions to source spans. Each runtime frame keeps
+its defining source. See the [multi-module source map plan](docs/multi-module-source-map.md).
 
-- `EngineError::Compile` contains source-bound parser, early-error, or bytecode
-  diagnostics.
-- `EngineError::Module` represents host resolution/loading and module linking
-  failures; it is distinct from JavaScript exceptions and VM faults.
-- `EngineError::Exception` is an uncaught JavaScript value with its throw site
-  and JavaScript call stack. It is a language completion, not a compiler error.
-- `EngineError::Fault` represents a VM/backend bug or unsupported execution
-  path, also with its source location and stack.
-
-`Engine::run` returns this taxonomy as a `Result`; `Engine::execute` exposes the
-same error through `ExecutionOutcome` for hosts that prefer exhaustive matching.
-The multi-module source migration is tracked in
-[`docs/multi-module-source-map.md`](docs/multi-module-source-map.md).
-
-## Usage
+## Tests
 
 ```bash
-# Build the whole workspace
-cargo build --workspace
+cargo test --locked --workspace
+cargo test --locked --workspace --all-features
+cargo test --locked -p js-engine --features jit --test jit
+```
 
-# Run a file
-cargo run -p js-cli -- run script.js --interpret
+For Test262, place a complete checkout at `test262/test262` using the revision
+in [test262-revision.txt](test262-revision.txt). With Cargo's default target
+directory, run the language front-end profile as follows.
 
-# Enable the JIT/AOT backends
-cargo build --workspace --features js-codegen/jit --features js-codegen/aot
-
-# Run the test suite
-cargo test --workspace
-
-# Run one independently reported Test262 profile
+```bash
 scripts/test262-matrix.sh language-front-end
 ```
 
-Test262 conformance is reported as five non-aggregated profiles; see
-[`docs/test262-conformance.md`](docs/test262-conformance.md). The bytecode and
-execution-backend contract is documented in
-[`docs/bytecode-architecture.md`](docs/bytecode-architecture.md); the module
-loader/linker/runtime contract is documented in
-[`docs/module-runtime.md`](docs/module-runtime.md).
+The runner reports [five separate profiles](docs/test262-conformance.md).
+A front-end result measures parsing and early errors only.
 
 [Cranelift]: https://github.com/bytecodealliance/wasmtime/tree/main/cranelift

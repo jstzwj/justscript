@@ -372,6 +372,8 @@ fn promise_resolve_reads_constructor_during_for_await() {
     assert!(async_pass(
         "var lookups = 0;\n\
          async function f() {\n\
+         \x20\x20// Let f().then attach first: SpeciesConstructor also reads constructor.\n\
+         \x20\x20await 0;\n\
          \x20\x20var p = Promise.resolve(0);\n\
          \x20\x20Object.defineProperty(Promise.prototype, 'constructor', {\n\
          \x20\x20\x20\x20get() { lookups++; return Promise; },\n\

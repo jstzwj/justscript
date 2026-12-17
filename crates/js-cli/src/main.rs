@@ -1,6 +1,8 @@
 //! The JustScript command-line: `run <file>` / `eval <code>` / `repl`, with an
 //! `--mode` flag selecting the execution backend.
 
+mod repl;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use js_engine::{Engine, EngineConfig, EngineError, ExecutionMode};
 use js_syntax::ProgramKind;
@@ -12,16 +14,12 @@ use js_syntax::ProgramKind;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
-#[command(
-    name = "justscript",
-    version,
-    about = "A Rust JavaScript engine (interpret / JIT / AOT)"
-)]
+#[command(name = "justscript", version, about = "Run JavaScript with JustScript")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
 
-    /// Execution backend to use.
+    /// Select the backend. Run info to see which backends are available.
     #[arg(long, value_enum, global = true, default_value_t = ModeArg::Interpret)]
     mode: ModeArg,
 
@@ -30,15 +28,25 @@ struct Cli {
     /// (e.g. for benchmark workloads such as the V8 benchmark suite).
     #[arg(long, global = true, default_value_t = 0)]
     max_steps: u64,
+
+    /// Compile ordinary functions on the Nth call in JIT mode (default 16).
+    #[cfg(feature = "jit")]
+    #[arg(long, global = true)]
+    jit_threshold: Option<u64>,
+
+    /// Print cumulative per-function JIT statistics to stderr on exit.
+    #[cfg(feature = "jit")]
+    #[arg(long, global = true)]
+    jit_stats: bool,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run a script file.
+    /// Run a classic JavaScript file (Script goal).
     Run { path: String },
     /// Evaluate a source string.
     Eval { source: String },
-    /// Start a read-eval-print loop.
+    /// Evaluate successive inputs in one engine until EOF.
     Repl,
     /// Print version and backend info.
     Info,
@@ -71,7 +79,16 @@ fn main() {
         config.max_steps = cli.max_steps;
     }
 
-    let result = match cli.cmd {
+    #[cfg(feature = "jit")]
+    if let Some(threshold) = cli.jit_threshold {
+        config.jit_threshold = threshold;
+    }
+    if matches!(cli.cmd, Cmd::Info) {
+        print_info();
+        return;
+    }
+    let mut engine = Engine::new(config);
+    let result: Result<(), Box<dyn std::error::Error>> = match cli.cmd {
         Cmd::Run { path } => {
             let src = match std::fs::read_to_string(&path) {
                 Ok(s) => s,
@@ -80,18 +97,23 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            run_once(&config, &path, &src)
+            run_once(&mut engine, &path, &src).map_err(Into::into)
         }
-        Cmd::Eval { source } => run_once(&config, "<eval>", &source),
-        Cmd::Repl => {
-            eprintln!("REPL not implemented yet (skeleton)");
-            Ok(())
-        }
-        Cmd::Info => {
-            print_info();
-            Ok(())
-        }
+        Cmd::Eval { source } => run_once(&mut engine, "<eval>", &source).map_err(Into::into),
+        Cmd::Repl => repl::run(&mut engine).map_err(Into::into),
+        Cmd::Info => unreachable!(),
     };
+
+    #[cfg(feature = "jit")]
+    if cli.jit_stats {
+        for f in engine.jit_stats() {
+            eprintln!(
+                "jit {:?}/{} {} calls={} compile_attempts={} native={} interpreted={} numeric_slow_paths={} fallbacks={:?}",
+                f.code_id, f.function_index, f.name, f.calls, f.compilation_attempts,
+                f.native_entries, f.interpreted_calls, f.numeric_slow_paths, f.fallbacks,
+            );
+        }
+    }
 
     if let Err(error) = result {
         eprintln!("{error}");
@@ -99,18 +121,24 @@ fn main() {
     }
 }
 
-fn run_once(config: &EngineConfig, name: &str, src: &str) -> Result<(), EngineError> {
-    let mut engine = Engine::new(config.clone());
+fn run_once(engine: &mut Engine, name: &str, src: &str) -> Result<(), EngineError> {
     let result = engine.run_named(name, src, ProgramKind::Script)?;
     println!("{:?}", result.value);
     Ok(())
 }
 
 fn print_info() {
-    println!("justscript — Rust JavaScript engine (skeleton)");
-    println!(
-        "backends: interpret (default){jit}{aot}",
-        jit = if cfg!(feature = "jit") { " +jit" } else { "" },
-        aot = if cfg!(feature = "aot") { " +aot" } else { "" },
-    );
+    println!("justscript {}", env!("CARGO_PKG_VERSION"));
+    if cfg!(feature = "jit") {
+        println!("available backends: interpret (default), jit");
+        println!("jit: feature enabled, native execution available");
+    } else {
+        println!("available backends: interpret (default)");
+        println!("jit: feature disabled");
+    }
+    if cfg!(feature = "aot") {
+        println!("aot: feature enabled, Cranelift IR available, object emission not implemented");
+    } else {
+        println!("aot: feature disabled");
+    }
 }

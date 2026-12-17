@@ -107,6 +107,8 @@ impl CodeStore {
 #[derive(Default)]
 pub struct PersistentVmState {
     code: CodeStore,
+    #[cfg(feature = "jit")]
+    pub(crate) jit: crate::jit::JitCache,
     /// Monotonic counter for `ModuleInstanceId` allocation (starts at 0; the
     /// first real id is 1, leaving 0 as the internal "unallocated" sentinel).
     /// The allocator holds NO map — a module instance's content (Environment

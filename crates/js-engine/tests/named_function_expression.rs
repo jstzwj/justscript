@@ -115,3 +115,17 @@ Promise.all([
 "#,
     ));
 }
+
+#[test]
+fn generator_defaults_finish_nested_calls_before_suspending() {
+    assert!(sync_pass(r#"
+        function init() {
+            var n = 0;
+            for (var i = 0; i < 20; i++) n += i;
+            return n;
+        }
+        var make = function* inner(x = init()) { yield x; };
+        var result = [0].map(() => make().next().value);
+        assert.sameValue(result[0], 190);
+    "#));
+}

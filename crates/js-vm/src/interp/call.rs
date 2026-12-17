@@ -837,57 +837,57 @@ impl Interpreter {
             )
         };
 
-        self.activate_realm(caller_realm)?;
-        match result {
-            Ok(NativeResult::Value(value)) => {
-                self.error_trace = prior_trace;
-                if ret_dst == u16::MAX {
-                    self.set_scratch(value);
-                } else {
-                    let frame = self.top();
-                    let idx = ret_dst as usize;
-                    if idx < frame.registers.len() {
-                        frame.registers[idx] = value;
+        // Resumed generators inherit this destination. Pop it even if
+        // activation, checkout, or generator execution throws.
+        let outcome = (|| {
+            self.activate_realm(caller_realm)?;
+            match result {
+                Ok(NativeResult::Value(value)) => {
+                    self.error_trace = prior_trace;
+                    if ret_dst == u16::MAX {
+                        self.set_scratch(value);
+                    } else {
+                        let frame = self.top();
+                        let idx = ret_dst as usize;
+                        if idx < frame.registers.len() {
+                            frame.registers[idx] = value;
+                        }
                     }
                 }
-            }
-            Ok(NativeResult::ResumeGenerator(generator, kind, argument)) => {
-                self.error_trace = prior_trace;
-                // A native re-entry (Function.prototype.call / apply, Reflect,
-                // IteratorClose, ...) cannot rely on the outer bytecode loop
-                // to advance the resumed frame — drive it HERE to its next
-                // suspension or completion; the iter result lands on the
-                // caller's stack as this call's value.
-                let target_depth = self.frames.len();
-                self.checkout_generator(generator, kind, argument)?;
-                while self.frames.len() > target_depth {
-                    match self.step(modules) {
-                        Ok(Step::More) => {}
-                        Ok(Step::Done(_)) | Ok(Step::Suspend(_)) => break,
-                        Err(error) => self.handle_exception(modules, error, target_depth)?,
+                Ok(NativeResult::ResumeGenerator(generator, kind, argument)) => {
+                    self.error_trace = prior_trace;
+                    // A native re-entry (Function.prototype.call / apply, Reflect,
+                    // IteratorClose, ...) cannot rely on the outer bytecode loop
+                    // to advance the resumed frame — drive it HERE to its next
+                    // suspension or completion; the iter result lands on the
+                    // caller's stack as this call's value.
+                    let target_depth = self.frames.len();
+                    self.checkout_generator(generator, kind, argument)?;
+                    while self.frames.len() > target_depth {
+                        match self.step(modules) {
+                            Ok(Step::More) => {}
+                            Ok(Step::Done(_)) | Ok(Step::Suspend(_)) => break,
+                            Err(error) => self.handle_exception(modules, error, target_depth)?,
+                        }
                     }
                 }
-            }
-            Ok(NativeResult::ResumeAsyncGenerator(generator, kind, argument, promise)) => {
-                self.error_trace = prior_trace;
-                // `.next()` 立即返回 pending promise（体由请求队列/reaction
-                // 异步推进）；交付到本次调用的 ret_dst。
-                self.deliver_caller_value(ret_dst, Value::object(promise.clone()));
-                self.checkout_generator(generator, kind, argument.clone())?;
-                self.top().async_generator_promise = Some(promise);
-                if kind == GeneratorResumeKind::Return {
-                    self.suspend_async_generator_return_request(modules, argument)?;
+                Ok(NativeResult::ResumeAsyncGenerator(generator, kind, argument, promise)) => {
+                    self.error_trace = prior_trace;
+                    // `.next()` 立即返回 pending promise（体由请求队列/reaction
+                    // 异步推进）；交付到本次调用的 ret_dst。
+                    self.deliver_caller_value(ret_dst, Value::object(promise.clone()));
+                    self.checkout_generator(generator, kind, argument.clone())?;
+                    self.top().async_generator_promise = Some(promise);
+                    if kind == GeneratorResumeKind::Return {
+                        self.suspend_async_generator_return_request(modules, argument)?;
+                    }
                 }
+                Err(error) => return Err(error),
             }
-            Err(error) => {
-                self.native_ret_dst.pop();
-                return Err(error);
-            }
-        }
-        // 延迟 pop：ResumeGenerator/Async 的驱动循环里生成器挂起/完成要经
-        // native_ret_dst 栈顶继承落点（上面所有 Ok 分支完成后才到这里）。
+            Ok(())
+        })();
         self.native_ret_dst.pop();
-        Ok(())
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -967,6 +967,13 @@ impl Interpreter {
         };
         // Calling a `function*` creates a generator object (it does not run).
         if func.is_generator && !is_construct {
+            #[cfg(feature = "jit")]
+            if let Some(threshold) = self.jit_threshold.filter(|_| !f.code.is_null()) {
+                // Generator calls create suspended state, not an ordinary frame.
+                self.persistent.borrow_mut().jit.select(
+                    module, f.code, id, threshold, Some(crate::JitFallback::Generator),
+                )?;
+            }
             let prologue_end = func.prologue_end;
             if prologue_end == 0 {
                 // Simple parameters: nothing to run before the first `.next()`.
@@ -1015,7 +1022,7 @@ impl Interpreter {
             let f_default_proto = f.generator_default_proto.clone();
             drop(f);
             while self.frames.len() >= target {
-                if self.frames.last().is_some_and(|fr| fr.pc >= end) {
+                if self.frames.len() == target && self.top().pc >= end {
                     break;
                 }
                 match self.step(modules) {
@@ -1047,9 +1054,8 @@ impl Interpreter {
                     f_default_proto.as_ref(),
                     func.is_async,
                 );
-                let dst = self.native_ret_dst.last().copied().unwrap_or(ret_dst);
                 self.deliver_caller_value(
-                    dst,
+                    ret_dst,
                     Value::generator_with_object(gen, generator_object),
                 );
             }
@@ -1128,6 +1134,10 @@ impl Interpreter {
         // `arguments` local slot. Arrows resolve `arguments` lexically.
         if !func.is_arrow {
             self.install_arguments_object(func, &callee, &nf.arguments, &mut nf.locals);
+        }
+        #[cfg(feature = "jit")]
+        {
+            nf.jit_pending = self.jit_threshold.is_some() && !nf.code_id().is_null();
         }
         self.push_frame(nf);
         Ok(())

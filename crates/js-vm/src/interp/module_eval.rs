@@ -604,6 +604,10 @@ impl Interpreter {
             frame.this = global_this.clone();
             frame.this_binding = js_runtime::value::Cell::inline_mutable(global_this);
         }
+        #[cfg(feature = "jit")]
+        {
+            frame.jit_pending = self.jit_threshold.is_some() && !frame.code_id().is_null();
+        }
         self.push_frame(frame);
         self.dispatch_module(modules, module_index)
     }

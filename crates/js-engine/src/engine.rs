@@ -24,7 +24,7 @@ use crate::module_link::{
 };
 
 
-/// Opaque native artifact produced by the JIT/AOT backends.
+/// Reserved for an emitted artifact. JIT code belongs to the VM cache.
 #[cfg(any(feature = "jit", feature = "aot"))]
 pub struct NativeArtifact {
     pub kind: &'static str,
@@ -133,10 +133,28 @@ impl Engine {
         &self.config
     }
 
+    /// Per-function counters accumulated across this engine's executions.
+    #[cfg(feature = "jit")]
+    pub fn jit_stats(&self) -> Vec<js_vm::JitStats> {
+        self.persistent.borrow().jit_stats()
+    }
+
+    fn uses_vm(&self) -> bool {
+        match self.config.mode {
+            ExecutionMode::Interpret | ExecutionMode::AstWalk => true,
+            ExecutionMode::Jit => cfg!(feature = "jit"),
+            ExecutionMode::Aot => false,
+        }
+    }
+
     fn new_interpreter(&self) -> js_vm::Interpreter {
         let mut interpreter =
             js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
         interpreter.set_max_steps(self.config.max_steps);
+        #[cfg(feature = "jit")]
+        if self.config.mode == ExecutionMode::Jit {
+            interpreter.enable_jit(self.config.jit_threshold);
+        }
         interpreter
     }
 
@@ -177,17 +195,15 @@ impl Engine {
             .compile_named(name, src, kind)
             .map_err(EngineError::Compile)?;
         let value = match self.config.mode {
-            ExecutionMode::Interpret | ExecutionMode::AstWalk => {
-                let mut interp = self.new_interpreter();
-                interp
-                    .run_module_report(compiled.bytecode.clone())
-                    .map_err(EngineError::from)?
-            }
-            ExecutionMode::Jit => self.run_jit(&compiled)?,
-            ExecutionMode::Aot => {
-                self.run_aot(&compiled)?;
-                Value::undefined()
-            }
+            #[cfg(not(feature = "jit"))]
+            ExecutionMode::Jit => return Err(self.backend_fault(
+                &compiled,
+                "JIT backend not enabled (rebuild with `--features jit`)",
+            )),
+            #[cfg(feature = "jit")]
+            ExecutionMode::Jit => self.run_vm(&compiled)?,
+            ExecutionMode::Interpret | ExecutionMode::AstWalk => self.run_vm(&compiled)?,
+            ExecutionMode::Aot => self.run_aot(&compiled)?,
         };
         Ok(RunResult {
             value,
@@ -204,13 +220,10 @@ impl Engine {
         src: &str,
         loader: &dyn ModuleLoader,
     ) -> Result<RunResult, EngineError> {
-        if !matches!(
-            self.config.mode,
-            ExecutionMode::Interpret | ExecutionMode::AstWalk
-        ) {
+        if !self.uses_vm() {
             return Err(EngineError::Module(ModuleError::Unsupported {
                 module: "<script>".into(),
-                feature: "host-backed dynamic import requires the interpreter backend".into(),
+                feature: "host-backed dynamic import requires an enabled VM backend".into(),
             }));
         }
 
@@ -345,13 +358,10 @@ impl Engine {
         entry: &str,
         loader: &dyn ModuleLoader,
     ) -> Result<RunResult, EngineError> {
-        if !matches!(
-            self.config.mode,
-            ExecutionMode::Interpret | ExecutionMode::AstWalk
-        ) {
+        if !self.uses_vm() {
             return Err(EngineError::Module(ModuleError::Unsupported {
                 module: entry.to_string(),
-                feature: "module graphs currently require the interpreter backend".into(),
+                feature: "module graphs require an enabled VM backend".into(),
             }));
         }
         let entry_key = loader.resolve(None, entry).map_err(|message| {
@@ -870,39 +880,24 @@ impl Engine {
         self.ctx.clone()
     }
 
-    fn run_jit(&self, compiled: &CompiledModule) -> Result<Value, EngineError> {
-        #[cfg(feature = "jit")]
-        {
-            let compiler = js_codegen::JitCompiler::for_host();
-            let _jit = compiler
-                .compile(&compiled.bytecode)
-                .map_err(|e| self.backend_fault(compiled, format!("{e:?}")))?;
-            // TODO: invoke the native entry for `<main>` with a runtime trampoline.
-            return Ok(Value::undefined());
-        }
-        #[cfg(not(feature = "jit"))]
-        Err(self.backend_fault(
-            compiled,
-            "JIT backend not enabled (rebuild with `--features jit`)",
-        ))
+    fn run_vm(&self, compiled: &CompiledModule) -> Result<Value, EngineError> {
+        self.new_interpreter()
+            .run_module_report(compiled.bytecode.clone())
+            .map_err(EngineError::from)
     }
 
-    fn run_aot(&self, compiled: &CompiledModule) -> Result<(), EngineError> {
+    fn run_aot(&self, compiled: &CompiledModule) -> Result<Value, EngineError> {
         #[cfg(feature = "aot")]
         {
             let triple = self
                 .config
                 .target_triple
                 .clone()
-                .unwrap_or_else(|| std::env::consts::ARCH.to_string());
-            let compiler = js_codegen::AotCompiler::new(triple);
-            let artifact = compiler
+                .unwrap_or_else(js_codegen::isa::host_triple);
+            js_codegen::AotCompiler::new(triple)
                 .compile(&compiled.bytecode)
-                .map_err(|e| self.backend_fault(compiled, format!("{e:?}")))?;
-            let _bytes = artifact
-                .finish()
-                .map_err(|e| self.backend_fault(compiled, format!("{e:?}")))?;
-            return Ok(());
+                .map_err(|err| self.compilation_fault(compiled, "AOT", err))?;
+            Err(self.backend_fault(compiled, "AOT output is not implemented"))
         }
         #[cfg(not(feature = "aot"))]
         {
@@ -911,6 +906,33 @@ impl Engine {
                 "AOT backend not enabled (rebuild with `--features aot`)",
             ))
         }
+    }
+
+    #[cfg(feature = "aot")]
+    fn compilation_fault(
+        &self,
+        compiled: &CompiledModule,
+        backend: &str,
+        error: js_codegen::CompileError,
+    ) -> EngineError {
+        let message = match &error {
+            js_codegen::CompileError::Unsupported(reason) => reason.clone(),
+            _ => format!("{backend}: {error}"),
+        };
+        if let js_codegen::CompileError::Lowering(err) = &error {
+            if let Some(site) = err.site() {
+                return EngineError::Fault(js_vm::EngineFault::new(
+                    message,
+                    Some(compiled.source.clone()),
+                    vec![js_vm::RuntimeFrame {
+                        function: site.function.clone(),
+                        span: site.span,
+                        source: Some(compiled.source.clone()),
+                    }],
+                ));
+            }
+        }
+        self.backend_fault(compiled, message)
     }
 
     fn backend_fault(&self, compiled: &CompiledModule, message: impl Into<String>) -> EngineError {

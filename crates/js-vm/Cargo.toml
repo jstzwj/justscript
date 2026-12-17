@@ -5,9 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Stack-based bytecode interpreter for JustScript"
+description = "Register bytecode interpreter and JavaScript built-ins for JustScript"
+
+[features]
+native = ["dep:js-codegen"]
+jit = ["native", "js-codegen/jit"]
+native-tests = ["jit"]
 
 [dependencies]
+js-codegen = { workspace = true, optional = true, features = ["ir"] }
 js-syntax.workspace = true
 js-runtime.workspace = true
 rustc-hash.workspace = true

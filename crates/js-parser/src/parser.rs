@@ -86,6 +86,21 @@ impl Parser {
     }
 }
 
+/// Check a REPL buffer without compiling, executing, or retaining partial
+/// source snapshots. Only a failure at EOF or inside an open multiline token
+/// warrants another line. Earlier syntax errors should be reported immediately.
+pub fn script_needs_more_input(src: &str) -> bool {
+    let tokens = ParserTokenStream::new(src);
+    let unfinished = tokens.unfinished_token();
+    let parser = Parser { tokens };
+    match parser.parse_syntax(ProgramKind::Script) {
+        Ok(_) => false,
+        Err(errors) => errors.first().is_some_and(|error| {
+            error.span.start.to_usize() == src.len() || Some(error.span) == unfinished
+        }),
+    }
+}
+
 /// Parse `src` as a classic script.
 pub fn parse(src: &str) -> DiagResult<Program> {
     parse_named("script", src, ProgramKind::Script)

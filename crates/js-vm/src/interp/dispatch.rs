@@ -81,6 +81,22 @@ fn fast_opcode(op: Opcode) -> bool {
 
 impl Interpreter {
 
+    #[inline]
+    fn charge_step(&mut self) -> bool {
+        // A JIT run has one exact budget across interpreted and native frames,
+        // including callbacks. Keep sampling in interpreter-only runs.
+        #[cfg(feature = "jit")]
+        if self.jit_threshold.is_some() {
+            if self.steps >= self.max_steps {
+                return false;
+            }
+            self.steps += 1;
+            return true;
+        }
+        self.steps = self.steps.saturating_add(1);
+        self.steps & 0x3FF != 0 || self.steps <= self.max_steps
+    }
+
     /// Main dispatch loop: runs instructions until the top-level frame returns.
     /// Exceptions surface as `Err` from [`Self::step`]; [`Self::handle_exception`]
     /// either installs a catch/finally (continue) or propagates (pop frame).
@@ -117,6 +133,10 @@ impl Interpreter {
                 {
                     // SAFETY: 键匹配保证这是当前栈顶帧(论证见 step())。
                     let frame: &mut CallFrame = unsafe { &mut *self.step_frame };
+                    #[cfg(feature = "jit")]
+                    if frame.jit_pending {
+                        break 'fast None;
+                    }
                     if frame.generator.is_some() {
                         break 'fast None;
                     }
@@ -152,21 +172,14 @@ impl Interpreter {
                     // SAFETY: 不变量成立期间裸帧指针恒指当前栈顶帧
                     // (epoch 检查通过 ⇒ 缓存存续 ⇒ 局部 frame_ptr 有效)。
                     let frame: &mut CallFrame = unsafe { &mut *frame_ptr };
-                    // 步数预算:与 step() 逐位一致(每条计数,每 1024 条抽查)。
-                    self.steps = self.steps.saturating_add(1);
-                    if self.steps & 0x3FF == 0 && self.steps > self.max_steps {
-                        break 'fast Some(Err(InterpError::Internal(
-                            "step budget exceeded (possible infinite loop)".into(),
-                        )));
-                    }
                     // GC 轮询计数:仅最外层 dispatch 维护(与下方慢路径一致)。
-                    // 快循环自己递减;到 1 让位(慢路径的 `-1` 恰好触 0 收集,
-                    // 避免 u32 下溢)。
+                    // Keep a pending poll at 1 until the slow path completes.
+                    // A throwing callback can return here before the next poll.
                     if self.dispatch_depth == 1 {
-                        self.poll_countdown -= 1;
                         if self.poll_countdown <= 1 {
                             break 'fast None;
                         }
+                        self.poll_countdown -= 1;
                     }
                     let pc = frame.pc;
                     if pc >= step_code_len {
@@ -180,6 +193,13 @@ impl Interpreter {
                         break 'fast None;
                     }
                     frame.pc = pc + 1;
+                    // A poll or a cold opcode above delegates to step(), which
+                    // charges its own PC. Only charge instructions we execute.
+                    if !self.charge_step() {
+                        break 'fast Some(Err(InterpError::Internal(
+                            "step budget exceeded (possible infinite loop)".into(),
+                        )));
+                    }
                     // SAFETY: 帧级常量,缓存建立时已验证。
                     let module: &BytecodeModule = unsafe { &*step_module };
                     match ins.op {
@@ -511,15 +531,8 @@ impl Interpreter {
             match step_result {
                 Ok(Step::More) => {
                     if self.dispatch_depth == 1 {
-                        // Poll GC / deferred requests / finalization every
-                        // POLL_INTERVAL instructions instead of every one.
-                        // These are TLS reads + counter checks; at 1 poll per
-                        // instruction they rival the fastest opcodes. Nursery
-                        // accounting still bounds allocation drift between
-                        // polls (allocation itself is bounded by the poll
-                        // span), and a manual `$262.gc()` request merely
-                        // executes up to POLL_INTERVAL instructions later —
-                        // unobservable from JS.
+                        // Manual GC requests bring this poll forward to the next
+                        // outermost opcode boundary, after all native calls return.
                         self.poll_countdown = self.poll_countdown.saturating_sub(1);
                         if self.poll_countdown == 0 {
                             self.poll_countdown = POLL_INTERVAL;
@@ -612,29 +625,17 @@ impl Interpreter {
         Ok(())
     }
 
-    /// 触发 GC 弱处理阶段积压的 FinalizationRegistry cleanup 回调
-    /// (`CleanupFinalizationRegistry` job 的同步近似:在 opcode 边界执行,
-    /// 而非排入微任务队列 —— 时点差异不可被 JS 观察,cleanup 本身时点
-    /// 就是不确定的)。同一回调函数收敛为一次调用,收到整批 held values
-    /// 数组(spec:一次 job 处理一个 registry 的全部待收集 cell)。
-    /// 回调抛出的异常按 spec 是未捕获错误,这里静默丢弃保持宿主简单。
+    /// Run one cleanup callback per cleared cell, passing its held value
+    /// directly (CleanupFinalizationRegistry). Protect the pending batch
+    /// across JS re-entry: its Rust Vec is outside the VM root set.
     pub(crate) fn run_finalization_cleanups(&mut self, modules: &BytecodeGraph<'_>) {
         let pending = js_runtime::gc::heap::take_pending_finalizations();
         if pending.is_empty() {
             return;
         }
-        // 以回调函数对象地址分组(同一 registry 的 cleanup_callback 同一)。
-        let mut groups: Vec<(usize, Value, Vec<Value>)> = Vec::new();
+        let _scope = js_runtime::gc::heap::NativeScope::enter();
         for (callback, held) in pending {
-            let key = callback.as_function().map(|f| f.object.addr()).unwrap_or(0);
-            match groups.iter_mut().find(|(k, _, _)| *k == key) {
-                Some((_, _, helds)) => helds.push(held),
-                None => groups.push((key, callback, vec![held])),
-            }
-        }
-        for (_, callback, helds) in groups {
-            let args = vec![make_array(helds, self.array_prototype())];
-            let _ = self.call_value(modules, callback, args, Value::undefined());
+            let _ = self.call_value(modules, callback, vec![held], Value::undefined());
         }
     }
 
@@ -808,6 +809,13 @@ impl Interpreter {
     /// One-instruction outcome of [`Self::step`]: keep going, or the running
     /// frame returned `Value` (the top-level script, in [`Self::dispatch`]).
     pub(crate) fn step(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
+        #[cfg(feature = "jit")]
+        if self.frames.last().is_some_and(|frame| frame.jit_pending) {
+            self.top().jit_pending = false;
+            if let Some(value) = self.try_jit_frame(modules)? {
+                return self.complete_return(modules, value);
+            }
+        }
         // 阶段7(step 热缓存):帧结构键 `(len, 基址)` 自验证 —— 任何
         // push/pop/take 都改变二者之一,不匹配即重新解析(见字段注释的
         // 安全性论证)。命中时序言全部经缓存的帧裸指针直访。
@@ -830,12 +838,9 @@ impl Interpreter {
         if self.realm_id != frame_realm {
             self.activate_realm(frame_realm)?;
         }
-        // Step budget: bound runaway loops so a stuck program surfaces as an
-        // `Internal` error instead of hanging the runner. The comparison is
-        // sampled every 1024 steps (the counter still counts every step) —
-        // the budget is a runaway guard, not a precise meter.
-        self.steps = self.steps.saturating_add(1);
-        if self.steps & 0x3FF == 0 && self.steps > self.max_steps {
+        if !self.charge_step() {
+            // Error reporting uses the last instruction at pc - 1.
+            frame.pc += 1;
             return Err(InterpError::Internal(
                 "step budget exceeded (possible infinite loop)".into(),
             ));
@@ -2934,7 +2939,7 @@ impl Interpreter {
                 // Strict delete semantics are driven by the CURRENT function's
                 // strictness (a `"use strict"` directive may appear in a sloppy
                 // module's function body), not by the module's strictness alone.
-                let strict = ins.op == Opcode::DeletePropStrict
+                let strict = matches!(ins.op, Opcode::DeletePropStrict | Opcode::DeleteNamedPropStrict)
                     || {
                         let frame = self.top();
                         let f = func_ref(module, frame.func_index);

@@ -1,30 +1,69 @@
-//! Cranelift ISA / target configuration, shared by the JIT and AOT backends.
-//!
-//! Builds the host ISA (for JIT) or a chosen triple (for AOT) with the
-//! project's preferred codegen flags. **Skeleton:** returns a configured
-//! builder type once the cranelift API is wired in.
+//! Host CPU detection for JIT and portable, explicitly named AOT targets.
 
-#![allow(unused_imports)]
+use cranelift_codegen::{isa, settings};
+use std::fmt;
+use target_lexicon::Triple;
 
-use cranelift_codegen::settings;
-use cranelift_native;
+pub use cranelift_codegen::isa::OwnedTargetIsa as Target;
 
-/// A configured Cranelift target (settings + ISA builder), ready to finish.
-pub struct Target {
-    pub name: String,
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum TargetError {
+    InvalidTriple(String),
+    Unavailable { triple: String, reason: String },
+    Configuration { triple: String, reason: String },
 }
 
-/// Detect the host target. Used by the JIT backend.
-pub fn host_target() -> Target {
-    // TODO: cranelift_native::builder() + flags.
-    Target {
-        name: std::env::consts::ARCH.to_string(),
+impl fmt::Display for TargetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTriple(s) => write!(f, "invalid or incomplete target triple {s:?}"),
+            Self::Unavailable { triple, reason } => {
+                write!(f, "unavailable target {triple}: {reason}")
+            }
+            Self::Configuration { triple, reason } => {
+                write!(f, "cannot configure {triple}: {reason}")
+            }
+        }
     }
 }
 
-/// A target chosen by name, for the AOT backend.
-pub fn named_target(triple: &str) -> Target {
-    Target {
-        name: triple.to_string(),
+impl std::error::Error for TargetError {}
+
+pub fn host_triple() -> String {
+    Triple::host().to_string()
+}
+
+pub fn host_target() -> Result<Target, TargetError> {
+    let builder = cranelift_native::builder().map_err(|reason| TargetError::Unavailable {
+        triple: host_triple(),
+        reason: reason.into(),
+    })?;
+    finish(builder)
+}
+
+pub fn named_target(name: &str) -> Result<Target, TargetError> {
+    // target-lexicon also accepts a lone architecture or an omitted OS.
+    let triple = name
+        .parse::<Triple>()
+        .map_err(|_| TargetError::InvalidTriple(name.into()))?;
+    if name.split('-').count() < 3
+        || triple.architecture == target_lexicon::Architecture::Unknown
+        || triple.operating_system == target_lexicon::OperatingSystem::Unknown
+    {
+        return Err(TargetError::InvalidTriple(name.into()));
     }
+    let builder = isa::lookup(triple).map_err(|e| TargetError::Unavailable {
+        triple: name.into(),
+        reason: e.to_string(),
+    })?;
+    finish(builder)
+}
+
+fn finish(builder: isa::Builder) -> Result<Target, TargetError> {
+    builder
+        .finish(settings::Flags::new(settings::builder()))
+        .map_err(|e| TargetError::Configuration {
+            triple: builder.triple().to_string(),
+            reason: e.to_string(),
+        })
 }

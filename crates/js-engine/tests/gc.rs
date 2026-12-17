@@ -1,4 +1,4 @@
-//! GC 集成测试:JS 级压力场景(靠 4MiB nursery 水位自动触发 GC),
+//! GC 集成测试:JS 级压力场景(靠 nursery 水位自动触发 GC),
 //! 断言执行正确且堆分配数有界(证明在回收,而非只增不减)。
 
 use js_engine::{Engine, EngineConfig, ExecutionOutcome};
@@ -64,14 +64,16 @@ assert(keep === 2999 * 3000 / 2);
 
 #[test]
 fn heap_is_bounded_under_churn() {
-    // 分配数有界:200k 个短命对象在 4MiB nursery 水位下应被反复回收,
-    // 存活分配数远小于创建总数。
+    // Check automatic collection separately from the post-GC live set.
     let mut engine = Engine::new(EngineConfig {
         max_steps: 500_000_000,
         ..EngineConfig::default()
     });
     engine.install_test262_harness();
-    let before = js_runtime::gc::heap::GcHeap::allocation_count();
+    use js_runtime::gc::heap::GcHeap;
+    let before = GcHeap::allocation_count();
+    let minors = GcHeap::minor_gc_count();
+    let collected = GcHeap::collected_total();
     let outcome = engine.execute(
         r#"
 let sink = 0;
@@ -82,15 +84,17 @@ assert(sink === (150000 * 149999) / 2);
 "#,
     );
     assert!(matches!(outcome, ExecutionOutcome::Completed(_)));
-    let after = js_runtime::gc::heap::GcHeap::allocation_count();
-    // 150k 个对象 ≈ 远超 4MiB 水位,会触发多轮 GC;存活集(realm 内建 +
-    // 少量)应远小于创建数。宽松上界:5 万。
+    assert!(GcHeap::minor_gc_count() > minors);
+    assert!(GcHeap::collected_total() > collected);
+    // A partially filled nursery can contain many dead objects. Measure
+    // survivors after a full pass, while the engine still roots the realm.
+    assert!(engine.run("$262.gc();").is_ok());
+    let after = GcHeap::allocation_count();
     assert!(
         after - before < 50_000,
         "heap not bounded under churn: allocated {} surviving",
         after - before
     );
-    assert!(js_runtime::gc::heap::GcHeap::collected_total() > 0);
 }
 
 /// `$262.gc()` 在 native 回调链内不能立即 major:外层 native 的 Rust 堆
