@@ -532,6 +532,17 @@ impl Interpreter {
         locals: Vec<js_runtime::value::Cell>,
         code_id: js_runtime::code::CodeId,
     ) -> Result<ModuleExecution, InterpError> {
+        self.prepare_module_frame(modules, module_index, locals, code_id)?;
+        self.dispatch_module(modules, module_index)
+    }
+
+    pub(super) fn prepare_module_frame(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        module_index: usize,
+        locals: Vec<js_runtime::value::Cell>,
+        code_id: js_runtime::code::CodeId,
+    ) -> Result<(), InterpError> {
         let module = modules.get(module_index).copied().ok_or_else(|| {
             InterpError::Internal(format!(
                 "module index {module_index} is outside the bytecode graph"
@@ -609,7 +620,7 @@ impl Interpreter {
             frame.jit_pending = self.jit_threshold.is_some() && !frame.code_id().is_null();
         }
         self.push_frame(frame);
-        self.dispatch_module(modules, module_index)
+        Ok(())
     }
 
     pub fn start_module_in_graph_report(
@@ -780,28 +791,28 @@ impl Interpreter {
         }
     }
 
+    pub(super) fn register_script(
+        &mut self,
+        module: &Rc<BytecodeModule>,
+    ) -> Result<js_runtime::code::CodeId, RuntimeError> {
+        let code_id = self
+            .register_code(module.clone())
+            .map_err(|error| self.runtime_error(&[module], 0, error))?;
+        // A classic Script installs var/function bindings on the global
+        // object and let/const/class in global_lexical. Modules use their
+        // own environment, prepared by the module loader.
+        if !module.is_module {
+            self.global_declaration_instantiation(module, code_id, false)
+                .map_err(|error| self.runtime_error(&[module], 0, error))?;
+        }
+        Ok(code_id)
+    }
+
     pub fn run_module_report(&mut self, module: Rc<BytecodeModule>) -> Result<Value, RuntimeError> {
         // 注册 GC 持久根(栈式,嵌套 Interpreter 安全;guard drop 时恢复外层)。
         let _gc_roots = GcRoots::install(self);
-        let code_id = self
-            .persistent
-            .borrow_mut()
-            .register_code(module.clone())
-            .map_err(|_| {
-                RuntimeError::Fault(EngineFault::new(
-                    "code store id space exhausted",
-                    module.source.clone(),
-                    Vec::new(),
-                ))
-            })?;
+        let code_id = self.register_script(&module)?;
         let modules = [&*module];
-        // GlobalDeclarationInstantiation for a classic Script (var/function →
-        // global object; let/const/class → global_lexical). Module bodies keep
-        // their top-level bindings module-scoped and skip this.
-        if !module.is_module {
-            self.global_declaration_instantiation(&module, code_id, false)
-                .map_err(|error| self.runtime_error(&modules, 0, error))?;
-        }
         let locals = build_locals(&module.main, &[]);
         self.run_module_in_graph_report(&modules, 0, locals, code_id)
     }

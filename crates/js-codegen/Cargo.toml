@@ -16,9 +16,14 @@ ir = [
     "dep:target-lexicon",
 ]
 jit = ["ir", "dep:cranelift-jit", "dep:cranelift-module"]
-aot = ["ir", "dep:cranelift-object", "dep:cranelift-module"]
+aot = [
+    "ir", "dep:cranelift-object", "dep:cranelift-module",
+    "js-bytecode/aot", "dep:serde", "dep:serde_json",
+]
 
 [dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 js-syntax.workspace = true
 js-runtime.workspace = true
 js-bytecode.workspace = true

@@ -1,14 +1,15 @@
 # JustScript
 
 JustScript is a JavaScript engine written in Rust. It compiles source to
-register bytecode and runs it in a VM with an optional JIT. You can run a file, evaluate
-a string, use a persistent REPL or embed the engine in a Rust application.
+register bytecode and runs it in a VM with an optional JIT. You can run a file,
+evaluate a string, use a persistent REPL or embed the engine in a Rust application.
+The AOT compiler produces native objects that a Rust host can link and call.
 
 | Mode | Current behavior |
 | --- | --- |
 | `interpret` (default) | Runs verified bytecode in the register VM. |
 | `jit` | With the feature enabled, [Cranelift] runs supported scripts and hot functions as native code. Other functions use the interpreter. |
-| `aot` | With the feature enabled, lowers the script entry to target [Cranelift] IR. Object emission is pending. |
+| `aot` | With the feature enabled, [emits a relocatable object](docs/aot.md) for a supported script without running it. |
 
 See [MILESTONES.md](MILESTONES.md) for the implementation plan and acceptance tests.
 
@@ -25,7 +26,7 @@ printf 'const double = x => x * 2; double(21)\n' > target/example.js
 target/debug/justscript run target/example.js --mode interpret
 ```
 
-Both `eval` and `run` print the script completion value in the engine's debug
+In interpreter and JIT modes, `eval` and `run` print the script completion value in the engine's debug
 format, here `Integer(42)`. The CLI parses files as classic scripts, including
 files with an `.mjs` extension. For ES modules use `Engine::run_module` with a
 `FileModuleLoader` or `MemoryModuleLoader`. See [module loading](docs/module-runtime.md).
@@ -91,9 +92,28 @@ Rust hosts can set `EngineConfig::jit_threshold` and read `Engine::jit_stats()`.
 The [JIT guide](docs/cranelift.md#jit-execution) explains fallback reasons,
 code lifetime and the instruction budget.
 
-The interpreter remains the default. A build without `jit` rejects
-`--mode jit`. The `aot` feature supports IR inspection. Selecting
-`--mode aot` for a script reports a fault because object emission is pending.
+The interpreter remains the default. Use `justscript info` to see which
+features the binary includes.
+
+### Compile and link an AOT script
+
+Run these commands from the workspace root on a host with Bash and a native linker.
+
+```bash
+cargo build --locked -p js-cli --features aot
+printf '40 + 2;\n' > target/answer.js
+target/debug/justscript --mode aot run target/answer.js -o target/answer.o
+scripts/link-aot.sh target/answer.o target/answer
+target/answer
+```
+
+The compiler reports the target triple and output path on stderr. Only the
+linked [host](crates/js-engine/examples/aot_host.rs) runs the script and prints
+`Integer(42)`. The object contains the source text for diagnostics and requires
+the matching JustScript runtime. AOT supports single-entry classic scripts
+within the [opcode coverage](docs/cranelift.md#opcode-coverage). Unsupported
+operations fail compilation. See the [AOT guide](docs/aot.md) for the Rust API,
+linking requirements and limitations.
 
 ### Inspect Cranelift IR
 
@@ -118,7 +138,7 @@ JavaScript source → tokens → AST and early errors → register bytecode
                                                 ↙               ↘
                         interpreter ↔ runtime and GC      verified Cranelift IR
                                            ↑                     ↓
-                                           └────────── JIT machine code
+                                           └──── JIT code or linked AOT code
 ```
 
 | Crate | Responsibility |
@@ -130,7 +150,7 @@ JavaScript source → tokens → AST and early errors → register bytecode
 | [js-runtime](crates/js-runtime) | Values, objects, shapes, binding cells, realms and garbage collection. |
 | [js-bytecode](crates/js-bytecode) | AST compiler, register instruction definitions, verifier and disassembler. |
 | [js-vm](crates/js-vm) | Interpreter, call frames, built-ins, regular expressions and Promise jobs. |
-| [js-codegen](crates/js-codegen) | Shared Cranelift IR translator, target configuration, JIT compiler and native calling convention. |
+| [js-codegen](crates/js-codegen) | Shared Cranelift IR translator, JIT compiler, AOT object writer and native calling convention. |
 | [js-engine](crates/js-engine) | Embedding API, execution modes, module loading and linking. |
 | [js-cli](crates/js-cli) | `justscript` binary with `run`, `eval`, `repl` and `info`. |
 | [js-test262](crates/js-test262) | Test262 front-end and runtime conformance runner. |
@@ -157,6 +177,7 @@ its defining source. See the [multi-module source map plan](docs/multi-module-so
 cargo test --locked --workspace
 cargo test --locked --workspace --all-features
 cargo test --locked -p js-engine --features jit --test jit
+scripts/test-aot.sh
 ```
 
 For Test262, place a complete checkout at `test262/test262` using the revision

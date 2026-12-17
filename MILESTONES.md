@@ -2,7 +2,7 @@
 
 对照 [README](README.md) 的三种执行模式与命令行用法。基线为 2026-12-17 的 `d31959e`，验证环境为 Linux x86-64、Rust 1.102.0-nightly。
 
-**M0 至 M3 已通过验收。** CLI 和嵌入式引擎可选择 Cranelift JIT，默认仍使用解释器。下一步是 M4，交付可链接的 AOT 目标文件。
+**M0 至 M4 已通过验收。** 默认使用解释器。CLI 和嵌入式引擎可选择 Cranelift JIT，也能将支持的脚本编译为可链接的 AOT 目标文件。下一步是 M5，比较三种模式并完成发布验收。
 
 ## 目标与顺序
 
@@ -12,10 +12,10 @@
 | M1 命令行与文档 | 已验收 | README 示例可复现，REPL 能连续求值 | 可与 M0 并行 |
 | M2 共享原生编译基础 | 已验收 | 已验证的字节码生成有效 IR，运行时调用约定有测试 | M0 的构建修复 |
 | M3 JIT | 已验收 | 在进程内执行机器码，未覆盖的函数可回到解释器 | M2 |
-| M4 AOT | 可构建，目标文件生成未实现 | 产出可链接的本机目标文件，宿主能调用导出入口 | M2，可与 M3 并行 |
+| M4 AOT | 已验收 | 产出可链接的本机目标文件，宿主能调用导出入口 | M2，可与 M3 并行 |
 | M5 发布验收 | 待开展 | 三种模式的结果、诊断、测试证据与文档一致 | M0 至 M4 |
 
-首版沿用现有的**寄存器式虚拟机**。原生后端先覆盖本机目标和普通脚本，明确列出支持的操作。跨平台编译、独立可执行文件、全部指令原生化和完整 ECMAScript 兼容性可独立推进。M4 和 M5 的 API、参数和验收范围为实施建议。
+首版沿用现有的**寄存器式虚拟机**。原生后端先覆盖本机目标和普通脚本，明确列出支持的操作。跨平台编译、独立可执行文件、全部指令原生化和完整 ECMAScript 兼容性可独立推进。M5 的验收范围为实施建议。
 
 ## M0　恢复构建和测试（已验收）
 
@@ -110,13 +110,28 @@ cargo test --locked --release -p js-engine --features jit --test jit
 
 M0 的四种 CLI 构建均通过。默认工作区通过 1,414 项，全功能通过 1,446 项，各失败 0 项、忽略 1 项。用固定修订号重跑解释器的 `language-runtime` 和 `built-ins-runtime`，与 M1 的 91,506 个变体逐项比较，状态变化为 0。已有失败和未完成项见 M1 表格。JIT 验收范围为上述专项测试，完整 Test262 JIT 运行仍属于 M5。
 
-## M4　AOT 交付可链接的目标文件
+## M4　AOT 交付可链接的目标文件（已验收）
 
-- [ ] 让 [AotCompiler](crates/js-codegen/src/aot/mod.rs) 复用 M2，通过 Cranelift `ObjectModule` 生成代码、导出入口、运行时符号引用与重定位信息，`finish()` 返回目标文件字节。
-- [ ] 为 Rust 宿主提供获取目标文件字节的 API。建议 CLI 支持 `justscript --mode aot run script.js -o script.o`，明确目标平台和输出位置。编译阶段不执行脚本。
-- [ ] 提供最小链接示例和运行时依赖说明。遇到未支持的操作、无效目标或文件写入失败时明确报错，避免留下残缺产物。
+- [x] [AotCompiler](crates/js-codegen/src/aot/mod.rs) 复用 M2 的 IR，通过 Cranelift `ObjectModule` 生成位置无关的机器码、只读脚本数据、导出入口和运行时重定位。`ObjectArtifact::finish()` 返回目标文件字节。
+- [x] Rust 宿主通过 `Engine::compile_aot` 编译源码或用 `Engine::emit_object` 导出已编译脚本。[CLI](crates/js-cli/src/aot.rs) 支持 `--mode aot run` 和 `eval`，要求 `-o`，默认生成本机目标，可用 `--target` 指定完整三元组。编译阶段不执行 JS。
+- [x] [Rust 宿主](crates/js-engine/examples/aot_host.rs) 通过 `Engine::run_linked` 调用入口。[链接指南](docs/aot.md) 说明运行时依赖与安全约定。编译成功后先写同目录临时文件，写完再重命名。
 
-**验收**　将 `40 + 2;` 编译为本机目标文件，检查目标架构与导出符号，用示例宿主链接并调用入口，得到 42。另用含副作用的脚本确认编译阶段没有执行 JS。失败用例应返回非零退出码，无 panic。
+**M4 验收记录**　Linux x86-64 上对 `40 + 2;` 生成的 ELF 可重定位文件运行 `readelf -h -sW -rW`，确认导出 `justscript_entry`，三条重定位分别指向脚本数据、原生函数和外部符号 `justscript_runtime_v1`。调试和优化构建的宿主均返回 `Integer(42)`。
+
+| 范围 | 实测结果 |
+| --- | --- |
+| [目标文件](crates/js-codegen/tests/aot.rs) | 架构、符号、重定位、常量、绑定和源码映射可验证。拒绝无效字节码、错误目标和不支持的函数 |
+| [引擎](crates/js-engine/tests/aot.rs) | 编译含全局变量声明和自增的脚本后，原有计数仍为 0，新增变量仍未定义 |
+| [CLI](crates/js-cli/tests/aot.rs) | 缺少输出路径、无效目标、语法错误、未支持的指令和写入失败均非零退出，无 panic，已有文件保持原样 |
+| [链接回归](scripts/test-aot.sh) | 删除输入文件后链接并调用，算术、两种循环和字符串拼接结果正确。混合 BigInt 与 Number 在运行时抛出带原始位置的 `TypeError`，长循环触发步数限制 |
+
+```bash
+cargo test --locked -p js-codegen -p js-engine -p js-cli --features aot --test aot
+cargo test --locked --release -p js-codegen -p js-engine --features aot --test aot
+scripts/test-aot.sh
+```
+
+四种 CLI 构建均通过。默认工作区通过 1,414 项，全功能通过 1,454 项，各失败 0 项、忽略 1 项。AOT 当前仅覆盖[指令表](docs/cranelift.md#opcode-coverage)支持的单入口经典脚本，不支持 ES 模块、嵌套函数和调用。每个宿主链接一份可信目标文件并使用同版本运行时。目标文件保留完整源码用于诊断。跨平台链接和三种模式的系统对比未计入 M4。
 
 ## M5　验证三种模式并发布
 

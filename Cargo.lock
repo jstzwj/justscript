@@ -568,6 +568,7 @@ dependencies = [
  "js-runtime",
  "js-syntax",
  "js-vm",
+ "serde",
 ]
 
 [[package]]
@@ -597,6 +598,8 @@ dependencies = [
  "js-parser",
  "js-runtime",
  "js-syntax",
+ "serde",
+ "serde_json",
  "target-lexicon",
 ]
 

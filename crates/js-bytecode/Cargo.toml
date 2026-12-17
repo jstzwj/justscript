@@ -7,7 +7,11 @@ authors.workspace = true
 license.workspace = true
 description = "AST compiler, register bytecode, verifier and disassembler for JustScript"
 
+[features]
+aot = ["dep:serde"]
+
 [dependencies]
+serde = { workspace = true, optional = true }
 js-syntax.workspace = true
 js-runtime.workspace = true
 js-diagnostics.workspace = true

@@ -38,8 +38,10 @@ variants. Only architectures built into Cranelift are available.
    CLIF source locations store bytecode PCs, which index the source map.
 4. `cranelift_codegen::verify_function` checks the result against the selected
    ISA. Both drivers expose the resulting `ir::Function` through `lower`.
-   The JIT defines executable code from that IR. AOT still reports pending
-   object emission.
+   The JIT defines executable code from that IR. The [AOT compiler](aot.md)
+   defines the position-independent script body, a public entry wrapper and
+   read-only runtime data in a Cranelift `ObjectModule`. The wrapper passes
+   the body and data to the linked runtime through symbol relocations.
 
 ## JIT execution
 

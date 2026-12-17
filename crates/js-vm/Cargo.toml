@@ -10,6 +10,7 @@ description = "Register bytecode interpreter and JavaScript built-ins for JustSc
 [features]
 native = ["dep:js-codegen"]
 jit = ["native", "js-codegen/jit"]
+aot = ["native"]
 native-tests = ["jit"]
 
 [dependencies]

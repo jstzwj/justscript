@@ -126,7 +126,7 @@ fn assert_backend_fault(mode: ExecutionMode, enabled: bool) {
     };
 
     let reason = if enabled {
-        "not implemented"
+        "Engine::compile_aot"
     } else {
         "not enabled"
     };
@@ -161,12 +161,12 @@ fn successful_native_call_in_finally_preserves_original_stack() {
 #[cfg(feature = "aot")]
 #[test]
 fn unsupported_aot_lowering_reports_the_instruction_span() {
-    let mut engine = Engine::new(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         mode: ExecutionMode::Aot,
         ..EngineConfig::default()
     });
-    let outcome = engine.execute_named("native.js", "1 + 2;\nconsole.log(3);", ProgramKind::Script);
-    let ExecutionOutcome::Failed(EngineError::Fault(error)) = outcome else {
+    let outcome = engine.compile_aot("native.js", "1 + 2;\nconsole.log(3);");
+    let Err(EngineError::Fault(error)) = outcome else {
         panic!("expected a lowering error")
     };
     assert!(error.message.contains("GetNamedProp"), "{error}");
@@ -182,13 +182,13 @@ fn unsupported_aot_lowering_reports_the_instruction_span() {
 #[cfg(feature = "aot")]
 #[test]
 fn invalid_target_is_an_engine_fault() {
-    let mut engine = Engine::new(EngineConfig {
+    let engine = Engine::new(EngineConfig {
         mode: ExecutionMode::Aot,
         target_triple: Some("not-a-target".into()),
         ..EngineConfig::default()
     });
-    let outcome = engine.execute_named("bad-target.js", "42", ProgramKind::Script);
-    let ExecutionOutcome::Failed(EngineError::Fault(error)) = outcome else {
+    let outcome = engine.compile_aot("bad-target.js", "42");
+    let Err(EngineError::Fault(error)) = outcome else {
         panic!("expected a target error")
     };
     assert!(error.message.contains("target triple"), "{error}");

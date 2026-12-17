@@ -31,6 +31,7 @@ use crate::local::BindingKind;
 /// 一条指令：opcode + 4 个 u16 操作数槽。槽语义由 [`signature`] 决定；
 /// 未使用的槽必须为 0（verify 强制）。
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub struct Instruction {
     pub op: Opcode,
     pub a: u16,
@@ -63,6 +64,7 @@ impl Instruction {
 /// LdaRefKey（ref 转换后 key 物化回寄存器）。
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u8)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub enum Opcode {
     // --- 装载（a=dst） -----------------------------------------------
     /// `a ← constants[b]`。

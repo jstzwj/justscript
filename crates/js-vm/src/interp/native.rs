@@ -175,3 +175,51 @@ impl Interpreter {
         result.map(Some)
     }
 }
+
+#[cfg(feature = "aot")]
+impl Interpreter {
+    /// Enter a linked script after restoring its verified runtime tables.
+    ///
+    /// # Safety
+    /// The caller must supply a trusted host-ABI entry and the exact module
+    /// packaged with it. The linked code must remain live for this call.
+    pub unsafe fn run_aot_report(
+        &mut self,
+        module: Rc<BytecodeModule>,
+        entry: Entry,
+    ) -> Result<Value, RuntimeError> {
+        let _roots = GcRoots::install(self);
+        let code_id = self.register_script(&module)?;
+        let modules = [&*module];
+        let locals = build_locals(&module.main, &[]);
+        self.prepare_module_frame(&modules, 0, locals, code_id)
+            .map_err(|e| self.runtime_error(&modules, 0, e))?;
+        #[cfg(feature = "jit")]
+        {
+            // VM helpers step this frame recursively. Its entry is already selected.
+            self.top().jit_pending = false;
+        }
+        // SAFETY: the caller paired the entry and module. The VM has just
+        // installed their fresh script frame, global bindings and GC roots.
+        let outcome = unsafe { self.invoke_native_frame(&modules, entry) }
+            .and_then(|value| self.complete_return(&modules, value));
+        match outcome {
+            Ok(Step::Done(value)) => Ok(value),
+            Err(error) => {
+                // Record source locations through the ordinary VM unwinder.
+                let error = self
+                    .handle_exception(&modules, error, 0)
+                    .err()
+                    .unwrap_or_else(|| {
+                        InterpError::Internal("unexpected AOT exception handler".into())
+                    });
+                Err(self.runtime_error(&modules, 0, error))
+            }
+            _ => Err(self.runtime_error(
+                &modules,
+                0,
+                InterpError::Internal("unexpected AOT control transfer".into()),
+            )),
+        }
+    }
+}

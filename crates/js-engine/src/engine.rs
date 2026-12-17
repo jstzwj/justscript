@@ -147,7 +147,7 @@ impl Engine {
         }
     }
 
-    fn new_interpreter(&self) -> js_vm::Interpreter {
+    pub(crate) fn new_interpreter(&self) -> js_vm::Interpreter {
         let mut interpreter =
             js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
         interpreter.set_max_steps(self.config.max_steps);
@@ -203,7 +203,13 @@ impl Engine {
             #[cfg(feature = "jit")]
             ExecutionMode::Jit => self.run_vm(&compiled)?,
             ExecutionMode::Interpret | ExecutionMode::AstWalk => self.run_vm(&compiled)?,
-            ExecutionMode::Aot => self.run_aot(&compiled)?,
+            ExecutionMode::Aot => {
+                #[cfg(feature = "aot")]
+                let message = "AOT produces object files. Use Engine::compile_aot to obtain the bytes";
+                #[cfg(not(feature = "aot"))]
+                let message = "AOT backend not enabled (rebuild with `--features aot`)";
+                return Err(self.backend_fault(&compiled, message));
+            }
         };
         Ok(RunResult {
             value,
@@ -886,39 +892,40 @@ impl Engine {
             .map_err(EngineError::from)
     }
 
-    fn run_aot(&self, compiled: &CompiledModule) -> Result<Value, EngineError> {
-        #[cfg(feature = "aot")]
-        {
-            let triple = self
-                .config
-                .target_triple
-                .clone()
-                .unwrap_or_else(js_codegen::isa::host_triple);
-            js_codegen::AotCompiler::new(triple)
-                .compile(&compiled.bytecode)
-                .map_err(|err| self.compilation_fault(compiled, "AOT", err))?;
-            Err(self.backend_fault(compiled, "AOT output is not implemented"))
-        }
-        #[cfg(not(feature = "aot"))]
-        {
-            Err(self.backend_fault(
-                compiled,
-                "AOT backend not enabled (rebuild with `--features aot`)",
-            ))
-        }
+    /// Compile a classic script to relocatable object bytes without evaluating it.
+    #[cfg(feature = "aot")]
+    pub fn compile_aot(&self, name: impl Into<String>, src: &str) -> Result<Vec<u8>, EngineError> {
+        let compiled = self
+            .compile_named(name, src, ProgramKind::Script)
+            .map_err(EngineError::Compile)?;
+        self.emit_object(&compiled)
+    }
+
+    /// Emit an object from a previously compiled script.
+    #[cfg(feature = "aot")]
+    pub fn emit_object(&self, compiled: &CompiledModule) -> Result<Vec<u8>, EngineError> {
+        js_codegen::AotCompiler::new(self.aot_target())
+            .compile(&compiled.bytecode)
+            .and_then(js_codegen::ObjectArtifact::finish)
+            .map_err(|err| self.compilation_fault(compiled, err))
+    }
+
+    /// The configured object target, defaulting to this host's triple.
+    #[cfg(feature = "aot")]
+    pub fn aot_target(&self) -> String {
+        self.config
+            .target_triple
+            .clone()
+            .unwrap_or_else(js_codegen::isa::host_triple)
     }
 
     #[cfg(feature = "aot")]
     fn compilation_fault(
         &self,
         compiled: &CompiledModule,
-        backend: &str,
         error: js_codegen::CompileError,
     ) -> EngineError {
-        let message = match &error {
-            js_codegen::CompileError::Unsupported(reason) => reason.clone(),
-            _ => format!("{backend}: {error}"),
-        };
+        let message = format!("AOT: {error}");
         if let js_codegen::CompileError::Lowering(err) = &error {
             if let Some(site) = err.site() {
                 return EngineError::Fault(js_vm::EngineFault::new(

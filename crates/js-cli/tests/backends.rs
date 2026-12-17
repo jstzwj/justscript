@@ -6,7 +6,7 @@ fn unavailable_backends_fail_without_running_the_script() {
         ("jit", cfg!(feature = "jit")),
         ("aot", cfg!(feature = "aot")),
     ] {
-        if mode == "jit" && enabled {
+        if enabled {
             continue;
         }
         let output = Command::new(env!("CARGO_BIN_EXE_justscript"))
@@ -19,12 +19,7 @@ fn unavailable_backends_fail_without_running_the_script() {
         assert!(stderr.contains("engine fault"), "{stderr}");
         assert!(stderr.contains("<eval>:1:1"), "{stderr}");
         assert!(stderr.contains(&mode.to_uppercase()), "{stderr}");
-        let reason = if enabled {
-            "not implemented"
-        } else {
-            "not enabled"
-        };
-        assert!(stderr.contains(reason), "{stderr}");
+        assert!(stderr.contains("not enabled"), "{stderr}");
     }
 }
 
@@ -37,14 +32,18 @@ fn info_separates_build_features_from_execution_support() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains(env!("CARGO_PKG_VERSION")));
-    assert!(text.contains("available backends: interpret (default)"));
+    let available = text
+        .lines()
+        .find(|line| line.starts_with("available backends: interpret (default)"))
+        .unwrap();
     for (mode, enabled) in [
         ("jit", cfg!(feature = "jit")),
         ("aot", cfg!(feature = "aot")),
     ] {
+        assert_eq!(available.contains(mode), enabled, "{text}");
         let state = match (mode, enabled) {
             ("jit", true) => "enabled, native execution available",
-            (_, true) => "enabled, Cranelift IR available",
+            (_, true) => "enabled, object emission available",
             (_, false) => "disabled",
         };
         assert!(text.contains(&format!("{mode}: feature {state}")));

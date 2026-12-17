@@ -1,11 +1,14 @@
 //! The JustScript command-line: `run <file>` / `eval <code>` / `repl`, with an
 //! `--mode` flag selecting the execution backend.
 
+#[cfg(feature = "aot")]
+mod aot;
 mod repl;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use js_engine::{Engine, EngineConfig, EngineError, ExecutionMode};
 use js_syntax::ProgramKind;
+use std::path::PathBuf;
 
 // 全局分配器:引擎的属性表/字符串/数组元素 churn + GC 析构 free 链在
 // glibc malloc 下占 ~16%(perf 画像);mimalloc 的 thread-local free list
@@ -29,6 +32,14 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 0)]
     max_steps: u64,
 
+    /// Write an AOT object to this path (required for AOT run and eval).
+    #[arg(short = 'o', long, global = true)]
+    output: Option<PathBuf>,
+
+    /// Full AOT target triple. Defaults to this host.
+    #[arg(long, global = true)]
+    target: Option<String>,
+
     /// Compile ordinary functions on the Nth call in JIT mode (default 16).
     #[cfg(feature = "jit")]
     #[arg(long, global = true)]
@@ -42,9 +53,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run a classic JavaScript file (Script goal).
+    /// Run or compile a classic JavaScript file (Script goal).
     Run { path: String },
-    /// Evaluate a source string.
+    /// Evaluate or compile a source string.
     Eval { source: String },
     /// Evaluate successive inputs in one engine until EOF.
     Repl,
@@ -71,7 +82,15 @@ impl ModeArg {
 
 fn main() {
     let cli = Cli::parse();
+    if (cli.output.is_some() || cli.target.is_some())
+        && !(matches!(cli.mode, ModeArg::Aot)
+            && matches!(cli.cmd, Cmd::Run { .. } | Cmd::Eval { .. }))
+    {
+        eprintln!("error: --output and --target require --mode aot with run or eval");
+        std::process::exit(1);
+    }
     let mut config = EngineConfig {
+        target_triple: cli.target,
         mode: cli.mode.to_mode(),
         ..EngineConfig::default()
     };
@@ -85,6 +104,14 @@ fn main() {
     }
     if matches!(cli.cmd, Cmd::Info) {
         print_info();
+        return;
+    }
+    #[cfg(feature = "aot")]
+    if matches!(cli.mode, ModeArg::Aot) && !matches!(cli.cmd, Cmd::Repl) {
+        if let Err(error) = aot::emit(&Engine::new(config), cli.cmd, cli.output.as_deref()) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
         return;
     }
     let mut engine = Engine::new(config);
@@ -129,15 +156,21 @@ fn run_once(engine: &mut Engine, name: &str, src: &str) -> Result<(), EngineErro
 
 fn print_info() {
     println!("justscript {}", env!("CARGO_PKG_VERSION"));
+    let mut backends = vec!["interpret (default)"];
     if cfg!(feature = "jit") {
-        println!("available backends: interpret (default), jit");
+        backends.push("jit");
+    }
+    if cfg!(feature = "aot") {
+        backends.push("aot");
+    }
+    println!("available backends: {}", backends.join(", "));
+    if cfg!(feature = "jit") {
         println!("jit: feature enabled, native execution available");
     } else {
-        println!("available backends: interpret (default)");
         println!("jit: feature disabled");
     }
     if cfg!(feature = "aot") {
-        println!("aot: feature enabled, Cranelift IR available, object emission not implemented");
+        println!("aot: feature enabled, object emission available");
     } else {
         println!("aot: feature disabled");
     }

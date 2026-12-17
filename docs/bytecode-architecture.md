@@ -82,5 +82,9 @@ native path shares the interpreter's local cells, registers, return routing,
 exception stack and budget. Unsupported functions keep executing in the VM.
 The [engine tests](../crates/js-engine/tests/jit.rs) assert native entries,
 operation slow paths and whole-function fallback counts independently.
-AOT object emission is pending. The [Test262 profiles](test262-conformance.md)
-continue to measure the interpreter.
+
+The [AOT compiler](aot.md) bundles a native script body with the verified
+instructions, constants, binding layout and source locations used by VM
+helpers. The linked runtime restores this data and prepares a fresh script
+frame before calling the body. Unsupported opcodes fail compilation.
+The [Test262 profiles](test262-conformance.md) continue to measure the interpreter.

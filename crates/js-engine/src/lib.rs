@@ -3,7 +3,11 @@
 //! [`Engine`] compiles scripts to register bytecode and executes them with
 //! the interpreter or optional Cranelift JIT. Reusing an engine preserves
 //! its global environment, compiled functions and execution counters.
+//! With the `aot` feature, use `Engine::compile_aot` to emit a relocatable
+//! object and `Engine::run_linked` to call a trusted linked entry.
 
+#[cfg(feature = "aot")]
+pub mod aot;
 pub mod config;
 pub mod module;
 pub mod engine;

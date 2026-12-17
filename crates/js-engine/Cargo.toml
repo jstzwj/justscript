@@ -12,7 +12,7 @@ default = ["interpret"]
 interpret = []
 # Pull in the Cranelift JIT/AOT backends (forwarded to js-codegen).
 jit = ["js-codegen/jit", "js-vm/jit"]
-aot = ["js-codegen/aot", "js-vm/native"]
+aot = ["js-codegen/aot", "js-vm/aot"]
 
 [dependencies]
 js-syntax.workspace = true
@@ -30,3 +30,10 @@ js-lexer.workspace = true
 js-parser.workspace = true
 js-bytecode.workspace = true
 js-vm.workspace = true
+
+[[example]]
+name = "aot_host"
+required-features = ["aot"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(justscript_linked)'] }

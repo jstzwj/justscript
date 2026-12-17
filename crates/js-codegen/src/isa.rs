@@ -1,6 +1,6 @@
 //! Host CPU detection for JIT and portable, explicitly named AOT targets.
 
-use cranelift_codegen::{isa, settings};
+use cranelift_codegen::{isa, settings, settings::Configurable};
 use std::fmt;
 use target_lexicon::Triple;
 
@@ -38,7 +38,7 @@ pub fn host_target() -> Result<Target, TargetError> {
         triple: host_triple(),
         reason: reason.into(),
     })?;
-    finish(builder)
+    finish(builder, false)
 }
 
 pub fn named_target(name: &str) -> Result<Target, TargetError> {
@@ -56,12 +56,22 @@ pub fn named_target(name: &str) -> Result<Target, TargetError> {
         triple: name.into(),
         reason: e.to_string(),
     })?;
-    finish(builder)
+    // AOT references the runtime and read-only data through relocations.
+    finish(builder, true)
 }
 
-fn finish(builder: isa::Builder) -> Result<Target, TargetError> {
+fn finish(builder: isa::Builder, pic: bool) -> Result<Target, TargetError> {
+    let mut flags = settings::builder();
+    if pic {
+        flags
+            .enable("is_pic")
+            .map_err(|e| TargetError::Configuration {
+                triple: builder.triple().to_string(),
+                reason: e.to_string(),
+            })?;
+    }
     builder
-        .finish(settings::Flags::new(settings::builder()))
+        .finish(settings::Flags::new(flags))
         .map_err(|e| TargetError::Configuration {
             triple: builder.triple().to_string(),
             reason: e.to_string(),

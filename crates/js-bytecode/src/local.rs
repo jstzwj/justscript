@@ -17,6 +17,7 @@ use std::collections::HashMap;
 /// are the only sanctioned conversions.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[repr(u8)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub enum BindingKind {
     /// `var` (function-scoped, hoisted, mutable). Also the default for
     /// synthesized scratch slots and the top-level `<main>` body.
@@ -72,6 +73,17 @@ pub struct LocalTable {
 }
 
 impl LocalTable {
+    /// Restore a script frame's slot layout. Native code and runtime helpers
+    /// access locals by slot. Name resolution was completed at compile time.
+    #[cfg(feature = "aot")]
+    pub fn from_script_kinds(kinds: Vec<BindingKind>) -> Option<Self> {
+        Some(Self {
+            count: u16::try_from(kinds.len()).ok()?,
+            kinds,
+            ..Self::default()
+        })
+    }
+
     pub fn new(param_count: u16) -> LocalTable {
         LocalTable {
             param_count,
