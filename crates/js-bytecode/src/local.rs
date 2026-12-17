@@ -73,14 +73,33 @@ pub struct LocalTable {
 }
 
 impl LocalTable {
-    /// Restore a script frame's slot layout. Native code and runtime helpers
-    /// access locals by slot. Name resolution was completed at compile time.
+    /// Restore the slot layout of a script without parameter or name metadata.
     #[cfg(feature = "aot")]
     pub fn from_script_kinds(kinds: Vec<BindingKind>) -> Option<Self> {
+        Self::from_layout(kinds, Vec::new(), 0, Vec::new())
+    }
+
+    /// Restore the exact local and parameter layout stored in an AOT body.
+    #[cfg(feature = "aot")]
+    pub fn from_layout(
+        kinds: Vec<BindingKind>,
+        names: Vec<(String, u16)>,
+        param_count: u16,
+        param_names: Vec<String>,
+    ) -> Option<Self> {
+        let count = u16::try_from(kinds.len()).ok()?;
+        if param_count > count
+            || param_names.len() > usize::from(param_count)
+            || names.iter().any(|(_, slot)| *slot >= count)
+        {
+            return None;
+        }
         Some(Self {
-            count: u16::try_from(kinds.len()).ok()?,
+            count,
             kinds,
-            ..Self::default()
+            by_name: names.into_iter().collect(),
+            param_count,
+            param_names,
         })
     }
 

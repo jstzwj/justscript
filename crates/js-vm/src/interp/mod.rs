@@ -299,6 +299,8 @@ pub struct Interpreter {
     step_frame: *mut CallFrame,
     #[cfg(feature = "jit")]
     jit_threshold: Option<u64>,
+    #[cfg(feature = "aot")]
+    linked: Option<native::LinkedCode>,
     step_frame_key: (usize, usize),
     step_epoch: u64,
     /// 阶段 10：native 调用（GenNext 等驱动生成器/续体的入口）的 ret_dst
@@ -450,6 +452,8 @@ impl Interpreter {
             step_frame: std::ptr::null_mut(),
             #[cfg(feature = "jit")]
             jit_threshold: None,
+            #[cfg(feature = "aot")]
+            linked: None,
             // 空帧的 as_ptr 是对齐 dangling(非 MAX),len 0 —— (MAX,MAX)
             // 不与任何真实键撞车,保证首步必重建。
             step_frame_key: (usize::MAX, usize::MAX),
@@ -1725,6 +1729,9 @@ fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
     v.visit_opt_object(&frame.async_promise);
     if let Some((_, val)) = &frame.generator_resume {
         v.visit_value(val);
+    }
+    for handler in &frame.try_stack {
+        handler.trace(v);
     }
     if let Some(c) = &frame.completion {
         c.trace(v);

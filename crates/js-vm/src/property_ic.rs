@@ -1,0 +1,168 @@
+//! Polymorphic property caches for compiled code. Each function owns one
+//! table keyed by bytecode PC. Entries contain no JS values or GC handles.
+
+use crate::interp::{func_ref, key_as_array_index};
+use crate::CallFrame;
+use js_bytecode::Opcode;
+use js_runtime::object::PropertyDescriptor;
+use js_runtime::value::{Value, ValueData};
+use rustc_hash::FxHashMap;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PropertyIcStats {
+    pub load_hits: u64,
+    pub store_hits: u64,
+    /// Subset of load_hits and store_hits served by dense elements.
+    pub dense_hits: u64,
+    /// Probes delegated to the VM, including the first access at each site.
+    pub misses: u64,
+    /// Cacheable layouts installed, including the dense array guard.
+    pub fills: u64,
+}
+
+#[cfg(feature = "aot")]
+#[derive(Debug, Default)]
+pub struct AotStats {
+    pub entries: Vec<u64>,
+    pub property_ic: Vec<PropertyIcStats>,
+}
+
+#[derive(Default)]
+pub(crate) struct PropertyCache {
+    pub stats: PropertyIcStats,
+    sites: FxHashMap<u32, Site>,
+}
+
+#[derive(Default)]
+struct Site {
+    dense: bool,
+    shapes: Vec<OwnSlot>,
+}
+
+struct OwnSlot {
+    // Shapes are immutable and permanently rooted by the runtime shape tree.
+    // The address is an identity token only. Never dereference it.
+    shape: usize,
+    slot: usize,
+    // A named instruction's key is fixed by the verified function and PC.
+    computed_key: Option<Box<str>>,
+}
+
+const MAX_SHAPES: usize = 4;
+const MAX_KEY_BYTES: usize = 128;
+
+enum Hit {
+    Load(u16, Value),
+    Store,
+}
+
+impl PropertyCache {
+    pub fn access(&mut self, frame: &mut CallFrame, pc: u32) -> bool {
+        match self.probe(frame, pc) {
+            Some(Hit::Load(dst, value)) => {
+                frame.registers[dst as usize] = value;
+                self.stats.load_hits += 1;
+            }
+            Some(Hit::Store) => self.stats.store_hits += 1,
+            None => {
+                self.stats.misses += 1;
+                return false;
+            }
+        }
+        true
+    }
+
+    // No conversions, JS calls or observable writes on a miss. Drop every
+    // borrow before the ABI invokes the ordinary opcode (which can reenter).
+    fn probe(&mut self, frame: &CallFrame, pc: u32) -> Option<Hit> {
+        use Opcode::*;
+        let module = frame.stored_module()?;
+        let ins = func_ref(module, frame.func_index).code[pc as usize];
+        let regs = &frame.registers;
+        let (base, key, store) = match ins.op {
+            GetNamedProp => (ins.b, module.constants.get(ins.c), false),
+            GetProp => (ins.b, &regs[ins.c as usize], false),
+            GetMemberRef => (ins.b, frame.member_keys.get(ins.c as usize)?, false),
+            SetNamedProp | SetNamedPropStrict => (ins.a, module.constants.get(ins.b), true),
+            SetProp | SetPropStrict => (ins.a, &regs[ins.b as usize], true),
+            _ => return None,
+        };
+        let ValueData::Object(handle) = regs[base as usize].data() else {
+            return None;
+        };
+        let object = handle.borrow();
+        if object.is_exotic_array() {
+            if object.cold.is_some() || object.non_extensible() {
+                return None;
+            }
+            let index = key_as_array_index(key)?;
+            let element = object.elements.as_ref()?.get(index)?;
+            if element.is_array_hole() {
+                return None;
+            }
+            let site = self.sites.entry(pc).or_default();
+            if !site.dense {
+                site.dense = true;
+                self.stats.fills += 1;
+                return None;
+            }
+            self.stats.dense_hits += 1;
+            if !store {
+                return Some(Hit::Load(ins.a, element.clone()));
+            }
+            drop(object);
+            // No callback or allocation can change the checked slot here.
+            // Gc::borrow_mut supplies the generational write barrier.
+            handle.borrow_mut().elements.as_mut()?[index] = regs[ins.c as usize].clone();
+            return Some(Hit::Store);
+        }
+        if !object.plain_for_ic() {
+            return None;
+        }
+        let shape = object.shape_addr()?;
+        let ValueData::String(name) = key.data() else {
+            return None;
+        };
+        let site = self.sites.entry(pc).or_default();
+        let named = matches!(ins.op, GetNamedProp | SetNamedProp | SetNamedPropStrict);
+        let computed_key = (!named).then(|| name.as_str());
+        let cached = site
+            .shapes
+            .iter()
+            .find(|e| e.shape == shape && e.computed_key.as_deref() == computed_key);
+        let slot = match cached {
+            Some(e) => e.slot,
+            None => {
+                // Saturated sites keep the previous guards. Other layouts
+                // always take the generic path without growing the table.
+                if site.shapes.len() < MAX_SHAPES
+                    && !computed_key.is_some_and(|s| s.len() > MAX_KEY_BYTES)
+                {
+                    let slot = object.properties.shape_key_slot(name.as_str())?;
+                    site.shapes.push(OwnSlot {
+                        shape,
+                        slot,
+                        computed_key: computed_key.map(Into::into),
+                    });
+                    self.stats.fills += 1;
+                }
+                return None;
+            }
+        };
+        let PropertyDescriptor::Data { value, attr } = object.properties.shape_slot(slot)? else {
+            return None;
+        };
+        if !store {
+            return Some(Hit::Load(ins.a, value.clone()));
+        }
+        if !attr.writable {
+            return None;
+        }
+        drop(object);
+        handle
+            .borrow_mut()
+            .properties
+            .shape_slot_store(slot, regs[ins.c as usize].clone())
+            .then_some(Hit::Store)
+    }
+}

@@ -331,6 +331,8 @@ pub enum Opcode {
     TryBegin,
     /// 弹出最内 handler（保护区正常退出）。
     TryEnd,
+    /// Enter a source finally, saving its incoming completion on the handler stack.
+    FinallyBegin,
     /// finally 块结束：消费 pending completion——重抛 Throw、完成 Return、
     /// 续跳 AbruptJump，无则正常继续。
     FinallyEnd,
@@ -544,7 +546,7 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             // completion
             SetCompletionValue => (R::Reg, R::None, R::None, R::None),
             SetCompletionUndefined | Nop | EnterDisposableScope | DisposeResources
-            | TryEnd | FinallyEnd | LeaveWith | DeactivateClassPrivateEnvironment
+            | TryEnd | FinallyBegin | FinallyEnd | LeaveWith | DeactivateClassPrivateEnvironment
                 => (R::None, R::None, R::None, R::None),
             // 二元/一元
             Add | Sub | Mul | Div | Mod | Exp | Eq | StrictEq | Lt | Le | Gt | Ge
@@ -658,6 +660,7 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         | Opcode::SetCompletionUndefined
         | Opcode::TryBegin
         | Opcode::TryEnd
+        | Opcode::FinallyBegin
         | Opcode::FinallyEnd
         | Opcode::Jump
         | Opcode::AbruptJump

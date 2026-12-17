@@ -9,12 +9,12 @@ fn runtime_reports_the_selected_backend_and_real_worker_counters() {
     fs::create_dir_all(&tests).unwrap();
     fs::write(
         tests.join("native.js"),
-        "/*---\nflags: [noStrict]\n---*/\n40+2;",
+        "/*---\nflags: [noStrict]\n---*/\nvar o={x:40}; for(let i=0;i<2;i++)o.x=o.x+1;",
     )
     .unwrap();
     fs::write(
         tests.join("vm.js"),
-        "/*---\nflags: [noStrict]\n---*/\nvar o={x:42}; o.x;",
+        "/*---\nflags: [noStrict]\n---*/\ntry {/x/} catch(e) {}",
     )
     .unwrap();
     let path = root.join("report.json");
@@ -39,6 +39,9 @@ fn runtime_reports_the_selected_backend_and_real_worker_counters() {
         if mode == "jit" {
             assert_eq!(rows[0]["jit"]["native_entries"], 1);
             assert_eq!(rows[0]["jit"]["interpreted_calls"], 0);
+            assert_eq!(rows[0]["jit"]["ic_load_hits"], 1);
+            assert_eq!(rows[0]["jit"]["ic_store_hits"], 1);
+            assert_eq!(rows[0]["jit"]["ic_misses"], 2);
             assert_eq!(rows[1]["jit"]["native_entries"], 0);
             assert_eq!(rows[1]["jit"]["interpreted_calls"], 1);
         } else {

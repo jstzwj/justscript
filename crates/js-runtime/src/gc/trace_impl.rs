@@ -508,6 +508,9 @@ impl Trace for GeneratorState {
         if let Some(d) = &self.delegate {
             d.trace(v);
         }
+        for handler in &self.try_stack {
+            handler.trace(v);
+        }
         if let Some(c) = &self.pending_completion {
             c.trace(v);
         }
@@ -695,5 +698,13 @@ impl Trace for crate::realm::Realm {
         // 同次 execute 后续 opcode 边界的 GC 会回收它,runner 在 execute
         // 返回后读取即是 UAF(interp.rs `mark_test262_done` 写入)。
         v.visit_opt_value(&self.test262_done_error);
+    }
+}
+
+impl Trace for crate::value::GeneratorTryState {
+    fn trace(&self, v: &mut dyn Visitor) {
+        if let Self::Finalizer(Some(saved)) = self {
+            saved.completion.trace(v);
+        }
     }
 }

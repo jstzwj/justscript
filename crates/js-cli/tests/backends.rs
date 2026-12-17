@@ -67,7 +67,7 @@ fn explicit_interpret_mode_and_default_eval_agree() {
 
 #[cfg(feature = "jit")]
 #[test]
-fn jit_reports_actual_native_entries_and_fallbacks_separately() {
+fn jit_counts_caller_and_callee_invocations_without_counting_resumes() {
     let output = Command::new(env!("CARGO_BIN_EXE_justscript"))
         .args([
             "--mode",
@@ -84,10 +84,10 @@ fn jit_reports_actual_native_entries_and_fallbacks_separately() {
     assert!(output.status.success(), "{log}");
     assert_eq!(output.stdout, b"Integer(42)\n");
     assert!(
-        log.contains("<main> calls=1 compile_attempts=1 native=0 interpreted=1"),
+        log.contains("<main> calls=1 compile_attempts=1 native=1 interpreted=0"),
         "{log}"
     );
-    assert!(log.contains("opcode: Call"), "{log}");
+    assert!(!log.contains("Unsupported"), "{log}");
     assert!(
         log.contains("add calls=2 compile_attempts=1 native=2 interpreted=0 numeric_slow_paths=1"),
         "{log}"

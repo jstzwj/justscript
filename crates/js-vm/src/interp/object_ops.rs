@@ -3386,17 +3386,3 @@ pub(crate) fn same_value_runtime(left: &Value, right: &Value) -> bool {
         _ => false,
     }
 }
-
-// ===== 属性 inline cache（阶段 9b；阶段 10 随 operand-stack 退役删除，
-// shape 树/槽位基础保留） =====
-
-/// 慢路径前的对象 shape 快照（StoreIC transition 态的判定输入）。
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn obj_shape_addr(object: &Value) -> Option<usize> {
-    match object.data() {
-        ValueData::Object(handle) => handle.borrow().shape_addr(),
-        _ => None,
-    }
-}
-

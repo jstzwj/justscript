@@ -313,6 +313,16 @@ pub struct JitCounts {
     pub native_entries: u64,
     pub interpreted_calls: u64,
     pub numeric_slow_paths: u64,
+    #[serde(default)]
+    pub ic_load_hits: u64,
+    #[serde(default)]
+    pub ic_store_hits: u64,
+    #[serde(default)]
+    pub ic_dense_hits: u64,
+    #[serde(default)]
+    pub ic_misses: u64,
+    #[serde(default)]
+    pub ic_fills: u64,
 }
 
 impl JitCounts {
@@ -325,6 +335,11 @@ impl JitCounts {
                 counts.native_entries += f.native_entries;
                 counts.interpreted_calls += f.interpreted_calls;
                 counts.numeric_slow_paths += f.numeric_slow_paths;
+                counts.ic_load_hits += f.property_ic.load_hits;
+                counts.ic_store_hits += f.property_ic.store_hits;
+                counts.ic_dense_hits += f.property_ic.dense_hits;
+                counts.ic_misses += f.property_ic.misses;
+                counts.ic_fills += f.property_ic.fills;
             }
             return Some(counts);
         }

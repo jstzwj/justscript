@@ -1147,6 +1147,10 @@ pub(crate) fn compile_try(
         // therefore carries the finalizer's own UpdateEmpty value. The saved
         // completion is pinned in a register (function-scoped — the finalizer's
         // block frame does not shadow it).
+        // This boundary owns the incoming abrupt completion while the
+        // finalizer executes. A break or continue leaving it must pop it.
+        func.e0(Opcode::FinallyBegin);
+        ctx.handler_depth += 1;
         let saved = func.freereg();
         func.e1(Opcode::LoadCompletionValue, saved);
         func.produced(saved);
@@ -1161,6 +1165,8 @@ pub(crate) fn compile_try(
         compile_block(&items, func, ctx, false);
         func.e1(Opcode::SetCompletionValue, saved);
         func.free_to(saved);
+        ctx.handler_depth -= 1;
+        func.e0(Opcode::TryEnd);
         func.e0(Opcode::FinallyEnd);
         ctx.leave_block(func);
     }

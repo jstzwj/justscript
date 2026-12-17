@@ -1,0 +1,324 @@
+{
+  "head": "2432cb3e67550ffadf977e3b82dbd5d1013316c3",
+  "source_sha256": "56fe901bfd237a979913bc2b1ea2a6112f4a59128eeb5ff84f5227f820c0e0b8",
+  "utc": "20261217T161419Z",
+  "rustc": "rustc 1.102.0-nightly (2c3183f9c 2026-12-15)\nbinary: rustc\ncommit-hash: 2c3183f9cef74f42992e26affac98c07c2e24ac2\ncommit-date: 2026-12-15\nhost: x86_64-unknown-linux-gnu\nrelease: 1.102.0-nightly\nLLVM version: 23.1.7",
+  "cargo": "cargo 1.102.0-nightly (7eba9fe95 2026-12-11)",
+  "platform": "Linux 5.19.0-47-generic x86_64",
+  "quick": false,
+  "cargo_env": {
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "0",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_BUILD_JOBS": "12"
+  },
+  "tests": {
+    "default": {
+      "passed": 1420,
+      "failed": 0,
+      "ignored": 1
+    },
+    "all": {
+      "passed": 1484,
+      "failed": 0,
+      "ignored": 1
+    },
+    "linked_cases": [
+      "arithmetic: number:42, hits=-1, entries=[1]",
+      "signed-zero: number:-0, hits=-1, entries=[1]",
+      "nan: number:NaN, hits=-1, entries=[1]",
+      "overflow: number:2147483648, hits=-1, entries=[1]",
+      "string: string:[52, 50], hits=-1, entries=[1]",
+      "utf16: string:[55296, 97], hits=-1, entries=[1]",
+      "bigint: bigint:42, hits=-1, entries=[1]",
+      "nullish: number:42, hits=-1, entries=[1]",
+      "branch: Boolean(true), hits=0, entries=[1]",
+      "loop: number:42, hits=21, entries=[1]",
+      "throw: TypeError:2:1, hits=1, entries=[1]",
+      "tdz: ReferenceError:2:1, hits=5, entries=[1]",
+      "declaration: number:42, hits=42, entries=[1, 2]",
+      "arguments: number:42, hits=-1, entries=[1, 2]",
+      "dynamic: number:42, hits=-1, entries=[1, 1, 1]",
+      "loop-call: number:42, hits=42, entries=[1, 6]",
+      "default: number:42, hits=-1, entries=[1, 1]",
+      "named: number:42, hits=-1, entries=[1, 3]",
+      "bridge: number:42, hits=-1, entries=[1, 1]",
+      "builtin: number:42, hits=-1, entries=[1, 1]",
+      "mutual: number:42, hits=-1, entries=[1, 4, 3]",
+      "nested-throw: TypeError:2:8, hits=-1, entries=[1, 1, 1]",
+      "large-literal: number:42, hits=-1, entries=[1]",
+      "branch-literal: number:42, hits=-1, entries=[1, 2]",
+      "named-ic: number:42, hits=-1, entries=[1], ic=[1, 1, 0, 3, 3]",
+      "dense-ic: number:42, hits=-1, entries=[1], ic=[1, 1, 2, 4, 4]",
+      "two-shapes: number:42, hits=-1, entries=[1, 4], ic=[2, 0, 0, 2, 2]",
+      "keys: number:42, hits=-1, entries=[1, 4], ic=[2, 0, 0, 2, 2]",
+      "method: number:42, hits=-1, entries=[1, 1]",
+      "accessors: number:42, hits=-1, entries=[1, 1, 1]",
+      "computed: number:42, hits=-1, entries=[1]",
+      "object-spread: number:42, hits=-1, entries=[1]",
+      "prototype: number:42, hits=-1, entries=[1]",
+      "holes: number:42, hits=0, entries=[1]",
+      "length: number:42, hits=-1, entries=[1]",
+      "push: number:42, hits=-1, entries=[1]",
+      "symbol: number:42, hits=-1, entries=[1]",
+      "strict-write: TypeError:2:1, hits=-1, entries=[1]",
+      "null-base: TypeError:1:22, hits=-1, entries=[1, 1]",
+      "allocation-loop: number:1999000, hits=1999000, entries=[1], ic=[3998, 0, 1999, 2, 2]",
+      "escaped-closure: number:42, hits=-1, entries=[1, 1, 2]",
+      "siblings: number:42, hits=-1, entries=[1, 1, 2, 1]",
+      "transitive: number:42, hits=-1, entries=[1, 1, 1, 1]",
+      "distinct-cells: number:42, hits=-1, entries=[1, 2, 3]",
+      "loop-cells: number:42, hits=-1, entries=[1, 3]",
+      "lexical-this: number:42, hits=-1, entries=[1, 1, 1]",
+      "captured-catch: number:42, hits=-1, entries=[1, 1, 1]",
+      "captured-tdz: Boolean(true), hits=-1, entries=[1, 1, 1]",
+      "captured-const: Boolean(true), hits=-1, entries=[1, 1, 1]",
+      "catch-return: number:42, hits=1, entries=[1, 1]",
+      "outer-finally: number:42, hits=2, entries=[1, 1]",
+      "nested-finally: number:42, hits=2, entries=[1, 1]",
+      "inner-catch: number:42, hits=2, entries=[1, 1]",
+      "return-overrides: number:42, hits=-1, entries=[1, 1]",
+      "throw-overrides: number:42, hits=-1, entries=[1, 1]",
+      "loop-unwind: number:42, hits=42, entries=[1]",
+      "continue-zero: number:42, hits=-1, entries=[1, 1]",
+      "break-overrides: number:42, hits=-1, entries=[1, 1]",
+      "cross-frame: number:42, hits=42, entries=[1, 1, 1]",
+      "resume-ic: number:42, hits=-1, entries=[1], ic=[4, 4, 0, 5, 5]",
+      "uncaught-finally: TypeError:2:1, hits=2, entries=[1, 1, 1]",
+      "fib10: number:55, hits=-1, entries=[1, 177]",
+      "fib30: number:832040, hits=-1, entries=[1, 2692537]"
+    ]
+  },
+  "baseline": "2432cb3e67550ffadf977e3b82dbd5d1013316c3",
+  "test262_revision": "64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1",
+  "profiles": {
+    "language-front-end/front-end": {
+      "baseline": {
+        "fail": 0,
+        "false_accept": 0,
+        "false_reject": 0,
+        "files": 23711,
+        "incomplete": 0,
+        "pass": 44475,
+        "skip": 0,
+        "total": 44475,
+        "status_sha256": "77de54e8ca6e9fd696ebd2a7095c9742030f6899ebf1f60feb49d2b9ab937dc6"
+      },
+      "interpret": {
+        "fail": 0,
+        "false_accept": 0,
+        "false_reject": 0,
+        "files": 23711,
+        "incomplete": 0,
+        "pass": 44475,
+        "skip": 0,
+        "total": 44475,
+        "status_sha256": "77de54e8ca6e9fd696ebd2a7095c9742030f6899ebf1f60feb49d2b9ab937dc6"
+      }
+    },
+    "language-runtime/runtime": {
+      "baseline": {
+        "executed": 36122,
+        "fail": 2,
+        "files": 23711,
+        "incomplete": 0,
+        "pass": 36120,
+        "skip": 8353,
+        "total": 44475,
+        "status_sha256": "2017e0682f99e30d1e38c4b1c6c6abb07327e646217bdd6b01630403bcd606f1"
+      },
+      "interpret": {
+        "executed": 36122,
+        "fail": 2,
+        "files": 23711,
+        "incomplete": 0,
+        "pass": 36120,
+        "skip": 8353,
+        "total": 44475,
+        "status_sha256": "2017e0682f99e30d1e38c4b1c6c6abb07327e646217bdd6b01630403bcd606f1"
+      },
+      "jit": {
+        "executed": 36122,
+        "fail": 2,
+        "files": 23711,
+        "incomplete": 0,
+        "pass": 36120,
+        "skip": 8353,
+        "total": 44475,
+        "jit": {
+          "native_entries": 28087,
+          "interpreted_calls": 176734,
+          "numeric_slow_paths": 34978,
+          "compilation_attempts": 39470,
+          "ic_load_hits": 3320,
+          "ic_store_hits": 0,
+          "ic_dense_hits": 3050,
+          "ic_misses": 168951,
+          "ic_fills": 4094,
+          "variants_with_native_entry": 20098,
+          "variants_with_ic_hit": 131
+        },
+        "status_sha256": "2017e0682f99e30d1e38c4b1c6c6abb07327e646217bdd6b01630403bcd606f1"
+      }
+    },
+    "built-ins-runtime/runtime": {
+      "baseline": {
+        "executed": 46235,
+        "fail": 157,
+        "files": 23668,
+        "incomplete": 10,
+        "pass": 46068,
+        "skip": 796,
+        "total": 47031,
+        "status_sha256": "1ca90a2eb3ffdd0205ed6c0329d1c5ab107ee1c4f27d92518d1008bda92fdc99"
+      },
+      "interpret": {
+        "executed": 46235,
+        "fail": 157,
+        "files": 23668,
+        "incomplete": 10,
+        "pass": 46068,
+        "skip": 796,
+        "total": 47031,
+        "status_sha256": "1ca90a2eb3ffdd0205ed6c0329d1c5ab107ee1c4f27d92518d1008bda92fdc99"
+      },
+      "jit": {
+        "executed": 46235,
+        "fail": 157,
+        "files": 23668,
+        "incomplete": 10,
+        "pass": 46068,
+        "skip": 796,
+        "total": 47031,
+        "jit": {
+          "native_entries": 6970394,
+          "interpreted_calls": 640956,
+          "numeric_slow_paths": 30198592,
+          "compilation_attempts": 77843,
+          "ic_load_hits": 6157011,
+          "ic_store_hits": 55190,
+          "ic_dense_hits": 5249897,
+          "ic_misses": 27638578,
+          "ic_fills": 13666,
+          "variants_with_native_entry": 42072,
+          "variants_with_ic_hit": 866
+        },
+        "status_sha256": "1ca90a2eb3ffdd0205ed6c0329d1c5ab107ee1c4f27d92518d1008bda92fdc99"
+      }
+    },
+    "annexB/front-end": {
+      "baseline": {
+        "fail": 0,
+        "false_accept": 0,
+        "false_reject": 0,
+        "files": 1086,
+        "incomplete": 0,
+        "pass": 1377,
+        "skip": 0,
+        "total": 1377,
+        "status_sha256": "92f0c26e5537867cac0c1f3324ce266daf6fd1ac785719eb0627dfefc6b00a11"
+      },
+      "interpret": {
+        "fail": 0,
+        "false_accept": 0,
+        "false_reject": 0,
+        "files": 1086,
+        "incomplete": 0,
+        "pass": 1377,
+        "skip": 0,
+        "total": 1377,
+        "status_sha256": "92f0c26e5537867cac0c1f3324ce266daf6fd1ac785719eb0627dfefc6b00a11"
+      }
+    },
+    "annexB/runtime": {
+      "baseline": {
+        "executed": 1277,
+        "fail": 516,
+        "files": 1086,
+        "incomplete": 0,
+        "pass": 761,
+        "skip": 100,
+        "total": 1377,
+        "status_sha256": "05b3e1bda02ba215778e29e8c75e43436639448d0997dc6de5100241e3ba84f5"
+      },
+      "interpret": {
+        "executed": 1277,
+        "fail": 516,
+        "files": 1086,
+        "incomplete": 0,
+        "pass": 761,
+        "skip": 100,
+        "total": 1377,
+        "status_sha256": "05b3e1bda02ba215778e29e8c75e43436639448d0997dc6de5100241e3ba84f5"
+      },
+      "jit": {
+        "executed": 1277,
+        "fail": 516,
+        "files": 1086,
+        "incomplete": 0,
+        "pass": 761,
+        "skip": 100,
+        "total": 1377,
+        "jit": {
+          "native_entries": 31405,
+          "interpreted_calls": 3214,
+          "numeric_slow_paths": 11042,
+          "compilation_attempts": 1487,
+          "ic_load_hits": 190,
+          "ic_store_hits": 0,
+          "ic_dense_hits": 0,
+          "ic_misses": 180257,
+          "ic_fills": 90,
+          "variants_with_native_entry": 1013,
+          "variants_with_ic_hit": 6
+        },
+        "status_sha256": "05b3e1bda02ba215778e29e8c75e43436639448d0997dc6de5100241e3ba84f5"
+      }
+    },
+    "intl402/runtime": {
+      "baseline": {
+        "executed": 6332,
+        "fail": 2998,
+        "files": 3341,
+        "incomplete": 0,
+        "pass": 3334,
+        "skip": 350,
+        "total": 6682,
+        "status_sha256": "74769ec5791c6954d71117cd772f53bfa5fa90bbd7517a4ebf84c0ba3f723232"
+      },
+      "interpret": {
+        "executed": 6332,
+        "fail": 2998,
+        "files": 3341,
+        "incomplete": 0,
+        "pass": 3334,
+        "skip": 350,
+        "total": 6682,
+        "status_sha256": "74769ec5791c6954d71117cd772f53bfa5fa90bbd7517a4ebf84c0ba3f723232"
+      },
+      "jit": {
+        "executed": 6332,
+        "fail": 2998,
+        "files": 3341,
+        "incomplete": 0,
+        "pass": 3334,
+        "skip": 350,
+        "total": 6682,
+        "jit": {
+          "native_entries": 55778,
+          "interpreted_calls": 102680,
+          "numeric_slow_paths": 1081294,
+          "compilation_attempts": 11482,
+          "ic_load_hits": 2168,
+          "ic_store_hits": 0,
+          "ic_dense_hits": 2106,
+          "ic_misses": 1256384,
+          "ic_fills": 192,
+          "variants_with_native_entry": 4766,
+          "variants_with_ic_hit": 112
+        },
+        "status_sha256": "74769ec5791c6954d71117cd772f53bfa5fa90bbd7517a4ebf84c0ba3f723232"
+      }
+    }
+  }
+}

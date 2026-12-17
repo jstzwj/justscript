@@ -615,9 +615,9 @@ impl Interpreter {
             frame.this = global_this.clone();
             frame.this_binding = js_runtime::value::Cell::inline_mutable(global_this);
         }
-        #[cfg(feature = "jit")]
+        #[cfg(any(feature = "jit", feature = "aot"))]
         {
-            frame.jit_pending = self.jit_threshold.is_some() && !frame.code_id().is_null();
+            frame.native_action = self.native_action(&frame);
         }
         self.push_frame(frame);
         Ok(())

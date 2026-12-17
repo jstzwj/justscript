@@ -165,16 +165,16 @@ fn unsupported_aot_lowering_reports_the_instruction_span() {
         mode: ExecutionMode::Aot,
         ..EngineConfig::default()
     });
-    let outcome = engine.compile_aot("native.js", "1 + 2;\nconsole.log(3);");
+    let outcome = engine.compile_aot("native.js", "1 + 2;\n/abc/;");
     let Err(EngineError::Fault(error)) = outcome else {
         panic!("expected a lowering error")
     };
-    assert!(error.message.contains("GetNamedProp"), "{error}");
+    assert!(error.message.contains("NewRegex"), "{error}");
     assert!(error.message.contains("pc "), "{error}");
     assert_eq!(error.stack[0].function, "<main>");
     assert_eq!(
         error.span().snippet(&error.source.as_ref().unwrap().src),
-        Some("console.log")
+        Some("/abc/")
     );
     assert!(error.to_string().contains("native.js:2:1"), "{error}");
 }

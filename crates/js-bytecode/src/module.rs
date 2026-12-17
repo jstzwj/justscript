@@ -18,6 +18,7 @@ pub const DEFAULT_EXPORT_LOCAL: &str = "*default*";
 /// locals; otherwise the cell at `index` in the enclosing function's already-
 /// captured upvalues (for nesting deeper than one level).
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub struct UpvalueSpec {
     pub is_local: bool,
     pub index: u16,
@@ -158,6 +159,7 @@ pub struct TemplateSite {
 /// A compiled `try` handler: where to jump on a caught exception, and where to
 /// run the `finally` (either may be absent). Resolved at compile time.
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub struct HandlerSpec {
     /// `catch` clause entry pc, if any.
     pub catch_pc: Option<u16>,
@@ -172,6 +174,7 @@ pub struct HandlerSpec {
 /// The VM discards catch-only handlers and executes each crossed finally before
 /// landing at `target_pc`.
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub struct AbruptJumpSpec {
     pub target_pc: u16,
     pub handler_count: u16,

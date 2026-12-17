@@ -41,10 +41,13 @@ be zero. The following examples use `r` for the current frame's registers.
 The register verifier checks operand roles, table indices, branch targets,
 argument ranges and register bounds. Its control-flow analysis checks that
 each read has a definition on every incoming path. The module verifier also
-checks handler entries, upvalues, direct-eval metadata and source-map lengths.
+checks handler entries, abrupt jump destinations, direct-eval metadata
+and source-map lengths. At each closure creation site the verifier checks
+the child's capture indices against the parent's local and upvalue tables.
 These checks protect assumptions made by the interpreter's fast paths.
 
-`BYTECODE_FORMAT_VERSION` tracks the in-memory format. There is no stable
+`BYTECODE_FORMAT_VERSION` tracks the in-memory format. Version 20 adds
+`FinallyBegin` for nested finalizers. There is no stable
 on-disk bytecode format.
 
 ## Frames and lifetime
@@ -83,10 +86,28 @@ exception stack and budget. Unsupported functions keep executing in the VM.
 The [engine tests](../crates/js-engine/tests/jit.rs) assert native entries,
 operation slow paths and whole-function fallback counts independently.
 
-The [AOT compiler](aot.md) bundles a native script body with the verified
-instructions, constants, binding layout and source locations used by VM
-helpers. The linked runtime restores this data and prepares a fresh script
-frame before calling the body. Unsupported opcodes fail compilation.
+Property loads and stores in compiled functions first probe a bounded
+[inline cache](cranelift.md#property-inline-caches) at the original PC.
+Objects must match an own slot and the current shape. Arrays must have a
+live dense element. Generic VM operations handle misses and coercion.
+Allocations can yield for a GC poll after writing the new value to the VM.
+
+At an ordinary `Call` or `CallMethod`, generated code returns the call PC to the VM. The
+VM stages arguments, dispatches the target and routes the result to the
+destination register. The caller resumes at the next PC. This keeps JS
+recursion on the VM frame stack.
+
+Each [closure](cranelift.md#closures) retains the cells it captures after
+the defining frame returns. [Exception handling](cranelift.md#exception-handling)
+uses the same frame stack in all three modes. A finalizer temporarily owns
+the saved completion, source position and pending trace. Active frames and
+suspended generators both trace the saved completion during collection.
+
+The [AOT compiler](aot.md) bundles a table of native entries with verified
+instructions, constants, declarations, function layouts and source locations.
+The linked runtime restores the script and selects entries by its `CodeId`
+and function index during the invocation. Unsupported opcodes in any body
+fail compilation.
 The [Test262 profiles](test262-conformance.md) exercise the interpreter and JIT.
 The [linked tests](../scripts/test-modes.py) compare the three backends on
 scripts within the AOT subset.

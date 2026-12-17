@@ -5,13 +5,7 @@ use js_syntax::{SourceFile, Span};
 use std::fmt;
 use std::sync::Arc;
 
-/// One JavaScript frame captured while an exception leaves the VM.
-#[derive(Clone, Debug)]
-pub struct RuntimeFrame {
-    pub function: String,
-    pub span: Span,
-    pub source: Option<Arc<SourceFile>>,
-}
+pub use js_runtime::value::RuntimeFrame;
 
 /// An uncaught JavaScript value. This is a language-level completion, not an
 /// engine diagnostic.

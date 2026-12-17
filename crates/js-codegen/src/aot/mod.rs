@@ -1,5 +1,5 @@
 //! Position-independent script objects. An exported C entry supplies the
-//! linked runtime with this object's native body and matching VM metadata.
+//! linked runtime with this object's native entry table and VM metadata.
 
 mod image;
 
@@ -14,7 +14,7 @@ use js_bytecode::BytecodeModule;
 use target_lexicon::{Architecture, BinaryFormat, PointerWidth};
 
 pub const ENTRY_SYMBOL: &str = "justscript_entry";
-pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v1";
+pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v2";
 
 pub struct ObjectArtifact {
     pub triple: String,
@@ -70,23 +70,47 @@ impl AotCompiler {
             lower_function(module, 0, isa.as_ref()).map_err(|e| AotError::Lowering(Box::new(e)))?;
         let data = image::encode(module)?;
         let len = data.len();
-        let builder = ObjectBuilder::new(isa, "justscript", default_libcall_names())?;
+        let builder = ObjectBuilder::new(isa.clone(), "justscript", default_libcall_names())?;
         let mut object = ObjectModule::new(builder);
-        let body_id =
-            object.declare_function("justscript_body", Linkage::Local, &body.ir.signature)?;
+        // Index 0 is the script. The linker fixes up each pointer in a
+        // read-only-after-relocation section, including recursive targets.
+        let count = 1 + module.functions.len();
+        let stride = ptr.bytes() as usize;
+        let mut table = DataDescription::new();
+        table.set_align(stride as u64);
+        table.define(vec![0; count * stride].into_boxed_slice());
         let mut ctx = object.make_context();
-        ctx.func = body.ir;
-        object.define_function(body_id, &mut ctx)?;
-        object.clear_context(&mut ctx);
+        let mut define = |body: LoweredFunction| -> Result<(), AotError> {
+            let name = if body.index == 0 {
+                "justscript_body".into()
+            } else {
+                format!("justscript_body_{}", body.index)
+            };
+            let id = object.declare_function(&name, Linkage::Local, &body.ir.signature)?;
+            ctx.func = body.ir;
+            object.define_function(id, &mut ctx)?;
+            object.clear_context(&mut ctx);
+            let entry = object.declare_func_in_data(id, &mut table);
+            table.write_function_addr((body.index * stride) as u32, entry);
+            Ok(())
+        };
+        define(body)?;
+        for index in 1..count {
+            let func = crate::lower::lower_verified(module, index, isa.as_ref())
+                .map_err(|e| AotError::Lowering(Box::new(e)))?;
+            define(func)?;
+        }
+        let table_id = object.declare_data("justscript_entries", Linkage::Local, false, false)?;
+        object.define_data(table_id, &table)?;
 
         let image_id = object.declare_data("justscript_script", Linkage::Local, false, false)?;
         let mut desc = DataDescription::new();
         desc.define(data.into_boxed_slice());
         object.define_data(image_id, &desc)?;
 
-        // uint32_t justscript_runtime_v1(host, data, size_t len, body)
+        // uint32_t justscript_runtime_v2(host, data, size_t len, entries, size_t count)
         let mut runtime_sig = object.make_signature();
-        runtime_sig.params.extend([AbiParam::new(ptr); 4]);
+        runtime_sig.params.extend([AbiParam::new(ptr); 5]);
         runtime_sig.returns.push(AbiParam::new(I32));
         let runtime_id = object.declare_function(RUNTIME_SYMBOL, Linkage::Import, &runtime_sig)?;
         ctx.func.signature.params.push(AbiParam::new(ptr));
@@ -94,7 +118,7 @@ impl AotCompiler {
         let entry_id =
             object.declare_function(ENTRY_SYMBOL, Linkage::Export, &ctx.func.signature)?;
         let runtime = object.declare_func_in_func(runtime_id, &mut ctx.func);
-        let body = object.declare_func_in_func(body_id, &mut ctx.func);
+        let table = object.declare_data_in_func(table_id, &mut ctx.func);
         let image = object.declare_data_in_func(image_id, &mut ctx.func);
         let mut builder_ctx = FunctionBuilderContext::new();
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
@@ -104,8 +128,9 @@ impl AotCompiler {
         let host = b.block_params(block)[0];
         let bytes = b.ins().global_value(ptr, image);
         let size = b.ins().iconst(ptr, len as i64);
-        let entry = b.ins().func_addr(ptr, body);
-        let call = b.ins().call(runtime, &[host, bytes, size, entry]);
+        let entries = b.ins().global_value(ptr, table);
+        let count = b.ins().iconst(ptr, count as i64);
+        let call = b.ins().call(runtime, &[host, bytes, size, entries, count]);
         let status = b.inst_results(call)[0];
         b.ins().return_(&[status]);
         b.seal_all_blocks();

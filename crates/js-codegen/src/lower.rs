@@ -12,6 +12,8 @@ use std::fmt;
 pub enum Support {
     /// Native control flow or a native Number fast path with a VM slow path.
     Native,
+    /// Probe a site-local property cache before generic VM execution.
+    Cached,
     /// Execute exactly this bytecode instruction in the active VM frame.
     Runtime,
     Unsupported,
@@ -21,11 +23,50 @@ pub enum Support {
 pub fn support(op: Opcode) -> Support {
     use Opcode::*;
     match op {
-        Nop | LdaConst | Add | Sub | Mul | Div | Neg | Pos | Inc | Dec | ToNumeric | Eq
-        | StrictEq | Lt | Le | Gt | Ge | Jump | JumpIfTrue | JumpIfFalse | JumpIfNullish
-        | Return => Support::Native,
+        Nop | Call | CallMethod | LdaConst | Add | Sub | Mul | Div | Neg | Pos | Inc | Dec
+        | ToNumeric | Eq | StrictEq | Lt | Le | Gt | Ge | Jump | JumpIfTrue | JumpIfFalse
+        | JumpIfNullish | Return | FinallyEnd | AbruptJump => Support::Native,
 
-        LdaUndefined
+        GetNamedProp | SetNamedProp | SetNamedPropStrict | GetProp | SetProp | SetPropStrict
+        | GetMemberRef => Support::Cached,
+
+        LdaUpvalue
+        | StaUpvalue
+        | InitUpvalue
+        | TryBegin
+        | TryEnd
+        | FinallyBegin
+        | Throw
+        | ThrowCallTarget
+        | New
+        | Instanceof
+        | PrepareNameRef
+        | PrepareNameRefStrict
+        | GetNameRef
+        | PutNameRef
+        | NewObject
+        | DefineDataProperty
+        | DefineObjectPropertyNamed
+        | DefineObjectPropertyComputed
+        | DefineObjectMethod
+        | DefineObjectGetter
+        | DefineObjectSetter
+        | SetObjectPrototype
+        | NewArray
+        | ArrayPush
+        | ArrayExtend
+        | CopyDataProperties
+        | In
+        | DeleteProp
+        | DeletePropStrict
+        | DeleteNamedProp
+        | DeleteNamedPropStrict
+        | PrepareMemberRef
+        | LdaRefKey
+        | LdaThis
+        | LdaFunction
+        | SetFunctionName
+        | LdaUndefined
         | LdaNull
         | LdaTrue
         | LdaFalse
@@ -178,6 +219,16 @@ pub fn lower_function(
         site: site(module, errors[0].function, errors[0].pc),
         errors,
     })?;
+    lower_verified(module, index, isa)
+}
+
+/// AOT compiles every body of the same immutable module after the first
+/// lowering has verified all operand indices and source maps.
+pub(crate) fn lower_verified(
+    module: &BytecodeModule,
+    index: usize,
+    isa: &dyn TargetIsa,
+) -> Result<LoweredFunction, LowerError> {
     let func = function(module, index).ok_or(LowerError::MissingFunction(index))?;
     for (pc, ins) in func.code.iter().enumerate() {
         if support(ins.op) == Support::Unsupported {

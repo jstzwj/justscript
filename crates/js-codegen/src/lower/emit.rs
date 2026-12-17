@@ -19,6 +19,75 @@ const RHS: i32 = offset_of!(Scratch, rhs) as i32;
 const RESULT: i32 = offset_of!(Scratch, result) as i32;
 const PREDICATE: i32 = offset_of!(Scratch, predicate) as i32;
 
+// Straight-line literal construction can contain thousands of instructions.
+// Limit CLIF growth by emitting a single helper call for each short run. Never
+// group across an incoming branch, an IC or a resumable call site.
+#[derive(Clone, Copy, Default)]
+struct LiteralRun {
+    len: u16,
+    allocations: u16,
+}
+
+fn literal_runs(func: &BytecodeFunction) -> Vec<LiteralRun> {
+    let code = &func.code;
+    use Opcode::*;
+    let mut runs = vec![LiteralRun::default(); code.len()];
+    if !code
+        .iter()
+        .any(|i| matches!(i.op, NewObject | NewArray | LdaFunction | New))
+    {
+        return runs;
+    }
+    let mut target = vec![false; code.len() + 1];
+    for i in code {
+        if matches!(i.op, Jump | JumpIfTrue | JumpIfFalse | JumpIfNullish) {
+            target[i.a as usize] = true;
+        }
+    }
+    for pc in unwind_targets(func) {
+        target[pc] = true;
+    }
+    let mut pc = 0;
+    while pc < code.len() {
+        let mut run = LiteralRun::default();
+        // Bound the distance between opportunities to poll for GC.
+        for (offset, ins) in code[pc..].iter().take(64).enumerate() {
+            if offset != 0 && target[pc + offset] {
+                break;
+            }
+            match ins.op {
+                NewArray | NewObject | LdaFunction | New => run.allocations += 1,
+                LdaConst
+                | LdaUndefined
+                | LdaNull
+                | LdaTrue
+                | LdaFalse
+                | Mov
+                | DefineDataProperty
+                | DefineObjectPropertyNamed => {}
+                _ => break,
+            }
+            run.len += 1;
+        }
+        if run.allocations != 0 || run.len >= 8 {
+            runs[pc] = run;
+        }
+        pc += usize::from(run.len.max(1));
+    }
+    runs
+}
+
+// A helper or callee can throw from any protected PC. Every possible
+// landing pad must be compiled even when no ordinary branch reaches it.
+fn unwind_targets(func: &BytecodeFunction) -> impl Iterator<Item = usize> + '_ {
+    func.handlers
+        .iter()
+        .flat_map(|h| [h.catch_pc, h.finally_pc])
+        .flatten()
+        .chain(func.abrupt_jumps.iter().map(|j| j.target_pc))
+        .map(usize::from)
+}
+
 pub(super) fn translate(
     module: &BytecodeModule,
     func: &BytecodeFunction,
@@ -57,7 +126,39 @@ pub(super) fn translate(
         work: Vec::new(),
     };
     let first = emitter.block(0);
-    emitter.b.ins().jump(first, &[]);
+    let runs = literal_runs(func);
+    // A call continuation and an unwind target can be the same PC.
+    let mut resumes = vec![false; func.code.len() + 1];
+    for pc in unwind_targets(func) {
+        resumes[pc] = true;
+    }
+    for (pc, ins) in func.code.iter().enumerate() {
+        if matches!(
+            ins.op,
+            Opcode::Call | Opcode::CallMethod | Opcode::FinallyEnd
+        ) {
+            resumes[pc + 1] = true;
+        } else if runs[pc].allocations != 0 {
+            resumes[pc + usize::from(runs[pc].len)] = true;
+        }
+    }
+    if resumes.contains(&true) {
+        let mut targets = cranelift_frontend::Switch::new();
+        targets.set_entry(0, first);
+        for (pc, enabled) in resumes.into_iter().enumerate().skip(1) {
+            if enabled {
+                targets.set_entry(pc as u128, emitter.block(pc));
+            }
+        }
+        let resume = emitter.b.ins().load(I32, MemFlags::new(), scratch, PC);
+        let invalid = emitter.b.create_block();
+        targets.emit(&mut emitter.b, resume, invalid);
+        emitter.b.switch_to_block(invalid);
+        let fault = emitter.constant(Status::Fault as u32);
+        emitter.b.ins().jump(exit, &[fault]);
+    } else {
+        emitter.b.ins().jump(first, &[]);
+    }
     // Only materialize reachable PCs. In particular, the compiler may append
     // an implicit return after an explicit one.
     while let Some((pc, block)) = emitter.work.pop() {
@@ -67,7 +168,15 @@ pub(super) fn translate(
         emitter.b.ins().store(MemFlags::new(), pos, scratch, PC);
         if let Some(ins) = func.code.get(pc) {
             emitter.charge();
-            emitter.emit(module, pc, *ins);
+            let run = runs[pc];
+            if run.len != 0 {
+                let next = emitter.block(pc + usize::from(run.len));
+                let allocations = emitter.constant(run.allocations.into());
+                let status = emitter.call(Request::Literal, run.len, allocations);
+                emitter.check(status, next);
+            } else {
+                emitter.emit(module, pc, *ins);
+            }
         } else {
             // A verified jump may target exactly code.len().
             emitter.finish(UNDEFINED);
@@ -137,9 +246,9 @@ impl Emitter<'_> {
         self.b.ins().brif(status, self.exit, &[status], next, &[]);
     }
 
-    fn execute(&mut self, next: Block) {
+    fn execute(&mut self, request: Request, next: Block) {
         let zero = self.constant(0);
-        let status = self.call(Request::Execute, 0, zero);
+        let status = self.call(request, 0, zero);
         self.check(status, next);
     }
 
@@ -163,6 +272,16 @@ impl Emitter<'_> {
 
     fn emit(&mut self, module: &BytecodeModule, pc: usize, ins: Instruction) {
         use Opcode::*;
+        if matches!(ins.op, Call | CallMethod) {
+            let status = self.constant(Status::Call as u32);
+            self.b.ins().jump(self.exit, &[status]);
+            return;
+        }
+        if matches!(ins.op, FinallyEnd | AbruptJump) {
+            let status = self.constant(Status::Control as u32);
+            self.b.ins().jump(self.exit, &[status]);
+            return;
+        }
         if ins.op == Return {
             return self.finish(ins.a.into());
         }
@@ -181,7 +300,7 @@ impl Emitter<'_> {
                     let value = self.b.ins().f64const(Ieee64::with_bits(n.to_bits()));
                     self.write_number(ins.a, value, next);
                 } else {
-                    self.execute(next);
+                    self.execute(Request::Execute, next);
                 }
             }
             JumpIfTrue | JumpIfFalse | JumpIfNullish => {
@@ -207,7 +326,8 @@ impl Emitter<'_> {
                 };
                 self.b.ins().brif(cond, yes, &[], no, &[]);
             }
-            op if support(op) == Support::Runtime => self.execute(next),
+            op if support(op) == Support::Cached => self.execute(Request::Property, next),
+            op if support(op) == Support::Runtime => self.execute(Request::Execute, next),
             _ => self.numeric(ins, next),
         }
     }
@@ -227,7 +347,7 @@ impl Emitter<'_> {
             .icmp_imm(IntCC::Equal, status, Status::NonNumeric as i64);
         self.b.ins().brif(retry, slow, &[], checked, &[]);
         self.b.switch_to_block(slow);
-        self.execute(next);
+        self.execute(Request::Execute, next);
         self.b.switch_to_block(checked);
         self.check(status, fast);
         self.b.switch_to_block(fast);

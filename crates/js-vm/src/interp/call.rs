@@ -666,6 +666,57 @@ impl Interpreter {
         }
     }
 
+    /// Stage the callee, arguments and receiver before dispatch. Method
+    /// calls keep the original receiver even for inherited properties.
+    pub(super) fn ordinary_operands(
+        &self,
+        ins: js_bytecode::Instruction,
+    ) -> (Value, Vec<Value>, Value) {
+        if ins.op == Opcode::Call {
+            let (callee, args) = staging_args(self, ins.b, 1, ins.c);
+            return (callee, args, Value::undefined());
+        }
+        debug_assert_eq!(ins.op, Opcode::CallMethod);
+        let (mut callee, args) = staging_args(self, ins.b, 2, ins.c);
+        let this = self.frames.last().unwrap().registers[ins.b as usize].clone();
+        // 先在 Ref 存活期间把 receiver 的类上下文 clone 出来再
+        // RefMut callee:`X.call.call(...)` 中 this 与 callee 可以
+        // 是同一个函数,同时持有 Ref + RefMut 会 panic。
+        let receiver_ctx = this.as_function().map(|receiver| {
+            (
+                receiver.private_brands.clone(),
+                receiver.class_field_keys.clone(),
+                receiver.superclass.clone(),
+            )
+        });
+        if let (Some((brands, keys, superclass)), Some(mut target)) =
+            (receiver_ctx, callee.as_function_mut())
+        {
+            for (&class_id, &brand) in &brands {
+                target.private_brands.insert(class_id, brand);
+            }
+            target.class_field_keys = keys;
+            target.superclass = superclass;
+            if matches!(
+                target.name.as_str(),
+                "<class-static-initializer>" | "<class-static-block>"
+            ) {
+                target.home_object = Some(Box::new(this.clone()));
+            }
+        }
+        (callee, args, this)
+    }
+
+    /// Both dispatchers arrive with the Call charged and PC advanced.
+    pub(super) fn call_ordinary(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        ins: js_bytecode::Instruction,
+    ) -> Result<(), InterpError> {
+        let (callee, args, this) = self.ordinary_operands(ins);
+        self.invoke(modules, callee, args, this, false, None, ins.a)
+    }
+
     /// Push a new frame for `callee` with the given `this` binding and args.
     /// `is_construct` marks a `new` invocation, which keeps the fresh object as
     /// the result unless the constructor explicitly returns an object.
@@ -1135,9 +1186,9 @@ impl Interpreter {
         if !func.is_arrow {
             self.install_arguments_object(func, &callee, &nf.arguments, &mut nf.locals);
         }
-        #[cfg(feature = "jit")]
+        #[cfg(any(feature = "jit", feature = "aot"))]
         {
-            nf.jit_pending = self.jit_threshold.is_some() && !nf.code_id().is_null();
+            nf.native_action = self.native_action(&nf);
         }
         self.push_frame(nf);
         Ok(())
@@ -1345,7 +1396,7 @@ impl Interpreter {
 /// 返回 (callee, args)——args 从寄存器区克隆（零反转；完全零分配的
 /// `&[Value]` 借用形态是 M3 优化点）。
 pub(crate) fn staging_args(
-    interp: &mut Interpreter,
+    interp: &Interpreter,
     base: u16,
     skip: usize,
     argc: u16,

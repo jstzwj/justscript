@@ -6,22 +6,8 @@ use super::*;
 
 
 
-/// 属性 inline-cache 的接线开关（阶段 9b 实证结论：默认关闭）。
-///
-/// 三配置 bench（v8-timed.js，2026-08-18，基线 = 9a shape 核心 116.9）：
-/// - Load+Store 全开：113.9（Richards 82→77，Encrypt 505→479）
-/// - 只 Store（own+transition）：115.0
-/// - 全关：116.6（≈基线）
-///
-/// 逐指令 IC 在本架构上净负的根因：阶段 9a 已把小对象属性读写做成
-/// "单 borrow + 小表线性扫"（`get_property_value` String fast path），
-/// IC 命中只能省 2-5 次 memcmp，却要付 probe 的全部前置检查
-/// （Cell 读 + key 指针比较 + plain 四项 + shape 比较）与 miss 后的
-/// fill 税。V8 的 IC 收益建立在"基线是完整哈希查找"之上，此架构不
-/// 满足该前提。基础设施（shape 树 / IC 槽位 / probe / fill / 双态条目）
-/// 全部保留且编译期门控为死代码，待未来出现"热路径远厚于线性扫"的
-/// 属性形态（如 megamorphic proto 链、大属性对象）时可翻转复验。
-pub(crate) const IC_ENABLED: bool = false;
+// Native property ICs are scoped to compiled functions. The interpreter
+// retains its existing object fast paths without a per-instruction probe.
 
 /// 快解释器接受的 opcode 集合：纯栈/数据/属性操作,不改 frames 结构。
 /// 与 dispatch 快循环内的 match 臂保持同步(成员检查在 pc 前进之前,
@@ -83,10 +69,10 @@ impl Interpreter {
 
     #[inline]
     fn charge_step(&mut self) -> bool {
-        // A JIT run has one exact budget across interpreted and native frames,
+        // JIT and AOT runs have one exact budget across interpreted and native frames,
         // including callbacks. Keep sampling in interpreter-only runs.
-        #[cfg(feature = "jit")]
-        if self.jit_threshold.is_some() {
+        #[cfg(any(feature = "jit", feature = "aot"))]
+        if self.native_budget() {
             if self.steps >= self.max_steps {
                 return false;
             }
@@ -133,8 +119,8 @@ impl Interpreter {
                 {
                     // SAFETY: 键匹配保证这是当前栈顶帧(论证见 step())。
                     let frame: &mut CallFrame = unsafe { &mut *self.step_frame };
-                    #[cfg(feature = "jit")]
-                    if frame.jit_pending {
+                    #[cfg(any(feature = "jit", feature = "aot"))]
+                    if frame.native_action.is_some() {
                         break 'fast None;
                     }
                     if frame.generator.is_some() {
@@ -671,12 +657,13 @@ impl Interpreter {
         while self.frames.len() > stop_depth {
             let handler = self.frames.last_mut().unwrap().try_stack.pop();
             match handler {
-                Some(h) => {
+                // A new throw leaving a finally overrides its saved completion.
+                Some(GeneratorTryState::Finalizer(_)) => continue,
+                Some(GeneratorTryState::Handler { catch_pc, finally_pc, catch_reg }) => {
                     // 阶段 10：thrown 落 handler 的 catch_reg 寄存器（编译期
                     // 与 catch 体 lower_pattern 契约对齐）。
-                    let catch_reg = h.catch_reg;
                     let frame = self.frames.last_mut().unwrap();
-                    if let Some(catch_pc) = h.catch_pc {
+                    if let Some(catch_pc) = catch_pc {
                         // A catch handles this propagation. Any frames
                         // accumulated while crossing a native callback no
                         // longer describe an escaping exception.
@@ -684,18 +671,20 @@ impl Interpreter {
                         frame.pc = catch_pc as usize;
                         frame.registers[catch_reg as usize] = thrown;
                         frame.completion = None;
+                        frame.throw_pc = None;
                         // The catch arm consumed the combined handler, but its
                         // body is still protected by the same finally. Re-arm
                         // a finally-only handler; the compiler emits a matching
                         // TryEnd for normal catch fallthrough.
-                        if h.finally_pc.is_some() {
-                            frame.try_stack.push(crate::frame::ActiveTry {
+                        if finally_pc.is_some() {
+                            frame.try_stack.push(GeneratorTryState::Handler {
                                 catch_pc: None,
-                                finally_pc: h.finally_pc,
+                                finally_pc,
                                 catch_reg: 0,
                             });
                         }
-                    } else if let Some(finally_pc) = h.finally_pc {
+                    } else if let Some(finally_pc) = finally_pc {
+                        frame.throw_pc = Some(frame.pc);
                         frame.pc = finally_pc as usize;
                         frame.completion = Some(Completion::Throw(thrown)); // re-raise after finally
                     }
@@ -809,11 +798,10 @@ impl Interpreter {
     /// One-instruction outcome of [`Self::step`]: keep going, or the running
     /// frame returned `Value` (the top-level script, in [`Self::dispatch`]).
     pub(crate) fn step(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
-        #[cfg(feature = "jit")]
-        if self.frames.last().is_some_and(|frame| frame.jit_pending) {
-            self.top().jit_pending = false;
-            if let Some(value) = self.try_jit_frame(modules)? {
-                return self.complete_return(modules, value);
+        #[cfg(any(feature = "jit", feature = "aot"))]
+        if let Some(action) = self.frames.last_mut().and_then(|f| f.native_action.take()) {
+            if let Some(step) = self.native_step(modules, action)? {
+                return Ok(step);
             }
         }
         // 阶段7(step 热缓存):帧结构键 `(len, 基址)` 自验证 —— 任何
@@ -2027,11 +2015,7 @@ impl Interpreter {
                 self.top().pc = ins.a as usize;
             }
             Opcode::AbruptJump => {
-                let spec =
-                    func_ref(module, self.top().func_index).abrupt_jumps[ins.a as usize];
-                // An abrupt completion originating inside a finally replaces
-                // the completion that entered that finally.
-                self.top().completion = None;
+                let spec = func_ref(module, self.top().func_index).abrupt_jumps[ins.a as usize];
                 self.continue_abrupt_jump(spec.target_pc as usize, spec.handler_count)?;
             }
             Opcode::JumpIfTrue => {
@@ -2053,28 +2037,9 @@ impl Interpreter {
                 }
             }
             Opcode::Return => {
-                let ret = self.frames.last().unwrap().registers[ins.a as usize].clone();
-                // If this return crosses an active `finally`, defer completion:
-                // pop the handler (its obligation is now satisfied), install a
-                // Return completion and jump to the finally block. The finally's
-                // `FinallyEnd` re-runs this logic for any remaining (outer)
-                // finally. A `return` inside a `catch` clause is already past
-                // the matching `TryEnd`, so only finally handlers still on the
-                // stack intercept it (ECMA-262 §14.1.1). Popping the handler
-                // here is what lets nested finallies unwind one per block
-                // instead of looping on the same one.
-                let finally_pc = self
-                    .frames
-                    .last()
-                    .and_then(|f| f.try_stack.last())
-                    .and_then(|h| h.finally_pc);
-                if let Some(finally_pc) = finally_pc {
-                    let frame = self.frames.last_mut().unwrap();
-                    frame.try_stack.pop();
-                    frame.completion = Some(Completion::Return(ret));
-                    frame.pc = finally_pc as usize;
-                } else {
-                    return self.complete_return(modules, ret);
+                let ret = self.top().registers[ins.a as usize].clone();
+                if let Some(value) = self.route_return(ret) {
+                    return self.complete_return(modules, value);
                 }
             }
             Opcode::Throw => {
@@ -2091,46 +2056,34 @@ impl Interpreter {
             Opcode::TryBegin => {
                 let idx = self.top().func_index;
                 let spec = func_ref(module, idx).handlers[ins.a as usize];
-                self.top().try_stack.push(crate::frame::ActiveTry {
+                self.top().try_stack.push(GeneratorTryState::Handler {
                     catch_pc: spec.catch_pc,
                     finally_pc: spec.finally_pc,
                     catch_reg: spec.catch_reg,
                 });
             }
+            Opcode::FinallyBegin => {
+                // A nested try may finish normally, throw and catch, or run
+                // another finally. Its completion must not consume ours.
+                let saved = self.top().completion.take().map(|completion| {
+                    Box::new(js_runtime::value::SavedCompletion {
+                        completion,
+                        throw_pc: self.top().throw_pc.take(),
+                        trace: std::mem::take(&mut self.error_trace),
+                    })
+                });
+                self.top().try_stack.push(GeneratorTryState::Finalizer(saved));
+            }
             Opcode::TryEnd => {
-                self.top().try_stack.pop();
+                if let Some(GeneratorTryState::Finalizer(Some(saved))) = self.top().try_stack.pop() {
+                    self.top().completion = Some(saved.completion);
+                    self.top().throw_pc = saved.throw_pc;
+                    self.error_trace = saved.trace;
+                }
             }
             Opcode::FinallyEnd => {
-                // Consume the pending completion. An abrupt `throw` (or uncaught
-                // exception that crossed the finally) re-raises; an abrupt
-                // `return` completes the return, visiting any remaining outer
-                // finally first (popping its handler as we enter, exactly as
-                // `Opcode::Return` does). With no pending completion the block
-                // fell through normally.
-                match self.top().completion.take() {
-                    Some(Completion::Throw(v)) => return Err(InterpError::Throw(v)),
-                    Some(Completion::Return(v)) => {
-                        let finally_pc = self
-                            .frames
-                            .last()
-                            .and_then(|f| f.try_stack.last())
-                            .and_then(|h| h.finally_pc);
-                        if let Some(finally_pc) = finally_pc {
-                            let frame = self.frames.last_mut().unwrap();
-                            frame.try_stack.pop();
-                            frame.completion = Some(Completion::Return(v));
-                            frame.pc = finally_pc as usize;
-                        } else {
-                            return self.complete_return(modules, v);
-                        }
-                    }
-                    Some(Completion::Jump {
-                        target_pc,
-                        remaining_handlers,
-                    }) => {
-                        self.continue_abrupt_jump(target_pc, remaining_handlers)?;
-                    }
-                    None => {}
+                if let Some(value) = self.finish_finally()? {
+                    return self.complete_return(modules, value);
                 }
             }
             Opcode::Yield => {
@@ -2173,10 +2126,7 @@ impl Interpreter {
             }
 
             // ---- calls（staging 连续寄存器区；dst=ins.a，invoke 记 ret_dst） ----
-            Opcode::Call => {
-                let (callee, args) = staging_args(self, ins.b, 1, ins.c);
-                self.invoke(modules, callee, args, Value::undefined(), false, None, ins.a)?;
-            }
+            Opcode::Call | Opcode::CallMethod => self.call_ordinary(modules, ins)?,
             Opcode::CallWithArgumentList | Opcode::CallDirectEvalWithArgumentList => {
                 let arguments = self.top().registers[ins.c as usize].clone();
                 let args = argument_list_values(&arguments)?;
@@ -2203,46 +2153,6 @@ impl Interpreter {
                 } else {
                     self.invoke(modules, callee, args, Value::undefined(), false, None, ins.a)?;
                 }
-            }
-            Opcode::CallMethod => {
-                // staging：r[b]=this, r[b+1]=callee, args 于 [b+2..b+2+c)。
-                let (args, this, callee) = {
-                    let n = ins.c as usize;
-                    let frame = self.frames.last().unwrap();
-                    let base = ins.b as usize;
-                    let a: Vec<Value> =
-                        frame.registers[base + 2..base + 2 + n].to_vec();
-                    let mut callee = frame.registers[base + 1].clone();
-                    let this = frame.registers[base].clone();
-                    // 先在 Ref 存活期间把 receiver 的类上下文 clone 出来再
-                    // RefMut callee:`X.call.call(...)` 中 this 与 callee 可以
-                    // 是同一个函数,同时持有 Ref + RefMut 会 panic。
-                    let receiver_ctx = this.as_function().map(|receiver| {
-                        (
-                            receiver.private_brands.clone(),
-                            receiver.class_field_keys.clone(),
-                            receiver.superclass.clone(),
-                        )
-                    });
-                    if let (Some((brands, keys, superclass)), Some(mut target)) =
-                        (receiver_ctx, callee.as_function_mut())
-                    {
-                        for (&class_id, &brand) in &brands {
-                            target.private_brands.insert(class_id, brand);
-                        }
-                        target.class_field_keys = keys;
-                        target.superclass = superclass;
-                        if matches!(
-                            target.name.as_str(),
-                            "<class-static-initializer>" | "<class-static-block>"
-                        ) {
-                            target.home_object = Some(Box::new(this.clone()));
-                        }
-                    }
-                    (a, this, callee)
-                };
-                let dst = ins.a;
-                self.invoke(modules, callee, args, this, false, None, dst)?;
             }
             Opcode::CallMethodWithArgumentList => {
                 // a=dst, b=this, c=callee, d=list。
@@ -3108,7 +3018,7 @@ impl Interpreter {
                 InterpError::Internal("abrupt jump crosses more handlers than are active".into())
             })?;
             remaining_handlers -= 1;
-            if let Some(finally_pc) = handler.finally_pc {
+            if let Some(finally_pc) = handler.finally_pc() {
                 let frame = self.top();
                 frame.completion = Some(Completion::Jump {
                     target_pc,
@@ -3122,6 +3032,40 @@ impl Interpreter {
         frame.completion = None;
         frame.pc = target_pc;
         Ok(())
+    }
+
+    /// A return ignores catch-only handlers and replaces any completion
+    /// belonging to a finalizer it exits. Only the next finally intercepts it.
+    /// Both machine code and the interpreter use this before popping a frame.
+    pub(super) fn route_return(&mut self, value: Value) -> Option<Value> {
+        let frame = self.top();
+        while let Some(handler) = frame.try_stack.pop() {
+            if let Some(pc) = handler.finally_pc() {
+                frame.completion = Some(Completion::Return(value));
+                frame.pc = pc as usize;
+                return None;
+            }
+        }
+        Some(value)
+    }
+
+    /// Resume a pending completion after a normally completed finalizer.
+    /// A rethrow keeps the original instruction and the unwound callee trace.
+    pub(super) fn finish_finally(&mut self) -> Result<Option<Value>, InterpError> {
+        match self.top().completion.take() {
+            Some(Completion::Throw(value)) => {
+                if let Some(pc) = self.top().throw_pc.take() {
+                    self.top().pc = pc;
+                }
+                Err(InterpError::Throw(value))
+            }
+            Some(Completion::Return(value)) => Ok(self.route_return(value)),
+            Some(Completion::Jump { target_pc, remaining_handlers }) => {
+                self.continue_abrupt_jump(target_pc, remaining_handlers)?;
+                Ok(None)
+            }
+            None => Ok(None),
+        }
     }
 
     /// This is shared by `Opcode::Return` and the `Return` arm of `FinallyEnd`

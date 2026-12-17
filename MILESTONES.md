@@ -2,7 +2,7 @@
 
 对照 [README](README.md) 的三种执行模式与命令行用法。基线为 2026-12-17 的 `d31959e`，验证环境为 Linux x86-64、Rust 1.102.0-nightly。
 
-**M0 至 M5 已通过验收。** 默认使用解释器，可启用 Cranelift JIT，或将支持的脚本编译为可链接的 AOT 目标文件。[发布验收记录](docs/release-checks.md)列出三种模式的实测范围、Test262 结果及已知差距。
+**M0 至 M8 已通过验收。** 默认使用解释器，可启用 Cranelift JIT，或将支持的脚本编译为可链接的 AOT 目标文件。[发布验收记录](docs/release-checks.md)列出三种模式的实测范围、Test262 结果及已知差距。
 
 ## 目标与顺序
 
@@ -14,6 +14,9 @@
 | M3 JIT | 已验收 | 在进程内执行机器码，未覆盖的函数可回到解释器 | M2 |
 | M4 AOT | 已验收 | 产出可链接的本机目标文件，宿主能调用导出入口 | M2，可与 M3 并行 |
 | M5 发布验收 | 已验收 | 三种模式的结果、诊断、测试证据与文档一致 | M0 至 M4 |
+| M6 普通函数调用与递归 | 已验收 | 原生函数传参、返回、递归，原生代码与解释器双向调用 | M3 至 M5 |
+| M7 对象、数组与属性内联缓存 | 已验收 | 读写属性和数组元素、方法调用、缓存命中与失效验证 | M6 |
+| M8 闭包与异常处理 | 已验收 | 捕获变量、异常处理器和 GC 根验证 | M7 |
 
 首版沿用现有的**寄存器式虚拟机**。原生后端先覆盖本机目标和普通脚本，明确列出支持的操作。跨平台编译、独立可执行文件、全部指令原生化和完整 ECMAScript 兼容性可独立推进。
 
@@ -131,7 +134,7 @@ cargo test --locked --release -p js-codegen -p js-engine --features aot --test a
 scripts/test-aot.sh
 ```
 
-四种 CLI 构建均通过。默认工作区通过 1,414 项，全功能通过 1,454 项，各失败 0 项、忽略 1 项。AOT 当前仅覆盖[指令表](docs/cranelift.md#opcode-coverage)支持的单入口经典脚本，不支持 ES 模块、嵌套函数和调用。每个宿主链接一份可信目标文件并使用同版本运行时。目标文件保留完整源码用于诊断。跨平台链接和三种模式的系统对比未计入 M4。
+四种 CLI 构建均通过。默认工作区通过 1,414 项，全功能通过 1,454 项，各失败 0 项、忽略 1 项。M4 验收时 AOT 仅覆盖[指令表](docs/cranelift.md#opcode-coverage)支持的单入口经典脚本，不支持 ES 模块、嵌套函数和调用。每个宿主链接一份可信目标文件并使用同版本运行时。目标文件保留完整源码用于诊断。跨平台链接和三种模式的系统对比未计入 M4。
 
 ## M5　三种模式的一致性验证与发布验收（已验收）
 
@@ -140,7 +143,7 @@ scripts/test-aot.sh
 - [x] [Test262 运行器](crates/js-test262/src/runner.rs)支持隔离子进程选择解释器或 JIT，按变体记录 JIT 计数。[矩阵脚本](scripts/test262-matrix.sh)核对固定修订号，[差异脚本](scripts/diff-profile.py)逐项比较同一测试路径和变体。
 - [x] [发布验收脚本](scripts/check-release.py)检查四种 CLI 构建、README 示例、REPL 异常恢复、IR、JIT 入口计数和 AOT 链接。保存代码与状态校验值、Git 提交号、工具链、平台、各分组统计及日志。
 
-**M5 验收记录**　在独立检出目录应用候选改动并从空构建目录编译。默认工作区通过 1,418 项，全功能通过 1,459 项，各失败 0 项、忽略 1 项。对象创建、调用和 try/catch 的三项额外用例验证了 JIT 整体回退和 AOT 明确拒绝。跨文件异常栈覆盖解释器和 JIT，AOT 暂不支持函数调用。
+**M5 验收记录**　在独立检出目录应用候选改动并从空构建目录编译。默认工作区通过 1,418 项，全功能通过 1,459 项，各失败 0 项、忽略 1 项。对象创建、调用和 try/catch 的三项额外用例验证了 JIT 整体回退和 AOT 明确拒绝。跨文件异常栈覆盖解释器和 JIT，当时 AOT 尚不支持函数调用。
 
 ```bash
 # 本机验证，不需要 Test262
@@ -162,3 +165,66 @@ scripts/check-release.py
 | Intl402 运行时 | 3,334 | 2,998 | 0 | 350 | 62 |
 
 两个后端分别对比 99,565 个运行时变体，各有 0 项状态变化。89,966 个实际执行的变体中，4,952 个至少一次进入 JIT 机器码，计数包括测试辅助脚本。AOT 验收限于单独链接的脚本。完整数据见[验收报告](docs/reports/m5.json)和[复现说明](docs/release-checks.md)。本里程碑完成发布前验证，未创建版本标签或对外发布制品。
+
+## M6　普通函数调用与递归（已验收）
+
+- [x] [共享 IR](docs/cranelift.md#ordinary-calls-and-recursion)支持普通 `Call`。机器码在调用点交回控制权，VM 解析当前函数值、传递实参并写回返回寄存器，调用方从下一条指令继续。递归使用 VM 栈帧。
+- [x] [JIT](crates/js-engine/tests/jit.rs) 支持原生函数相互调用和解释器双向调用。专项测试覆盖回调请求 GC、异常传播、指令预算、800 层递归、超过调用深度上限后的引擎复用。
+- [x] [AOT](docs/aot.md) 为脚本和每个函数生成独立机器码，链接时重定位入口表。按脚本标识和函数索引选择入口。跨脚本回调和入口退出后的函数复用已验证。**旧版目标文件需重新编译**，运行时符号已升级为 `justscript_runtime_v2`。
+- [x] [三模式验收](scripts/test-modes.py)逐个核对 24 个脚本的值、异常或副作用，以及 JIT 和 AOT 的原生入口次数。涵盖声明提升、动态函数值、缺参、多余参数、默认参数、循环、递归与相互递归。
+- [x] [发布验收报告](docs/reports/m6.json)记录默认工作区通过 1,418 项、全功能通过 1,463 项，各失败 0 项、忽略 1 项。固定 Test262 修订号对比 M5 提交 `2432cb3`，解释器和 JIT 的 99,565 个运行时变体各有 0 项状态变化。两个前端分组的状态也保持一致。JIT 在 7,100 个变体中至少进入一次机器码，计数包含辅助脚本。
+
+| 示例 | 三种模式的返回值 | JIT 函数入口次数 | AOT 函数入口次数 |
+| --- | ---: | ---: | ---: |
+| `fib(10)` | 55 | 177 | 177 |
+| `fib(30)` | 832040 | 2,692,537 | 2,692,537 |
+
+脚本入口各执行一次，恢复调用方不重复计数。JIT 阈值为 1，`fib` 只编译一次。测试显式设置 100,000,000 步，保留引擎默认的 10,000,000 步限制。当前调用仍经过 VM 分派，验收关注语义和实际执行路径。
+
+```bash
+scripts/test-modes.py --fib30
+scripts/check-release.py
+```
+
+**M6 验收范围**　AOT 只接收所有函数体都在[指令表](docs/cranelift.md#opcode-coverage)覆盖范围内的经典脚本。捕获外层绑定、方法调用、展开实参、构造调用和异常处理器仍有限制。JIT 对不支持的函数保留解释执行。链接与运行已在 Linux x86-64 上验证。
+
+## M7　对象、数组、属性访问及内联缓存（已验收）
+
+- [x] [共享 IR](docs/cranelift.md#opcode-coverage) 新增 28 条受支持指令。支持对象和数组字面量、计算属性、对象展开、读写、删除、`in`、方法和访问器。方法调用保留原始接收者，复合赋值只转换一次属性键。
+- [x] [属性内联缓存](crates/js-vm/src/property_ic.rs)按函数和指令位置隔离。普通对象每处最多保存 4 组形状、属性键和槽位信息。数组每次检查索引、边界和空洞。命中读取当前值，写入经过 GC 写屏障。未命中调用 VM 执行当前指令。
+- [x] [JIT 测试](crates/js-engine/tests/jit.rs)覆盖对象增删属性、访问器替换、原型方法更新、冻结、代理、键转换、回调重入、数组截断、缓存容量、GC 和指令预算。循环分配对象或数组时允许 VM 在结果写入寄存器之后执行 GC 检查。
+- [x] [大字面量编译](docs/cranelift.md#literal-construction)将连续构造指令分组，每组最多 64 条，在分支目标、调用和属性缓存位置断开。逐条检查步数预算并保留出错位置。
+- [x] [三模式验证](scripts/test-modes.py)新增 18 个用例，共 42 个。JIT 和 AOT 逐函数核对机器码入口与属性缓存计数。2,000 轮分配测试得到 1,999,000，读取命中 3,998 次，其中数组命中 1,999 次，未命中 2 次。
+
+```bash
+cargo build --locked -p js-cli --features jit
+target/debug/justscript --mode jit --jit-stats eval \
+  'var o={x:40}; for(let i=0;i<2;i++)o.x=o.x+1; o.x'
+scripts/test-modes.py --fib30
+scripts/check-release.py
+```
+
+**M7 边界**　JIT 和 AOT 通过运行时辅助函数探测缓存。原型链、访问器、代理、Symbol 键、数组空洞和长度写入等走 VM 语义。解释器保留原有读写路径。迭代器展开、`new` 和异常处理器等指令尚未接入共享 IR。性能样本与严格 GC 审计提示见[验收说明](docs/release-checks.md#objects-arrays-and-property-caches)。
+
+**M7 验收记录**　Linux x86-64 上工作区默认配置通过 1,418 项，全功能配置通过 1,474 项，均为 0 失败、1 忽略。按固定 Test262 修订号对照 M5 提交 `2432cb3` 并核对 M6 报告，两个前端分组和 99,565 个运行时变体的状态均无变化。解释器与 JIT 分别验证运行时分组，AOT 单独链接验收。89,966 个实际执行的变体中，48,656 个进入过 JIT 机器码，350 个至少命中一次属性缓存。统计包含辅助脚本，详见[完整报告](docs/reports/m7.json)。
+
+## M8　闭包与异常处理（已验收）
+
+- [x] [共享编译路径](docs/cranelift.md#closures)新增支持 16 条指令，包括捕获变量、绑定引用、控制转移、普通 `new` 表达式和 `instanceof`。每次创建闭包时解析共享单元。支持多级捕获、兄弟闭包共享、不同调用和循环迭代各自保存状态，以及箭头函数的词法 `this`。
+- [x] [异常展开](docs/cranelift.md#exception-handling)支持显式抛错、辅助函数异常和跨帧传播。每层 `finally` 单独保存待处理的完成记录与异常栈。普通退出恢复原结果，新的返回、抛错或跳转按经过的作用域覆盖原结果。步数耗尽仍是不可捕获的引擎错误。
+- [x] [运行时](crates/js-vm/src/interp/dispatch.rs)修复内层仅有 `catch` 时返回跳过外层 `finally`、内层处理器覆盖外层待处理结果的问题。活动帧和挂起的生成器都会追踪保存的值。测试覆盖跨脚本 GC、嵌套回调、捕获常量和暂时性死区。
+- [x] [AOT 元数据](crates/js-codegen/src/aot/image.rs)保存捕获描述符、名称、处理器和跳转表。字节码升至第 20 版，旧目标文件需重新编译。宿主调用结束后，留在同一引擎里的闭包仍可通过保留的字节码访问其上下文。
+- [x] [三模式验证](scripts/test-modes.py)新增 21 个用例，共 63 个。对照返回值、异常栈、全局副作用、逐函数入口次数和属性缓存计数。12 万轮闭包压力测试中，每种模式均完成 6 次年轻代回收并返回 `239999`。详见[验收说明](docs/release-checks.md#closures-and-exception-handling)。
+
+```bash
+cargo build --locked -p js-cli --features jit
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'function make(x){return n=>x+=n} const next=make(39);
+   try {throw next(1)} catch(e) {next(2)} finally {next(1)}'
+scripts/test-modes.py --fib30
+scripts/check-release.py
+```
+
+**当前边界**　普通 `new` 表达式调用 VM 的构造路径。构造函数帧、生成器和异步恢复仍由 VM 处理。直接 eval、迭代器展开、类和 ES 模块等仍有限制。AOT 要求经典脚本中的所有函数体均在[指令覆盖范围](docs/cranelift.md#opcode-coverage)内。
+
+**M8 验收记录**　Linux x86-64 上默认配置通过 1,420 项，全功能配置通过 1,484 项，各为 0 失败、1 忽略。按固定 Test262 修订号对照 M5 提交 `2432cb3` 及 M6、M7 报告，两个前端分组和 99,565 个运行时变体的状态均无变化。89,966 个实际执行的变体中，67,949 个进入过 JIT 机器码，计数包含辅助脚本。AOT 单独链接验证。详见[完整报告](docs/reports/m8.json)和[严格 GC 审计记录](docs/release-checks.md#closure-lifetime-stress-check)。

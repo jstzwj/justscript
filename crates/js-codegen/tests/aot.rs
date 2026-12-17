@@ -22,7 +22,7 @@ fn emit(text: &str) -> Vec<u8> {
 
 #[test]
 fn object_has_host_architecture_export_runtime_and_relocations() {
-    let bytes = emit("40 + 2;");
+    let bytes = emit("function add(a,b){return a+b} add(40,2)");
     let object = object::File::parse(bytes.as_slice()).unwrap();
     assert_eq!(object.kind(), object::ObjectKind::Relocatable);
     #[cfg(target_arch = "x86_64")]
@@ -49,12 +49,21 @@ fn object_has_host_architecture_export_runtime_and_relocations() {
         .relocations()
         .any(|(_, r)| r.target() == object::RelocationTarget::Symbol(runtime.index())));
     assert!(symbol("justscript_body").is_local());
+    assert!(symbol("justscript_body_1").is_local());
+    let table = symbol("justscript_entries");
+    let entries = object
+        .section_by_index(table.section_index().unwrap())
+        .unwrap();
+    assert_eq!(entries.relocations().count(), 2);
+    #[cfg(target_os = "linux")]
+    assert_eq!(table.size(), 16);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn data_restores_constant_indices_bindings_and_source_without_recompiling() {
-    let text = r#"let s = "\uD800"; var n=42n; {let x=1.5; x+2}"#;
+    let text =
+        r#"let s = "\uD800"; var n=42n; function add(a,b){return a+b} {let x=1.5; add(x,2)}"#;
     let original = compile(text);
     let bytes = emit(text);
     let object = object::File::parse(bytes.as_slice()).unwrap();
@@ -68,6 +77,16 @@ fn data_restores_constant_indices_bindings_and_source_without_recompiling() {
         .unwrap();
     let restored = decode_script(bytes).unwrap();
     assert_eq!(restored.main.code, original.main.code);
+    assert_eq!(
+        restored.global_declarations.functions,
+        original.global_declarations.functions
+    );
+    let f = &restored.functions[0];
+    assert_eq!(f.code, original.functions[0].code);
+    assert_eq!(f.source_map, original.functions[0].source_map);
+    assert_eq!(f.locals.param_names, ["a", "b"]);
+    assert_eq!(f.locals.get("b"), Some(1));
+    assert_eq!(f.function_length, 2);
     assert_eq!(restored.main.source_map, original.main.source_map);
     assert_eq!(restored.main.locals.kinds(), original.main.locals.kinds());
     assert_eq!(
@@ -96,6 +115,9 @@ fn data_restores_constant_indices_bindings_and_source_without_recompiling() {
     }
     assert!(decode_script(&bytes[..bytes.len() - 1]).is_err());
     let mut incompatible: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    incompatible["declarations"][0][1] = 10.into();
+    assert!(decode_script(&serde_json::to_vec(&incompatible).unwrap()).is_err());
+    incompatible["declarations"][0][1] = 1.into();
     incompatible["version"] = 0.into();
     assert!(decode_script(&serde_json::to_vec(&incompatible).unwrap()).is_err());
 }
@@ -120,11 +142,52 @@ fn rejects_invalid_targets_bytecode_and_unsupported_script_bodies() {
         if matches!(*e, LowerError::InvalidBytecode{..}))
     );
     assert!(
-        matches!(compiler.compile(&compile("console.log(42)")), Err(AotError::Lowering(e))
-        if matches!(*e, LowerError::Unsupported{ opcode: Opcode::GetNamedProp, .. }))
+        matches!(compiler.compile(&compile("var a = /abc/;")), Err(AotError::Lowering(e))
+        if matches!(*e, LowerError::Unsupported{ opcode: Opcode::NewRegex, .. }))
     );
     assert!(matches!(
-        compiler.compile(&compile("function f(){return 1}")),
+        compiler.compile(&compile("function* iter(){yield 42}")),
         Err(AotError::Unsupported(_))
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn image_preserves_capture_chains_and_verifies_unwind_tables() {
+    let bytes = emit("function f(x){return ()=>()=>x} while(true){try{break}catch(e){throw e}finally{1}} f(42)()()");
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    let image = object.symbol_by_name("justscript_script").unwrap();
+    let data = object
+        .section_by_index(image.section_index().unwrap())
+        .unwrap()
+        .data_range(image.address(), image.size())
+        .unwrap()
+        .unwrap();
+    let decoded = decode_script(data).unwrap();
+    for (index, local) in [(1, true), (2, false)] {
+        let f = &decoded.functions[index];
+        let slot = f.upvalue_names.iter().position(|name| name == "x").unwrap();
+        assert_eq!(f.upvalues[slot].is_local, local);
+    }
+    assert_eq!(decoded.main.abrupt_jumps[0].handler_count, 1);
+    assert!(decoded.main.handlers[0].catch_pc.is_some());
+    assert!(decoded.main.handlers[0].finally_pc.is_some());
+
+    let original: serde_json::Value = serde_json::from_slice(data).unwrap();
+    for field in [
+        "/functions/1/captures/0/index",
+        "/functions/2/captures/0/index",
+        "/main/handlers/0/catch_pc",
+        "/main/handlers/0/catch_reg",
+        "/main/handlers/0/finally_pc",
+        "/main/abrupt_jumps/0/target_pc",
+    ] {
+        let mut image = original.clone();
+        *image.pointer_mut(field).unwrap() = u16::MAX.into();
+        assert!(
+            matches!(decode_script(&serde_json::to_vec(&image).unwrap()),
+            Err(AotError::Codegen(msg)) if msg.contains("invalid AOT bytecode")),
+            "{field}"
+        );
+    }
 }

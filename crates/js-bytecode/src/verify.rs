@@ -16,7 +16,7 @@ use std::fmt;
 
 /// Version of the in-memory bytecode contract. This is intentionally separate
 /// from any future serialized file-format version.
-pub const BYTECODE_FORMAT_VERSION: u32 = 19;
+pub const BYTECODE_FORMAT_VERSION: u32 = 20;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifyError {
@@ -123,7 +123,54 @@ fn verify_function(
         }
     }
 
+    // An upvalue index is relative to the creating frame. Checking the
+    // child's instructions alone cannot validate that side of the edge.
+    let mut check_capture = |id: usize, pc: Option<usize>| {
+        let Some(child) = id.checked_sub(1).and_then(|i| module.functions.get(i)) else {
+            return; // function indices are validated separately
+        };
+        for (slot, capture) in child.upvalues.iter().enumerate() {
+            let limit = if capture.is_local {
+                function.locals.slot_count() as usize
+            } else {
+                function.upvalues.len()
+            };
+            if capture.index as usize >= limit {
+                errors.push(VerifyError {
+                    function: function_id,
+                    pc,
+                    message: format!("function {id} capture {slot} refers outside its parent frame"),
+                });
+            }
+        }
+    };
+    for (pc, ins) in function.code.iter().enumerate() {
+        if ins.op == Opcode::LdaFunction {
+            check_capture(ins.b as usize, Some(pc));
+        }
+    }
+    if function_id == 0 {
+        for (_, id) in &module.global_declarations.functions {
+            check_capture(*id as usize, None);
+        }
+    }
+    for (index, jump) in function.abrupt_jumps.iter().enumerate() {
+        if jump.target_pc as usize > function.code.len() || jump.handler_count == 0 {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: None,
+                message: format!("invalid abrupt jump {index} to {}", jump.target_pc),
+            });
+        }
+    }
     for (index, handler) in function.handlers.iter().enumerate() {
+        if handler.catch_pc.is_none() && handler.finally_pc.is_none() {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: None,
+                message: format!("handler {index} has no target"),
+            });
+        }
         for (kind, target) in [("catch", handler.catch_pc), ("finally", handler.finally_pc)] {
             if target.is_some_and(|pc| pc as usize >= function.code.len()) {
                 errors.push(VerifyError {

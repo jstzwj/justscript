@@ -598,14 +598,7 @@ impl Interpreter {
             state.private_environment_stack = private_environment_stack;
             state.this = this;
             state.captured_this = captured_this;
-            state.try_stack = try_stack
-                .into_iter()
-                .map(|handler| GeneratorTryState {
-                    catch_pc: handler.catch_pc,
-                    finally_pc: handler.finally_pc,
-                    catch_reg: handler.catch_reg,
-                })
-                .collect();
+            state.try_stack = try_stack;
             state.pending_completion = pending_completion;
             state.disposable_scopes = disposable_scopes;
             state.pending_control = pending_control;
@@ -892,7 +885,7 @@ impl Interpreter {
     /// before the generator is completed.
     pub(crate) fn route_generator_return(&mut self, value: Value) -> Result<Step, InterpError> {
         while let Some(handler) = self.top().try_stack.pop() {
-            if let Some(finally_pc) = handler.finally_pc {
+            if let Some(finally_pc) = handler.finally_pc() {
                 let frame = self.top();
                 frame.completion = Some(Completion::Return(value));
                 frame.pc = finally_pc as usize;
@@ -1444,14 +1437,7 @@ impl Interpreter {
         frame.home_object = home_object;
         frame.reject_eval_arguments = reject_eval_arguments;
         frame.generator = Some(gen);
-        frame.try_stack = try_stack
-            .into_iter()
-            .map(|state| crate::frame::ActiveTry {
-                catch_pc: state.catch_pc,
-                finally_pc: state.finally_pc,
-                catch_reg: state.catch_reg,
-            })
-            .collect();
+        frame.try_stack = try_stack;
         frame.completion = pending_completion;
         frame.registers = registers;
         Ok(frame)
@@ -1706,14 +1692,7 @@ impl Interpreter {
         frame.home_object = home_object;
         frame.reject_eval_arguments = reject_eval_arguments;
         frame.generator = Some(gen);
-        frame.try_stack = try_stack
-            .into_iter()
-            .map(|state| crate::frame::ActiveTry {
-                catch_pc: state.catch_pc,
-                finally_pc: state.finally_pc,
-                catch_reg: state.catch_reg,
-            })
-            .collect();
+        frame.try_stack = try_stack;
         frame.completion = pending_completion;
         frame.disposable_scopes = disposable_scopes;
         frame.pending_control = pending_control;

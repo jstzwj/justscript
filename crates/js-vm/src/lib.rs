@@ -13,6 +13,12 @@ pub mod interp;
 mod jit;
 #[cfg(feature = "jit")]
 pub use jit::{JitFallback, JitStats};
+#[cfg(any(feature = "jit", feature = "aot"))]
+mod property_ic;
+#[cfg(any(feature = "jit", feature = "aot"))]
+pub use property_ic::PropertyIcStats;
+#[cfg(feature = "aot")]
+pub use property_ic::AotStats;
 pub mod persistent;
 pub mod regex;
 

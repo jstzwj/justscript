@@ -82,8 +82,10 @@ target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
 
 This prints `Integer(42)` on stdout. The statistics on stderr show two
 native entries for `add`, a single compilation attempt and one numeric
-slow path for the string argument. The script entry uses the interpreter
-because its `Call` instructions need VM dispatch.
+slow path for the string argument. The script itself enters native code once.
+For each ordinary call the VM resolves the target and prepares its arguments.
+Generated code resumes after the call, including when the callee ran in the
+interpreter.
 
 With `--mode jit`, `run`, `eval` and `repl` try to compile each script entry
 immediately. Ordinary functions warm up for 15 calls and compile on call 16.
@@ -95,6 +97,36 @@ code lifetime and the instruction budget.
 
 The interpreter remains the default. Use `justscript info` to see which
 features the binary includes.
+
+### Inspect property caching
+
+```bash
+target/debug/justscript --mode jit --jit-stats eval \
+  'var o={x:40}; for(let i=0;i<2;i++)o.x=o.x+1; o.x'
+```
+
+The result is `Integer(42)`. The loop has one read site and one write site.
+Both miss on the first iteration and hit on the second. The final `o.x`
+has its own site, so the totals are `ic_load_hits=1`, `ic_store_hits=1`,
+`ic_misses=3` and `ic_fills=3`.
+
+JIT and linked AOT use the same [inline caches](docs/cranelift.md#property-inline-caches)
+for ordinary own data properties and dense array elements. A miss runs
+the VM operation and keeps the rest of the function in generated code.
+Pass `--stats` to a linked host to see its counts.
+
+### Run an escaping closure and an exception handler
+
+```bash
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'function make(x){return n=>x+=n} const next=make(39);
+   try {throw next(1)} catch(e) {next(2)} finally {next(1)}'
+```
+
+The closure keeps `x` alive after `make` returns. The catch computes 42.
+The finally advances the cell to 43 and completes normally, so the script
+prints `Integer(42)`. The script and `make` each enter machine code once,
+and the closure enters three times. See [closures and exception handling](docs/cranelift.md#closures).
 
 ### Compile and link an AOT script
 
@@ -111,10 +143,27 @@ target/answer
 The compiler reports the target triple and output path on stderr. Only the
 linked [host](crates/js-engine/examples/aot_host.rs) runs the script and prints
 `Integer(42)`. The object contains the source text for diagnostics and requires
-the matching JustScript runtime. AOT supports single-entry classic scripts
-within the [opcode coverage](docs/cranelift.md#opcode-coverage). Unsupported
-operations fail compilation. See the [AOT guide](docs/aot.md) for the Rust API,
-linking requirements and limitations.
+the matching JustScript runtime. Each object can contain a classic script
+and multiple functions, including recursive functions and object methods.
+Object and array literals, property access, indexed writes, method calls,
+closures and `try`/`catch`/`finally` are supported. Every body must fit
+the [opcode coverage](docs/cranelift.md#opcode-coverage). Unsupported
+operations fail compilation. Regenerate older objects for bytecode format
+20 with the matching runtime. See the [AOT guide](docs/aot.md)
+for the Rust API, linking requirements and limitations.
+
+### Check recursive calls
+
+```bash
+scripts/test-modes.py --fib30
+```
+
+This runs the linked comparisons and adds an optimized run of `fib(30)`.
+All three modes must return `832040`. With first-call JIT compilation, both
+native backends must count one script entry and 2,692,537 calls to `fib`.
+The driver allows 100,000,000 steps for the comparison. For a manual run,
+pass `--max-steps 100000000` to the CLI or linked host. The default budget
+of 10,000,000 is too small for this recursive example.
 
 ### Inspect Cranelift IR
 

@@ -1,7 +1,9 @@
 //! Execution-spanning state for tier selection. A CodeId is meaningful only
 //! inside its owning PersistentVmState. No JS values are cached here.
 
-use crate::{persistent::PersistentVmState, InterpError};
+use crate::{
+    persistent::PersistentVmState, property_ic::PropertyCache, InterpError, PropertyIcStats,
+};
 use js_bytecode::{BytecodeModule, Opcode};
 use js_codegen::{JitCompiler, JitError, JitModule, LowerError};
 use js_runtime::code::CodeId;
@@ -35,10 +37,12 @@ pub struct JitStats {
     pub fallbacks: Vec<(JitFallback, u64)>,
     /// Non-number operations executed by the VM within native invocations.
     pub numeric_slow_paths: u64,
+    pub property_ic: PropertyIcStats,
 }
 
 struct Function {
     stats: JitStats,
+    properties: PropertyCache,
     compiled: Option<Result<Rc<JitModule>, JitFallback>>,
 }
 
@@ -64,7 +68,14 @@ pub(crate) struct JitCache {
 impl PersistentVmState {
     /// Return counters in first-call order. Reading them does not reset heat.
     pub fn jit_stats(&self) -> Vec<JitStats> {
-        self.jit.functions.iter().map(|f| f.stats.clone()).collect()
+        self.jit
+            .functions
+            .iter()
+            .map(|f| JitStats {
+                property_ic: f.properties.stats,
+                ..f.stats.clone()
+            })
+            .collect()
     }
 }
 
@@ -98,7 +109,9 @@ impl JitCache {
                     interpreted_calls: 0,
                     fallbacks: Vec::new(),
                     numeric_slow_paths: 0,
+                    property_ic: PropertyIcStats::default(),
                 },
+                properties: PropertyCache::default(),
                 compiled: None,
             });
             slot
@@ -138,6 +151,10 @@ impl JitCache {
                 Ok(None)
             }
         }
+    }
+
+    pub(crate) fn properties(&mut self, slot: usize) -> &mut PropertyCache {
+        &mut self.functions[slot].properties
     }
 
     pub(crate) fn entered(&mut self, slot: usize) {

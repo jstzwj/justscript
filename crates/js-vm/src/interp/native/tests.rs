@@ -148,3 +148,39 @@ fn conversion_can_reenter_js_and_resume_without_replaying() {
         "reentry must also consume steps"
     );
 }
+
+#[test]
+fn literal_runs_charge_every_pc_before_executing_it() {
+    for budget in 1..16 {
+        let out = run_ir("[{x:1,y:2},{x:3,y:4}][1].x", 0, &[], budget);
+        assert!(
+            matches!(&out.result, Err(InterpError::Internal(e)) if e.contains("budget")),
+            "{out:?}"
+        );
+        assert_eq!(out.scratch.remaining, 0);
+        assert_eq!(u64::from(out.scratch.pc), budget);
+        assert_eq!(out.executed.len() as u64, budget);
+    }
+}
+
+#[test]
+fn exception_continuations_share_the_exact_instruction_budget() {
+    let text = "function f(){try{throw 40}catch(e){return e+2}finally{1}}";
+    let out = run_ir(text, 1, &[], 100);
+    assert_eq!(to_string(out.result.as_ref().unwrap()), "42");
+    let rethrow = run_ir("function f(){try{throw 42}finally{1}}", 1, &[], 100);
+    assert!(matches!(rethrow.result, Err(InterpError::Throw(ref e)) if to_string(e)=="42"));
+    let used = 100 - out.scratch.remaining;
+    for opcode in [Opcode::TryBegin, Opcode::Throw, Opcode::FinallyBegin] {
+        assert_eq!(out.executed.iter().filter(|&&op| op == opcode).count(), 1);
+    }
+    assert_eq!(to_string(&run_ir(text, 1, &[], used).result.unwrap()), "42");
+    for limit in 1..used {
+        let out = run_ir(text, 1, &[], limit);
+        assert!(
+            matches!(&out.result, Err(InterpError::Internal(e)) if e.contains("budget")),
+            "{out:?}"
+        );
+        assert_eq!(out.scratch.remaining, 0);
+    }
+}

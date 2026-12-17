@@ -11,6 +11,8 @@ pub struct Scratch {
     pub remaining: u64,
     pub lhs: f64,
     pub rhs: f64,
+    /// Enter at zero or at a verified continuation. On exit this names the
+    /// last completed or failing instruction (or the fallthrough PC).
     pub pc: u32,
     pub predicate: u32,
     /// Register containing the return value, or UNDEFINED on fallthrough.
@@ -30,6 +32,13 @@ pub enum Status {
     Budget = 3,
     /// Only returned by the operand probe. Retry this instruction in the VM.
     NonNumeric = 4,
+    /// The caller has charged a Call and published its PC. Dispatch the
+    /// callee on the VM stack and re-enter this body at the following PC.
+    Call = 5,
+    /// A completed allocation requests an outer dispatch GC safe point.
+    Poll = 6,
+    /// Dispatch a charged FinallyEnd or AbruptJump outside machine code.
+    Control = 7,
 }
 
 #[repr(u32)]
@@ -41,6 +50,8 @@ pub(crate) enum Request {
     WriteBoolean,
     Truthy,
     Nullish,
+    Property,
+    Literal,
 }
 
 pub type Helper = unsafe extern "C" fn(*mut c_void, *mut Scratch, u32, u32, u32) -> u32;
@@ -50,6 +61,16 @@ pub type Entry = unsafe extern "C" fn(*mut c_void, *mut Scratch, Helper) -> u32;
 /// rooted on the host until the entry returns.
 pub trait Host {
     fn registers(&mut self) -> &mut [Value];
+
+    /// Attempt a guarded load or store. A miss must have no JS side effects.
+    fn try_property(&mut self, _pc: u32) -> bool {
+        false
+    }
+
+    /// Check for a GC safe point once a newly allocated value is rooted.
+    fn poll_after_allocation(&mut self, _count: u32) -> bool {
+        false
+    }
 
     /// Execute one non-control-flow instruction. The budget already includes
     /// this instruction. Synchronize any nested JS calls through `remaining`.
@@ -68,6 +89,9 @@ pub unsafe fn invoke<H: Host>(entry: Entry, host: &mut H, scratch: &mut Scratch)
         0 => Status::Ok,
         1 => Status::Throw,
         3 => Status::Budget,
+        5 => Status::Call,
+        6 => Status::Poll,
+        7 => Status::Control,
         _ => Status::Fault,
     }
 }
@@ -93,6 +117,33 @@ unsafe extern "C" fn helper<H: Host>(
         let (host, s) = unsafe { (&mut *context.cast::<H>(), &mut *scratch) };
         if request == Request::Execute as u32 {
             return host.execute(s.pc, &mut s.remaining);
+        }
+        if request == Request::Property as u32 {
+            if host.try_property(s.pc) {
+                return Status::Ok;
+            }
+            return host.execute(s.pc, &mut s.remaining);
+        }
+        if request == Request::Literal as u32 {
+            // CLIF charged the first PC. Publish and charge each subsequent
+            // PC before effects, including the PC that exhausts the budget.
+            for offset in 0..a {
+                if offset != 0 {
+                    s.pc += 1;
+                    if s.remaining == 0 {
+                        return Status::Budget;
+                    }
+                    s.remaining -= 1;
+                }
+                let status = host.execute(s.pc, &mut s.remaining);
+                if status != Status::Ok {
+                    return status;
+                }
+            }
+            if b != 0 && host.poll_after_allocation(b) {
+                return Status::Poll;
+            }
+            return Status::Ok;
         }
         let regs = host.registers();
         let a = a as usize;

@@ -24,3 +24,8 @@ pub use js_runtime::value::Value;
 
 #[cfg(feature = "jit")]
 pub use js_vm::{JitFallback, JitStats};
+
+#[cfg(any(feature = "jit", feature = "aot"))]
+pub use js_vm::PropertyIcStats;
+#[cfg(feature = "aot")]
+pub use js_vm::AotStats;

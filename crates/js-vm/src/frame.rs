@@ -49,6 +49,18 @@ pub enum FrameCodeSource {
     ModuleGraph,
 }
 
+/// Pending selection or continuation after a call, GC poll or unwind.
+/// No pointer into the VM frame vector survives a call.
+#[cfg(any(feature = "jit", feature = "aot"))]
+pub(crate) enum NativeAction {
+    #[cfg(feature = "jit")]
+    SelectJit,
+    #[cfg(feature = "jit")]
+    ResumeJit(usize, Rc<js_codegen::JitModule>),
+    #[cfg(feature = "aot")]
+    Linked { fresh: bool },
+}
+
 pub struct CallFrame {
     /// Realm Record active while this execution context is on top of the
     /// stack. Every production frame sets it; `None` is retained only for
@@ -92,10 +104,8 @@ pub struct CallFrame {
     /// (0 = top-level `<main>`).
     pub func_index: usize,
     pub pc: usize,
-    /// One-shot tier decision for a freshly prepared script or function.
-    /// A backedge to PC zero must never start another invocation.
-    #[cfg(feature = "jit")]
-    pub(crate) jit_pending: bool,
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    pub(crate) native_action: Option<NativeAction>,
     pub locals: Vec<Cell>,
     /// Original arguments supplied to this invocation.
     pub arguments: Vec<Value>,
@@ -165,6 +175,8 @@ pub struct CallFrame {
     /// `throw` (including generator `.return()` / `.throw()`) hits an active
     /// finally handler. `FinallyEnd` consumes it. `None` = normal completion.
     pub completion: Option<Completion>,
+    /// Original throw site (post-instruction PC) while entering a finalizer.
+    pub(crate) throw_pc: Option<usize>,
     /// Runtime class heritage for derived constructors/methods.
     pub superclass: Option<Value>,
     /// Active method [[HomeObject]]. Arrow functions inherit this slot.
@@ -209,15 +221,7 @@ pub struct CallFrame {
     pub runs_in_global_scope: bool,
 }
 
-/// A live `try` handler: where to go on a caught exception, and the `finally`
-/// to run afterwards (each optional). 阶段 10：`catch_reg` 是 thrown 值的
-/// 落点寄存器（编译期 try 入口水位），异常派发写它后跳 catch_pc。
-#[derive(Clone)]
-pub struct ActiveTry {
-    pub catch_pc: Option<u16>,
-    pub finally_pc: Option<u16>,
-    pub catch_reg: u16,
-}
+pub use js_runtime::value::GeneratorTryState as ActiveTry;
 
 impl CallFrame {
     pub fn new(func_index: usize, span: Span) -> CallFrame {
@@ -239,8 +243,8 @@ impl CallFrame {
             code_source: FrameCodeSource::ModuleGraph,
             func_index,
             pc: 0,
-            #[cfg(feature = "jit")]
-            jit_pending: false,
+            #[cfg(any(feature = "jit", feature = "aot"))]
+            native_action: None,
             locals: Vec::new(),
             arguments: Vec::new(),
             upvalues: std::rc::Rc::new(Vec::new()),
@@ -267,6 +271,7 @@ impl CallFrame {
             generator_resume: None,
             try_stack: Vec::new(),
             completion: None,
+            throw_pc: None,
             superclass: None,
             home_object: None,
             private_brands: HashMap::new(),

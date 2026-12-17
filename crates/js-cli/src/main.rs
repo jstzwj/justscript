@@ -135,9 +135,11 @@ fn main() {
     if cli.jit_stats {
         for f in engine.jit_stats() {
             eprintln!(
-                "jit {:?}/{} {} calls={} compile_attempts={} native={} interpreted={} numeric_slow_paths={} fallbacks={:?}",
+                "jit {:?}/{} {} calls={} compile_attempts={} native={} interpreted={} numeric_slow_paths={} ic_load_hits={} ic_store_hits={} ic_dense_hits={} ic_misses={} ic_fills={} fallbacks={:?}",
                 f.code_id, f.function_index, f.name, f.calls, f.compilation_attempts,
-                f.native_entries, f.interpreted_calls, f.numeric_slow_paths, f.fallbacks,
+                f.native_entries, f.interpreted_calls, f.numeric_slow_paths,
+                f.property_ic.load_hits, f.property_ic.store_hits, f.property_ic.dense_hits,
+                f.property_ic.misses, f.property_ic.fills, f.fallbacks,
             );
         }
     }

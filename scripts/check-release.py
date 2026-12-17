@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-BASE = "624add6cb7e7f9af027468dee004471e78253f9d"
+BASE = "2432cb3e67550ffadf977e3b82dbd5d1013316c3"
 REVISION = Path("test262-revision.txt").read_text().strip()
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
 CLI = TARGET / "debug/justscript"
@@ -62,7 +62,7 @@ def cli(*args, stdin=None):
     return result.stdout, result.stderr
 
 
-def local_checks(folder):
+def local_checks(folder, quick):
     run(folder / "workspace.log", "cargo", "build", "--locked", "--workspace")
     tests = {}
     for name, flags in [("default", []), ("all", ["--all-features"])]:
@@ -89,14 +89,19 @@ def local_checks(folder):
             stdout, stderr = cli("--mode", "jit", "--jit-threshold", "1", "--jit-stats",
                                  "eval", 'function add(a,b){return a+b} add("4",2); add(40,2)')
             require(stdout == "Integer(42)\n" and "native=2 interpreted=0 numeric_slow_paths=1" in stderr
-                    and "opcode: Call" in stderr, f"JIT counters missing in {stderr}")
+                    and "<main> calls=1 compile_attempts=1 native=1 interpreted=0" in stderr, f"JIT counters missing in {stderr}")
+            stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
+                                 "var o={x:40}; for(let i=0;i<2;i++)o.x=o.x+1; o.x")
+            require(stdout == "Integer(42)\n" and
+                    "ic_load_hits=1 ic_store_hits=1 ic_dense_hits=0 ic_misses=3 ic_fills=3" in stderr,
+                    f"Unexpected property cache counts in {stderr}")
     for index, source in enumerate(["40 + 2", "function add(a,b){return a+b}"]):
         log = folder / f"ir-{index}.log"
         run(log, "cargo", "run", "--locked", "-p", "js-codegen", "--features", "ir",
             "--example", "ir", "--", source, str(index))
         require("fadd" in log.read_text(), f"Missing addition in {log}")
     run(folder / "aot.log", "scripts/test-aot.sh")
-    run(folder / "modes.log", "scripts/test-modes.py")
+    run(folder / "modes.log", "scripts/test-modes.py", *([] if quick else ["--fib30"]))
     tests["linked_cases"] = [line for line in (folder / "modes.log").read_text().splitlines()
                              if ", hits=" in line]
     require(tests["linked_cases"], "No linked comparisons ran")
@@ -121,8 +126,11 @@ def summarize(path, backend, total):
         require(all("jit" in row for row in rows if row["outcome"]["status"] in ("pass", "fail")),
                 f"Missing JIT data in {path}")
         stats["jit"] = {k: sum(r[k] for r in counters) for k in
-                        ("native_entries", "interpreted_calls", "numeric_slow_paths", "compilation_attempts")}
+                        ("native_entries", "interpreted_calls", "numeric_slow_paths", "compilation_attempts",
+                         "ic_load_hits", "ic_store_hits", "ic_dense_hits", "ic_misses", "ic_fills")}
         stats["jit"]["variants_with_native_entry"] = sum(r["native_entries"] > 0 for r in counters)
+        stats["jit"]["variants_with_ic_hit"] = sum(
+            r["ic_load_hits"] + r["ic_store_hits"] > 0 for r in counters)
         require(stats["jit"]["native_entries"] > 0, f"No native code ran in {path}")
     # Fingerprint statuses by normalized path and variant, independent of the
     # checkout location and worker completion order.
@@ -151,7 +159,7 @@ def baseline(folder, root):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         run(folder / "clone.log", "git", "clone", "--quiet", "--no-hardlinks", ".", tmp)
         run(folder / "checkout.log", "git", "checkout", "--detach", BASE, cwd=tmp)
-        # The M4 matrix expects Cargo's default target directory.
+        # Build the baseline using Cargo's default target directory.
         env = os.environ.copy()
         env.pop("CARGO_TARGET_DIR", None)
         run(folder / "baseline.log", "scripts/test262-matrix.sh", "all", root,
@@ -190,7 +198,7 @@ def main():
                 f"Expected Test262 at {REVISION} in {root}")
         require(not output("git", "-C", root, "status", "--porcelain", "--", "test", "harness"),
                 "The Test262 checkout has modified tests or harness files")
-    report["tests"] = local_checks(folder)
+    report["tests"] = local_checks(folder, args.quick)
     if not args.quick:
         report.update(baseline=BASE, test262_revision=REVISION)
         report["profiles"] = test262(folder, root)

@@ -283,9 +283,36 @@ pub struct IteratorRecord {
 
 /// Runtime-neutral representation of a VM exception handler.
 #[derive(Clone, Debug)]
-pub struct GeneratorTryState {
-    pub catch_pc: Option<u16>,
-    pub finally_pc: Option<u16>,
-    /// thrown 值的落点寄存器（阶段 10 寄存器机）。
-    pub catch_reg: u16,
+pub enum GeneratorTryState {
+    Handler {
+        catch_pc: Option<u16>,
+        finally_pc: Option<u16>,
+        catch_reg: u16,
+    },
+    /// An abrupt exit discards this record. Normal exit restores it.
+    Finalizer(Option<Box<SavedCompletion>>),
+}
+
+impl GeneratorTryState {
+    pub fn finally_pc(&self) -> Option<u16> {
+        match self {
+            Self::Handler { finally_pc, .. } => *finally_pc,
+            Self::Finalizer(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedCompletion {
+    pub completion: Completion,
+    pub throw_pc: Option<usize>,
+    pub trace: Vec<RuntimeFrame>,
+}
+
+/// One JavaScript stack frame, also retained across a suspended finally.
+#[derive(Clone, Debug)]
+pub struct RuntimeFrame {
+    pub function: String,
+    pub span: js_syntax::Span,
+    pub source: Option<std::sync::Arc<js_syntax::SourceFile>>,
 }

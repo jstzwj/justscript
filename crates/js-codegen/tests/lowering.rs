@@ -43,6 +43,8 @@ fn host_and_explicit_targets_are_real_isas() {
 fn verified_clif_for_real_compiler_output() {
     let target = host_target().unwrap();
     let cases: &[(&str, usize, &[&str])] = &[
+        ("var o={x:1};o.x+=2;o.x", 0, &["call_indirect", "brif"]),
+        ("var a=[1,2];a[0]=a[1];a[0]", 0, &["call_indirect", "brif"]),
         ("40 + 2", 0, &["f64const", "fadd", "call_indirect"]),
         ("function add(a,b){return a+b}", 1, &["fadd"]),
         (
@@ -124,12 +126,12 @@ fn verifier_checks_all_functions_before_lowering() {
 #[test]
 fn unsupported_opcode_retains_function_pc_and_source() {
     let target = host_target().unwrap();
-    let module = compile("function read(obj) {\n  return obj.answer;\n}");
+    let module = compile("function read(obj) {\n  return /x/.test(obj);\n}");
     let err = lower_function(&module, 1, target.as_ref()).unwrap_err();
     let LowerError::Unsupported { site, opcode } = &err else {
         panic!("{err}")
     };
-    assert_eq!(*opcode, Opcode::GetNamedProp);
+    assert_eq!(*opcode, Opcode::NewRegex);
     assert_eq!(site.function, "read");
     let pc = site.pc.unwrap();
     assert_eq!(module.functions[0].code[pc].op, *opcode);
@@ -175,9 +177,9 @@ fn jit_artifacts_own_only_the_selected_verified_entry() {
     use js_codegen::{JitCompiler, JitError};
     let jit = JitCompiler::for_host();
     let mut module = compile("function add(a,b){return a+b} add(40,2)");
-    // The caller's unsupported Call does not prevent independent compilation.
-    assert!(matches!(jit.compile(&module), Err(JitError::Lowering(e))
-        if matches!(*e, LowerError::Unsupported { opcode: Opcode::Call, .. })));
+    let caller = jit.compile(&module).unwrap();
+    assert!(caller.entry(0).is_ok());
+    assert!(caller.entry(1).is_err());
     let add = jit.compile_function(&module, 1).unwrap();
     assert!(add.entry(1).is_ok());
     assert!(add.entry(0).is_err());
@@ -189,4 +191,15 @@ fn jit_artifacts_own_only_the_selected_verified_entry() {
     let main = jit.compile(&compile("40+2")).unwrap();
     assert!(main.entry(0).is_ok());
     assert!(main.entry(1).is_err());
+}
+
+#[test]
+fn large_literal_tables_do_not_emit_a_block_per_bytecode() {
+    let text = format!("var a=[{}];a.length", "{name:'x',rating:2},".repeat(2048));
+    let module = compile(&text);
+    let isa = host_target().unwrap();
+    let f = lower_function(&module, 0, isa.as_ref()).unwrap();
+    assert!(module.main.code.len() > 10_000);
+    let blocks = f.ir.layout.blocks().count();
+    assert!(blocks < 2_000, "unexpected IR growth: {blocks} blocks");
 }
