@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Reproduce the JustScript release checks from the workspace root."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+BASE = "624add6cb7e7f9af027468dee004471e78253f9d"
+REVISION = Path("test262-revision.txt").read_text().strip()
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
+CLI = TARGET / "debug/justscript"
+# A sparse checkout must not turn missing tests into a successful comparison.
+PROFILES = {
+    "language-front-end/front-end": 44475,
+    "language-runtime/runtime": 44475,
+    "built-ins-runtime/runtime": 47031,
+    "annexB/front-end": 1377,
+    "annexB/runtime": 1377,
+    "intl402/runtime": 6682,
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def sources():
+    # Identify the exact candidate even when running before the release commit.
+    digest = hashlib.sha256()
+    files = output("git", "ls-files", "-co", "--exclude-standard", "--",
+                   "Cargo.*", "crates", "scripts", "rust-toolchain.toml", "test262-revision.txt")
+    for name in sorted(files.splitlines()):
+        path = Path(name)
+        if path.is_file():
+            digest.update(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def run(log, *args, **kwargs):
+    print(f"Checking {log.stem}", flush=True)
+    with log.open("w") as stream:
+        result = subprocess.run(args, stdout=stream, stderr=subprocess.STDOUT, **kwargs)
+    require(result.returncode == 0, f"Failed, see {log}")
+
+
+def cli(*args, stdin=None):
+    result = subprocess.run([CLI, *args], text=True, input=stdin, capture_output=True,
+                            check=True, timeout=30)
+    return result.stdout, result.stderr
+
+
+def local_checks(folder):
+    run(folder / "workspace.log", "cargo", "build", "--locked", "--workspace")
+    tests = {}
+    for name, flags in [("default", []), ("all", ["--all-features"])]:
+        log = folder / f"tests-{name}.log"
+        run(log, "cargo", "test", "--locked", "--workspace", *flags)
+        counts = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored", log.read_text())
+        require(counts and any(int(row[0]) for row in counts), f"No tests in {log}")
+        tests[name] = dict(zip(("passed", "failed", "ignored"), [sum(map(int, col)) for col in zip(*counts)]))
+
+    example = folder / "example.js"
+    example.write_text("const double = x => x * 2; double(21)\n")
+    for features in ("", "jit", "aot", "jit,aot"):
+        run(folder / f"cli-{features or 'default'}.log", "cargo", "build", "--locked",
+            "-p", "js-cli", "--features", features)
+        info, _ = cli("info")
+        for backend in ("jit", "aot"):
+            state = "enabled" if backend in features else "disabled"
+            require(f"{backend}: feature {state}" in info, info)
+        require(cli("eval", "40 + 2")[0] == "Integer(42)\n", "eval failed")
+        require(cli("run", example, "--mode", "interpret")[0] == "Integer(42)\n", "run failed")
+        stdout, stderr = cli("repl", stdin="let n = 40\nn + 2\nthrow 1\nn + 3\n")
+        require(stdout == "undefined\n42\n43\n" and "<repl:3>:1:1" in stderr, "REPL failed")
+        if "jit" in features:
+            stdout, stderr = cli("--mode", "jit", "--jit-threshold", "1", "--jit-stats",
+                                 "eval", 'function add(a,b){return a+b} add("4",2); add(40,2)')
+            require(stdout == "Integer(42)\n" and "native=2 interpreted=0 numeric_slow_paths=1" in stderr
+                    and "opcode: Call" in stderr, f"JIT counters missing in {stderr}")
+    for index, source in enumerate(["40 + 2", "function add(a,b){return a+b}"]):
+        log = folder / f"ir-{index}.log"
+        run(log, "cargo", "run", "--locked", "-p", "js-codegen", "--features", "ir",
+            "--example", "ir", "--", source, str(index))
+        require("fadd" in log.read_text(), f"Missing addition in {log}")
+    run(folder / "aot.log", "scripts/test-aot.sh")
+    run(folder / "modes.log", "scripts/test-modes.py")
+    tests["linked_cases"] = [line for line in (folder / "modes.log").read_text().splitlines()
+                             if ", hits=" in line]
+    require(tests["linked_cases"], "No linked comparisons ran")
+    return tests
+
+
+def summarize(path, backend, total):
+    data = json.loads(path.read_text())
+    require(data["test262_revision"] == REVISION, f"Revision mismatch in {path}")
+    phase = "runtime" if path.stem == "runtime" else "parse"
+    require(data["mode"] == phase, f"Wrong phase in {path}")
+    if phase == "runtime" and backend != "baseline":
+        require(data["backend"] == backend, f"Wrong runtime backend in {path}")
+    rows = data["results"]
+    counts = Counter(row["outcome"]["status"] for row in rows)
+    stats = data["stats"]
+    require(len(rows) == stats["total"] == total, f"Missing variants in {path}")
+    require(sum(stats[key] for key in ("pass", "fail", "incomplete", "skip")) == total
+            and all(stats[key] == n for key, n in counts.items()), f"Bad totals in {path}")
+    if backend == "jit":
+        counters = [row["jit"] for row in rows if "jit" in row]
+        require(all("jit" in row for row in rows if row["outcome"]["status"] in ("pass", "fail")),
+                f"Missing JIT data in {path}")
+        stats["jit"] = {k: sum(r[k] for r in counters) for k in
+                        ("native_entries", "interpreted_calls", "numeric_slow_paths", "compilation_attempts")}
+        stats["jit"]["variants_with_native_entry"] = sum(r["native_entries"] > 0 for r in counters)
+        require(stats["jit"]["native_entries"] > 0, f"No native code ran in {path}")
+    # Fingerprint statuses by normalized path and variant, independent of the
+    # checkout location and worker completion order.
+    statuses = sorted((row["path"].split("/test/", 1)[-1], row["variant"], row["outcome"]["status"])
+                      for row in rows)
+    stats["status_sha256"] = hashlib.sha256(json.dumps(statuses).encode()).hexdigest()
+    return stats
+
+
+def check_profiles(folder):
+    results = {}
+    for profile, total in PROFILES.items():
+        relative = profile + ".json"
+        base = folder / "baseline" / relative
+        results[profile] = {"baseline": summarize(base, "baseline", total)}
+        modes = ["interpret", "jit"] if profile.endswith("/runtime") else ["interpret"]
+        for mode in modes:
+            path = folder / mode / relative
+            results[profile][mode] = summarize(path, mode, total)
+            log = folder / f"diff-{profile.replace('/', '-')}-{mode}.log"
+            run(log, sys.executable, "scripts/diff-profile.py", base, path, "--show-flips", "20")
+    return results
+
+
+def baseline(folder, root):
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        run(folder / "clone.log", "git", "clone", "--quiet", "--no-hardlinks", ".", tmp)
+        run(folder / "checkout.log", "git", "checkout", "--detach", BASE, cwd=tmp)
+        # The M4 matrix expects Cargo's default target directory.
+        env = os.environ.copy()
+        env.pop("CARGO_TARGET_DIR", None)
+        run(folder / "baseline.log", "scripts/test262-matrix.sh", "all", root,
+            folder / "baseline", cwd=tmp, env=env)
+
+
+def test262(folder, root):
+    # The baseline has its own checkout and build directory. Keep the two
+    # candidate builds sequential because they share a Cargo output binary.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reference = pool.submit(baseline, folder, root)
+        for mode, profile in [("interpret", "all"), ("jit", "runtime")]:
+            run(folder / f"{mode}.log", "scripts/test262-matrix.sh", profile, root, folder / mode, mode)
+        reference.result()
+    return check_profiles(folder)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--quick", action="store_true", help="skip the full Test262 runs")
+    parser.add_argument("--test262", type=Path, default=Path("test262/test262"))
+    args = parser.parse_args()
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    folder = TARGET / "acceptance" / stamp
+    folder.mkdir(parents=True)
+    print(f"Reports in {folder}", flush=True)
+    report = {"head": output("git", "rev-parse", "HEAD"), "source_sha256": sources(),
+              "utc": stamp, "rustc": output("rustc", "-Vv"), "cargo": output("cargo", "-V"),
+              "platform": output("uname", "-srm"), "quick": args.quick,
+              "cargo_env": {key: os.environ[key] for key in
+                            ("CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG",
+                             "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS") if key in os.environ}}
+    if not args.quick:
+        root = args.test262.resolve()
+        require((root / "test").is_dir() and output("git", "-C", root, "rev-parse", "HEAD") == REVISION,
+                f"Expected Test262 at {REVISION} in {root}")
+        require(not output("git", "-C", root, "status", "--porcelain", "--", "test", "harness"),
+                "The Test262 checkout has modified tests or harness files")
+    report["tests"] = local_checks(folder)
+    if not args.quick:
+        report.update(baseline=BASE, test262_revision=REVISION)
+        report["profiles"] = test262(folder, root)
+    require(sources() == report["source_sha256"], "Sources changed during validation")
+    path = folder / "report.json"
+    path.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"Checks passed. See {path}")
+
+
+if __name__ == "__main__":
+    main()

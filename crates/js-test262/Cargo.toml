@@ -12,6 +12,9 @@ publish = false
 name = "js-test262"
 path = "src/main.rs"
 
+[features]
+jit = ["js-engine/jit"]
+
 [dependencies]
 js-syntax.workspace = true
 js-parser.workspace = true

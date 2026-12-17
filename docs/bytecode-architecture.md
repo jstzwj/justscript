@@ -87,4 +87,6 @@ The [AOT compiler](aot.md) bundles a native script body with the verified
 instructions, constants, binding layout and source locations used by VM
 helpers. The linked runtime restores this data and prepares a fresh script
 frame before calling the body. Unsupported opcodes fail compilation.
-The [Test262 profiles](test262-conformance.md) continue to measure the interpreter.
+The [Test262 profiles](test262-conformance.md) exercise the interpreter and JIT.
+The [linked tests](../scripts/test-modes.py) compare the three backends on
+scripts within the AOT subset.

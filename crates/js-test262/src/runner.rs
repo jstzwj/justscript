@@ -273,6 +273,67 @@ pub enum RuntimeExpect {
     ResolutionThrows(String),
 }
 
+/// Backends that can execute Test262 scripts with the host harness.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeMode {
+    #[default]
+    Interpret,
+    #[cfg(feature = "jit")]
+    Jit,
+}
+
+impl RuntimeMode {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "interpret" => Ok(Self::Interpret),
+            #[cfg(feature = "jit")]
+            "jit" => Ok(Self::Jit),
+            #[cfg(not(feature = "jit"))]
+            "jit" => Err("JIT runner disabled, rebuild js-test262 with --features jit".into()),
+            _ => Err(format!(
+                "unsupported runtime mode {name:?}, expected interpret or jit"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Interpret => "interpret",
+            #[cfg(feature = "jit")]
+            Self::Jit => "jit",
+        }
+    }
+}
+
+/// Totals for one isolated realm, including its Test262 harness scripts.
+#[derive(Clone, Copy, Debug, Default, Serialize, serde::Deserialize)]
+pub struct JitCounts {
+    pub compilation_attempts: u64,
+    pub native_entries: u64,
+    pub interpreted_calls: u64,
+    pub numeric_slow_paths: u64,
+}
+
+impl JitCounts {
+    fn collect(engine: &js_engine::Engine) -> Option<Self> {
+        #[cfg(feature = "jit")]
+        if engine.config().mode == js_engine::ExecutionMode::Jit {
+            let mut counts = Self::default();
+            for f in engine.jit_stats() {
+                counts.compilation_attempts += f.compilation_attempts;
+                counts.native_entries += f.native_entries;
+                counts.interpreted_calls += f.interpreted_calls;
+                counts.numeric_slow_paths += f.numeric_slow_paths;
+            }
+            return Some(counts);
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = engine;
+        None
+    }
+}
+
 /// Aggregated runtime statistics.
 #[derive(Default, Debug, Serialize)]
 pub struct RuntimeStats {
@@ -297,6 +358,8 @@ pub struct RuntimeResult {
     pub features: Vec<String>,
     pub expect: Option<RuntimeExpect>,
     pub outcome: RuntimeOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jit: Option<JitCounts>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -308,8 +371,13 @@ pub enum RuntimeOutcome {
     Skip(String),
 }
 
-fn test262_engine() -> js_engine::Engine {
+fn test262_engine(mode: RuntimeMode) -> js_engine::Engine {
     js_engine::Engine::new(js_engine::EngineConfig {
+        mode: match mode {
+            RuntimeMode::Interpret => js_engine::ExecutionMode::Interpret,
+            #[cfg(feature = "jit")]
+            RuntimeMode::Jit => js_engine::ExecutionMode::Jit,
+        },
         // Legacy URI/Unicode conformance tests deliberately enumerate more
         // than one million scalar values. Keep the VM's deterministic budget,
         // but give the isolated Test262 worker enough room; the parent still
@@ -454,7 +522,7 @@ impl js_engine::ModuleLoader for Test262ModuleLoader {
 /// Walk `root`, execute every runnable test in a **dedicated child process**
 /// (so a single test's crash — stack overflow, OOM, hang — can't take the whole
 /// runner down), and classify each outcome. Tests that are pure front-end cases
-/// (parse/early negatives), async tests, or tests needing unsupported harness
+/// (parse/early negatives) or tests needing unsupported harness
 /// helpers are skipped up front (no child spawned). Module tests execute with
 /// a filesystem-backed host rooted at the test file's directory.
 pub fn run_runtime(root: &Path, test262_root: &Path) -> (Vec<RuntimeResult>, RuntimeStats) {
@@ -472,6 +540,15 @@ pub fn run_runtime_with_jobs(
     root: &Path,
     test262_root: &Path,
     jobs: usize,
+) -> (Vec<RuntimeResult>, RuntimeStats) {
+    run_runtime_with_mode(root, test262_root, jobs, RuntimeMode::Interpret)
+}
+
+pub fn run_runtime_with_mode(
+    root: &Path,
+    test262_root: &Path,
+    jobs: usize,
+    mode: RuntimeMode,
 ) -> (Vec<RuntimeResult>, RuntimeStats) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("js-test262"));
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -495,6 +572,7 @@ pub fn run_runtime_with_jobs(
             Err(_) => {
                 stats.total += 1;
                 results.push(RuntimeResult {
+                    jit: None,
                     path,
                     variant: Variant::Sloppy,
                     features: Vec::new(),
@@ -509,6 +587,7 @@ pub fn run_runtime_with_jobs(
             Err(reason) => {
                 stats.total += 1;
                 results.push(RuntimeResult {
+                    jit: None,
                     path,
                     variant: Variant::Sloppy,
                     features: Vec::new(),
@@ -530,6 +609,7 @@ pub fn run_runtime_with_jobs(
             );
             let result_index = results.len();
             results.push(RuntimeResult {
+                jit: None,
                 path: path.clone(),
                 variant,
                 features: fm.features.clone(),
@@ -543,9 +623,10 @@ pub fn run_runtime_with_jobs(
     }
 
     let outcomes = parallel_map_ordered(&tasks, jobs, |(_, path, variant)| {
-        spawn_execute_one(&exe, &test262_root, path, *variant)
+        spawn_execute_one(&exe, &test262_root, path, *variant, mode)
     });
-    for ((result_index, _, _), outcome) in tasks.into_iter().zip(outcomes) {
+    for ((result_index, _, _), (outcome, jit)) in tasks.into_iter().zip(outcomes) {
+        results[result_index].jit = jit;
         results[result_index].outcome = outcome;
     }
     for result in &results {
@@ -605,7 +686,13 @@ where
 /// Spawn `<exe> execute-one <root> <relpath>` with a per-test timeout, and parse
 /// its single-line outcome. A crash, timeout, or malformed reply is an
 /// `Incomplete` — never a panic in the parent.
-fn spawn_execute_one(exe: &Path, root: &Path, path: &Path, variant: Variant) -> RuntimeOutcome {
+fn spawn_execute_one(
+    exe: &Path,
+    root: &Path,
+    path: &Path,
+    variant: Variant,
+    mode: RuntimeMode,
+) -> (RuntimeOutcome, Option<JitCounts>) {
     let relpath = match path.strip_prefix(root) {
         Ok(r) => r.to_path_buf(),
         Err(_) => path.to_path_buf(),
@@ -615,21 +702,30 @@ fn spawn_execute_one(exe: &Path, root: &Path, path: &Path, variant: Variant) -> 
         .arg(root)
         .arg(&relpath)
         .arg(variant.as_str())
+        .arg("--mode")
+        .arg(mode.name())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         // GC 诊断(JUSTSCRIPT_GC_AUDIT / JUSTSCRIPT_GC_TRACE / GC_DEBUG)时
         // 透传子进程 stderr,否则静音保持输出紧凑。
-        .stderr(if std::env::var_os("JUSTSCRIPT_GC_AUDIT").is_some()
-            || std::env::var_os("JUSTSCRIPT_GC_TRACE").is_some()
-            || std::env::var_os("GC_DEBUG").is_some()
-        {
-            std::process::Stdio::inherit()
-        } else {
-            std::process::Stdio::null()
-        });
+        .stderr(
+            if std::env::var_os("JUSTSCRIPT_GC_AUDIT").is_some()
+                || std::env::var_os("JUSTSCRIPT_GC_TRACE").is_some()
+                || std::env::var_os("GC_DEBUG").is_some()
+            {
+                std::process::Stdio::inherit()
+            } else {
+                std::process::Stdio::null()
+            },
+        );
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return RuntimeOutcome::Incomplete(format!("could not spawn child: {e}")),
+        Err(e) => {
+            return (
+                RuntimeOutcome::Incomplete(format!("could not spawn child: {e}")),
+                None,
+            )
+        }
     };
     // Most tests complete in well under a second, but coercion stress tests in
     // newer proposals deliberately execute thousands of observable conversion
@@ -638,7 +734,27 @@ fn spawn_execute_one(exe: &Path, root: &Path, path: &Path, variant: Variant) -> 
     // killed deterministically.
     const TIMEOUT_SECS: u64 = 60;
     let outcome = wait_with_timeout(child, TIMEOUT_SECS);
-    parse_child_reply(&outcome)
+    let result = parse_child_reply(&outcome);
+    // Keep the original first-line protocol for execute-one users. A JIT
+    // worker also sends a second line containing actual engine counters.
+    if mode != RuntimeMode::Interpret {
+        if let ChildExit::Output(output) = &outcome {
+            let counts = output
+                .lines()
+                .nth(1)
+                .and_then(|line| line.strip_prefix("JIT\t"))
+                .and_then(|json| serde_json::from_str(json).ok());
+            if counts.is_none() && matches!(result, RuntimeOutcome::Pass | RuntimeOutcome::Fail(_))
+            {
+                return (
+                    RuntimeOutcome::Incomplete("missing JIT worker counters".into()),
+                    None,
+                );
+            }
+            return (result, counts);
+        }
+    }
+    (result, None)
 }
 
 /// Wait for a child process, killing it after `secs`. Returns its stdout (if it
@@ -783,7 +899,7 @@ pub fn execute_test_source(
 ) -> RuntimeOutcome {
     let source = variant.source(src);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut engine = test262_engine();
+        let mut engine = test262_engine(RuntimeMode::Interpret);
         if variant != Variant::Raw {
             engine.install_test262_harness();
         }
@@ -818,47 +934,76 @@ pub fn execute_test_file(
     variant: Variant,
     async_test: bool,
 ) -> RuntimeOutcome {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut engine = test262_engine();
-        if variant != Variant::Raw {
-            engine.install_test262_harness();
-        }
-        // Harness includes run as independent Scripts in the same realm, in
-        // order, BEFORE the entry. A failure here is a harness problem, not a
-        // test failure, so it short-circuits to `Incomplete`.
-        for inc in includes {
-            if let js_engine::ExecutionOutcome::Failed(err) = engine.execute(inc) {
-                return Err(format!("harness include failed: {err}"));
+    RuntimeMode::Interpret
+        .execute_file(
+            path,
+            src,
+            includes,
+            native_regexp_utils,
+            expect,
+            variant,
+            async_test,
+        )
+        .0
+}
+
+impl RuntimeMode {
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_file(
+        self,
+        path: &Path,
+        src: &str,
+        includes: &[String],
+        native_regexp_utils: bool,
+        expect: &Option<RuntimeExpect>,
+        variant: Variant,
+        async_test: bool,
+    ) -> (RuntimeOutcome, Option<JitCounts>) {
+        let mut counts = None;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut engine = test262_engine(self);
+            if variant != Variant::Raw {
+                engine.install_test262_harness();
             }
-        }
-        if native_regexp_utils {
-            engine.install_test262_regexp_utils();
-        }
-        let loader = Test262ModuleLoader::new();
-        let execution = if variant == Variant::Module {
-            match engine.run_module(&path.display().to_string(), &loader) {
-                Ok(result) => js_engine::ExecutionOutcome::Completed(result.value),
-                Err(error) => js_engine::ExecutionOutcome::Failed(error),
+            // Harness includes run as independent Scripts in the same realm, in
+            // order, BEFORE the entry. A failure here is a harness problem, not a
+            // test failure, so it short-circuits to `Incomplete`.
+            for inc in includes {
+                if let js_engine::ExecutionOutcome::Failed(err) = engine.execute(inc) {
+                    return Err(format!("harness include failed: {err}"));
+                }
             }
-        } else {
-            engine.execute_script_with_loader(
-                path.display().to_string(),
-                &variant.source(src),
-                &loader,
-            )
+            if native_regexp_utils {
+                engine.install_test262_regexp_utils();
+            }
+            let loader = Test262ModuleLoader::new();
+            let execution = if variant == Variant::Module {
+                match engine.run_module(&path.display().to_string(), &loader) {
+                    Ok(result) => js_engine::ExecutionOutcome::Completed(result.value),
+                    Err(error) => js_engine::ExecutionOutcome::Failed(error),
+                }
+            } else {
+                engine.execute_script_with_loader(
+                    path.display().to_string(),
+                    &variant.source(src),
+                    &loader,
+                )
+            };
+            counts = JitCounts::collect(&engine);
+            Ok((
+                execution,
+                engine.test262_done_called(),
+                engine.test262_done_error(),
+            ))
+        }));
+        let result = match outcome {
+            Ok(Ok((exec, done, done_error))) => {
+                classify_async_outcome(exec, expect, async_test, done, done_error)
+            }
+            Ok(Err(message)) => RuntimeOutcome::Incomplete(message),
+            Err(_) => RuntimeOutcome::Incomplete("engine PANICKED".into()),
         };
-        Ok((
-            execution,
-            engine.test262_done_called(),
-            engine.test262_done_error(),
-        ))
-    }));
-    match outcome {
-        Ok(Ok((exec, done, done_error))) => {
-            classify_async_outcome(exec, expect, async_test, done, done_error)
-        }
-        Ok(Err(message)) => RuntimeOutcome::Incomplete(message),
-        Err(_) => RuntimeOutcome::Incomplete("engine PANICKED".into()),
+        (result, counts)
     }
 }
 

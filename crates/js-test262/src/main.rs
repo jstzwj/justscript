@@ -1,10 +1,11 @@
-//! `js-test262` — parse-phase conformance runner CLI.
+//! `js-test262` — front-end and runtime conformance runner CLI.
 //!
 //! Usage:
 //!   js-test262 run <test262-root> [--dir test/language/asi] [--show-fails N]
+//!   js-test262 execute <test262-root> [--mode interpret|jit]
 //!   js-test262 false-accepts <test262-root>   # list only false-accept bugs
 
-use js_test262::{run, run_runtime_with_jobs, Outcome, TestResult, Variant};
+use js_test262::{run, run_runtime_with_mode, Outcome, RuntimeMode, TestResult, Variant};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,7 +13,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage:\n  {} run <test262-root> [--dir <sub>] [--show-fails <N>] [--list-false-accepts] [--cluster] [--json <path>]\n  {} execute <test262-root> [--dir <sub>] [--jobs <N>] [--show-fails <N>] [--cluster] [--json <path>]\n  {} false-accepts <test262-root>",
+            "usage:\n  {} run <test262-root> [--dir <sub>] [--show-fails <N>] [--list-false-accepts] [--cluster] [--json <path>]\n  {} execute <test262-root> [--dir <sub>] [--jobs <N>] [--mode interpret|jit] [--show-fails <N>] [--cluster] [--json <path>]\n  {} false-accepts <test262-root>",
             args[0], args[0], args[0]
         );
         return ExitCode::from(2);
@@ -20,16 +21,25 @@ fn main() -> ExitCode {
     let cmd = &args[1];
     let root = PathBuf::from(&args[2]);
 
-    // `execute` is the runtime phase — dispatch to a separate path.
-    if cmd == "execute" {
-        return run_execute_mode(&args, &root);
+    // The parent and each isolated worker must select the same backend.
+    if matches!(cmd.as_str(), "execute" | "execute-one") {
+        let mut mode = RuntimeMode::Interpret;
+        if let Some(i) = args.iter().position(|arg| arg == "--mode") {
+            mode = match RuntimeMode::parse(args.get(i + 1).map_or("", String::as_str)) {
+                Ok(mode) => mode,
+                Err(reason) => {
+                    eprintln!("error: {reason}");
+                    return ExitCode::from(2);
+                }
+            };
+        }
+        return if cmd == "execute" {
+            run_execute_mode(&args, &root, mode)
+        } else {
+            run_execute_one(&args, mode)
+        };
     }
 
-    // `execute-one` runs a single test (emitting one outcome line). Invoked by
-    // the parent `execute` mode as an isolated child process per test.
-    if cmd == "execute-one" {
-        return run_execute_one(&args);
-    }
     if cmd != "run" && cmd != "false-accepts" {
         eprintln!("error: unknown command `{cmd}`");
         return ExitCode::from(2);
@@ -180,7 +190,7 @@ fn write_json(path: &str, report: &serde_json::Value) -> std::io::Result<()> {
 /// `execute <root>` — the runtime (execution) conformance phase. Runs each test
 /// under a fresh realm with the test262 harness installed and classifies the
 /// outcome (pass / fail / incomplete / skip).
-fn run_execute_mode(args: &[String], root: &std::path::Path) -> ExitCode {
+fn run_execute_mode(args: &[String], root: &std::path::Path, mode: RuntimeMode) -> ExitCode {
     let mut subdir: Option<String> = None;
     let mut show_fails: usize = 0;
     let mut cluster = false;
@@ -229,7 +239,8 @@ fn run_execute_mode(args: &[String], root: &std::path::Path) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let (results, stats) = run_runtime_with_jobs(&scan_root, &root, jobs);
+    let (results, stats) = run_runtime_with_mode(&scan_root, root, jobs, mode);
+    println!("runtime backend: {}", mode.name());
 
     println!(
         "files: {} | variants: {} | executed: {} | pass: {} | fail: {} | incomplete: {} | skip: {}",
@@ -252,6 +263,7 @@ fn run_execute_mode(args: &[String], root: &std::path::Path) -> ExitCode {
         let report = serde_json::json!({
             "schema": 1,
             "mode": "runtime",
+            "backend": mode,
             "test262_revision": include_str!("../../../test262-revision.txt").trim(),
             "stats": &stats,
             "results": &results,
@@ -359,7 +371,8 @@ fn normalize_runtime_reason(reason: &str) -> String {
 /// `execute-one <root> <relpath>` — child-process entry: read one test, classify
 /// it, run it in-process, and emit a single outcome line on stdout:
 ///   `PASS` | `FAIL\t<reason>` | `INCOMPLETE\t<reason>` | `SKIP\t<reason>`
-fn run_execute_one(args: &[String]) -> ExitCode {
+/// JIT workers append a second line with counters for the whole realm.
+fn run_execute_one(args: &[String], mode: RuntimeMode) -> ExitCode {
     if args.len() < 5 {
         println!("INCOMPLETE\tmissing execute-one variant");
         return ExitCode::SUCCESS;
@@ -417,7 +430,7 @@ fn run_execute_one(args: &[String]) -> ExitCode {
             }
         }
     }
-    let outcome = js_test262::execute_test_file(
+    let (outcome, counts) = mode.execute_file(
         &path,
         &src,
         &includes,
@@ -431,6 +444,9 @@ fn run_execute_one(args: &[String]) -> ExitCode {
         js_test262::RuntimeOutcome::Fail(r) => println!("FAIL\t{}", one_line(&r)),
         js_test262::RuntimeOutcome::Incomplete(r) => println!("INCOMPLETE\t{}", one_line(&r)),
         js_test262::RuntimeOutcome::Skip(r) => println!("SKIP\t{}", r),
+    }
+    if let Some(counts) = counts {
+        println!("JIT\t{}", serde_json::to_string(&counts).unwrap());
     }
     ExitCode::SUCCESS
 }

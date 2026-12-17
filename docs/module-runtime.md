@@ -5,6 +5,16 @@ milestone.
 
 ## Boundaries
 
+| Backend | Static modules | Dynamic `import()` in a classic script |
+| --- | --- | --- |
+| Interpreter | `Engine::run_module` resolves and evaluates the graph with a host loader. | Supply a loader to `run_script_with_loader` or `execute_script_with_loader`. |
+| JIT | The VM runs module bodies and module-defined functions. Script functions remain eligible for compilation. | The importing body falls back on `DynamicImport`. The same loader and Promise jobs resolve its request. |
+| AOT | `emit_object` rejects ES modules. AOT mode returns `EngineError::Module` from `run_module`. | Compilation rejects the opcode. The loader-backed execution APIs return `EngineError::Module` in AOT mode. |
+
+The [mode tests](../crates/js-engine/tests/modes.rs) cover static imports,
+the observable result of a dynamic import, JIT fallback, AOT rejection and
+the source identity of each frame in a cross-file exception.
+
 The implementation follows the same compile-time/runtime separation used by
 the bytecode architecture:
 

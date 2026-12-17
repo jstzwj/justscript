@@ -12,26 +12,40 @@ Annex B and ECMA-402 measure different contracts and have different skip rules.
 | `annexB` | `test/annexB` | front-end and runtime, separately |
 | `intl402` | `test/intl402` | runtime |
 
-Use the complete pinned checkout at `test262/test262`, not the sparse checkout
-at `test262`. Reports are written below `target/test262-results/<profile>/` and
-retain their own mode, Test262 revision, totals, skips and failure details.
-The matrix script builds `js-test262` in release mode once and uses that exact
-binary for every profile; debug-mode timings are not representative of runtime
-performance.
+Use the complete Git checkout at `test262/test262`. The matrix checks
+[the pinned revision](../test262-revision.txt) and requires clean `test` and
+`harness` directories. It builds a release runner once per invocation.
+The [M5 report](release-checks.md) records the latest validated results.
 
 ```bash
 # One profile
 scripts/test262-matrix.sh language-front-end
 
-# Every profile. Runtime profiles are intentionally long-running.
+# Every profile, with the interpreter for the runtime phases
 scripts/test262-matrix.sh all
+
+# Four runtime reports, with JIT enabled in the workers
+scripts/test262-matrix.sh runtime test262/test262 target/test262-jit jit
+
+# Compare the evaluated variants of one profile
+scripts/diff-profile.py target/test262-results/language-runtime/runtime.json \
+  target/test262-jit/language-runtime/runtime.json --show-flips 10
 ```
 
-The `annexB` directory contains `front-end.json` and `runtime.json`; they must
-not be combined into one percentage. The other directories contain the phase
-appropriate `front-end.json` or `runtime.json` report.
+The `annexB` directory keeps `front-end.json` and `runtime.json` separate.
+The other directories contain one report each. The CLI defaults to
+`execute --mode interpret`. Build `js-test262` with `--features jit` for
+`execute --mode jit`. The parent forwards the mode to each fresh worker,
+including the scripts used to install harness helpers. The runtime JSON
+records `backend`, and JIT workers report compilation attempts, native
+entries, interpreted calls and numeric slow paths per variant. A variant
+can contain both native and interpreted calls. A missing worker counter
+record for a judged JIT outcome makes that variant incomplete.
 
-## Current Front-End Snapshot
+The historical snapshots below describe earlier revisions. Use the
+[versioned report](reports/m5.json) for M5 totals and status checksums.
+
+## Historical Front-End Snapshot
 
 Snapshot taken 2026-08-14 at HEAD `9e35541`. Pinned Test262 revision:
 `64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`.
@@ -41,10 +55,9 @@ Snapshot taken 2026-08-14 at HEAD `9e35541`. Pinned Test262 revision:
 | `language-front-end` | 23,711 / 44,475 | 44,475 | 0 | 0 | 0 |
 | `annexB` front-end | 1,086 / 1,377 | 1,166 | 211 | 0 | 0 |
 
-## Current Built-ins Runtime Snapshot
+## Historical Built-ins Runtime Snapshot
 
-The complete pinned `test/built-ins` runtime profile is executed against the
-current engine. The report is kept at
+This run used the pinned `test/built-ins` runtime profile. The report path was
 `target/test262-results/built-ins-runtime/runtime.json`.
 
 | Profile | Files / variants | Executed | Pass | Fail | Incomplete | Skip |
@@ -70,10 +83,9 @@ iteration edge cases remain). The 12 `INCOMPLETE` are all regexp-named-group
 Unicode-escape-in-name gaps (pre-existing, not regressions). Analysis and
 buckets are kept in `docs/built-ins-runtime-baseline.md`.
 
-## Current Language Runtime Snapshot
+## Historical Language Runtime Snapshot
 
-The complete pinned `test/language` runtime profile is executed against the
-current engine. The report is kept at
+This run used the pinned `test/language` runtime profile. The report path was
 `target/test262-results/language-runtime/runtime.json`.
 
 | Profile | Files / variants | Executed | Pass | Fail | Incomplete | Skip |

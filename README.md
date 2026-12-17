@@ -11,7 +11,8 @@ The AOT compiler produces native objects that a Rust host can link and call.
 | `jit` | With the feature enabled, [Cranelift] runs supported scripts and hot functions as native code. Other functions use the interpreter. |
 | `aot` | With the feature enabled, [emits a relocatable object](docs/aot.md) for a supported script without running it. |
 
-See [MILESTONES.md](MILESTONES.md) for the implementation plan and acceptance tests.
+See [MILESTONES.md](MILESTONES.md) for the implementation plan and
+[release checks](docs/release-checks.md) for the verified scope of each backend.
 
 ## Quick start
 
@@ -178,17 +179,24 @@ cargo test --locked --workspace
 cargo test --locked --workspace --all-features
 cargo test --locked -p js-engine --features jit --test jit
 scripts/test-aot.sh
+scripts/test-modes.py
 ```
 
-For Test262, place a complete checkout at `test262/test262` using the revision
-in [test262-revision.txt](test262-revision.txt). With Cargo's default target
-directory, run the language front-end profile as follows.
+Run `scripts/check-release.py --quick` for the workspace tests, CLI build
+matrix, README examples, JIT counters and linked three-mode comparisons.
+The checks use Python 3, Bash, Git and the host Rust linker.
+
+For full release checks, place a complete checkout at `test262/test262` using
+the revision in [test262-revision.txt](test262-revision.txt).
 
 ```bash
 scripts/test262-matrix.sh language-front-end
+scripts/check-release.py
 ```
 
-The runner reports [five separate profiles](docs/test262-conformance.md).
-A front-end result measures parsing and early errors only.
+The [five Test262 profiles](docs/test262-conformance.md) separate front-end
+results from runtime execution. The full command compares the interpreter and
+JIT with a pinned interpreter baseline. AOT coverage comes from explicitly
+linked scripts in the [release report](docs/release-checks.md).
 
 [Cranelift]: https://github.com/bytecodealliance/wasmtime/tree/main/cranelift

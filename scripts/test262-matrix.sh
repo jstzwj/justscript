@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: scripts/test262-matrix.sh <profile|all> [test262-root] [output-dir]
+usage: scripts/test262-matrix.sh <profile|runtime|all> [test262-root] [output-dir] [interpret|jit]
 
 profiles:
   language-front-end  parse + Early Errors for test/language
@@ -11,16 +11,24 @@ profiles:
   built-ins-runtime   execution semantics for test/built-ins
   annexB              separate front-end and runtime Annex B reports
   intl402             ECMA-402 runtime report
+  runtime             all four runtime reports without re-running the parser
 
 Defaults:
   test262-root: test262/test262
-  output-dir:  target/test262-results
+  output-dir:  target/test262-results (target/test262-jit for jit)
+  backend:     interpret
 EOF
 }
 
 profile=${1:-}
 test262_root=${2:-test262/test262}
-output_root=${3:-target/test262-results}
+mode=${4:-interpret}
+features=()
+case "$mode" in
+  interpret) output_root=${3:-target/test262-results} ;;
+  jit) output_root=${3:-target/test262-jit}; features=(--features jit) ;;
+  *) usage >&2; exit 2 ;;
+esac
 
 if [[ -z "$profile" ]]; then
   usage
@@ -30,12 +38,22 @@ if [[ ! -d "$test262_root/test" ]]; then
   echo "error: full Test262 checkout not found at $test262_root" >&2
   exit 2
 fi
+revision=$(<test262-revision.txt)
+if [[ $(git -C "$test262_root" rev-parse HEAD) != "$revision" ]] ||
+   [[ -n $(git -C "$test262_root" status --porcelain -- test harness) ]]; then
+  echo "error: use an unmodified Test262 checkout at $revision" >&2
+  exit 2
+fi
 
 # Runtime profiles execute tens of thousands of variants and deliberately
 # include stress loops. Build once with optimization, then invoke that exact
 # binary so profile timings are not dominated by Rust's debug-mode overhead.
-cargo build --quiet --release -p js-test262
-runner=(target/release/js-test262)
+cargo build --locked --quiet --release -p js-test262 "${features[@]}"
+# A later Cargo invocation may replace the binary for a different feature set.
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cp "${CARGO_TARGET_DIR:-target}/release/js-test262" "$work/js-test262"
+runner=("$work/js-test262")
 
 front_end() {
   local group=$1
@@ -50,7 +68,7 @@ runtime() {
   local group=$1
   local directory=$2
   mkdir -p "$output_root/$group"
-  "${runner[@]}" execute "$test262_root" \
+  "${runner[@]}" execute "$test262_root" --mode "$mode" \
     --dir "$directory" \
     --json "$output_root/$group/runtime.json"
 }
@@ -81,7 +99,12 @@ run_profile() {
   esac
 }
 
-if [[ "$profile" == all ]]; then
+if [[ "$profile" == runtime ]]; then
+  runtime language-runtime test/language
+  runtime built-ins-runtime test/built-ins
+  runtime annexB test/annexB
+  runtime intl402 test/intl402
+elif [[ "$profile" == all ]]; then
   run_profile language-front-end
   run_profile language-runtime
   run_profile built-ins-runtime
