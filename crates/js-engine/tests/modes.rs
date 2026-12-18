@@ -168,7 +168,10 @@ fn static_and_dynamic_imports_share_host_semantics() {
 fn unsupported_bodies_are_interpreted_by_jit_and_rejected_by_aot() {
     use js_bytecode::Opcode;
     for (src, opcode) in [
-        ("function f(){return 42} f(...[])", Opcode::GetIterator),
+        (
+            "function f(){return 42} f(...[])",
+            Opcode::CallWithArgumentList,
+        ),
         ("var x=[42]; /x/.test('x')", Opcode::NewRegex),
         ("try {throw 42} catch (e) {eval('e')}", Opcode::GetName),
     ] {
@@ -335,6 +338,19 @@ fn linked_script_matches_both_vm_modes() {
                 "number:43"
             );
         }
+        if case == "escaped-await" {
+            engine.install_test262_harness();
+            engine.run("$262.gc(); release(2)").unwrap();
+        }
+        if case == "escaped-generator" {
+            // The linked table is gone. The suspended frame must still own
+            // its cells, registers and handler stack across a collection.
+            engine.install_test262_harness();
+            assert_eq!(
+                primitive(&engine.run("$262.gc(); it.next(2).value").unwrap().value),
+                "number:42"
+            );
+        }
         if case == "escaped-closure" {
             // No linked entry pointer is live here. The retained bytecode,
             // lexical cells and source must still be usable in this engine.
@@ -414,5 +430,62 @@ fn nested_finalizers_preserve_completions_across_generator_suspension() {
             format!("{:?}", engine.run(src).unwrap().value),
             "Integer(42)"
         );
+    }
+}
+
+#[test]
+fn independent_await_reactions_survive_gc_and_later_scripts() {
+    for mode in execution_modes() {
+        let mut e = engine(mode);
+        e.install_test262_harness();
+        e.run(
+            r#"
+            var hits=0, release, reject;
+            async function f(p){
+                let o={x:20};
+                try {const n=await p;hits+=n} catch(e) {hits+=e}
+                finally {await 0;hits+=o.x}
+            }
+            f(new Promise(r=>release=r))
+        "#,
+        )
+        .unwrap();
+        e.run("f(new Promise((_,r)=>reject=r));$262.gc()").unwrap();
+        e.run("reject(1)").unwrap();
+        assert_eq!(format!("{:?}", e.run("hits").unwrap().value), "Integer(21)");
+        e.run("$262.gc();release(1);release(99)").unwrap();
+        assert_eq!(format!("{:?}", e.run("hits").unwrap().value), "Integer(42)");
+        #[cfg(feature = "jit")]
+        if mode == ExecutionMode::Jit {
+            let f = e.jit_stats().into_iter().find(|s| s.name == "f").unwrap();
+            assert_eq!(
+                (
+                    f.native_entries,
+                    f.compilation_attempts,
+                    f.property_ic.load_hits
+                ),
+                (2, 1, 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn async_generator_queue_can_outlive_the_creating_script() {
+    for mode in execution_modes() {
+        let mut e = engine(mode);
+        e.install_test262_harness();
+        e.run(
+            r#"
+            var hits=0, release;
+            async function* g(){yield new Promise(r=>release=r);return 2}
+            var it=g();
+            it.next().then(r=>hits=r.value);
+            it.next().then(r=>hits+=r.value);
+        "#,
+        )
+        .unwrap();
+        e.run("$262.gc();release(40)").unwrap();
+        assert_eq!(format!("{:?}", e.run("hits").unwrap().value), "Integer(42)");
     }
 }

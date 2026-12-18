@@ -222,6 +222,9 @@ impl Trace for PromiseReaction {
     fn trace(&self, v: &mut dyn Visitor) {
         v.visit_opt_value(&self.on_fulfilled);
         v.visit_opt_value(&self.on_rejected);
+        if let Some(continuation) = &self.continuation {
+            continuation.trace(v);
+        }
         v.visit_object(&self.result);
         if let Some(capability) = &self.capability {
             v.visit_object(&capability.promise);

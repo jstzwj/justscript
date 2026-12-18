@@ -145,10 +145,43 @@ fn rejects_invalid_targets_bytecode_and_unsupported_script_bodies() {
         matches!(compiler.compile(&compile("var a = /abc/;")), Err(AotError::Lowering(e))
         if matches!(*e, LowerError::Unsupported{ opcode: Opcode::NewRegex, .. }))
     );
+    let mut script = compile("function* iter(){yield 42}");
+    script.functions[0].is_generator = false;
     assert!(matches!(
-        compiler.compile(&compile("function* iter(){yield 42}")),
-        Err(AotError::Unsupported(_))
+        compiler.compile(&script),
+        Err(AotError::Lowering(e)) if matches!(*e, LowerError::InvalidBytecode { .. })
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resumable_image_checks_function_kind_and_body_entry() {
+    let bytes = emit("async function* g(a=1){yield await a; return 42}");
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    let image = object.symbol_by_name("justscript_script").unwrap();
+    let data = object
+        .section_by_index(image.section_index().unwrap())
+        .unwrap()
+        .data_range(image.address(), image.size())
+        .unwrap()
+        .unwrap();
+    let module = decode_script(data).unwrap();
+    let func = &module.functions[0];
+    assert!(func.is_async && func.is_generator && func.prologue_end > 0);
+    let original: serde_json::Value = serde_json::from_slice(data).unwrap();
+    for (field, bad) in [
+        ("generator", false.into()),
+        ("asynchronous", false.into()),
+        ("prologue_end", u32::MAX.into()),
+        ("prologue_end", (func.code.len() - 1).into()),
+    ] {
+        let mut invalid = original.clone();
+        invalid["functions"][0][field] = bad;
+        assert!(
+            decode_script(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+            "{field}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

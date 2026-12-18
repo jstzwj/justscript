@@ -41,6 +41,12 @@ struct Body {
     strict: bool,
     arrow: bool,
     #[serde(default)]
+    generator: bool,
+    #[serde(default)]
+    asynchronous: bool,
+    #[serde(default)]
+    prologue_end: u32,
+    #[serde(default)]
     method: bool,
     #[serde(default)]
     refs: u16,
@@ -66,9 +72,9 @@ struct Body {
 
 impl Body {
     fn encode(f: &BytecodeFunction) -> Result<Self, AotError> {
-        if f.is_async || f.is_generator || f.is_class_constructor {
+        if f.is_class_constructor {
             return Err(AotError::Unsupported(format!(
-                "expected an ordinary function, found {}",
+                "unsupported class constructor {}",
                 f.name
             )));
         }
@@ -79,6 +85,9 @@ impl Body {
             span: (f.span.start.0, f.span.end.0),
             strict: f.is_strict,
             arrow: f.is_arrow,
+            generator: f.is_generator,
+            asynchronous: f.is_async,
+            prologue_end: f.prologue_end,
             method: f.is_method,
             refs: f.ref_count,
             captures: f.upvalues.clone(),
@@ -104,7 +113,11 @@ impl Body {
     }
 
     fn decode(self, main: bool) -> Result<BytecodeFunction, AotError> {
-        if (main && (self.params != 0 || !self.captures.is_empty()))
+        if (main
+            && (self.generator
+                || self.asynchronous
+                || self.params != 0
+                || !self.captures.is_empty()))
             || self.length > self.params
             || [self.arguments_slot, self.name_slot]
                 .into_iter()
@@ -118,6 +131,9 @@ impl Body {
         f.is_strict = self.strict;
         f.is_script_main = main;
         f.is_arrow = self.arrow;
+        f.is_generator = self.generator;
+        f.is_async = self.asynchronous;
+        f.prologue_end = self.prologue_end;
         f.is_method = self.method;
         f.ref_count = self.refs;
         f.upvalues = self.captures;
@@ -158,6 +174,8 @@ fn validate_declarations(declarations: &[(String, u32)], count: usize) -> Result
 
 pub(super) fn encode(module: &BytecodeModule) -> Result<Vec<u8>, AotError> {
     if module.is_module
+        || module.main.is_async
+        || module.main.is_generator
         || !module.main.upvalues.is_empty()
         || module.main.param_count != 0
         || !module.eval_function_initializers.is_empty()

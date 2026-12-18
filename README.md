@@ -88,7 +88,8 @@ Generated code resumes after the call, including when the callee ran in the
 interpreter.
 
 With `--mode jit`, `run`, `eval` and `repl` try to compile each script entry
-immediately. Ordinary functions warm up for 15 calls and compile on call 16.
+immediately. Ordinary and async functions compile on call 16 by default.
+A generator counts once when its body starts on the first `.next()`.
 Use `--jit-threshold 1` to compile on the first call. Repeated calls share
 code and counters within one engine, including across REPL submissions.
 Rust hosts can set `EngineConfig::jit_threshold` and read `Engine::jit_stats()`.
@@ -128,6 +129,31 @@ The finally advances the cell to 43 and completes normally, so the script
 prints `Integer(42)`. The script and `make` each enter machine code once,
 and the closure enters three times. See [closures and exception handling](docs/cranelift.md#closures).
 
+### Resume a generator or an async function
+
+```bash
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'function* values(){yield 1;yield* [20,21]}
+   var sum=0;for(const n of values()) sum+=n;sum'
+```
+
+This prints `Integer(42)`. The script and `values` each enter native code
+once. Each yield saves the current execution state in the VM. The next
+iteration resumes the same invocation.
+
+An async function can wait for a Promise that settles in a later REPL
+entry. The engine drains queued jobs after computing each script result.
+The following example prints `0`, `0`, then `42`.
+
+```bash
+printf '%s\n' \
+  'var hits=0,release;async function f(){let x=40;hits=x+await new Promise(r=>release=r)} f();0' \
+  'release(2);0' 'hits' | target/debug/justscript --mode jit --jit-threshold 1 repl
+```
+
+See [suspension and resumption](docs/cranelift.md#suspension-and-resumption)
+for `for await...of`, async generators, exceptions and code lifetime.
+
 ### Compile and link an AOT script
 
 Run these commands from the workspace root on a host with Bash and a native linker.
@@ -146,7 +172,8 @@ linked [host](crates/js-engine/examples/aot_host.rs) runs the script and prints
 the matching JustScript runtime. Each object can contain a classic script
 and multiple functions, including recursive functions and object methods.
 Object and array literals, property access, indexed writes, method calls,
-closures and `try`/`catch`/`finally` are supported. Every body must fit
+closures, `try`/`catch`/`finally`, sync and async iteration, generators and
+async functions are supported. Every body must fit
 the [opcode coverage](docs/cranelift.md#opcode-coverage). Unsupported
 operations fail compilation. Regenerate older objects for bytecode format
 20 with the matching runtime. See the [AOT guide](docs/aot.md)

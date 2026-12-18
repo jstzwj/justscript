@@ -126,7 +126,7 @@ impl Builtin {
                 // AFS WRAPPER — its `async_from_sync` slot restores the sync
                 // iterator as the original Value, preserving a generator's
                 // ValueData::Generator identity), then rethrow the reason so
-                // the chained `then` rejects with it.
+                // the same reaction rejects its result promise.
                 let sync_iterator = _f
                     .bound_object
                     .clone()
@@ -137,8 +137,7 @@ impl Builtin {
                     crate::builtins::afs_close_sync_iterator(interp, module, iterator);
                 }
                 let reason = args.into_iter().next().unwrap_or_else(Value::undefined);
-                let rejection = promise_rejected(interp, reason);
-                return Ok(NativeResult::Value(rejection));
+                return Err(InterpError::Throw(reason));
             }
             ASYNC_GEN_AWAIT_RETURN_HANDLER => {
                 // bound_object carries the request promise; the argument is

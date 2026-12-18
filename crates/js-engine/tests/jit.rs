@@ -238,8 +238,9 @@ fn constructors_and_suspended_functions_keep_vm_semantics() {
     assert_eq!(f.fallbacks, [(JitFallback::Constructor, 1)]);
     assert_eq!((f.calls, f.heat), (2, 1));
     assert_eq!(f.native_entries, 1);
-    assert_eq!(stat(&engine, "a").fallbacks, [(JitFallback::Async, 1)]);
-    assert_eq!(stat(&engine, "g").fallbacks, [(JitFallback::Generator, 1)]);
+    for name in ["a", "g"] {
+        assert_eq!(stat(&engine, name).native_entries, 1);
+    }
 }
 
 #[test]
@@ -778,4 +779,93 @@ fn closure_creation_polls_for_gc_and_resumes_in_machine_code() {
     assert_eq!(number(&mut engine, src), 3999.0);
     assert_eq!(stat(&engine, "make").native_entries, 1);
     assert!(engine.jit_stats().iter().all(|f| f.interpreted_calls == 0));
+}
+
+#[test]
+fn generator_tier_is_selected_once_on_first_next() {
+    let mut engine = jit(2);
+    let src = r#"
+        function* g(o){ for(let i=0;i<3;i++) yield o.x }
+        var cold=g({x:20}), hot=g({x:21}), unused=g({x:0});
+        cold.next(); hot.next(); cold.next(); hot.next(); 42
+    "#;
+    assert_eq!(number(&mut engine, src), 42.0);
+    let g = stat(&engine, "g");
+    assert_eq!((g.calls, g.heat, g.native_entries), (2, 2, 1));
+    assert_eq!(g.fallbacks, [(JitFallback::Cold, 1)]);
+    assert_eq!((g.property_ic.misses, g.property_ic.load_hits), (1, 1));
+    engine.install_test262_harness();
+    assert_eq!(
+        number(
+            &mut engine,
+            "$262.gc(); cold.next().value+hot.next().value+1"
+        ),
+        42.0
+    );
+    let g = stat(&engine, "g");
+    assert_eq!(
+        (
+            g.compilation_attempts,
+            g.native_entries,
+            g.property_ic.load_hits
+        ),
+        (1, 1, 2)
+    );
+}
+
+#[test]
+fn resuming_a_generator_does_not_recharge_yield() {
+    let src = "function* g(){return (yield 40)+2} var it=g();it.next();it.next(40).value";
+    let code = jit(1).compile(src).unwrap().bytecode;
+    let len = code.functions[0]
+        .code
+        .iter()
+        .position(|i| i.op == Opcode::Return)
+        .unwrap()
+        + 1;
+    let steps = (code.main.code.len() + len) as u64;
+    for threshold in [1, 100] {
+        for limit in [steps, steps - 1] {
+            let mut engine = Engine::new(EngineConfig {
+                mode: ExecutionMode::Jit,
+                jit_threshold: threshold,
+                max_steps: limit,
+                ..Default::default()
+            });
+            if limit == steps {
+                assert_eq!(number(&mut engine, src), 42.0);
+            } else {
+                assert!(
+                    matches!(engine.run(src), Err(EngineError::Fault(e)) if e.message.contains("budget"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_resumable_bodies_fall_back_before_effects() {
+    let mut engine = jit(1);
+    let src = r#"
+        var hits=0;
+        async function a(){hits++;await 0;/x/;hits++}
+        function* g(){hits++;yield 39;/x/;hits++}
+        var it=g();a();var x=it.next().value;it.next();x+hits
+    "#;
+    assert_eq!(number(&mut engine, src), 42.0);
+    assert_eq!(number(&mut engine, "hits"), 4.0);
+    for name in ["g", "a"] {
+        let f = stat(&engine, name);
+        assert_eq!((f.calls, f.interpreted_calls, f.native_entries), (1, 1, 0));
+        assert!(matches!(
+            f.fallbacks[..],
+            [(
+                JitFallback::Unsupported {
+                    opcode: Opcode::NewRegex,
+                    ..
+                },
+                1
+            )]
+        ));
+    }
 }

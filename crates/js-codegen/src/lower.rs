@@ -23,14 +23,55 @@ pub enum Support {
 pub fn support(op: Opcode) -> Support {
     use Opcode::*;
     match op {
-        Nop | Call | CallMethod | LdaConst | Add | Sub | Mul | Div | Neg | Pos | Inc | Dec
-        | ToNumeric | Eq | StrictEq | Lt | Le | Gt | Ge | Jump | JumpIfTrue | JumpIfFalse
-        | JumpIfNullish | Return | FinallyEnd | AbruptJump => Support::Native,
+        Nop
+        | Call
+        | CallMethod
+        | LdaConst
+        | Add
+        | Sub
+        | Mul
+        | Div
+        | Neg
+        | Pos
+        | Inc
+        | Dec
+        | ToNumeric
+        | Eq
+        | StrictEq
+        | Lt
+        | Le
+        | Gt
+        | Ge
+        | Jump
+        | JumpIfTrue
+        | JumpIfFalse
+        | JumpIfNullish
+        | Return
+        | FinallyEnd
+        | AbruptJump
+        | Yield
+        | YieldStar
+        | Await
+        | AsyncGeneratorAwaitReturn
+        | AsyncIterClose => Support::Native,
 
         GetNamedProp | SetNamedProp | SetNamedPropStrict | GetProp | SetProp | SetPropStrict
         | GetMemberRef => Support::Cached,
 
-        LdaUpvalue
+        GetIterator
+        | IterNext
+        | IterStep
+        | IterValue
+        | IterCollect
+        | IterClose
+        | GetAsyncIterator
+        | AsyncIterNext
+        | AsyncIterComplete
+        | AsyncIterValue
+        | RequireObjectCoercible
+        | ObjectKeys
+        | LdaRestArgs
+        | LdaUpvalue
         | StaUpvalue
         | InitUpvalue
         | TryBegin

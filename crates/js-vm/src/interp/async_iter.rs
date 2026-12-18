@@ -1326,7 +1326,7 @@ impl Interpreter {
     /// Suspend the active frame awaiting `value` through the Promise job queue,
     /// exactly like the `Await` opcode: `value` is wrapped via
     /// `PromiseResolve` (which observes `value.constructor`), the frame is
-    /// parked under `await_id`, and a reaction is registered that resumes it.
+    /// held by a single-use reaction on that promise.
     /// On fulfil the resolved value is pushed back when `push_result`; a
     /// rejection is injected per `site` (a throw at the await site for
     /// [`AsyncAwaitSite::Plain`]; completion-precedence routing for
@@ -1371,8 +1371,6 @@ impl Interpreter {
             .ok_or_else(|| {
                 InterpError::Internal("await executed outside an async function".into())
             })?;
-        let await_id = self.next_async_continuation;
-        self.next_async_continuation += 1;
         // 交付落点：被弹 async 帧自身的 ret_dst。bytecode 直调语境是 caller
         // Call 指令的 a 槽；call_value/invoke(MAX) 驱动语境（native 回调内部
         // 再入，如 Function.prototype.call 驱动 async fn）是 MAX → 写 scratch
@@ -1386,16 +1384,8 @@ impl Interpreter {
             .map(|f| f.ret_dst)
             .unwrap_or(u16::MAX);
         let frame = self.pop_frame().expect("awaiting frame");
-        self.suspended_async.insert(
-            await_id,
-            AsyncContinuation {
-                frame,
-                push_result,
-                dispose: None,
-                site,
-            },
-        );
-        crate::builtins::register_await_reaction(self, &awaited, await_id)?;
+        let task = AwaitTask::frame(frame, push_result, None, site);
+        crate::builtins::register_await_reaction(self, &awaited, task.reaction())?;
         self.deliver_caller_value(dst, Value::object(result_promise));
         Ok(Step::More)
     }
@@ -1648,30 +1638,30 @@ impl Interpreter {
         Ok(())
     }
 
-    pub(crate) fn resume_async_continuation(
+    pub(super) fn resume_async_continuation(
         &mut self,
         modules: &BytecodeGraph<'_>,
-        await_id: u64,
+        task: AwaitTask,
         argument: Value,
         rejected: bool,
     ) -> Result<(), InterpError> {
-        // An async-generator await reaction: dispatch on the recorded await-site.
-        if let Some(continuation) = self.suspended_async_generators.remove(&await_id) {
-            return self.resume_async_generator_await(
-                modules,
-                continuation.generator,
-                argument,
-                rejected,
-            );
-        }
-
-        let continuation = self.suspended_async.remove(&await_id).ok_or_else(|| {
-            InterpError::Internal(format!("missing async continuation {await_id}"))
-        })?;
+        let continuation = match task {
+            AwaitTask::Generator(generator) => {
+                return self.resume_async_generator_await(modules, generator, argument, rejected);
+            }
+            AwaitTask::Frame(continuation) => *continuation,
+        };
         let target_depth = self.frames.len();
         let push_result = continuation.push_result;
-        let site = continuation.site.clone();
+        let site = continuation.site;
         let mut frame = continuation.frame;
+        if let Some(instance) = frame.module_instance {
+            frame.graph_slot = self.slot_for(instance);
+        }
+        #[cfg(any(feature = "jit", feature = "aot"))]
+        if continuation.resume_native {
+            frame.native_action = self.resume_native_action(&frame);
+        }
         // Await 恢复值落 r[code[pc-1].a]（挂起时 pc 已前进；DisposeResources
         // 重放不读值——dst 写入无害）。
         if !rejected && push_result {

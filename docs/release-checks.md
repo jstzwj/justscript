@@ -1,19 +1,18 @@
-# M8 release checks
+# M9 release checks
 
-The M8 checks cover closures, exception handling, GC roots,
-property inline caches and prior backend behavior on x86-64 Linux with Rust
-1.102.0-nightly. The [M8 report](reports/m8.json) records the candidate source digest, Git
-HEAD, tool versions, platform, build settings and per-profile results.
-The reference is the M5 interpreter at
-`2432cb3e67550ffadf977e3b82dbd5d1013316c3`. The working tree at validation time
-is identified by `source_sha256`. The [M7](reports/m7.json) and [M6](reports/m6.json) reports
-use the same M5 reference. The [M5 report](reports/m5.json) preserves
-the earlier comparison against M4.
+M9 covers iterators, generators, async functions, suspension and resumption
+on x86-64 Linux with Rust 1.102.0-nightly. The [M9 report](reports/m9.json)
+records the candidate source digest, Git HEAD, tool versions, build
+settings and per-profile results. The reference is the M8 interpreter at
+`e627143c00be7a78178103cba8249177676e5530`. The candidate working tree
+is identified by `source_sha256`. The [M8](reports/m8.json),
+[M7](reports/m7.json) and [M6](reports/m6.json) reports used the M5
+interpreter. The [M5 report](reports/m5.json) compared against M4.
 
 ## Reproduce the checks
 
 Run from the workspace root with the repository's Rust toolchain, Git, Bash,
-Python 3 and the host linker. The quick check includes 62 linked comparisons
+Python 3 and the host linker. The quick check includes 87 linked comparisons
 through `fib(10)` and needs no Test262 data. To include `fib(30)` without
 running Test262, invoke `scripts/test-modes.py --fib30` separately.
 
@@ -21,7 +20,7 @@ running Test262, invoke `scripts/test-modes.py --fib30` separately.
 scripts/check-release.py --quick
 ```
 
-The full check also needs the M5 commit in the local Git history and a complete
+The full check also needs the M8 commit in the local Git history and a complete
 Test262 checkout. To set up an empty checkout location and run it, use
 
 ```bash
@@ -43,15 +42,15 @@ packages.
 
 | Check | Result |
 | --- | --- |
-| Default workspace | 1,420 passed, 0 failed, 1 ignored |
-| All features | 1,484 passed, 0 failed, 1 ignored |
+| Default workspace | 1,422 passed, 0 failed, 1 ignored |
+| All features | 1,490 passed, 0 failed, 1 ignored |
 | CLI | Default, JIT, AOT and combined builds passed. Verified backend info, file evaluation, inline evaluation, REPL recovery and both IR examples. |
 | JIT | The README example compiled `add` once and entered it twice. String addition used one VM slow path. The calling script entered native code once. |
 | Linked AOT | The Rust host ran after the source file was removed. It returned 42 and preserved exception and budget diagnostics. |
-| Three modes | 63 linked cases matched their expected completion or exception and the final global state in all three modes. |
+| Three modes | 88 linked cases matched their expected completion or exception and the final global state in all three modes. |
 
 The existing ignored test is `verify::disasm_probe::dump`.
-The following additional optimized test run passed 35 JIT tests, six
+The following additional optimized test run passed 38 JIT tests, eight
 engine mode tests and the isolated worker protocol test.
 
 ```bash
@@ -84,13 +83,80 @@ reads the global counter in the same realm, even after an exception.
   the exception frame in `math.js:2:9` and caller in `caller.js:2:1`.
 - A call with spread arguments, a regular expression literal and a direct eval in catch
   produce whole-script fallback in JIT and explicit compile errors in AOT.
-  The tests check `GetIterator`, `NewRegex` and `GetName` independently. See
+  The tests check `CallWithArgumentList`, `NewRegex` and `GetName` independently. See
   [opcode coverage](cranelift.md#opcode-coverage) and
   [module support](module-runtime.md#boundaries).
 
+### Iterators and resumable functions
+
+The [linked driver](../scripts/test-modes.py) adds 25 scripts. Each checks
+the script result, final global state and per-body native entry counts.
+Async scripts distinguish the synchronous completion from effects observed
+after the job queue drains. Both native backends also compare per-body
+property cache statistics.
+
+| Test group | Observations |
+| --- | --- |
+| Iteration | `for...of` closed a custom iterator exactly once on break. A throwing close preserved the original body throw. Destructuring skipped an element and collected the rest. |
+| Generator calls | Default arguments ran at creation. Invalid destructuring threw synchronously. Both scripts left the generator body entry count at zero. |
+| Generator requests | `.next(value)`, `.throw()`, `.return()` across a yielding finally and delegated `yield*` returned the expected values. |
+| Promise jobs | Await preserved captured cells, the order of effects, rejections and a return pending through an async finally. |
+| Async iteration | Checks included wrapped sync iterators, rejection cleanup, asynchronous close, delegation and two outstanding async-generator requests. |
+| Native resumption | Three visits to the same load after yields or awaits gave one IC miss, one fill and two hits per script. Each body entered once. |
+| Escaping state | A later script forced GC and resumed an escaped generator or settled a pending Promise. Both reached 42 after the linked invocation had ended. |
+
+The [JIT tests](../crates/js-engine/tests/jit.rs) distinguish cold and hot
+instances of one generator and check the last successful step budget.
+An unsupported instruction after a suspension forces fallback before any
+body effects. [Engine tests](../crates/js-engine/tests/modes.rs) settle
+independent awaits in reverse order across scripts and GC, and exercise a
+queued async-generator request. [AOT tests](../crates/js-codegen/tests/aot.rs)
+reject inconsistent function kinds and invalid generator entry PCs.
+
+#### Suspension lifetime stress check
+
+A local release CLI and the debug linked host ran the following script with
+`JUSTSCRIPT_GC_AUDIT=strict` and `JUSTSCRIPT_GC_TRACE=1`. The JIT threshold
+was one. All modes returned `7200060001` after one minor collection. JIT
+and linked AOT each counted one script and one generator activation,
+239,998 load hits, 119,999 store hits, three misses and three fills.
+
+```js
+function* stream(n) {
+    let box = {x:1};
+    try {
+        for (let i=0; i<n; ++i) {
+            yield box.x;
+            box.x++;
+        }
+    } finally {
+        closed++;
+    }
+}
+var closed=0, sum=0;
+for (let n of stream(120000)) sum+=n;
+sum+closed
+```
+
+In each release CLI run the strict audit found two stack slots pointing
+to one unmarked `ObjectData`. In debugger runs of the same release binary,
+the reported address in each process already contained that object type
+when `start_module_in_graph` began, before the first generator activation.
+The linked run reported none. Strict mode leaves these objects unmarked.
+
+Another check suspended an async function on an unsettled Promise, allocated
+120,000 objects in the next REPL entry and resolved the Promise in a third.
+Both interpreter and JIT runs crossed a minor collection and returned 42.
+A debug host used `WeakRef` and explicit major collections in both modes.
+An object remained reachable while a suspended generator or a pending
+Promise reaction needed it. After completion it became unreachable. The
+same was true after dropping the last resolver of an unsettled Promise.
+The debug audit also reported stack-only candidates. The observations
+establish the tested lifetimes but leave general GC root completeness open.
+
 ### Closures and exception handling
 
-The [linked driver](../scripts/test-modes.py) adds 21 scripts for M8.
+The [linked driver](../scripts/test-modes.py) includes 21 scripts from M8.
 Each uses independently specified results, side effects and native entry
 counts. A resumed body must keep its original count, even when a
 `continue` targets PC zero. Both compiled backends also agree on the
@@ -115,7 +181,7 @@ Objects from M7 require recompilation for [format 20](aot.md#runtime-contract).
 
 #### Closure lifetime stress check
 
-A separate local check ran the script below with a 30,000,000-step budget,
+An M8 local check ran the script below with a 30,000,000-step budget,
 `JUSTSCRIPT_GC_AUDIT=strict` and `JUSTSCRIPT_GC_TRACE=1`. The release CLI
 used the interpreter and first-call JIT. The linked AOT host used a debug
 build. Each returned 239999 after six minor collections. JIT and AOT both
@@ -298,29 +364,35 @@ produces a fault. Use the [object API](aot.md#rust-api) for compilation.
 ## Test262 regression results
 
 The [fixed revision](../test262-revision.txt) is
-`64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`. The following counts were the
-same for the M5 baseline and the M6, M7 and M8 interpreters. The four runtime rows were
-also unchanged in JIT mode.
+`64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`. The table shows M9 results.
+The interpreter and JIT agreed on every runtime status. The two front-end
+profiles use the parser and early error checker.
 
 | Profile and phase | Variants | Pass | Fail | Incomplete | Skip |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Language front-end | 44,475 | 44,475 | 0 | 0 | 0 |
-| Language runtime | 44,475 | 36,120 | 2 | 0 | 8,353 |
+| Language runtime | 44,475 | 36,122 | 0 | 0 | 8,353 |
 | Built-ins runtime | 47,031 | 46,068 | 157 | 10 | 796 |
 | Annex B front-end | 1,377 | 1,377 | 0 | 0 | 0 |
 | Annex B runtime | 1,377 | 761 | 516 | 0 | 100 |
 | Intl402 runtime | 6,682 | 3,334 | 2,998 | 0 | 350 |
 
 [The comparison](../scripts/diff-profile.py) keys each row by normalized
-path and variant. All 99,565 runtime variant statuses matched the baseline
-for each backend. The release gate rejects any pass becoming a failure,
+path and variant. Of 99,565 runtime variants, 99,563 matched the M8
+baseline and two switched from fail to pass in both modes. Both front-end
+profiles retained the baseline statuses. The release gate rejects any pass becoming a failure,
 incomplete or skip, any lost or duplicated row, wrong revision, wrong
-backend or missing profile coverage. The prior failures, incomplete tests
-and skips remain visible. This check measures regressions in the
+backend or missing profile coverage. This check measures regressions in the
 [five separate profiles](test262-conformance.md).
 
-The two language failures are the strict and sloppy variants of
+M9 fixed the strict and sloppy variants of
 [`ticks-with-sync-iter-resolved-promise-and-constructor-lookup.js`](https://github.com/tc39/test262/blob/64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1/test/language/statements/for-await-of/ticks-with-sync-iter-resolved-promise-and-constructor-lookup.js).
+The sync iterator adapter now attaches both handlers in one
+`PerformPromiseThen` operation. The extra microtask previously allowed a
+third tick to run before the first loop iteration. In a separate run of
+`test/language/statements/for-await-of` each mode passed all 2,253
+executed variants, with 178 skipped.
+
 All ten incomplete built-in variants report an invalid named capture group
 in RegExp compilation. The largest built-in failure groups are Symbol (42)
 and TypedArrayConstructors (26). Annex B accounts for 426 language and 90
@@ -331,14 +403,14 @@ Temporal (764), DateTimeFormat (454) and NumberFormat (408).
 
 | Runtime profile | Executed variants | Variants entering native code | Native entries | Interpreted calls | Numeric slow paths |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Language | 36,122 | 20,098 | 28,087 | 176,734 | 34,978 |
-| Built-ins | 46,235 | 42,072 | 6,970,394 | 640,956 | 30,198,592 |
-| Annex B | 1,277 | 1,013 | 31,405 | 3,214 | 11,042 |
-| Intl402 | 6,332 | 4,766 | 55,778 | 102,680 | 1,081,294 |
-| Total | 89,966 | 67,949 | 7,085,664 | 923,584 | 31,325,906 |
+| Language | 36,122 | 21,975 | 30,668 | 171,852 | 36,818 |
+| Built-ins | 46,235 | 44,126 | 7,047,872 | 563,314 | 30,400,948 |
+| Annex B | 1,277 | 1,053 | 31,447 | 3,172 | 71,554 |
+| Intl402 | 6,332 | 6,240 | 106,746 | 51,712 | 1,324,812 |
+| Total | 89,966 | 73,394 | 7,216,733 | 790,050 | 31,834,132 |
 
-With the default threshold of 16, 67,949 of the 89,966 executed
-variants entered native code at least once, up from 48,656 in M7.
+With the default threshold of 16, 73,394 of the 89,966 executed
+variants entered native code at least once, up from 67,949 in M8.
 Counts include harness scripts. One variant can run both interpreted
 and compiled code. AOT coverage is measured separately by the linked
 scripts. The full Test262 harness also uses modules and operations
@@ -348,12 +420,12 @@ outside the AOT subset.
 
 | Runtime profile | Variants with a hit | Load hits | Store hits | Dense hits | Misses | Fills |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Language | 131 | 3,320 | 0 | 3,050 | 168,951 | 4,094 |
-| Built-ins | 866 | 6,157,011 | 55,190 | 5,249,897 | 27,638,578 | 13,666 |
-| Annex B | 6 | 190 | 0 | 0 | 180,257 | 90 |
-| Intl402 | 112 | 2,168 | 0 | 2,106 | 1,256,384 | 192 |
-| Total | 1,115 | 6,162,689 | 55,190 | 5,255,053 | 29,244,170 | 18,042 |
+| Language | 161 | 3,534 | 8 | 3,176 | 190,911 | 5,736 |
+| Built-ins | 936 | 6,169,133 | 55,190 | 5,259,479 | 28,096,896 | 14,290 |
+| Annex B | 6 | 190 | 0 | 0 | 200,517 | 94 |
+| Intl402 | 754 | 113,780 | 0 | 4,902 | 2,014,538 | 2,102 |
+| Total | 1,857 | 6,286,637 | 55,198 | 5,267,557 | 30,502,862 | 22,222 |
 
-The combined hit count was 6,217,879 (17.5% of probes).
+The combined hit count was 6,341,835 (17.2% of probes).
 Dense hits are included in load and store totals. Cold sites, accessors
 and inherited properties can all contribute misses.

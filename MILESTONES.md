@@ -2,7 +2,7 @@
 
 对照 [README](README.md) 的三种执行模式与命令行用法。基线为 2026-12-17 的 `d31959e`，验证环境为 Linux x86-64、Rust 1.102.0-nightly。
 
-**M0 至 M8 已通过验收。** 默认使用解释器，可启用 Cranelift JIT，或将支持的脚本编译为可链接的 AOT 目标文件。[发布验收记录](docs/release-checks.md)列出三种模式的实测范围、Test262 结果及已知差距。
+**M0 至 M9 已通过验收。** 默认使用解释器，可启用 Cranelift JIT，或将支持的脚本编译为可链接的 AOT 目标文件。[发布验收记录](docs/release-checks.md)列出三种模式的实测范围、Test262 结果及已知差距。
 
 ## 目标与顺序
 
@@ -17,6 +17,7 @@
 | M6 普通函数调用与递归 | 已验收 | 原生函数传参、返回、递归，原生代码与解释器双向调用 | M3 至 M5 |
 | M7 对象、数组与属性内联缓存 | 已验收 | 读写属性和数组元素、方法调用、缓存命中与失效验证 | M6 |
 | M8 闭包与异常处理 | 已验收 | 捕获变量、异常处理器和 GC 根验证 | M7 |
+| M9 迭代器、生成器与异步执行 | 已验收 | 迭代器关闭、上下文挂起与恢复、Promise 微任务顺序 | M8 |
 
 首版沿用现有的**寄存器式虚拟机**。原生后端先覆盖本机目标和普通脚本，明确列出支持的操作。跨平台编译、独立可执行文件、全部指令原生化和完整 ECMAScript 兼容性可独立推进。
 
@@ -90,7 +91,7 @@ cargo test --locked -p js-vm --features native-tests --lib interp::native::tests
 - [x] [引擎级缓存](crates/js-vm/src/jit.rs) 以 `(CodeId, function_index)` 为键，记录热度、编译尝试、原生入口、解释执行和回退原因。每次调用持有机器码的独立引用，允许回调重入。引擎释放缓存后，最后一个持有者负责释放代码页。
 - [x] 按函数选择执行路径。先检查整个函数，再执行第一条指令。缓存未支持指令及其 PC。数值运算遇到其他类型时仅对该指令调用 VM，随后继续执行。异常沿用原栈帧和源码位置。JIT 模式下原生指令、解释执行、回调共享同一份指令预算。
 
-**默认策略**　脚本入口首次运行即尝试编译，普通函数第 16 次调用时编译。构造调用、生成器、异步函数和 ES 模块保留在 VM 中。可通过 `EngineConfig::jit_threshold` 调整阈值，通过 `Engine::jit_stats()` 获取累计统计。[JIT 文档](docs/cranelift.md#jit-execution) 定义了各项计数与生命周期。
+**M3 默认策略**　脚本入口首次运行即尝试编译，普通函数第 16 次调用时编译。构造调用、生成器、异步函数和 ES 模块保留在 VM 中。可通过 `EngineConfig::jit_threshold` 调整阈值，通过 `Engine::jit_stats()` 获取累计统计。[JIT 文档](docs/cranelift.md#jit-execution) 定义了各项计数与生命周期。
 
 **M3 验收记录**　[16 项引擎测试](crates/js-engine/tests/jit.rs) 在调试和优化构建中均通过。另有 [JIT 编译测试](crates/js-codegen/tests/lowering.rs)、[VM 调用测试](crates/js-vm/src/interp/native/tests.rs) 和 [CLI 测试](crates/js-cli/tests/backends.rs)。
 
@@ -225,6 +226,28 @@ scripts/test-modes.py --fib30
 scripts/check-release.py
 ```
 
-**当前边界**　普通 `new` 表达式调用 VM 的构造路径。构造函数帧、生成器和异步恢复仍由 VM 处理。直接 eval、迭代器展开、类和 ES 模块等仍有限制。AOT 要求经典脚本中的所有函数体均在[指令覆盖范围](docs/cranelift.md#opcode-coverage)内。
+**M8 边界**　普通 `new` 表达式调用 VM 的构造路径。构造函数帧、生成器和异步恢复仍由 VM 处理。直接 eval、迭代器展开、类和 ES 模块等仍有限制。AOT 要求经典脚本中的所有函数体均在[指令覆盖范围](docs/cranelift.md#opcode-coverage)内。
 
 **M8 验收记录**　Linux x86-64 上默认配置通过 1,420 项，全功能配置通过 1,484 项，各为 0 失败、1 忽略。按固定 Test262 修订号对照 M5 提交 `2432cb3` 及 M6、M7 报告，两个前端分组和 99,565 个运行时变体的状态均无变化。89,966 个实际执行的变体中，67,949 个进入过 JIT 机器码，计数包含辅助脚本。AOT 单独链接验证。详见[完整报告](docs/reports/m8.json)和[严格 GC 审计记录](docs/release-checks.md#closure-lifetime-stress-check)。
+
+## M9　迭代器、生成器与异步执行（已验收）
+
+- [x] [共享 IR](crates/js-codegen/src/lower/emit.rs)新增 18 条支持指令。171 条寄存器指令中，31 条采用原生控制流或数值路径，7 条探测属性缓存，83 条调用 VM，50 条暂未支持。迭代器推进可在分配后触发 GC 轮询。
+- [x] [生成器](crates/js-vm/src/interp/generator.rs)在调用时初始化参数，首次执行函数体时选择编译策略。普通 `yield` 恢复到下一条指令，`yield*` 可在原位置继续委托。`.next(value)`、`.throw()`、`.return()` 共用原有的寄存器、捕获变量、异常处理器和待完成的 `finally`。
+- [x] [异步执行](crates/js-vm/src/interp/async_iter.rs)由 Promise 的反应记录持有可追踪的挂起帧。多次运行脚本或输入多行 REPL 后，仍可按任意顺序兑现或拒绝不同的 Promise。异步生成器按队列处理请求。
+- [x] [同步转异步迭代器](crates/js-vm/src/builtins/iterator.rs)在同一次 Promise 反应中注册成功与失败处理器，消除 `for await...of` 多余的微任务。测试覆盖提前关闭、关闭时抛错、异步委托和迭代值被拒绝。
+- [x] [AOT 元数据](crates/js-codegen/src/aot/image.rs)保留函数类别和参数初始化结束位置。挂起对象不保存机器码地址，链接调用结束后可以在同一引擎中通过字节码恢复。字节码沿用第 20 版，原生调用约定新增挂起状态，目标文件应使用配套版本重新生成。
+- [x] [三种模式验证](scripts/test-modes.py)增加 25 个用例，共 88 个。核对结果、微任务执行后的全局状态、逐函数入口和缓存计数。12 万次 `yield` 的压力测试中，三种模式都经历年轻代回收并得到 `7200060001`。严格 GC 审计仍有栈地址候选，详见[验证记录](docs/release-checks.md#suspension-lifetime-stress-check)。
+
+```bash
+cargo build --locked -p js-cli --features jit
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'function* values(){yield 1;yield* [20,21]}
+   var sum=0;for(const n of values()) sum+=n;sum'
+scripts/test-modes.py --fib30
+scripts/check-release.py
+```
+
+**当前边界**　Promise 的调度、迭代协议和执行帧的保存仍由 VM 管理。模块顶层 `await` 走模块执行器。构造函数帧、直接 eval、带展开参数的调用、显式资源管理等仍受[后端指令范围](docs/cranelift.md#opcode-coverage)限制。AOT 要求经典脚本中所有函数体都可编译。
+
+**M9 验收记录**　Linux x86-64 上默认配置通过 1,422 项，全功能配置通过 1,490 项，各为 0 失败、1 忽略。以 M8 提交 `e627143` 为基线，解释器和 JIT 均修复了同一 `for await...of` 测试的严格与非严格变体。语言运行时分组实际执行 36,122 个，全部通过，跳过 8,353 个。其余分组状态不变。89,966 个实际执行的运行时变体中，73,394 个进入过 JIT 机器码，计数包含辅助脚本。AOT 单独链接验收。详见[完整报告](docs/reports/m9.json)和[验收说明](docs/release-checks.md)。

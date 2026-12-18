@@ -1018,13 +1018,6 @@ impl Interpreter {
         };
         // Calling a `function*` creates a generator object (it does not run).
         if func.is_generator && !is_construct {
-            #[cfg(feature = "jit")]
-            if let Some(threshold) = self.jit_threshold.filter(|_| !f.code.is_null()) {
-                // Generator calls create suspended state, not an ordinary frame.
-                self.persistent.borrow_mut().jit.select(
-                    module, f.code, id, threshold, Some(crate::JitFallback::Generator),
-                )?;
-            }
             let prologue_end = func.prologue_end;
             if prologue_end == 0 {
                 // Simple parameters: nothing to run before the first `.next()`.

@@ -36,9 +36,10 @@ original script and object have been removed. For an inline script, use
   and array literals, ordinary method calls, getters, setters, property
   loads, stores and deletion use the shared runtime. Closures, throws,
   `try`/`catch`/`finally`, ordinary `new` expressions and `instanceof`
-  are supported. The VM runs constructor frames. Class constructors,
-  async functions, generators, direct eval, ES modules and iterator-based
-  spread remain outside the subset.
+  are supported. The VM runs constructor frames. Iteration includes
+  `for...of`, `for await...of`, array destructuring, `yield`, `yield*`,
+  async functions and async generators. Class constructors, direct eval,
+  ES modules and calls with spread arguments remain outside the subset.
   A single unsupported opcode rejects the object even on an unreachable
   path. The AOT compiler has no REPL or per-body interpreter fallback.
 - The host accepts `--max-steps N` for the entire invocation. To check the
@@ -86,7 +87,8 @@ on script metadata cannot establish the safety of native code.
 
 ## Runtime contract
 
-**Recompile objects from earlier milestones.** M8 uses bytecode format 20.
+**Recompile objects from earlier milestones.** M9 keeps bytecode format 20
+and uses native status 8 for suspension. Use the matching runtime.
 The import remains `justscript_runtime_v2` and the exported
 `justscript_entry` signature is unchanged. A metadata version mismatch
 fails before the runtime enters the script.
@@ -101,7 +103,7 @@ On ELF, inspect the architecture, symbol bindings and relocations with
 | `justscript_body` | Local | The script's native code using the [shared VM ABI](cranelift.md#entry-and-callback-contract). |
 | `justscript_body_N` | Local | Native code for function index N, starting at 1. |
 | `justscript_entries` | Local | Aligned array of linker-resolved body addresses in bytecode order. |
-| `justscript_script` | Local | [Versioned data](../crates/js-codegen/src/aot/image.rs) with source, constants, declarations, parameter and local layouts, method flags, reference slots, capture names and descriptors, handler and jump tables, instructions and spans. |
+| `justscript_script` | Local | [Versioned data](../crates/js-codegen/src/aot/image.rs) with source, constants, declarations, parameter and local layouts, method, generator and async flags, generator body entry, reference slots, capture names and descriptors, handler and jump tables, instructions and spans. |
 
 The runtime restores and verifies the VM tables on each invocation. It
 prepares globals and a rooted frame, then selects the script entry. During
@@ -114,6 +116,12 @@ its own references to shared binding cells. The object file records only
 the indices needed to resolve those cells at run time. A closure used in
 a later script uses the engine's normal execution mode. The original linked
 entry table can be released at the end of the invocation.
+[Suspended generators and async functions](cranelift.md#suspension-and-resumption)
+keep their VM state and bytecode. During the linked invocation their
+resumptions reuse the existing entry count and property caches. If a later
+script resumes one after the table is gone, the VM can continue with the
+interpreter. Promise jobs run on the engine's queue.
+
 The linked host has no need to parse the source or generate code. VM helpers
 use the original bytecode PC for individual dynamic operations and source
 locations. The host's `EngineConfig::max_steps` controls execution. The

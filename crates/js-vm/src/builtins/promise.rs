@@ -166,7 +166,7 @@ pub fn perform_promise_then_internal(
         on_fulfilled: callable(args.first()),
         on_rejected: callable(args.get(1)),
         result: new_promise(interp),
-        await_id: None,
+        continuation: None,
         capability: None,
         promise_all: None,
         promise_all_settled: None,
@@ -282,7 +282,7 @@ pub fn resolve_promise(
             on_fulfilled: None,
             on_rejected: None,
             result: promise,
-            await_id: None,
+            continuation: None,
             capability: None,
             promise_all: None,
             promise_all_settled: None,
@@ -538,7 +538,7 @@ pub fn promise_then(
         on_fulfilled: callable(args.first()),
         on_rejected: callable(args.get(1)),
         result: result_handle,
-        await_id: None,
+        continuation: None,
         capability: Some(js_runtime::object::PromiseCapability {
             promise: crate::interp::obj_as_object(&result)
                 .expect("checked above")
@@ -1116,7 +1116,7 @@ pub fn resolving_functions(
 pub fn register_await_reaction(
     interp: &mut Interpreter,
     promise: &Value,
-    await_id: u64,
+    continuation: Rc<dyn js_runtime::object::AwaitContinuation>,
 ) -> Result<(), InterpError> {
     let promise = promise_object(promise)
         .ok_or_else(|| InterpError::Internal("await reaction target is not a Promise".into()))?;
@@ -1124,7 +1124,7 @@ pub fn register_await_reaction(
         on_fulfilled: None,
         on_rejected: None,
         result: new_promise(interp),
-        await_id: Some(await_id),
+        continuation: Some(continuation),
         capability: None,
         promise_all: None,
         promise_all_settled: None,

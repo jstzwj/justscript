@@ -879,8 +879,11 @@ impl Interpreter {
                     argument,
                     rejected,
                 } => {
-                    if let Some(await_id) = reaction.await_id {
-                        self.resume_async_continuation(modules, await_id, argument, rejected)?;
+                    if let Some(continuation) = reaction.continuation {
+                        let task = continuation.as_any().downcast_ref::<AwaitReaction>()
+                            .and_then(|state| state.0.take())
+                            .ok_or_else(|| InterpError::Internal("invalid or consumed await reaction".into()))?;
+                        self.resume_async_continuation(modules, task, argument, rejected)?;
                         continue;
                     }
                     if let Some(element) = reaction.promise_all {

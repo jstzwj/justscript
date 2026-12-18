@@ -23,6 +23,12 @@ pub struct PromiseCapability {
     pub reject: Value,
 }
 
+/// A VM-owned continuation. Its lifetime follows the awaited Promise and
+/// then the queued job, including when the host starts another script.
+pub trait AwaitContinuation: crate::gc::Trace + std::fmt::Debug {
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
 #[derive(Clone, Debug)]
 pub struct PromiseReaction {
     pub on_fulfilled: Option<Value>,
@@ -34,7 +40,7 @@ pub struct PromiseReaction {
     pub capability: Option<PromiseCapability>,
     /// VM continuation resumed by this reaction instead of invoking a JS
     /// handler. `None` for ordinary `.then` reactions.
-    pub await_id: Option<u64>,
+    pub continuation: Option<Rc<dyn AwaitContinuation>>,
     /// Internal PerformPromiseAll resolve-element continuation. Unlike a JS
     /// handler this updates the shared indexed values list directly; the
     /// reaction job still provides the required asynchronous turn.

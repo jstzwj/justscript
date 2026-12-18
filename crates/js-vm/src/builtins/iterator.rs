@@ -303,13 +303,6 @@ pub fn async_from_sync_value_fn(done: bool) -> Value {
     Value::function(f)
 }
 
-/// `AsyncFromSyncIteratorContinuation(result)` (ECMA-262 27.1.5.4): adapt a
-/// sync iterator `result` into a Promise resolving to `{value, done}` with the
-/// value awaited through `PromiseResolve`. Steps: read `done` (Get + ToBoolean);
-/// read `value` via IteratorValue (ALWAYS, regardless of done); PromiseResolve
-/// the value (an OBSERVABLE `constructor` lookup — the microtask-precision tests
-/// count it); return `Invoke(valueWrapperPromise, "then", « F »)`. Each `?`
-/// rejects the capability (IfAbruptRejectPromise) rather than throwing.
 /// Best-effort IteratorClose of the wrapped sync iterator: `return` is looked
 /// up and invoked (its result, and any error it raises, are discarded — the
 /// pending rejection wins, §27.1.5.4's closeCompletion handling).
@@ -327,6 +320,8 @@ pub fn afs_close_sync_iterator(
     }
 }
 
+/// AsyncFromSyncIteratorContinuation (ECMA-262 27.1.5.4). Read done and
+/// value, apply PromiseResolve, then attach both handlers to that promise.
 pub fn async_from_sync_continuation(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,
@@ -391,22 +386,13 @@ pub fn async_from_sync_continuation(
             close_reject = Some(Value::function(f));
         }
     }
-    let chained = if let Some(close_reject) = close_reject {
-        match perform_promise_then_internal(
-            interp,
-            &value_wrapper_promise,
-            vec![Value::undefined(), close_reject],
-        ) {
-            Ok(NativeResult::Value(chained)) => chained,
-            Ok(_) => value_wrapper_promise,
-            Err(error) => return Err(error),
-        }
-    } else {
-        value_wrapper_promise
-    };
-    // Invoke(chained, "then", « F ») — F builds {value: v, done}.
-    let f = async_from_sync_value_fn(done);
-    perform_promise_then_internal(interp, &chained, vec![f])
+    // PerformPromiseThen queues one reaction. Chaining a separate catch
+    // first would delay every fulfilled value by an observable microtask.
+    perform_promise_then_internal(
+        interp,
+        &value_wrapper_promise,
+        vec![async_from_sync_value_fn(done), close_reject.unwrap_or_else(Value::undefined)],
+    )
 }
 
 /// `%AsyncFromSyncIteratorPrototype%.next ( [ value ] )` (ECMA-262 27.1.5.2.1):

@@ -124,8 +124,78 @@ UNWIND = {
                          "TypeError:2:1", 2, [1, 1, 1]),
 }
 
+# Check settled effects after the engine drains jobs. Native entry counts
+# include the first activation of each body, never a continuation.
+RESUMPTION = {
+    "for-of": ("var hits=0;for(const n of [10,11,21])hits+=n;hits", "number:42", 42, [1]),
+    "for-of-close": ("var hits=0;const it={[Symbol.iterator](){return this},"
+                     "next(){return {value:40}},return(){hits+=2;return {}}};"
+                     "for(const x of it){hits+=x;break}hits", "number:42", 42, [1, 1, 1, 1]),
+    "for-of-abrupt": ("var hits=0;function* g(){try{yield 40}finally{hits+=2;throw 99}}"
+                      "try{for(const x of g())throw x}catch(e){hits+=e}hits",
+                      "number:42", 42, [1, 1]),
+    "iterator-rest": ("let [x,,...tail]=[40,99,2];x+tail[0]", "number:42", -1, [1]),
+    "lazy-generator": ("var hits=0;function* g(a=++hits){hits++;yield a}g();hits",
+                       "number:1", 1, [1, 0]),
+    "yield-next": ("function* g(x=20,...rest){const n=yield x;return n+rest[0]}"
+                   "const it=g(undefined,2);it.next().value+it.next(20).value",
+                   "number:42", -1, [1, 1]),
+    "yield-throw": ("function* g(){try{yield 1}catch(e){yield e+2}}"
+                    "let it=g();it.next();it.throw(40).value", "number:42", -1, [1, 1]),
+    "yield-finally": ("var hits=0;function* g(){try{yield 0}finally{hits++;yield 9;hits++}}"
+                      "let it=g();it.next();it.return(40);it.next().value+hits",
+                      "number:42", 2, [1, 1]),
+    "yield-delegate": ("function* a(){let n=yield 20;return n+1}"
+                       "function* b(){return (yield* a())+1}let it=b();"
+                       "it.next().value+it.next(20).value", "number:42", -1, [1, 1, 1]),
+    "yield-ic": ("var hits=0;function* g(o){for(let i=0;i<3;i++)yield o.x}"
+                 "for(let x of g({x:14}))hits+=x;hits", "number:42", 42, [1, 1]),
+    "escaped-generator": ("var hits=0;function make(x){return function*(){"
+                          "try{return x+(yield 42)}finally{hits++}}}var it=make(40)();it.next().value",
+                          "number:42", 1, [1, 1, 1]),
+    "escaped-await": ("var hits=0,release;async function f(){let o={x:40};"
+                      "const n=await new Promise(r=>release=r);hits=o.x+n}f();42",
+                      "number:42", 42, [1, 1, 1]),
+    "yield-params": ("var hits=0;function* g([a]){hits++;yield a}"
+                     "try{g(null)}catch(e){if(e instanceof TypeError)hits+=42}hits",
+                     "number:42", 42, [1, 0]),
+    "async-close-throw": ("var hits=0;async function* g(){try{yield 40}finally{await 0;throw 99}}"
+                          "async function f(){try{for await(let x of g())throw x}"
+                          "catch(e){hits=e+2}}f();42", "number:42", 42, [1, 1, 1]),
+    "await-order": ("var hits=0;async function f(){hits=1;await 0;hits=hits*2}"
+                    "f();hits+=20;hits", "number:21", 42, [1, 1]),
+    "await-cells": ("var hits=0;async function f(){let x=39;let inc=()=>++x;"
+                    "await 0;inc();await 0;hits=inc()+1}f();42", "number:42", 42, [1, 1, 2]),
+    "await-ic": ("var hits=0;async function f(o){for(let i=0;i<3;i++){await 0;hits+=o.x}}"
+                 "f({x:14});42", "number:42", 42, [1, 1]),
+    "await-reject": ("var hits=0;async function f(){try{await Promise.reject(40)}"
+                     "catch(e){hits=e}finally{await 0;hits+=2}}f();42", "number:42", 42, [1, 1]),
+    "await-finally": ("var hits=0;async function f(){try{return 40}finally{await 0;hits+=2}}"
+                      "f().then(v=>hits+=v);42", "number:42", 42, [1, 1, 1]),
+    "await-close": ("var hits=0;async function* g(){try{yield 40;yield 99}finally{await 0;hits+=2}}"
+                    "async function f(){for await(let x of g()){hits+=x;break}}f();42",
+                    "number:42", 42, [1, 1, 1]),
+    "async-ticks": ("var hits=0,ticks=0;async function run(){"
+                    "for await(let x of [Promise.resolve(2)])hits=ticks*20+x}"
+                    "Promise.resolve().then(()=>ticks++).then(()=>ticks++).then(()=>ticks++);run();42",
+                    "number:42", 42, [1, 1, 1, 1, 1]),
+    "async-close-reject": ("var hits=0;function* g(){try{yield Promise.reject(40)}finally{hits+=2}}"
+                           "async function run(){try{for await(let x of g())hits=99}catch(e){hits+=e}}"
+                           "run();42", "number:42", 42, [1, 1, 1]),
+    "async-from-sync": ("var hits=0;async function f(){for await(let x of [Promise.resolve(40),2])"
+                        "hits+=x}f();42", "number:42", 42, [1, 1]),
+    "async-delegate": ("var hits=0;async function* g(){yield 1;await 0;yield* [20,21]}"
+                       "async function f(){for await(const v of g())hits+=v}f();42",
+                       "number:42", 42, [1, 1, 1]),
+    "async-queue": ("var hits=0;async function* g(){yield await 40;return Promise.resolve(2)}"
+                    "let it=g();it.next().then(r=>hits=r.value);it.next().then(r=>hits+=r.value);42",
+                    "number:42", 42, [1, 1, 1, 1]),
+}
+
 # load hits, store hits, dense hits (subset), misses, fills
 IC = {
+    "yield-ic": [2, 0, 0, 1, 1],
+    "await-ic": [2, 0, 0, 1, 1],
     "resume-ic": [4, 4, 0, 5, 5],
     "named-ic": [1, 1, 0, 3, 3],
     "dense-ic": [1, 1, 2, 4, 4],
@@ -144,6 +214,7 @@ def main():
     cases.update(CALLS)
     cases.update(PROPERTIES)
     cases.update(UNWIND)
+    cases.update(RESUMPTION)
     cases["fib10"] = (FIB + "fib(10)", "number:55", -1, [1, 177])
     if args.fib30:
         cases["fib30"] = (FIB + "fib(30)", "number:832040", -1, [1, 2692537])

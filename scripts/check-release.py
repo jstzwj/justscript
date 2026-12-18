@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-BASE = "2432cb3e67550ffadf977e3b82dbd5d1013316c3"
+BASE = "e627143c00be7a78178103cba8249177676e5530"
 REVISION = Path("test262-revision.txt").read_text().strip()
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
 CLI = TARGET / "debug/justscript"

@@ -127,6 +127,8 @@ struct SuspendedModule {
 
 struct AsyncContinuation {
     frame: CallFrame,
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    resume_native: bool,
     /// Whether the settled await value is pushed onto the frame's stack on
     /// resume. `true` for `Opcode::Await` (which pops it), `false` for an
     /// async disposer (`DisposeResources` does not consume a result — it just
@@ -167,12 +169,67 @@ enum AsyncAwaitSite {
     AsyncIterClose { completion: Option<Completion> },
 }
 
-/// A continuation suspended on a pending Promise inside an async generator.
-/// Only the generator is retained — the await-site lives in
-/// `GeneratorState::async_state.await_site` and the request promise is owned by
-/// `async_state.active_request`, so the continuation needs nothing else.
-struct AsyncGeneratorAwaitContinuation {
-    generator: Gc<GeneratorState>,
+/// A reaction owns the frame until settlement. Cloning a reaction shares its
+/// single-use payload. No execution-local id can collide with a later script.
+enum AwaitTask {
+    Frame(Box<AsyncContinuation>),
+    Generator(Gc<GeneratorState>),
+}
+
+struct AwaitReaction(RefCell<Option<AwaitTask>>);
+
+impl fmt::Debug for AwaitReaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AwaitReaction")
+    }
+}
+
+impl js_runtime::object::AwaitContinuation for AwaitReaction {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl js_runtime::gc::Trace for AwaitReaction {
+    fn trace(&self, v: &mut dyn js_runtime::gc::Visitor) {
+        match self.0.borrow().as_ref() {
+            Some(AwaitTask::Frame(ac)) => {
+                trace_frame_roots(&ac.frame, v);
+                if let Some(d) = &ac.dispose {
+                    trace_dispose_continuation(d, v);
+                }
+                if let AsyncAwaitSite::AsyncIterClose { completion: Some(c) } = &ac.site {
+                    c.trace(v);
+                }
+            }
+            Some(AwaitTask::Generator(generator)) => v.visit_gc(generator.header_ptr()),
+            None => {}
+        }
+    }
+}
+
+impl AwaitTask {
+    fn reaction(self) -> Rc<dyn js_runtime::object::AwaitContinuation> {
+        Rc::new(AwaitReaction(RefCell::new(Some(self))))
+    }
+
+    fn frame(
+        mut frame: CallFrame,
+        push_result: bool,
+        dispose: Option<DisposeContinuation>,
+        site: AsyncAwaitSite,
+    ) -> Self {
+        // The original caller already received the async result promise.
+        frame.ret_dst = u16::MAX;
+        Self::Frame(Box::new(AsyncContinuation {
+            #[cfg(any(feature = "jit", feature = "aot"))]
+            resume_native: frame.native_action.take().is_some(),
+            frame,
+            push_result,
+            dispose,
+            site,
+        }))
+    }
 }
 
 /// What a `yield`/`yield*` suspension must do with the yielded value.
@@ -361,9 +418,6 @@ pub struct Interpreter {
     /// Per-execution `ModuleInstanceId` ↔ graph-slot mapping (transient:
     /// rebuilt every `run_module`). `None` for Script/eval runs.
     module_instances: Option<ModuleInstanceMap>,
-    suspended_async: HashMap<u64, AsyncContinuation>,
-    suspended_async_generators: HashMap<u64, AsyncGeneratorAwaitContinuation>,
-    next_async_continuation: u64,
     /// 嵌套 dispatch 深度:自动 GC 只在最外层(depth == 1)的 opcode 边界触发。
     dispatch_depth: u32,
     /// Engine-owned, execution-spanning state (the code store, plus identity-
@@ -478,9 +532,6 @@ impl Interpreter {
             dynamic_import_requests: VecDeque::new(),
             deferred_modules: None,
             module_instances: None,
-            suspended_async: HashMap::new(),
-            suspended_async_generators: HashMap::new(),
-            next_async_continuation: 1,
             dispatch_depth: 0,
             persistent,
             evaluation_status: None,
@@ -1565,15 +1616,6 @@ impl Interpreter {
                 trace_frame_roots(frame, v);
             }
             v.visit_value(&sm.awaited);
-        }
-        for ac in self.suspended_async.values() {
-            trace_frame_roots(&ac.frame, v);
-            if let Some(d) = &ac.dispose {
-                trace_dispose_continuation(d, v);
-            }
-        }
-        for ag in self.suspended_async_generators.values() {
-            v.visit_gc(ag.generator.header_ptr());
         }
         for req in &self.dynamic_import_requests {
             v.visit_object(&req.promise);

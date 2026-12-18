@@ -103,7 +103,7 @@ pub fn async_iterator_async_dispose(
         on_fulfilled: Some(unwrap),
         on_rejected: None,
         result: new_promise(interp),
-        await_id: None,
+        continuation: None,
         capability: Some(js_runtime::object::PromiseCapability {
             promise: promise_object(&promise).expect("capability promise"),
             resolve: resolve.clone(),
@@ -874,7 +874,7 @@ pub fn async_disposable_stack_dispose_async(
             on_fulfilled: None,
             on_rejected: None,
             result,
-            await_id: None,
+            continuation: None,
             capability: None,
             promise_all: None,
             promise_all_settled: None,

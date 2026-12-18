@@ -80,7 +80,8 @@ single instruction with the original register file and binding cells.
 
 The [JIT cache](../crates/js-vm/src/jit.rs) uses the same `CodeId` and
 function index as the active frame. [VM dispatch](../crates/js-vm/src/interp/dispatch.rs)
-makes one decision per new script or ordinary function invocation. The
+makes one decision per script or function activation. For generators the
+first body activation follows the synchronous parameter prologue. The
 native path shares the interpreter's local cells, registers, return routing,
 exception stack and budget. Unsupported functions keep executing in the VM.
 The [engine tests](../crates/js-engine/tests/jit.rs) assert native entries,
@@ -102,6 +103,13 @@ the defining frame returns. [Exception handling](cranelift.md#exception-handling
 uses the same frame stack in all three modes. A finalizer temporarily owns
 the saved completion, source position and pending trace. Active frames and
 suspended generators both trace the saved completion during collection.
+
+The [suspension contract](cranelift.md#suspension-and-resumption) covers
+generators, async functions and async iteration. The verifier checks
+function kind, generator body entry and legal suspension sites. The saved
+PC normally follows the instruction. Delegated yields can resume at
+`YieldStar` itself. The generator or Promise reaction owns the saved state
+until resumption, including across scripts in the same engine.
 
 The [AOT compiler](aot.md) bundles a table of native entries with verified
 instructions, constants, declarations, function layouts and source locations.

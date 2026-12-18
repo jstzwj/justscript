@@ -57,10 +57,11 @@ new `CodeId` even if it reuses the source name. Calling a retained JS function
 in a later execution uses the defining script's identity. The cache retains
 no JS values. Shape identity tokens are compared as integers.
 
-- Script entry index 0 is eager. The default `jit_threshold` is 16 ordinary
-  calls. Values 0 and 1 both select the first call. A cold invocation stays
-  in the interpreter until it returns. The VM also handles construction,
-  generator calls, async functions and ES modules.
+- Script entry index 0 is eager. The default `jit_threshold` is 16
+  activations. Values 0 and 1 both select the first activation. An ordinary
+  or async call counts immediately. Generator bodies count on first execution.
+  A cold invocation stays interpreted through all its resumptions. Constructor
+  frames and ES modules use the interpreter.
 - The first hot invocation compiles the selected body independently. A
   rejected opcode caches its reason and PC and the whole body runs in the VM
   from the first instruction. Even an interpreted caller can invoke a native
@@ -87,7 +88,7 @@ operations.
 
 | Rust field | Meaning |
 | --- | --- |
-| `calls`, `heat` | All observed calls and calls eligible for compilation |
+| `calls`, `heat` | Observed activations and those eligible for compilation |
 | `compilation_attempts` | Attempts, including a cached rejection |
 | `native_entries` | Invocations that enter machine code, including calls that throw. Resuming a caller adds no entry. |
 | `interpreted_calls`, `fallbacks` | Entire invocations handled by the interpreter and counts by reason |
@@ -164,13 +165,15 @@ unsupported. Native instructions can call helpers to read and write VM values.
 | Runtime | `TryBegin`, `TryEnd`, `FinallyBegin` | Install handlers and save or restore a pending completion |
 | Runtime | `Throw`, `ThrowCallTarget` | Raise a JavaScript exception through the VM |
 | Runtime | `New`, `Instanceof` | Invoke the VM constructor path or test prototype membership |
-| Unsupported | `LdaRestArgs`, `LdaNewTarget`, `LdaSuperBase` | Other function state |
+| Native | `Yield`, `YieldStar`, `Await`, `AsyncGeneratorAwaitReturn`, `AsyncIterClose` | Publish the suspension PC and return to the VM for state transfer |
+| Runtime | `GetIterator`, `IterNext`, `IterStep`, `IterValue`, `IterCollect`, `IterClose` | Synchronous iteration, rest collection and completion-aware close |
+| Runtime | `GetAsyncIterator`, `AsyncIterNext`, `AsyncIterComplete`, `AsyncIterValue` | Async and wrapped sync iterators with a separate await |
+| Runtime | `LdaRestArgs`, `RequireObjectCoercible`, `ObjectKeys` | Rest parameters, destructuring checks and key enumeration |
+| Unsupported | `LdaNewTarget`, `LdaSuperBase` | Other function state |
 | Unsupported | `SetSuperProp`, `GetSuperProp`, `DeleteSuperProp`, `DefineMethod`, `DefineGetter`, `DefineSetter` | Super and property definition |
 | Unsupported | `GetPrivate`, `SetPrivate`, `DefinePrivate`, `DefinePrivateMethod`, `DefinePrivateGetter`, `DefinePrivateSetter`, `DefinePrivateMethodTemplate`, `DefinePrivateGetterTemplate`, `DefinePrivateSetterTemplate`, `PrivateIn` | Private elements |
-| Unsupported | `ObjectKeys`, `NewRegex` | Key enumeration and regular expressions |
+| Unsupported | `NewRegex` | Regular expressions |
 | Unsupported | `CallDirectEval`, `CallWithArgumentList`, `CallDirectEvalWithArgumentList`, `CallMethodWithArgumentList`, `NewWithArgumentList`, `CallSuper`, `CallSuperWithArgumentList`, `PrepareSuperCall` | Other calls and construction |
-| Unsupported | `Yield`, `YieldStar`, `Await`, `AsyncGeneratorAwaitReturn` | Suspension |
-| Unsupported | `GetIterator`, `IterNext`, `IterStep`, `IterValue`, `IterCollect`, `IterClose`, `RequireObjectCoercible`, `GetAsyncIterator`, `AsyncIterNext`, `AsyncIterComplete`, `AsyncIterValue`, `AsyncIterClose` | Iterators and coercibility |
 | Unsupported | `GetTemplateObject`, `GetImportMeta`, `DynamicImport`, `DynamicImportSource`, `DynamicImportDefer`, `EnterWith`, `LeaveWith` | Templates, modules and with scopes |
 | Unsupported | `SetClassHeritage`, `SetClassInstanceInitializer`, `DefineClassFieldKey`, `LoadClassFieldKey`, `ActivateClassPrivateEnvironment`, `DeactivateClassPrivateEnvironment` | Classes |
 | Unsupported | `GetName`, `GetNameForCall`, `SetName`, `SetNameStrict`, `TypeofName`, `DeleteName`, `DeleteGlobal` | Dynamic names and deletion |
@@ -187,10 +190,12 @@ instruction on success. A numeric probe performs no coercion or observable effec
 ## Literal construction
 
 The emitter groups up to 64 consecutive instructions into one helper call
-when a function allocates objects, arrays or closures. A group can contain literal loads,
+for literal construction and iterator allocation. A group can contain
+iterator acquisition and advancement, rest collection, literal loads,
 register moves, allocation, closure creation, construction and data property definitions.
 It must contain an allocation or at least eight instructions. Incoming branch
-and unwind targets start a new group. Resumable calls and cached accesses keep their own
+and unwind targets and the start of a generator body start a new group.
+Suspension instructions, resumable calls and cached accesses keep their own
 sites. This bounds IR growth for large tables of object literals.
 
 The generated code charges the first instruction. The helper publishes each
@@ -203,8 +208,8 @@ group and dispatch resumes at the next instruction after the poll.
 ## Ordinary calls and recursion
 
 For resumable bodies, the entry switch accepts PC zero, the instruction after
-a call or an allocating group, and the [unwind targets](#exception-handling)
-described below. Other entry PCs fault. The VM uses the original receiver for `CallMethod`, including inherited methods.
+a call or an allocating group, [suspension targets](#suspension-and-resumption)
+and [unwind targets](#exception-handling). Other entry PCs fault. The VM uses the original receiver for `CallMethod`, including inherited methods.
 Generated code charges the call once and returns status `5` with the call site in `Scratch.pc`.
 The [adapter](../crates/js-vm/src/interp/native.rs) saves the next PC and
 the selected code on the caller's VM frame. Its native scope ends before
@@ -256,9 +261,42 @@ share a block. A continuation keeps the invocation's existing entry count.
   An abrupt exit drops the record it crosses. A resumed throw recovers the
   original PC and previously unwound frames. A replacement throw starts
   its own trace.
-- The same handler stack moves with a suspended generator in the interpreter.
+- The same handler stack moves with a suspended generator in all three modes.
   Generated code yields to the dispatcher before changing frames. JavaScript
   exceptions never unwind the native C calling convention.
+
+## Suspension and resumption
+
+The VM owns every live register, lexical cell, iterator record and handler.
+The native entry switch accepts the generator body entry after synchronous
+parameter initialization and the continuation PCs below. A suspended frame
+holds no machine stack or executable address. The dispatcher charges the
+suspending instruction once and leaves native code before any frame moves.
+
+| Operation | Continuation |
+| --- | --- |
+| `Yield` | Resume after the yield. Write the next input to the yield destination, or route an injected throw or return through saved handlers. |
+| `YieldStar` | Re-enter the same PC while delegating. Use the existing iterator and any settled delegate result. Advance only when delegation completes. |
+| `Await` | A Promise job delivers the settled value to the destination or routes the rejection to the unwinder. |
+| `AsyncGeneratorAwaitReturn` | Await the return expression before completing the active async-generator request. |
+| `AsyncIterClose` | Await an iterator's return result when present. Keep an original body throw if close also fails. Continue after the close. |
+
+[Generator state](../crates/js-vm/src/interp/generator.rs) moves between
+the generator object and a VM frame. The VM runs default and destructuring
+parameter code at the call site. Only the first body activation selects
+a tier. Resuming a cold generator stays cold even if another instance
+compiles the function. A native resumption resolves the saved code identity
+and function index against the live JIT cache or linked table. A later
+script can resume an escaped AOT generator in the interpreter.
+
+For [async functions](../crates/js-vm/src/interp/async_iter.rs), the
+[Promise reaction](../crates/js-runtime/src/object/promise.rs) owns a
+single-use continuation. The GC visits its frame while the Promise is
+pending and while the reaction is queued. Independent `Engine::run` calls
+can settle pending Promises in any order. Async generators keep the
+active request separate from queued requests. Fulfilment of a yielded
+value completes that request and leaves the body suspended until the next
+request. Module evaluation and top-level await use the module driver.
 
 ## Entry and callback contract
 
@@ -273,11 +311,11 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
 ```
 
 - The caller must keep the exact verified module and its machine code alive.
-  Before first entry, install a fresh ordinary frame in the active realm. Use the
+  Before first entry, install a fresh frame in the active realm. Use the
   existing `build_locals` with JS arguments and initialize registers to
   `undefined`. Perform script declaration instantiation before entering a
-  global body. Generator and async resumption and constructor frames remain
-  in the VM. The host manages handlers and active capture cells.
+  global body. On resumption use the verified PC and saved VM frame.
+  The host manages handlers, constructor frames and active capture cells.
 - `host` owns access to the VM and module graph. Generated code only sees
   the scratch area and helper pointer. No Rust enum layout, cell address,
   heap pointer or host code address is embedded in CLIF.
@@ -290,7 +328,8 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   and `3` stops on budget exhaustion. Probe status `4` selects the VM path
   inside CLIF. Status `5` requests a call. Status `6` returns to the outer
   dispatcher for a GC poll after a completed literal group. Status `7`
-  asks the VM to route a charged `FinallyEnd` or `AbruptJump`.
+  asks the VM to route a charged `FinallyEnd` or `AbruptJump`. Status `8`
+  requests a potentially suspending instruction in the VM dispatcher.
   Rust helper panics are caught at the C boundary in unwind
   builds. The host retains the original exception and uses `pc + 1` for the
   interpreter's stack convention. The caller routes the outcome before

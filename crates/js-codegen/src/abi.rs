@@ -39,6 +39,8 @@ pub enum Status {
     Poll = 6,
     /// Dispatch a charged FinallyEnd or AbruptJump outside machine code.
     Control = 7,
+    /// Leave machine code before the VM moves or detaches the charged frame.
+    Suspend = 8,
 }
 
 #[repr(u32)]
@@ -92,6 +94,7 @@ pub unsafe fn invoke<H: Host>(entry: Entry, host: &mut H, scratch: &mut Scratch)
         5 => Status::Call,
         6 => Status::Poll,
         7 => Status::Control,
+        8 => Status::Suspend,
         _ => Status::Fault,
     }
 }

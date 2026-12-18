@@ -91,6 +91,9 @@ pub struct GeneratorState {
     pub executing: bool,
     /// `false` until the first `.next()` (pc starts at 0).
     pub started: bool,
+    /// Resume an already selected native body when its code is still live.
+    /// The generator retains no executable pointers or compiler state.
+    pub resume_native: bool,
 }
 
 /// The per-generator async state machine (ECMA-262 §27.6). `active_request`

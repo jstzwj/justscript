@@ -16,8 +16,6 @@ pub enum JitFallback {
     Cold,
     Unsupported { opcode: Opcode, pc: usize },
     Constructor,
-    Async,
-    Generator,
     Module,
 }
 
@@ -151,6 +149,12 @@ impl JitCache {
                 Ok(None)
             }
         }
+    }
+
+    pub(crate) fn resume(&self, code: CodeId, index: usize) -> Option<(usize, Rc<JitModule>)> {
+        let slot = *self.indices.get(&(code, index))?;
+        let entry = self.functions[slot].compiled.as_ref()?.as_ref().ok()?;
+        Some((slot, Rc::clone(entry)))
     }
 
     pub(crate) fn properties(&mut self, slot: usize) -> &mut PropertyCache {

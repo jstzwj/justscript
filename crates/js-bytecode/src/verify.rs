@@ -65,6 +65,32 @@ fn verify_function(
             ),
         });
     }
+    if function.prologue_end != 0
+        && (!function.is_generator || function.prologue_end as usize >= function.code.len())
+    {
+        errors.push(VerifyError {
+            function: function_id,
+            pc: None,
+            message: "invalid generator body entry".into(),
+        });
+    }
+    for (pc, instruction) in function.code.iter().enumerate() {
+        let valid = match instruction.op {
+            Opcode::Yield | Opcode::YieldStar => function.is_generator,
+            Opcode::AsyncGeneratorAwaitReturn => function.is_generator && function.is_async,
+            Opcode::Await | Opcode::AsyncIterClose => {
+                function.is_async || (function_id == 0 && module.is_module)
+            }
+            _ => continue,
+        };
+        if !valid || pc < function.prologue_end as usize {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: Some(pc),
+                message: "suspension outside a resumable function body".into(),
+            });
+        }
+    }
     if function.param_count > function.locals.slot_count() {
         errors.push(VerifyError {
             function: function_id,

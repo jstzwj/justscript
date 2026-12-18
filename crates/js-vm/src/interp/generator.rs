@@ -321,8 +321,6 @@ impl Interpreter {
                     .ok_or_else(|| {
                         InterpError::Internal("await using outside an async function".into())
                     })?;
-                let await_id = self.next_async_continuation;
-                self.next_async_continuation += 1;
                 // Replay the `DisposeResources` instruction on resume (the step
                 // loop already advanced the pc past it), so the pushed-back
                 // remainder scope is disposed.
@@ -333,22 +331,15 @@ impl Interpreter {
                 let dispose_frame_ret_dst = self.top().ret_dst;
                 let mut frame = self.pop_frame().expect("async disposer frame");
                 let pending = frame.pending_control.take();
-                self.suspended_async.insert(
-                    await_id,
-                    AsyncContinuation {
-                        frame,
-                        push_result: false,
-                        dispose: Some(DisposeContinuation {
-                            remaining: std::mem::take(&mut resources),
-                            accumulated,
-                            pending,
-                            fallthrough: pending_fallthrough,
-                            awaiting: true,
-                        }),
-                        site: AsyncAwaitSite::Plain,
-                    },
-                );
-                crate::builtins::register_await_reaction(self, &awaited, await_id)?;
+                let dispose = DisposeContinuation {
+                    remaining: std::mem::take(&mut resources),
+                    accumulated,
+                    pending,
+                    fallthrough: pending_fallthrough,
+                    awaiting: true,
+                };
+                let task = AwaitTask::frame(frame, false, Some(dispose), AsyncAwaitSite::Plain);
+                crate::builtins::register_await_reaction(self, &awaited, task.reaction())?;
                 self.deliver_caller_value(dispose_frame_ret_dst, Value::object(result_promise));
                 return Ok(Step::More);
             }
@@ -548,6 +539,10 @@ impl Interpreter {
         ) = {
             let frame = self.frames.last_mut().expect("generator frame");
             let generator = frame.generator.clone().expect("generator frame owner");
+            #[cfg(any(feature = "jit", feature = "aot"))]
+            {
+                generator.borrow_mut().resume_native = frame.native_action.is_some();
+            }
             if repeat_current_instruction {
                 frame.pc = frame.pc.saturating_sub(1);
             }
@@ -661,8 +656,6 @@ impl Interpreter {
                     }
                     Err(error) => return Err(error),
                 };
-                let await_id = self.next_async_continuation;
-                self.next_async_continuation += 1;
                 {
                     let mut state = generator.borrow_mut();
                     let async_state = state
@@ -679,13 +672,8 @@ impl Interpreter {
                     );
                     async_state.await_site = Some(site);
                 }
-                self.suspended_async_generators.insert(
-                    await_id,
-                    AsyncGeneratorAwaitContinuation {
-                        generator: generator.clone(),
-                    },
-                );
-                crate::builtins::register_await_reaction(self, &awaited, await_id)?;
+                let task = AwaitTask::Generator(generator);
+                crate::builtins::register_await_reaction(self, &awaited, task.reaction())?;
                 // Leave the active request promise pending — the reaction
                 // completes it. Push the request promise to the caller
                 // (gen_ret_dst = 被弹帧自身 ret_dst，MAX → scratch 层)。
@@ -1355,91 +1343,49 @@ impl Interpreter {
         &mut self,
         gen: Gc<GeneratorState>,
     ) -> Result<CallFrame, InterpError> {
-        let (
-            realm_id,
-            module_instance,
-            code,
-            func_index,
-            pc,
-            locals,
-            registers,
-            upvalues,
-            dynamic_environment,
-            outer_dynamic_environments,
-            with_environments,
-            binding_references,
-            member_keys,
-            statement_completion,
-            private_brands,
-            private_environment_stack,
-            this,
-            captured_this,
-            home_object,
-            reject_eval_arguments,
-            try_stack,
-            pending_completion,
-        ) = {
-            let mut s = gen.borrow_mut();
-            (
-                s.realm_id,
-                s.module_instance,
-                s.code,
-                s.func_index,
-                s.pc,
-                std::mem::take(&mut s.locals),
-                std::mem::take(&mut s.registers),
-                std::mem::take(&mut s.upvalues),
-                s.dynamic_environment.clone(),
-                std::mem::take(&mut s.outer_dynamic_environments),
-                std::mem::take(&mut s.with_environments),
-                std::mem::take(&mut s.binding_references),
-                std::mem::take(&mut s.member_keys),
-                s.statement_completion.take(),
-                std::mem::take(&mut s.private_brands),
-                std::mem::take(&mut s.private_environment_stack),
-                s.this.clone(),
-                s.captured_this.take(),
-                s.home_object.take(),
-                s.reject_eval_arguments,
-                std::mem::take(&mut s.try_stack),
-                s.pending_completion.take(),
-            )
-        };
-        // Resolve the generator's Module Record identity to the active graph's
-        // slot, propagating `None`. A generator suspended across a `run_module`
-        // boundary (its mapping gone) resumes by `CodeId` (Stored) on captured
-        // cells; `graph_slot` stays `None`, and a host-graph op — which such a
-        // resume never makes — would error rather than alias slot 0.
-        let graph_slot = module_instance.and_then(|id| self.slot_for(id));
-        let mut frame =
-            CallFrame::for_module(graph_slot, func_index as usize, js_syntax::Span::DUMMY);
-        frame.realm_id = Some(realm_id);
-        frame.module_instance = module_instance;
-        if !code.is_null() {
-            frame.set_stored_code(code, self.resolve_frame_code(code)?);
+        let mut state = gen.borrow_mut();
+        // A generator can outlive the graph slot that created it. Recover the
+        // declaring module by identity, never by an old slot number.
+        let graph_slot = state.module_instance.and_then(|id| self.slot_for(id));
+        let mut frame = CallFrame::for_module(
+            graph_slot, state.func_index as usize, js_syntax::Span::DUMMY,
+        );
+        frame.realm_id = Some(state.realm_id);
+        frame.module_instance = state.module_instance;
+        if !state.code.is_null() {
+            frame.set_stored_code(state.code, self.resolve_frame_code(state.code)?);
         }
-        // native 驱动（GenNext 等）的落点继承——complete_return/suspend 交付用。
         frame.ret_dst = self.native_ret_dst.last().copied().unwrap_or(0);
-        frame.pc = pc;
-        frame.locals = locals;
-        frame.upvalues = upvalues;
-        frame.dynamic_environment = dynamic_environment;
-        frame.outer_dynamic_environments = outer_dynamic_environments;
-        frame.with_environments = with_environments;
-        frame.binding_references = binding_references;
-        frame.member_keys = member_keys;
-        frame.statement_completion = statement_completion;
-        frame.private_brands = private_brands;
-        frame.private_environment_stack = private_environment_stack;
-        frame.this = this.clone();
-        frame.this_binding = js_runtime::value::Cell::inline_mutable(this);
-        frame.captured_this = captured_this;
-        frame.home_object = home_object;
-        frame.reject_eval_arguments = reject_eval_arguments;
+        frame.pc = state.pc;
+        frame.locals = std::mem::take(&mut state.locals);
+        frame.registers = std::mem::take(&mut state.registers);
+        frame.upvalues = std::mem::take(&mut state.upvalues);
+        frame.dynamic_environment = state.dynamic_environment.clone();
+        frame.outer_dynamic_environments = std::mem::take(&mut state.outer_dynamic_environments);
+        frame.with_environments = std::mem::take(&mut state.with_environments);
+        frame.binding_references = std::mem::take(&mut state.binding_references);
+        frame.member_keys = std::mem::take(&mut state.member_keys);
+        frame.statement_completion = state.statement_completion.take();
+        frame.private_brands = std::mem::take(&mut state.private_brands);
+        frame.private_environment_stack = std::mem::take(&mut state.private_environment_stack);
+        frame.this = std::mem::replace(&mut state.this, Value::undefined());
+        frame.this_binding = js_runtime::value::Cell::inline_mutable(frame.this.clone());
+        frame.captured_this = state.captured_this.take();
+        frame.home_object = state.home_object.clone();
+        frame.reject_eval_arguments = state.reject_eval_arguments;
+        frame.try_stack = std::mem::take(&mut state.try_stack);
+        frame.completion = state.pending_completion.take();
+        frame.disposable_scopes = std::mem::take(&mut state.disposable_scopes);
+        frame.pending_control = state.pending_control.take();
+        if frame.pc == 0 {
+            frame.arguments = std::mem::take(&mut state.arguments);
+        }
+        #[cfg(any(feature = "jit", feature = "aot"))]
+        if state.resume_native {
+            frame.native_action = self.resume_native_action(&frame);
+        }
+        drop(state);
         frame.generator = Some(gen);
-        frame.try_stack = try_stack;
-        frame.completion = pending_completion;
-        frame.registers = registers;
         Ok(frame)
     }
 
@@ -1547,7 +1493,7 @@ impl Interpreter {
             pc: 0,
             locals,
             registers: vec![Value::undefined(); func.register_count as usize],
-            arguments: args.clone(),
+            arguments: args,
             upvalues: f.upvalues.clone(),
             dynamic_environment: None,
             outer_dynamic_environments: f.dynamic_environments.clone(),
@@ -1575,6 +1521,7 @@ impl Interpreter {
             done: false,
             executing: false,
             started: false,
+            resume_native: false,
         })
     }
 
@@ -1587,34 +1534,7 @@ impl Interpreter {
         kind: GeneratorResumeKind,
         arg: Value,
     ) -> Result<(), InterpError> {
-        let (
-            done,
-            started,
-            realm_id,
-            module_instance,
-            code,
-            func_index,
-            pc,
-            locals,
-            registers,
-            upvalues,
-            dynamic_environment,
-            outer_dynamic_environments,
-            with_environments,
-            binding_references,
-            member_keys,
-            statement_completion,
-            private_brands,
-            private_environment_stack,
-            this,
-            captured_this,
-            home_object,
-            reject_eval_arguments,
-            try_stack,
-            pending_completion,
-            disposable_scopes,
-            pending_control,
-        ) = {
+        let started = {
             let mut s = gen.borrow_mut();
             if s.done {
                 // Already finished: return {undefined, true}.
@@ -1631,72 +1551,19 @@ impl Interpreter {
             let started = s.started;
             s.started = true;
             s.executing = true;
-            (
-                false,
-                started,
-                s.realm_id,
-                s.module_instance,
-                s.code,
-                s.func_index,
-                s.pc,
-                std::mem::take(&mut s.locals),
-                std::mem::take(&mut s.registers),
-                std::mem::take(&mut s.upvalues),
-                s.dynamic_environment.clone(),
-                std::mem::take(&mut s.outer_dynamic_environments),
-                std::mem::take(&mut s.with_environments),
-                std::mem::take(&mut s.binding_references),
-                std::mem::take(&mut s.member_keys),
-                s.statement_completion.take(),
-                std::mem::take(&mut s.private_brands),
-                std::mem::take(&mut s.private_environment_stack),
-                std::mem::replace(&mut s.this, Value::undefined()),
-                s.captured_this.take(),
-                s.home_object.take(),
-                s.reject_eval_arguments,
-                std::mem::take(&mut s.try_stack),
-                s.pending_completion.take(),
-                std::mem::take(&mut s.disposable_scopes),
-                s.pending_control.take(),
-            )
+            started
         };
-        let _ = done;
-        // Resolve the generator's Module Record identity to the active graph's
-        // slot, propagating `None`. A generator suspended across a `run_module`
-        // boundary resumes by `CodeId` (Stored); `graph_slot` stays `None` and a
-        // host-graph op would error rather than alias slot 0.
-        let graph_slot = module_instance.and_then(|id| self.slot_for(id));
-        let mut frame =
-            CallFrame::for_module(graph_slot, func_index as usize, js_syntax::Span::DUMMY);
-        frame.realm_id = Some(realm_id);
-        frame.module_instance = module_instance;
-        if !code.is_null() {
-            frame.set_stored_code(code, self.resolve_frame_code(code)?);
+        let mut frame = self.checkout_generator_frame(gen)?;
+        #[cfg(any(feature = "jit", feature = "aot"))]
+        if !started {
+            // The synchronous parameter prologue ends before the lazy body.
+            // Select the tier once, at first .next(), never at object creation.
+            if frame.stored_module().is_some_and(|m| {
+                frame.pc == func_ref(m, frame.func_index).prologue_end as usize
+            }) {
+                frame.native_action = self.native_action(&frame);
+            }
         }
-        // native 驱动（GenNext 等）的落点继承——complete_return/suspend 交付用。
-        frame.ret_dst = self.native_ret_dst.last().copied().unwrap_or(0);
-        frame.pc = pc;
-        frame.locals = locals;
-        frame.upvalues = upvalues;
-        frame.dynamic_environment = dynamic_environment;
-        frame.outer_dynamic_environments = outer_dynamic_environments;
-        frame.with_environments = with_environments;
-        frame.binding_references = binding_references;
-        frame.member_keys = member_keys;
-        frame.statement_completion = statement_completion;
-        frame.private_brands = private_brands;
-        frame.private_environment_stack = private_environment_stack;
-        frame.this = this.clone();
-        frame.this_binding = js_runtime::value::Cell::inline_mutable(this);
-        frame.captured_this = captured_this;
-        frame.home_object = home_object;
-        frame.reject_eval_arguments = reject_eval_arguments;
-        frame.generator = Some(gen);
-        frame.try_stack = try_stack;
-        frame.completion = pending_completion;
-        frame.disposable_scopes = disposable_scopes;
-        frame.pending_control = pending_control;
-        frame.registers = registers;
         if started {
             frame.generator_resume = Some((kind, arg));
         }
@@ -1786,7 +1653,7 @@ pub(crate) fn async_generator_await_return(
         on_fulfilled: Some(js_runtime::value::Value::function(handler)),
         on_rejected: None,
         result: crate::builtins::promise_pending(interp),
-        await_id: None,
+        continuation: None,
         capability: None,
         promise_all: None,
         promise_all_settled: None,

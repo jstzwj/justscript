@@ -730,15 +730,85 @@ impl Interpreter {
         Err(InterpError::Throw(thrown))
     }
 
-    /// 挂起点（pc-1）指令的恢复值落点：Yield/Await 的 a 槽。生成器恢复时
-    /// 把 resume 值写进 `registers[code[pc-1].a]`。直接经帧缓存代码基址读。
-    #[inline]
-    fn code_dst_at(&self, pc: usize) -> u16 {
-        if pc == 0 {
-            return 0;
+    /// Both dispatchers enter with the instruction charged and PC advanced.
+    /// This operation may detach the frame, or resume it at the same YieldStar.
+    pub(super) fn suspend_instruction(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        ins: js_bytecode::Instruction,
+    ) -> Result<Step, InterpError> {
+        match ins.op {
+            Opcode::AsyncIterClose => {
+                let record = self.top().registers[ins.a as usize].clone();
+                self.async_iter_close(modules, record)
+            }
+            Opcode::Yield => {
+                let yielded = self.frames.last().unwrap().registers[ins.b as usize].clone();
+                let is_async = self
+                    .frames
+                    .last()
+                    .and_then(|f| f.generator.clone())
+                    .is_some_and(|g| g.borrow().is_async);
+                if is_async {
+                    // AsyncGeneratorYield: await the value. The reaction
+                    // completes the active request on fulfillment; the body
+                    // stays suspended at the yield until the next request.
+                    return self.suspend_generator(
+                        modules,
+                        yielded,
+                        false,
+                        SuspendYield::AsyncAwait(
+                            js_runtime::value::AsyncGeneratorAwaitSite::YieldValue,
+                        ),
+                    );
+                }
+                self.suspend_generator(modules, yielded, false, SuspendYield::Sync)
+            }
+            Opcode::YieldStar => self.step_yield_star(modules),
+            Opcode::Await => {
+                let awaited = self.top().registers[ins.b as usize].clone();
+                self.suspend_async_await(modules, awaited, true, AsyncAwaitSite::Plain)
+            }
+            Opcode::AsyncGeneratorAwaitReturn => {
+                let awaited = self.top().registers[ins.b as usize].clone();
+                self.suspend_generator(
+                    modules,
+                    awaited,
+                    false,
+                    SuspendYield::AsyncAwait(
+                        js_runtime::value::AsyncGeneratorAwaitSite::ReturnExpression,
+                    ),
+                )
+            }
+            _ => Err(InterpError::Internal("invalid suspension PC".into())),
         }
-        // SAFETY: step_code 指向当前帧函数的指令数组（缓存建立时验证）。
-        unsafe { (*self.step_code.add(pc - 1)).a }
+    }
+
+    /// For a plain yield, inject the completion before either dispatcher
+    /// fetches the next PC. Delegation consumes it inside YieldStar instead.
+    fn resume_yield(&mut self, modules: &BytecodeGraph<'_>) -> Result<Option<Step>, InterpError> {
+        let frame = self.top();
+        if frame.generator.as_ref().is_some_and(|g| g.borrow().delegate.is_some()) {
+            return Ok(None);
+        }
+        let (kind, value) = frame.generator_resume.take().expect("pending generator request");
+        if kind == GeneratorResumeKind::Next {
+            let dst = Self::frame_slot_a(modules, frame, -1);
+            frame.registers[dst as usize] = value;
+            return Ok(None);
+        }
+        let realm = frame.realm_id.ok_or_else(|| InterpError::Internal("missing generator realm".into()))?;
+        self.activate_realm(realm)?;
+        // Abrupt resumes consume a step in place of fetching the next PC.
+        if !self.charge_step() {
+            self.top().pc += 1;
+            return Err(InterpError::Internal("step budget exceeded (possible infinite loop)".into()));
+        }
+        if kind == GeneratorResumeKind::Throw {
+            Err(InterpError::Throw(value))
+        } else {
+            self.route_generator_return(value).map(Some)
+        }
     }
 
     /// 解析任意帧 `code[pc + delta]` 的 a 槽（resume 值注入/读取协议：
@@ -798,6 +868,11 @@ impl Interpreter {
     /// One-instruction outcome of [`Self::step`]: keep going, or the running
     /// frame returned `Value` (the top-level script, in [`Self::dispatch`]).
     pub(crate) fn step(&mut self, modules: &BytecodeGraph<'_>) -> Result<Step, InterpError> {
+        if self.frames.last().is_some_and(|f| f.generator_resume.is_some()) {
+            if let Some(step) = self.resume_yield(modules)? {
+                return Ok(step);
+            }
+        }
         #[cfg(any(feature = "jit", feature = "aot"))]
         if let Some(action) = self.frames.last_mut().and_then(|f| f.native_action.take()) {
             if let Some(step) = self.native_step(modules, action)? {
@@ -833,33 +908,7 @@ impl Interpreter {
                 "step budget exceeded (possible infinite loop)".into(),
             ));
         }
-        // A plain `yield` resumes at the following instruction. Apply its
-        // completion before fetching that instruction; delegated yields replay
-        // `YieldStar`, which consumes the completion itself. The common case
-        // (a plain frame with no pending resume) exits on one Option check.
-        let plain_resume = if frame.generator.is_some() {
-            let delegated = frame
-                .generator
-                .as_ref()
-                .is_some_and(|generator| generator.borrow().delegate.is_some());
-            (!delegated)
-                .then(|| frame.generator_resume.take())
-                .flatten()
-        } else {
-            None
-        };
         let pc = frame.pc;
-        if let Some((kind, value)) = plain_resume {
-            match kind {
-                // 恢复值落 r[code[pc-1].a]（挂起点 Yield/Await 的 dst 槽）。
-                GeneratorResumeKind::Next => {
-                    let dst = self.code_dst_at(pc);
-                    frame.registers[dst as usize] = value;
-                }
-                GeneratorResumeKind::Throw => return Err(InterpError::Throw(value)),
-                GeneratorResumeKind::Return => return self.route_generator_return(value),
-            }
-        }
         // Fetch + advance the PC without holding a long-lived borrow. The
         // per-instruction `frame.span` write is DELIBERATELY GONE: error and
         // diagnostics paths recover the span lazily from `pc - 1`
@@ -1134,12 +1183,7 @@ impl Interpreter {
                 };
                 self.top().registers[ins.a as usize] = value;
             }
-            Opcode::AsyncIterClose => {
-                // record = r[a] — AsyncIteratorClose, completion-aware;
-                // the return() result is AWAITED (replay-on-resume pattern).
-                let record = self.top().registers[ins.a as usize].clone();
-                return self.async_iter_close(modules, record);
-            }
+            Opcode::AsyncIterClose => return self.suspend_instruction(modules, ins),
             Opcode::RequireObjectCoercible => {
                 // r[a] 就地校验（读 b 写 a 覆写同槽）。
                 let v = self.top().registers[ins.b as usize].clone();
@@ -2086,43 +2130,8 @@ impl Interpreter {
                     return self.complete_return(modules, value);
                 }
             }
-            Opcode::Yield => {
-                let yielded = self.frames.last().unwrap().registers[ins.b as usize].clone();
-                let is_async = self
-                    .frames
-                    .last()
-                    .and_then(|f| f.generator.clone())
-                    .is_some_and(|g| g.borrow().is_async);
-                if is_async {
-                    // AsyncGeneratorYield: await the value. The reaction
-                    // completes the active request on fulfillment; the body
-                    // stays suspended at the yield until the next request.
-                    return self.suspend_generator(
-                        modules,
-                        yielded,
-                        false,
-                        SuspendYield::AsyncAwait(
-                            js_runtime::value::AsyncGeneratorAwaitSite::YieldValue,
-                        ),
-                    );
-                }
-                return self.suspend_generator(modules, yielded, false, SuspendYield::Sync);
-            }
-            Opcode::YieldStar => return self.step_yield_star(modules),
-            Opcode::Await => {
-                let awaited = self.top().registers[ins.b as usize].clone();
-                return self.suspend_async_await(modules, awaited, true, AsyncAwaitSite::Plain);
-            }
-            Opcode::AsyncGeneratorAwaitReturn => {
-                let awaited = self.top().registers[ins.b as usize].clone();
-                return self.suspend_generator(
-                    modules,
-                    awaited,
-                    false,
-                    SuspendYield::AsyncAwait(
-                        js_runtime::value::AsyncGeneratorAwaitSite::ReturnExpression,
-                    ),
-                );
+            Opcode::Yield | Opcode::YieldStar | Opcode::Await | Opcode::AsyncGeneratorAwaitReturn => {
+                return self.suspend_instruction(modules, ins);
             }
 
             // ---- calls（staging 连续寄存器区；dst=ins.a，invoke 记 ret_dst） ----

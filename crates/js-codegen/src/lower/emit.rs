@@ -19,6 +19,33 @@ const RHS: i32 = offset_of!(Scratch, rhs) as i32;
 const RESULT: i32 = offset_of!(Scratch, result) as i32;
 const PREDICATE: i32 = offset_of!(Scratch, predicate) as i32;
 
+fn can_suspend(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        op,
+        Yield | YieldStar | Await | AsyncGeneratorAwaitReturn | AsyncIterClose
+    )
+}
+
+// Iterator advancement can allocate on every trip through a loop, even
+// when the body contains no object or array literal.
+fn allocates(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        op,
+        NewObject
+            | NewArray
+            | LdaFunction
+            | New
+            | GetIterator
+            | IterNext
+            | IterStep
+            | IterCollect
+            | GetAsyncIterator
+            | AsyncIterNext
+    )
+}
+
 // Straight-line literal construction can contain thousands of instructions.
 // Limit CLIF growth by emitting a single helper call for each short run. Never
 // group across an incoming branch, an IC or a resumable call site.
@@ -32,13 +59,11 @@ fn literal_runs(func: &BytecodeFunction) -> Vec<LiteralRun> {
     let code = &func.code;
     use Opcode::*;
     let mut runs = vec![LiteralRun::default(); code.len()];
-    if !code
-        .iter()
-        .any(|i| matches!(i.op, NewObject | NewArray | LdaFunction | New))
-    {
+    if !code.iter().any(|i| allocates(i.op)) {
         return runs;
     }
     let mut target = vec![false; code.len() + 1];
+    target[func.prologue_end as usize] = true;
     for i in code {
         if matches!(i.op, Jump | JumpIfTrue | JumpIfFalse | JumpIfNullish) {
             target[i.a as usize] = true;
@@ -56,7 +81,7 @@ fn literal_runs(func: &BytecodeFunction) -> Vec<LiteralRun> {
                 break;
             }
             match ins.op {
-                NewArray | NewObject | LdaFunction | New => run.allocations += 1,
+                op if allocates(op) => run.allocations += 1,
                 LdaConst
                 | LdaUndefined
                 | LdaNull
@@ -132,8 +157,17 @@ pub(super) fn translate(
     for pc in unwind_targets(func) {
         resumes[pc] = true;
     }
+    if func.prologue_end != 0 {
+        resumes[func.prologue_end as usize] = true;
+    }
     for (pc, ins) in func.code.iter().enumerate() {
-        if matches!(
+        if can_suspend(ins.op) {
+            // A delegated yield can suspend repeatedly at the same PC.
+            if ins.op == Opcode::YieldStar {
+                resumes[pc] = true;
+            }
+            resumes[pc + 1] = true;
+        } else if matches!(
             ins.op,
             Opcode::Call | Opcode::CallMethod | Opcode::FinallyEnd
         ) {
@@ -272,6 +306,11 @@ impl Emitter<'_> {
 
     fn emit(&mut self, module: &BytecodeModule, pc: usize, ins: Instruction) {
         use Opcode::*;
+        if can_suspend(ins.op) {
+            let status = self.constant(Status::Suspend as u32);
+            self.b.ins().jump(self.exit, &[status]);
+            return;
+        }
         if matches!(ins.op, Call | CallMethod) {
             let status = self.constant(Status::Call as u32);
             self.b.ins().jump(self.exit, &[status]);

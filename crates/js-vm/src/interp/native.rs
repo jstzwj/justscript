@@ -11,6 +11,7 @@ enum Exit {
     Resume,
     Return(Value),
     Call(js_bytecode::Instruction),
+    Suspend(js_bytecode::Instruction),
 }
 
 #[cfg(all(test, feature = "native-tests"))]
@@ -143,6 +144,11 @@ impl<'a> FrameHost<'a> {
             let result = match unsafe { self.segment(entry, scratch) } {
                 Ok(Exit::Resume) => continue,
                 Ok(Exit::Return(value)) => return Ok(value),
+                Ok(Exit::Suspend(_)) => {
+                    return Err(InterpError::Internal(
+                        "suspension requires the VM dispatcher".into(),
+                    ))
+                }
                 Ok(Exit::Call(ins)) => {
                     let (callee, args, this) = self.vm.ordinary_operands(ins);
                     self.vm
@@ -225,6 +231,14 @@ impl<'a> FrameHost<'a> {
                 }
             }
             Status::Poll => Ok(Exit::Resume),
+            Status::Suspend => {
+                let frame = self.vm.frames.last().expect("active resumable frame");
+                Interpreter::frame_module_ref(self.modules, frame)
+                    .and_then(|m| func_ref(m, frame.func_index).code.get(scratch.pc as usize))
+                    .copied()
+                    .map(Exit::Suspend)
+                    .ok_or_else(|| InterpError::Internal("invalid native suspension PC".into()))
+            }
             Status::Call => {
                 let frame = self.vm.frames.last().expect("active native caller");
                 Interpreter::frame_module_ref(self.modules, frame)
@@ -266,8 +280,6 @@ impl Interpreter {
             Some(JitFallback::Module)
         } else if frame.is_construct {
             Some(JitFallback::Constructor)
-        } else if frame.async_promise.is_some() {
-            Some(JitFallback::Async)
         } else {
             None
         };
@@ -310,7 +322,6 @@ impl Interpreter {
             .as_ref()
             .is_some_and(|code| code.id == frame.code_id())
             && !frame.is_construct
-            && frame.async_promise.is_none()
         {
             return Some(NativeAction::Linked { fresh: true });
         }
@@ -319,6 +330,24 @@ impl Interpreter {
             return Some(NativeAction::SelectJit);
         }
         None
+    }
+
+    /// Resolve the saved tier against live code only. A generator may escape
+    /// its linked invocation. Never store entry points in a JS heap object.
+    pub(super) fn resume_native_action(&self, frame: &CallFrame) -> Option<NativeAction> {
+        match self.native_action(frame)? {
+            #[cfg(feature = "aot")]
+            NativeAction::Linked { .. } => Some(NativeAction::Linked { fresh: false }),
+            #[cfg(feature = "jit")]
+            NativeAction::SelectJit => self
+                .persistent
+                .borrow()
+                .jit
+                .resume(frame.code_id(), frame.func_index)
+                .map(|(slot, code)| NativeAction::ResumeJit(slot, code)),
+            #[cfg(feature = "jit")]
+            NativeAction::ResumeJit(..) => unreachable!(),
+        }
     }
 
     /// Dispatch one native segment. No Rust or machine stack frame stays
@@ -397,6 +426,12 @@ impl Interpreter {
             Ok(Exit::Resume) => {
                 self.top().native_action = Some(action);
                 Ok(Some(Step::More))
+            }
+            Ok(Exit::Suspend(ins)) => {
+                // NativeScope has ended. Save the tier before a generator
+                // check-in or an await reaction takes ownership of this frame.
+                self.top().native_action = Some(action);
+                self.suspend_instruction(modules, ins).map(Some)
             }
             Ok(Exit::Return(value)) => self.complete_return(modules, value).map(Some),
             Ok(Exit::Call(ins)) => {
