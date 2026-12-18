@@ -60,8 +60,11 @@ no JS values. Shape identity tokens are compared as integers.
 - Script entry index 0 is eager. The default `jit_threshold` is 16
   activations. Values 0 and 1 both select the first activation. An ordinary
   or async call counts immediately. Generator bodies count on first execution.
-  A cold invocation stays interpreted through all its resumptions. Constructor
-  frames and ES modules use the interpreter.
+  A cold invocation stays interpreted through all its resumptions.
+  Ordinary calls and construction share the same entry for a given body.
+  Constructors follow the same cold and unsupported fallback rules.
+  M10 removes the separate `JitFallback::Constructor` variant. ES modules
+  use the interpreter.
 - The first hot invocation compiles the selected body independently. A
   rejected opcode caches its reason and PC and the whole body runs in the VM
   from the first instruction. Even an interpreted caller can invoke a native
@@ -145,7 +148,8 @@ unsupported. Native instructions can call helpers to read and write VM values.
 | Handling | Opcodes | Behavior |
 | --- | --- | --- |
 | Native | `Nop`, `Jump`, `JumpIfTrue`, `JumpIfFalse`, `JumpIfNullish`, `Return` | Direct control flow with VM truthiness and nullish tests |
-| Native | `Call`, `CallMethod` | Exit to VM dispatch and resume at the following PC on normal return |
+| Native | `Call`, `CallMethod`, `CallWithArgumentList`, `CallMethodWithArgumentList` | Dispatch a fixed or spread call and resume at the next PC |
+| Native | `New`, `NewWithArgumentList`, `CallSuper`, `CallSuperWithArgumentList` | Dispatch a constructor and resume after instance initialization |
 | Native | `LdaConst` | Emit exact Number bits outside literal runs. Other loads use the VM constant pool. |
 | Native | `Add`, `Sub`, `Mul`, `Div`, `Neg`, `Pos`, `ToNumeric`, `Inc`, `Dec` | Guarded IEEE-754 binary64 operations |
 | Native | `Eq`, `StrictEq`, `Lt`, `Le`, `Gt`, `Ge` | Ordered Number comparisons, including NaN behavior |
@@ -164,18 +168,18 @@ unsupported. Native instructions can call helpers to read and write VM values.
 | Runtime | `PrepareNameRef`, `PrepareNameRefStrict`, `GetNameRef`, `PutNameRef` | Preserve the binding resolved before a compound assignment |
 | Runtime | `TryBegin`, `TryEnd`, `FinallyBegin` | Install handlers and save or restore a pending completion |
 | Runtime | `Throw`, `ThrowCallTarget` | Raise a JavaScript exception through the VM |
-| Runtime | `New`, `Instanceof` | Invoke the VM constructor path or test prototype membership |
+| Runtime | `Instanceof` | Test prototype membership or invoke the custom handler |
 | Native | `Yield`, `YieldStar`, `Await`, `AsyncGeneratorAwaitReturn`, `AsyncIterClose` | Publish the suspension PC and return to the VM for state transfer |
 | Runtime | `GetIterator`, `IterNext`, `IterStep`, `IterValue`, `IterCollect`, `IterClose` | Synchronous iteration, rest collection and completion-aware close |
 | Runtime | `GetAsyncIterator`, `AsyncIterNext`, `AsyncIterComplete`, `AsyncIterValue` | Async and wrapped sync iterators with a separate await |
 | Runtime | `LdaRestArgs`, `RequireObjectCoercible`, `ObjectKeys` | Rest parameters, destructuring checks and key enumeration |
-| Unsupported | `LdaNewTarget`, `LdaSuperBase` | Other function state |
-| Unsupported | `SetSuperProp`, `GetSuperProp`, `DeleteSuperProp`, `DefineMethod`, `DefineGetter`, `DefineSetter` | Super and property definition |
-| Unsupported | `GetPrivate`, `SetPrivate`, `DefinePrivate`, `DefinePrivateMethod`, `DefinePrivateGetter`, `DefinePrivateSetter`, `DefinePrivateMethodTemplate`, `DefinePrivateGetterTemplate`, `DefinePrivateSetterTemplate`, `PrivateIn` | Private elements |
+| Runtime | `LdaNewTarget`, `LdaSuperBase`, `PrepareSuperCall` | Resolve the active new target, method home object or constructor pair |
+| Runtime | `SetSuperProp`, `GetSuperProp`, `DeleteSuperProp`, `DefineMethod`, `DefineGetter`, `DefineSetter` | Super and property definition |
+| Runtime | `GetPrivate`, `SetPrivate`, `DefinePrivate`, `DefinePrivateMethod`, `DefinePrivateGetter`, `DefinePrivateSetter`, `DefinePrivateMethodTemplate`, `DefinePrivateGetterTemplate`, `DefinePrivateSetterTemplate`, `PrivateIn` | Private elements |
+| Runtime | `SetClassHeritage`, `SetClassInstanceInitializer`, `DefineClassFieldKey`, `LoadClassFieldKey`, `ActivateClassPrivateEnvironment`, `DeactivateClassPrivateEnvironment` | Classes |
 | Unsupported | `NewRegex` | Regular expressions |
-| Unsupported | `CallDirectEval`, `CallWithArgumentList`, `CallDirectEvalWithArgumentList`, `CallMethodWithArgumentList`, `NewWithArgumentList`, `CallSuper`, `CallSuperWithArgumentList`, `PrepareSuperCall` | Other calls and construction |
+| Unsupported | `CallDirectEval`, `CallDirectEvalWithArgumentList` | Direct eval |
 | Unsupported | `GetTemplateObject`, `GetImportMeta`, `DynamicImport`, `DynamicImportSource`, `DynamicImportDefer`, `EnterWith`, `LeaveWith` | Templates, modules and with scopes |
-| Unsupported | `SetClassHeritage`, `SetClassInstanceInitializer`, `DefineClassFieldKey`, `LoadClassFieldKey`, `ActivateClassPrivateEnvironment`, `DeactivateClassPrivateEnvironment` | Classes |
 | Unsupported | `GetName`, `GetNameForCall`, `SetName`, `SetNameStrict`, `TypeofName`, `DeleteName`, `DeleteGlobal` | Dynamic names and deletion |
 | Unsupported | `EnterDisposableScope`, `AddDisposableResource`, `DisposeResources` | Explicit resource management |
 
@@ -192,7 +196,7 @@ instruction on success. A numeric probe performs no coercion or observable effec
 The emitter groups up to 64 consecutive instructions into one helper call
 for literal construction and iterator allocation. A group can contain
 iterator acquisition and advancement, rest collection, literal loads,
-register moves, allocation, closure creation, construction and data property definitions.
+register moves, allocation, closure creation and data property definitions.
 It must contain an allocation or at least eight instructions. Incoming branch
 and unwind targets and the start of a generator body start a new group.
 Suspension instructions, resumable calls and cached accesses keep their own
@@ -222,6 +226,31 @@ through the same VM frames as an interpreted call, preserving the source
 locations of suspended callers. Ordinary JS recursion uses the VM depth
 limit and needs no nested machine stack for each JS frame. The dispatch
 work remains part of every call, including calls between two native bodies.
+
+## Classes and construction
+
+For a spread call, iterator bytecode collects the arguments before dispatch.
+A method keeps the receiver used during property lookup. `new` and `super()`
+use the same [constructor preparation](../crates/js-vm/src/interp/object_ops.rs)
+as `Reflect.construct`. It resolves bound targets, Proxy traps and builtins.
+A derived constructor forwards `new.target` and leaves allocation to the base.
+This avoids a second observable read of `newTarget.prototype`.
+
+The VM pushes a base constructor frame and runs its field initializer before
+the first constructor instruction. The initializer has a separate frame and
+its return value is ignored. When the base returns successfully from a
+`super()` call, the VM binds the resulting object to the derived `this` cell
+and runs derived initializers. A repeated call can run the base again but
+fails at the second binding. If the base throws, the VM drops the pending
+binding action with that frame. A catch can retry `super()` safely.
+
+Each class evaluation creates fresh private identities. The VM resolves
+a private name against the method's captured environment and checks the
+receiver at execution time. Borrowing a method leaves its private identities
+and home object intact. Computed field keys are evaluated at class definition
+and shared by that class's initializers. Public own data properties on
+ordinary instances can use the [property IC](#property-inline-caches).
+Private access and inherited accessors use the VM helpers.
 
 ## Closures
 

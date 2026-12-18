@@ -2,7 +2,7 @@
 
 对照 [README](README.md) 的三种执行模式与命令行用法。基线为 2026-12-17 的 `d31959e`，验证环境为 Linux x86-64、Rust 1.102.0-nightly。
 
-**M0 至 M9 已通过验收。** 默认使用解释器，可启用 Cranelift JIT，或将支持的脚本编译为可链接的 AOT 目标文件。[发布验收记录](docs/release-checks.md)列出三种模式的实测范围、Test262 结果及已知差距。
+**M0 至 M10 已通过验收。** 默认使用解释器，可启用 Cranelift JIT，或将支持的脚本编译为可链接的 AOT 目标文件。[发布验收记录](docs/release-checks.md)列出三种模式的实测范围、Test262 结果及已知差距。
 
 ## 目标与顺序
 
@@ -18,6 +18,7 @@
 | M7 对象、数组与属性内联缓存 | 已验收 | 读写属性和数组元素、方法调用、缓存命中与失效验证 | M6 |
 | M8 闭包与异常处理 | 已验收 | 捕获变量、异常处理器和 GC 根验证 | M7 |
 | M9 迭代器、生成器与异步执行 | 已验收 | 迭代器关闭、上下文挂起与恢复、Promise 微任务顺序 | M8 |
+| M10 类与构造调用 | 已验收 | 构造帧、继承、私有成员、静态初始化和展开参数 | M9 |
 
 首版沿用现有的**寄存器式虚拟机**。原生后端先覆盖本机目标和普通脚本，明确列出支持的操作。跨平台编译、独立可执行文件、全部指令原生化和完整 ECMAScript 兼容性可独立推进。
 
@@ -248,6 +249,29 @@ scripts/test-modes.py --fib30
 scripts/check-release.py
 ```
 
-**当前边界**　Promise 的调度、迭代协议和执行帧的保存仍由 VM 管理。模块顶层 `await` 走模块执行器。构造函数帧、直接 eval、带展开参数的调用、显式资源管理等仍受[后端指令范围](docs/cranelift.md#opcode-coverage)限制。AOT 要求经典脚本中所有函数体都可编译。
+**M9 边界**　Promise 的调度、迭代协议和执行帧的保存仍由 VM 管理。模块顶层 `await` 走模块执行器。构造函数帧、直接 eval、带展开参数的调用、显式资源管理等仍受[后端指令范围](docs/cranelift.md#opcode-coverage)限制。AOT 要求经典脚本中所有函数体都可编译。
 
 **M9 验收记录**　Linux x86-64 上默认配置通过 1,422 项，全功能配置通过 1,490 项，各为 0 失败、1 忽略。以 M8 提交 `e627143` 为基线，解释器和 JIT 均修复了同一 `for await...of` 测试的严格与非严格变体。语言运行时分组实际执行 36,122 个，全部通过，跳过 8,353 个。其余分组状态不变。89,966 个实际执行的运行时变体中，73,394 个进入过 JIT 机器码，计数包含辅助脚本。AOT 单独链接验收。详见[完整报告](docs/reports/m9.json)和[验收说明](docs/release-checks.md)。
+
+## M10　类与构造调用（已验收）
+
+- [x] [共享 IR](crates/js-codegen/src/lower.rs)新增 30 条支持指令。171 条寄存器指令中，37 条走原生控制流或数值路径，7 条探测缓存，107 条调用 VM，20 条暂未支持。
+- [x] [构造调度](crates/js-vm/src/interp/object_ops.rs)统一处理普通构造、派生构造、绑定函数和 Proxy。普通调用和构造调用共享同一函数的编译结果。支持 `new.target`、默认参数转发和包含展开参数的函数、方法及构造调用。
+- [x] [VM 帧](crates/js-vm/src/frame.rs)承载构造器、`super()` 和实例初始化器。基类成功返回后才绑定派生类的 `this` 并初始化字段。异常展开会丢弃对应的返回动作。覆盖 800 层递归构造、600 层继承、400 层字段递归与超限后的引擎复用。
+- [x] [类成员](crates/js-vm/src/interp/class_ops.rs)支持计算键、静态字段和代码块、私有字段、方法、访问器及 `#x in obj`。借用方法保留原定义环境。普通实例的自有数据属性可命中 IC，删除后能正确转到原型访问器。
+- [x] [AOT 镜像](crates/js-codegen/src/aot/image.rs)保留类构造器标记。加载前验证标记组合、私有名常量、方法模板捕获索引，以及 `super()` 所读的寄存器范围和赋值状态。
+- [x] [三种模式验证](scripts/test-modes.py)新增 44 例，共 132 例。检查返回值、异常位置、可观察副作用、各函数入口与缓存计数。覆盖基类抛错后重试、重复绑定、初始化器异常，以及链接结束并 GC 后调用实例方法。
+
+```bash
+cargo build --locked -p js-cli --features jit,aot
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'class Base { #x; constructor(x){this.#x=x} read(){return this.#x} }
+   class Counter extends Base { delta=2; read(){return super.read()+this.delta} }
+   new Counter(...[40]).read()'
+scripts/test-modes.py --fib30
+scripts/check-release.py
+```
+
+**当前边界**　VM 管理实例分配、私有身份检查、原型查找与内建调用。直接 eval、带标签模板、正则字面量、显式资源管理和 ES 模块仍受[后端指令范围](docs/cranelift.md#opcode-coverage)限制。JIT 可按函数回退，AOT 要求经典脚本的所有函数体均可编译。
+
+**M10 验收记录**　Linux x86-64 上默认配置通过 1,424 项，全功能配置通过 1,496 项，各为 0 失败、1 忽略。对照 M9 提交 `dbb5564`，解释器和 JIT 的 99,565 个运行时变体状态均无变化。89,966 个实际执行的变体中，86,066 个进入过 JIT 机器码，计数包含辅助脚本。10 万次派生类构造在三种模式下均返回 5,000,050,000，两个原生后端各命中 99,999 次公开字段读取。详见[完整报告](docs/reports/m10.json)和[验收说明](docs/release-checks.md#classes-and-construction)。

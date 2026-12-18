@@ -49,6 +49,8 @@ struct Body {
     #[serde(default)]
     method: bool,
     #[serde(default)]
+    class_constructor: bool,
+    #[serde(default)]
     refs: u16,
     #[serde(default)]
     captures: Vec<UpvalueSpec>,
@@ -71,16 +73,10 @@ struct Body {
 }
 
 impl Body {
-    fn encode(f: &BytecodeFunction) -> Result<Self, AotError> {
-        if f.is_class_constructor {
-            return Err(AotError::Unsupported(format!(
-                "unsupported class constructor {}",
-                f.name
-            )));
-        }
+    fn encode(f: &BytecodeFunction) -> Self {
         let mut names: Vec<_> = f.locals.entries().map(|(n, i)| (n.to_owned(), i)).collect();
         names.sort_unstable();
-        Ok(Self {
+        Self {
             name: f.name.clone(),
             span: (f.span.start.0, f.span.end.0),
             strict: f.is_strict,
@@ -89,6 +85,7 @@ impl Body {
             asynchronous: f.is_async,
             prologue_end: f.prologue_end,
             method: f.is_method,
+            class_constructor: f.is_class_constructor,
             refs: f.ref_count,
             captures: f.upvalues.clone(),
             capture_names: f.upvalue_names.clone(),
@@ -109,7 +106,7 @@ impl Body {
                 .zip(&f.source_map)
                 .map(|(&ins, span)| (ins, span.start.0, span.end.0))
                 .collect(),
-        })
+        }
     }
 
     fn decode(self, main: bool) -> Result<BytecodeFunction, AotError> {
@@ -135,6 +132,7 @@ impl Body {
         f.is_async = self.asynchronous;
         f.prologue_end = self.prologue_end;
         f.is_method = self.method;
+        f.is_class_constructor = self.class_constructor;
         f.ref_count = self.refs;
         f.upvalues = self.captures;
         f.upvalue_names = self.capture_names;
@@ -211,12 +209,8 @@ pub(super) fn encode(module: &BytecodeModule) -> Result<Vec<u8>, AotError> {
         lexical: module.global_declarations.lexical.clone(),
         declarations: module.global_declarations.functions.clone(),
         constants,
-        main: Body::encode(&module.main)?,
-        functions: module
-            .functions
-            .iter()
-            .map(Body::encode)
-            .collect::<Result<_, _>>()?,
+        main: Body::encode(&module.main),
+        functions: module.functions.iter().map(Body::encode).collect(),
     };
     serde_json::to_vec(&script).map_err(|e| AotError::Codegen(e.to_string()))
 }

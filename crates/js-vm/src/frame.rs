@@ -22,6 +22,15 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Only a normal return performs the continuation. An exception drops it
+/// together with the callee, even when the caller catches it and retries.
+#[derive(Clone, Copy)]
+pub(crate) enum ReturnAction {
+    Deliver,
+    BindSuper,
+    DiscardInitializer,
+}
+
 /// Where a [`CallFrame`]'s bytecode comes from — see the enum variants.
 ///
 /// A frame holds exactly one of:
@@ -153,6 +162,7 @@ pub struct CallFrame {
     /// True if this frame is a `new` invocation: on `return`, a non-object
     /// result is replaced by the freshly-constructed `this`.
     pub is_construct: bool,
+    pub(crate) return_action: ReturnAction,
     /// Constructor whose instance elements belong to this construct frame.
     pub constructor: Option<Value>,
     /// The active constructor invocation's `newTarget`. `None` means
@@ -191,8 +201,6 @@ pub struct CallFrame {
     /// 类字段 computed key 缓存（从所属函数的对应字段继承）。懒分配:
     /// 无类字段初始化器的调用链全程 None,免每次调用的 Rc 分配。
     pub class_field_keys: Option<Rc<RefCell<Vec<Value>>>>,
-    /// Base object initialized by the most recent `super()` call.
-    pub super_base: Option<Value>,
     /// Disposable-resource scopes (explicit resource management). One entry per
     /// `using`/`await using` scope currently entered by this frame, outermost
     /// first. `DisposeResources` pops the innermost. Serialized into a
@@ -263,6 +271,7 @@ impl CallFrame {
             ret_dst: 0,
             span,
             is_construct: false,
+            return_action: ReturnAction::Deliver,
             constructor: None,
             new_target: None,
             generator: None,
@@ -278,7 +287,6 @@ impl CallFrame {
             private_environment_stack: Vec::new(),
             reject_eval_arguments: false,
             class_field_keys: None,
-            super_base: None,
             disposable_scopes: Vec::new(),
             pending_control: None,
             dispose_continuation: None,

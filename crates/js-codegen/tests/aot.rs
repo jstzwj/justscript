@@ -60,21 +60,25 @@ fn object_has_host_architecture_export_runtime_and_relocations() {
 }
 
 #[cfg(target_os = "linux")]
+fn script_image(bytes: &[u8]) -> &[u8] {
+    let object = object::File::parse(bytes).unwrap();
+    let image = object.symbol_by_name("justscript_script").unwrap();
+    object
+        .section_by_index(image.section_index().unwrap())
+        .unwrap()
+        .data_range(image.address(), image.size())
+        .unwrap()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn data_restores_constant_indices_bindings_and_source_without_recompiling() {
     let text =
         r#"let s = "\uD800"; var n=42n; function add(a,b){return a+b} {let x=1.5; add(x,2)}"#;
     let original = compile(text);
     let bytes = emit(text);
-    let object = object::File::parse(bytes.as_slice()).unwrap();
-    let image = object.symbol_by_name("justscript_script").unwrap();
-    let section = object
-        .section_by_index(image.section_index().unwrap())
-        .unwrap();
-    let bytes = section
-        .data_range(image.address(), image.size())
-        .unwrap()
-        .unwrap();
+    let bytes = script_image(&bytes);
     let restored = decode_script(bytes).unwrap();
     assert_eq!(restored.main.code, original.main.code);
     assert_eq!(
@@ -157,14 +161,7 @@ fn rejects_invalid_targets_bytecode_and_unsupported_script_bodies() {
 #[test]
 fn resumable_image_checks_function_kind_and_body_entry() {
     let bytes = emit("async function* g(a=1){yield await a; return 42}");
-    let object = object::File::parse(bytes.as_slice()).unwrap();
-    let image = object.symbol_by_name("justscript_script").unwrap();
-    let data = object
-        .section_by_index(image.section_index().unwrap())
-        .unwrap()
-        .data_range(image.address(), image.size())
-        .unwrap()
-        .unwrap();
+    let data = script_image(&bytes);
     let module = decode_script(data).unwrap();
     let func = &module.functions[0];
     assert!(func.is_async && func.is_generator && func.prologue_end > 0);
@@ -188,14 +185,7 @@ fn resumable_image_checks_function_kind_and_body_entry() {
 #[test]
 fn image_preserves_capture_chains_and_verifies_unwind_tables() {
     let bytes = emit("function f(x){return ()=>()=>x} while(true){try{break}catch(e){throw e}finally{1}} f(42)()()");
-    let object = object::File::parse(bytes.as_slice()).unwrap();
-    let image = object.symbol_by_name("justscript_script").unwrap();
-    let data = object
-        .section_by_index(image.section_index().unwrap())
-        .unwrap()
-        .data_range(image.address(), image.size())
-        .unwrap()
-        .unwrap();
+    let data = script_image(&bytes);
     let decoded = decode_script(data).unwrap();
     for (index, local) in [(1, true), (2, false)] {
         let f = &decoded.functions[index];
@@ -223,4 +213,56 @@ fn image_preserves_capture_chains_and_verifies_unwind_tables() {
             "{field}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn class_images_validate_constructor_flags_private_names_and_capture_owners() {
+    let bytes =
+        emit("function make(x){return class C{#read(){return x} read(){return this.#read()}}}");
+    let data = script_image(&bytes);
+    let module = decode_script(data).unwrap();
+    let ctor = module
+        .functions
+        .iter()
+        .position(|f| f.is_class_constructor)
+        .unwrap();
+    let template = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .find(|i| i.op == Opcode::DefinePrivateMethodTemplate)
+        .unwrap();
+    let child = template.c as usize - 1;
+    assert!(!module.functions[child].upvalues.is_empty());
+    let original: serde_json::Value = serde_json::from_slice(data).unwrap();
+    for (field, bad) in [
+        (format!("/functions/{ctor}/strict"), false.into()),
+        (format!("/functions/{ctor}/arrow"), true.into()),
+        (format!("/functions/{ctor}/method"), true.into()),
+        (format!("/functions/{ctor}/generator"), true.into()),
+        (format!("/functions/{ctor}/asynchronous"), true.into()),
+        (
+            format!("/functions/{child}/captures/0/index"),
+            u16::MAX.into(),
+        ),
+    ] {
+        let mut image = original.clone();
+        *image.pointer_mut(&field).unwrap() = bad;
+        assert!(
+            matches!(decode_script(&serde_json::to_vec(&image).unwrap()),
+            Err(AotError::Codegen(msg)) if msg.contains("invalid AOT bytecode")),
+            "{field}"
+        );
+    }
+    let mut bad = module;
+    let index = bad.constants.intern_str("not a private name");
+    bad.functions
+        .iter_mut()
+        .flat_map(|f| &mut f.code)
+        .find(|i| i.op == Opcode::DefinePrivateMethodTemplate)
+        .unwrap()
+        .b = index;
+    let errors = js_bytecode::verify_module(&bad).unwrap_err();
+    assert!(errors.iter().any(|e| e.message.contains("private-name")));
 }

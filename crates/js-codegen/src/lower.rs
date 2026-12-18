@@ -26,6 +26,12 @@ pub fn support(op: Opcode) -> Support {
         Nop
         | Call
         | CallMethod
+        | CallWithArgumentList
+        | CallMethodWithArgumentList
+        | New
+        | NewWithArgumentList
+        | CallSuper
+        | CallSuperWithArgumentList
         | LdaConst
         | Add
         | Sub
@@ -79,7 +85,31 @@ pub fn support(op: Opcode) -> Support {
         | FinallyBegin
         | Throw
         | ThrowCallTarget
-        | New
+        | LdaNewTarget
+        | LdaSuperBase
+        | PrepareSuperCall
+        | GetSuperProp
+        | SetSuperProp
+        | DeleteSuperProp
+        | DefineMethod
+        | DefineGetter
+        | DefineSetter
+        | SetClassHeritage
+        | SetClassInstanceInitializer
+        | DefineClassFieldKey
+        | LoadClassFieldKey
+        | ActivateClassPrivateEnvironment
+        | DeactivateClassPrivateEnvironment
+        | GetPrivate
+        | SetPrivate
+        | DefinePrivate
+        | DefinePrivateMethod
+        | DefinePrivateGetter
+        | DefinePrivateSetter
+        | DefinePrivateMethodTemplate
+        | DefinePrivateGetterTemplate
+        | DefinePrivateSetterTemplate
+        | PrivateIn
         | Instanceof
         | PrepareNameRef
         | PrepareNameRefStrict

@@ -154,6 +154,20 @@ printf '%s\n' \
 See [suspension and resumption](docs/cranelift.md#suspension-and-resumption)
 for `for await...of`, async generators, exceptions and code lifetime.
 
+### Construct a derived class
+
+```bash
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'class Base { #x; constructor(x){this.#x=x} read(){return this.#x} }
+   class Counter extends Base { delta=2; read(){return super.read()+this.delta} }
+   new Counter(...[40]).read()'
+```
+
+This prints `Integer(42)`. The default derived constructor forwards the
+arguments to `Base`. The VM initializes `delta` after the base constructor
+returns. Both constructors and the two `read` methods enter native code.
+See [classes and construction](docs/cranelift.md#classes-and-construction).
+
 ### Compile and link an AOT script
 
 Run these commands from the workspace root on a host with Bash and a native linker.
@@ -172,8 +186,9 @@ linked [host](crates/js-engine/examples/aot_host.rs) runs the script and prints
 the matching JustScript runtime. Each object can contain a classic script
 and multiple functions, including recursive functions and object methods.
 Object and array literals, property access, indexed writes, method calls,
-closures, `try`/`catch`/`finally`, sync and async iteration, generators and
-async functions are supported. Every body must fit
+classes with private members, calls with spread arguments, closures,
+`try`/`catch`/`finally`, sync and async iteration, generators and async
+functions are supported. Every body must fit
 the [opcode coverage](docs/cranelift.md#opcode-coverage). Unsupported
 operations fail compilation. Regenerate older objects for bytecode format
 20 with the matching runtime. See the [AOT guide](docs/aot.md)

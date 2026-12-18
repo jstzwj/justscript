@@ -15,7 +15,6 @@ use std::rc::Rc;
 pub enum JitFallback {
     Cold,
     Unsupported { opcode: Opcode, pc: usize },
-    Constructor,
     Module,
 }
 
@@ -120,8 +119,8 @@ impl JitCache {
             f.fallback(reason);
             return Ok(None);
         }
-        // Each new script normally has a single entry. Only ordinary function
-        // calls warm up. A constructor call must not poison ordinary calls.
+        // Calls and construction share the body. new.target and this
+        // are properties of the invocation, never of the cached code.
         f.stats.heat += 1;
         if index != 0 && f.stats.heat < threshold && f.compiled.is_none() {
             f.fallback(JitFallback::Cold);

@@ -639,8 +639,6 @@ impl Interpreter {
             obj_as_object(home_object)
                 .and_then(|object| object.borrow().proto.clone())
                 .unwrap_or_else(Value::null)
-        } else if let Some(base) = &frame.super_base {
-            base.clone()
         } else if let Some(superclass) = &frame.superclass {
             get_property(superclass, &Value::string("prototype"))
         } else {
@@ -666,55 +664,80 @@ impl Interpreter {
         }
     }
 
-    /// Stage the callee, arguments and receiver before dispatch. Method
-    /// calls keep the original receiver even for inherited properties.
-    pub(super) fn ordinary_operands(
-        &self,
-        ins: js_bytecode::Instruction,
-    ) -> (Value, Vec<Value>, Value) {
-        if ins.op == Opcode::Call {
-            let (callee, args) = staging_args(self, ins.b, 1, ins.c);
-            return (callee, args, Value::undefined());
-        }
-        debug_assert_eq!(ins.op, Opcode::CallMethod);
-        let (mut callee, args) = staging_args(self, ins.b, 2, ins.c);
-        let this = self.frames.last().unwrap().registers[ins.b as usize].clone();
-        // 先在 Ref 存活期间把 receiver 的类上下文 clone 出来再
-        // RefMut callee:`X.call.call(...)` 中 this 与 callee 可以
-        // 是同一个函数,同时持有 Ref + RefMut 会 panic。
-        let receiver_ctx = this.as_function().map(|receiver| {
-            (
-                receiver.private_brands.clone(),
-                receiver.class_field_keys.clone(),
-                receiver.superclass.clone(),
-            )
-        });
-        if let (Some((brands, keys, superclass)), Some(mut target)) =
-            (receiver_ctx, callee.as_function_mut())
-        {
-            for (&class_id, &brand) in &brands {
-                target.private_brands.insert(class_id, brand);
-            }
-            target.class_field_keys = keys;
-            target.superclass = superclass;
-            if matches!(
-                target.name.as_str(),
-                "<class-static-initializer>" | "<class-static-block>"
-            ) {
-                target.home_object = Some(Box::new(this.clone()));
-            }
-        }
-        (callee, args, this)
-    }
-
-    /// Both dispatchers arrive with the Call charged and PC advanced.
-    pub(super) fn call_ordinary(
+    /// Both dispatchers arrive with the call charged and PC advanced.
+    /// Copy operands before running getters, native code or pushing a frame.
+    pub(super) fn dispatch_call(
         &mut self,
         modules: &BytecodeGraph<'_>,
         ins: js_bytecode::Instruction,
     ) -> Result<(), InterpError> {
-        let (callee, args, this) = self.ordinary_operands(ins);
+        use Opcode::*;
+        let caller = self.frames.last().expect("active caller");
+        let regs = &caller.registers;
+        let (callee, args) = match ins.op {
+            Call | New => staging_args(self, ins.b, 1, ins.c),
+            CallMethod => staging_args(self, ins.b, 2, ins.c),
+            CallWithArgumentList | NewWithArgumentList => (
+                regs[ins.b as usize].clone(),
+                argument_list_values(&regs[ins.c as usize])?,
+            ),
+            CallMethodWithArgumentList => (
+                regs[ins.c as usize].clone(),
+                argument_list_values(&regs[ins.d as usize])?,
+            ),
+            CallSuper | CallSuperWithArgumentList => {
+                let base = ins.b as usize;
+                let new_target = regs[base].clone();
+                let superclass = regs[base + 1].clone();
+                let args = if ins.op == CallSuperWithArgumentList {
+                    argument_list_values(&regs[ins.c as usize])?
+                } else if ins.c == u16::MAX {
+                    caller.arguments.clone()
+                } else {
+                    regs[base + 2..base + 2 + ins.c as usize].to_vec()
+                };
+                return self.dispatch_new(modules, superclass, args, Some(new_target), ins.a);
+            }
+            _ => return Err(InterpError::Internal("invalid call PC".into())),
+        };
+        if matches!(ins.op, New | NewWithArgumentList) {
+            return self.dispatch_new(modules, callee, args, None, ins.a);
+        }
+        let this = if matches!(ins.op, CallMethod | CallMethodWithArgumentList) {
+            let receiver = regs[ins.b as usize].clone();
+            bind_static_initializer(&receiver, &callee);
+            receiver
+        } else {
+            Value::undefined()
+        };
         self.invoke(modules, callee, args, this, false, None, ins.a)
+    }
+
+    /// BindThisValue follows successful construction, including when a
+    /// repeated super() must throw before running any more field initializers.
+    pub(super) fn finish_super_call(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        result: &Value,
+    ) -> Result<(), InterpError> {
+        if let Some(realm) = self.top().realm_id {
+            self.activate_realm(realm)?;
+        }
+        let frame = self.top();
+        // Initialize in place. Cloning an inline cell would leave this in TDZ.
+        let this = frame.captured_this.as_ref().unwrap_or(&frame.this_binding);
+        this.initialize(result.clone()).map_err(|_| {
+            InterpError::Throw(crate::builtins::error_ctor(
+                &Value::undefined(),
+                &[Value::string("this binding is already initialized")],
+                "ReferenceError",
+            ))
+        })?;
+        frame.this = result.clone();
+        if let Some(constructor) = frame.constructor.clone() {
+            self.initialize_instance_elements(modules, &constructor, result)?;
+        }
+        Ok(())
     }
 
     /// Push a new frame for `callee` with the given `this` binding and args.
@@ -1183,7 +1206,13 @@ impl Interpreter {
         {
             nf.native_action = self.native_action(&nf);
         }
+        let initialize = is_construct && func.is_class_constructor && f.superclass.is_none();
         self.push_frame(nf);
+        if initialize {
+            drop(f);
+            let instance = self.top().this.clone();
+            self.initialize_instance_elements(modules, &callee, &instance)?;
+        }
         Ok(())
     }
 
@@ -1415,29 +1444,23 @@ pub(crate) fn argument_list_values(arguments: &Value) -> Result<Vec<Value>, Inte
         .collect())
 }
 
-pub(crate) fn inherit_method_context(receiver: &Value, callee: &mut Value) {
-    // `X.call.call(...)`:receiver 与 callee 可能是同一个函数 —— 先在 Ref
-    // 存活期间 clone 出类上下文,再 RefMut,避免 Ref + RefMut 冲突。
-    let Some((brands, keys, superclass, receiver_clone)) = receiver.as_function().map(|r| {
-        (
-            r.private_brands.clone(),
-            r.class_field_keys.clone(),
-            r.superclass.clone(),
-            r.clone(),
-        )
-    }) else {
+// Only compiler-generated static initialization runs with the class's
+// environment. An inherited or borrowed method keeps its lexical brands,
+// including when two evaluations of the same class use the same function id.
+fn bind_static_initializer(receiver: &Value, callee: &Value) {
+    if !receiver.is_function() || !callee.as_function().is_some_and(|f| {
+        matches!(f.name.as_str(), "<class-static-initializer>" | "<class-static-block>")
+    }) {
         return;
-    };
-    let Some(mut target) = callee.as_function_mut() else {
-        return;
-    };
-    for (&class_id, &brand) in &brands {
-        target.private_brands.insert(class_id, brand);
     }
-    target.class_field_keys = keys;
-    target.superclass = superclass;
-    if target.name == "<class-static-initializer>" {
-        target.home_object = Some(Box::new(Value::function(receiver_clone)));
+    let Some((brands, keys, superclass)) = receiver.as_function().map(|r| {
+        (r.private_brands.clone(), r.class_field_keys.clone(), r.superclass.clone())
+    }) else { return };
+    if let Some(mut target) = callee.as_function_mut() {
+        target.private_brands.extend(brands);
+        target.class_field_keys = keys;
+        target.superclass = superclass;
+        target.home_object = Some(Box::new(receiver.clone()));
     }
 }
 

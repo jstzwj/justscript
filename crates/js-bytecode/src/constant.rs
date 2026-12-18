@@ -108,6 +108,18 @@ impl ConstantPool {
         unsafe { self.items.get_unchecked(idx as usize) }
     }
 
+    /// Private names encode a class identity followed by NUL and the name.
+    /// A direct eval may refer to an enclosing script's class identity.
+    pub fn private_name(&self, index: u16) -> Option<(u32, &str)> {
+        let js_runtime::value::ValueData::String(value) = self.items.get(index as usize)?.data()
+        else {
+            return None;
+        };
+        let (class, name) = value.as_str().split_once('\0')?;
+        let id = class.parse().ok()?;
+        (!name.is_empty() && !name.contains('\0')).then_some((id, name))
+    }
+
     /// Read-only access to all constants.
     pub fn items(&self) -> &[Value] {
         &self.items

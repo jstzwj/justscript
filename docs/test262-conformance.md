@@ -15,7 +15,7 @@ Annex B and ECMA-402 measure different contracts and have different skip rules.
 Use the complete Git checkout at `test262/test262`. The matrix checks
 [the pinned revision](../test262-revision.txt) and requires clean `test` and
 `harness` directories. It builds a release runner once per invocation.
-The [M9 report](release-checks.md) records the latest validated results.
+The [M10 report](release-checks.md) records the latest validated results.
 
 ```bash
 # One profile
@@ -44,8 +44,8 @@ can contain both native and interpreted calls. A missing worker counter
 record for a judged JIT outcome makes that variant incomplete.
 
 The historical snapshots below describe earlier revisions. Use the
-[M9 report](reports/m9.json) for current totals and status checksums.
-The [M8](reports/m8.json), [M7](reports/m7.json), [M6](reports/m6.json)
+[M10 report](reports/m10.json) for current totals and status checksums.
+The [M9](reports/m9.json), [M8](reports/m8.json), [M7](reports/m7.json), [M6](reports/m6.json)
 and [M5](reports/m5.json) reports retain earlier results.
 
 ## Historical Front-End Snapshot

@@ -6,6 +6,13 @@ use super::*;
 
 
 
+// Construct can complete immediately (e.g. a Proxy trap), or need a
+// constructor frame. A bytecode New can dispatch that frame iteratively.
+enum Construction {
+    Complete(Value),
+    Invoke { target: Value, args: Vec<Value>, this: Value, new_target: Value },
+}
+
 impl Interpreter {
 
     /// ToObject within the current realm: boxes primitives with the realm's
@@ -2116,6 +2123,56 @@ impl Interpreter {
         args: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, InterpError> {
+        match self.prepare_construct(modules, target, args, new_target)? {
+            Construction::Complete(value) => Ok(value),
+            Construction::Invoke { target, args, this, new_target } => {
+                self.call_value_mode(modules, target, args, this, true, Some(new_target))
+            }
+        }
+    }
+
+    /// Ordinary new supplies its own target. A super call forwards new.target
+    /// and initializes the caller only after the base constructor succeeds.
+    pub(super) fn dispatch_new(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        target: Value,
+        args: Vec<Value>,
+        super_target: Option<Value>,
+        dst: u16,
+    ) -> Result<(), InterpError> {
+        let is_super = super_target.is_some();
+        let new_target = super_target.unwrap_or_else(|| target.clone());
+        match self.prepare_construct(modules, target, args, new_target)? {
+            Construction::Complete(value) => self.top().registers[dst as usize] = value,
+            Construction::Invoke { target, args, this, new_target } => {
+                let depth = self.frames.len();
+                self.invoke(modules, target, args, this, true, Some(new_target), dst)?;
+                if self.frames.len() > depth {
+                    // The base constructor may already have an initializer
+                    // frame above it. Bind this only when the constructor returns.
+                    if is_super {
+                        self.frames[depth].return_action = ReturnAction::BindSuper;
+                    }
+                    return Ok(());
+                }
+                // Native constructors deliver their result directly to dst.
+            }
+        }
+        if is_super {
+            let result = self.top().registers[dst as usize].clone();
+            self.finish_super_call(modules, &result)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_construct(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        target: Value,
+        args: Vec<Value>,
+        new_target: Value,
+    ) -> Result<Construction, InterpError> {
         let target_realm = target
             .as_function()
             .and_then(|function| function.object.borrow().function_realm().copied())
@@ -2145,7 +2202,7 @@ impl Interpreter {
                 &proxy.handler,
             )?;
             if trap.is_nullish() {
-                return self.construct_value(modules, proxy.target, args, new_target);
+                return self.prepare_construct(modules, proxy.target, args, new_target);
             }
             if !trap.is_function() {
                 return Err(InterpError::Throw(type_error(
@@ -2164,7 +2221,7 @@ impl Interpreter {
                     "Proxy construct trap must return an object",
                 )));
             }
-            return Ok(result);
+            return Ok(Construction::Complete(result));
         }
 
         // BoundFunctionExoticObject.[[Construct]] delegates to its target,
@@ -2183,7 +2240,7 @@ impl Interpreter {
             } else {
                 new_target
             };
-            return self.construct_value(modules, bound_target, combined, effective_new_target);
+            return self.prepare_construct(modules, bound_target, combined, effective_new_target);
         }
 
         // `%Iterator%` has deliberately unusual [[Construct]] semantics: it
@@ -2219,7 +2276,7 @@ impl Interpreter {
             instance.borrow_mut().proto = Some(prototype);
             let value = Value::object(instance);
             set_constructor_chain(&value, &target);
-            return Ok(value);
+            return Ok(Construction::Complete(value));
         }
 
         // Wrapper/collection constructors create branded exotic values in the
@@ -2235,7 +2292,7 @@ impl Interpreter {
             &new_target,
             target_function.native,
         )? {
-            return Ok(value);
+            return Ok(Construction::Complete(value));
         }
 
         // 27.5.3.1 step 2 runs before OrdinaryCreateFromConstructor: a
@@ -2248,41 +2305,45 @@ impl Interpreter {
                 "Promise executor is not callable",
             )));
         }
-        let prototype = self.get_property_value(
-            modules,
-            &new_target,
-            &Value::string("prototype"),
-            &new_target,
-        )?;
-        let prototype = if prototype.is_object() {
-            prototype
-        } else if matches!(target_function.native, Some(crate::builtins::id::PROMISE_CTOR)) {
-            self.function_realm_promise_prototype(&new_target)?
-                .unwrap_or_else(Value::null)
-        } else if let Some(name) = target_function.native.and_then(crate::builtins::error_ctor_name)
-        {
-            // The Error family's intrinsicDefaultProto is the constructor
-            // realm's `%XxxErrorPrototype%`, not `%ObjectPrototype%`.
-            self.function_realm_error_prototype(&new_target, name)?
-                .unwrap_or_else(|| {
-                    js_runtime::value::Value::object(js_runtime::object::ObjectData::new_handle())
-                })
-        } else {
-            self.function_realm_object_prototype(&new_target)?
-        };
-
-        let derived = target_function.superclass.is_some();
-        let this = if derived {
+        let this = if target_function.superclass.is_some() {
+            // A derived constructor defers allocation to super(). In
+            // particular it must not observe newTarget.prototype twice.
             Value::undefined()
         } else {
+            let prototype = self.get_property_value(
+                modules,
+                &new_target,
+                &Value::string("prototype"),
+                &new_target,
+            )?;
+            let prototype = if prototype.is_object() {
+                prototype
+            } else if matches!(target_function.native, Some(crate::builtins::id::PROMISE_CTOR)) {
+                self.function_realm_promise_prototype(&new_target)?
+                    .unwrap_or_else(Value::null)
+            } else if let Some(name) = target_function.native.and_then(crate::builtins::error_ctor_name)
+            {
+                // The Error family's intrinsicDefaultProto is the constructor
+                // realm's `%XxxErrorPrototype%`, not `%ObjectPrototype%`.
+                self.function_realm_error_prototype(&new_target, name)?
+                    .unwrap_or_else(|| {
+                        js_runtime::value::Value::object(js_runtime::object::ObjectData::new_handle())
+                    })
+            } else {
+                self.function_realm_object_prototype(&new_target)?
+            };
+
             let instance = js_runtime::object::ObjectData::new_handle();
             instance.borrow_mut().proto = Some(prototype);
             let this = Value::object(instance);
-            self.initialize_instance_elements(modules, &target, &this)?;
-            set_constructor_chain(&this, &target);
+            // Ordinary instances use the live prototype chain for instanceof.
+            // Allocating legacy cold slots here would disable their property ICs.
+            if target_function.native.is_some() {
+                set_constructor_chain(&this, &target);
+            }
             this
         };
-        self.call_value_mode(modules, target, args, this, true, Some(new_target))
+        Ok(Construction::Invoke { target, args, this, new_target })
     }
 
     /// CreateListFromArrayLike for host-visible invocation APIs such as

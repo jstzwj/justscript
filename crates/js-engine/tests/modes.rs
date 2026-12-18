@@ -169,8 +169,8 @@ fn unsupported_bodies_are_interpreted_by_jit_and_rejected_by_aot() {
     use js_bytecode::Opcode;
     for (src, opcode) in [
         (
-            "function f(){return 42} f(...[])",
-            Opcode::CallWithArgumentList,
+            "function f(a){return a[0]} f`42`",
+            Opcode::GetTemplateObject,
         ),
         ("var x=[42]; /x/.test('x')", Opcode::NewRegex),
         ("try {throw 42} catch (e) {eval('e')}", Opcode::GetName),
@@ -338,6 +338,14 @@ fn linked_script_matches_both_vm_modes() {
                 "number:43"
             );
         }
+        if case == "escaped-instance" {
+            // A private method still closes over its factory after unlink and GC.
+            engine.install_test262_harness();
+            assert_eq!(
+                primitive(&engine.run("$262.gc(); saved.read()").unwrap().value),
+                "number:42"
+            );
+        }
         if case == "escaped-await" {
             engine.install_test262_harness();
             engine.run("$262.gc(); release(2)").unwrap();
@@ -487,5 +495,27 @@ fn async_generator_queue_can_outlive_the_creating_script() {
         .unwrap();
         e.run("$262.gc();release(40)").unwrap();
         assert_eq!(format!("{:?}", e.run("hits").unwrap().value), "Integer(42)");
+    }
+}
+
+#[test]
+fn deep_super_calls_and_recursive_field_initializers_use_vm_frames() {
+    for mode in execution_modes() {
+        let mut engine = Engine::new(EngineConfig {
+            mode,
+            jit_threshold: 1,
+            ..Default::default()
+        });
+        let src = r#"
+            let C=class { constructor(x) { this.x=x } };
+            for(let i=0; i<600; i++) C=class extends C {};
+            let n=400;
+            class Chain { x=n-- ? new Chain().x+1 : 0 }
+            new C(20).x + new Chain().x"#;
+        assert_eq!(
+            format!("{:?}", engine.run(src).unwrap().value),
+            "Integer(420)",
+            "{mode:?}"
+        );
     }
 }

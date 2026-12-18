@@ -149,14 +149,7 @@ impl<'a> FrameHost<'a> {
                         "suspension requires the VM dispatcher".into(),
                     ))
                 }
-                Ok(Exit::Call(ins)) => {
-                    let (callee, args, this) = self.vm.ordinary_operands(ins);
-                    self.vm
-                        .call_value(self.modules, callee, args, this)
-                        .map(|v| {
-                            self.vm.top().registers[ins.a as usize] = v;
-                        })
-                }
+                Ok(Exit::Call(ins)) => self.drive_call(ins, depth),
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
@@ -175,6 +168,22 @@ impl<'a> FrameHost<'a> {
                 self.vm.handle_exception(self.modules, error, depth - 1)?;
             }
         }
+    }
+
+    fn drive_call(
+        &mut self,
+        ins: js_bytecode::Instruction,
+        depth: usize,
+    ) -> Result<(), InterpError> {
+        if let Err(err) = self.vm.dispatch_call(self.modules, ins) {
+            self.vm.handle_exception(self.modules, err, depth)?;
+        }
+        while self.vm.frames.len() > depth {
+            if let Err(err) = self.vm.step(self.modules) {
+                self.vm.handle_exception(self.modules, err, depth)?;
+            }
+        }
+        Ok(())
     }
 
     unsafe fn segment(&mut self, entry: Entry, scratch: &mut Scratch) -> Result<Exit, InterpError> {
@@ -243,7 +252,6 @@ impl<'a> FrameHost<'a> {
                 let frame = self.vm.frames.last().expect("active native caller");
                 Interpreter::frame_module_ref(self.modules, frame)
                     .and_then(|m| func_ref(m, frame.func_index).code.get(scratch.pc as usize))
-                    .filter(|ins| matches!(ins.op, Opcode::Call | Opcode::CallMethod))
                     .copied()
                     .map(Exit::Call)
                     .ok_or_else(|| InterpError::Internal("invalid native call PC".into()))
@@ -278,8 +286,6 @@ impl Interpreter {
         let index = frame.func_index;
         let special = if module.is_module {
             Some(JitFallback::Module)
-        } else if frame.is_construct {
-            Some(JitFallback::Constructor)
         } else {
             None
         };
@@ -321,7 +327,6 @@ impl Interpreter {
             .linked
             .as_ref()
             .is_some_and(|code| code.id == frame.code_id())
-            && !frame.is_construct
         {
             return Some(NativeAction::Linked { fresh: true });
         }
@@ -436,7 +441,7 @@ impl Interpreter {
             Ok(Exit::Return(value)) => self.complete_return(modules, value).map(Some),
             Ok(Exit::Call(ins)) => {
                 self.top().native_action = Some(action);
-                self.call_ordinary(modules, ins)?;
+                self.dispatch_call(modules, ins)?;
                 Ok(Some(Step::More))
             }
         }

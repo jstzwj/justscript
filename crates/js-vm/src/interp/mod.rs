@@ -2,7 +2,7 @@
 //! Bytecode calls push new frames. A return writes its value to the caller's
 //! destination register and resumes execution in that frame.
 
-use crate::frame::CallFrame;
+use crate::frame::{CallFrame, ReturnAction};
 use crate::ModuleStatus;
 use crate::{EngineFault, JsException, RuntimeError, RuntimeFrame};
 use js_bytecode::local::BindingKind;
@@ -1785,7 +1785,6 @@ fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
             v.visit_value(val);
         }
     }
-    v.visit_opt_value(&frame.super_base);
     for s in &frame.disposable_scopes {
         s.trace(v);
     }

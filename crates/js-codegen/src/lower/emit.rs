@@ -19,6 +19,20 @@ const RHS: i32 = offset_of!(Scratch, rhs) as i32;
 const RESULT: i32 = offset_of!(Scratch, result) as i32;
 const PREDICATE: i32 = offset_of!(Scratch, predicate) as i32;
 
+fn dispatch_call(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        op,
+        Call | CallMethod
+            | CallWithArgumentList
+            | CallMethodWithArgumentList
+            | New
+            | NewWithArgumentList
+            | CallSuper
+            | CallSuperWithArgumentList
+    )
+}
+
 fn can_suspend(op: Opcode) -> bool {
     use Opcode::*;
     matches!(
@@ -36,7 +50,6 @@ fn allocates(op: Opcode) -> bool {
         NewObject
             | NewArray
             | LdaFunction
-            | New
             | GetIterator
             | IterNext
             | IterStep
@@ -167,10 +180,7 @@ pub(super) fn translate(
                 resumes[pc] = true;
             }
             resumes[pc + 1] = true;
-        } else if matches!(
-            ins.op,
-            Opcode::Call | Opcode::CallMethod | Opcode::FinallyEnd
-        ) {
+        } else if dispatch_call(ins.op) || ins.op == Opcode::FinallyEnd {
             resumes[pc + 1] = true;
         } else if runs[pc].allocations != 0 {
             resumes[pc + usize::from(runs[pc].len)] = true;
@@ -311,7 +321,7 @@ impl Emitter<'_> {
             self.b.ins().jump(self.exit, &[status]);
             return;
         }
-        if matches!(ins.op, Call | CallMethod) {
+        if dispatch_call(ins.op) {
             let status = self.constant(Status::Call as u32);
             self.b.ins().jump(self.exit, &[status]);
             return;

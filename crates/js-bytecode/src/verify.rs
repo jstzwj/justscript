@@ -65,6 +65,20 @@ fn verify_function(
             ),
         });
     }
+    if function.is_class_constructor
+        && (function_id == 0
+            || !function.is_strict
+            || function.is_arrow
+            || function.is_generator
+            || function.is_async
+            || function.is_method)
+    {
+        errors.push(VerifyError {
+            function: function_id,
+            pc: None,
+            message: "invalid class constructor flags".into(),
+        });
+    }
     if function.prologue_end != 0
         && (!function.is_generator || function.prologue_end as usize >= function.code.len())
     {
@@ -165,19 +179,46 @@ fn verify_function(
                 errors.push(VerifyError {
                     function: function_id,
                     pc,
-                    message: format!("function {id} capture {slot} refers outside its parent frame"),
+                    message: format!(
+                        "function {id} capture {slot} refers outside its parent frame"
+                    ),
                 });
             }
         }
     };
     for (pc, ins) in function.code.iter().enumerate() {
-        if ins.op == Opcode::LdaFunction {
-            check_capture(ins.b as usize, Some(pc));
+        match ins.op {
+            Opcode::LdaFunction => check_capture(ins.b as usize, Some(pc)),
+            Opcode::DefinePrivateMethodTemplate
+            | Opcode::DefinePrivateGetterTemplate
+            | Opcode::DefinePrivateSetterTemplate => check_capture(ins.c as usize, Some(pc)),
+            _ => {}
         }
     }
     if function_id == 0 {
         for (_, id) in &module.global_declarations.functions {
             check_capture(*id as usize, None);
+        }
+    }
+    for (pc, ins) in function.code.iter().enumerate() {
+        let name = match ins.op {
+            Opcode::GetPrivate | Opcode::PrivateIn => ins.c,
+            Opcode::SetPrivate
+            | Opcode::DefinePrivate
+            | Opcode::DefinePrivateMethod
+            | Opcode::DefinePrivateGetter
+            | Opcode::DefinePrivateSetter
+            | Opcode::DefinePrivateMethodTemplate
+            | Opcode::DefinePrivateGetterTemplate
+            | Opcode::DefinePrivateSetterTemplate => ins.b,
+            _ => continue,
+        };
+        if module.constants.private_name(name).is_none() {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: Some(pc),
+                message: format!("invalid private-name constant {name}"),
+            });
         }
     }
     for (index, jump) in function.abrupt_jumps.iter().enumerate() {

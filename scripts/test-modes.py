@@ -192,8 +192,170 @@ RESUMPTION = {
                     "number:42", 42, [1, 1, 1, 1]),
 }
 
+CLASSES = {
+    "new-target": (
+        "function F(x){if(new.target){this.x=x}else return x} var o=new F(40);o.x+F(2)",
+        "number:42", -1, [1, 2]),
+    "arrow-target": (
+        "function F(){this.f=()=>new.target} new F().f()===F",
+        "Boolean(true)", -1, [1, 1, 1]),
+    "derived-target": (
+        "class A{constructor(){this.T=new.target}}class B extends A{}new B().T===B",
+        "Boolean(true)", -1, [1, 1, 1]),
+    "prototype-once": (
+        "var hits=0;class A{}class B extends A{}function T(){}const P=new Proxy(T,{get(t,k){"
+        "if(k==='prototype')hits++;return t[k]}});let o=Reflect.construct(B,[],P);"
+        "o instanceof T&&hits===1",
+        "Boolean(true)", 1, [1, 1, 1, 0, 1]),
+    "derived-return": (
+        "class A{}class B extends A{constructor(){return {x:42}}}new B().x",
+        "number:42", -1, [1, 0, 1]),
+    "derived-primitive": (
+        "class A{}class B extends A{constructor(){super();return 4}}try{new B()}catch(e){"
+        "e instanceof TypeError}",
+        "Boolean(true)", -1, [1, 1, 1]),
+    "call-class": (
+        "var hits=0;class A{constructor(){hits++}}try{A()}catch(e){e instanceof TypeError&&hits===0}",
+        "Boolean(true)", 0, [1, 0]),
+    "before-super": (
+        "class A{}class B extends A{constructor(){this.x=1;super()}}try{new B()}catch(e){"
+        "e instanceof ReferenceError}",
+        "Boolean(true)", -1, [1, 0, 1]),
+    "twice-super": (
+        "var hits=0;class A{constructor(){hits++}}class B extends A{x=hits+=10;constructor(){"
+        "super();super()}}try{new B()}catch(e){e instanceof ReferenceError&&hits===12}",
+        "Boolean(true)", 12, [1, 2, 1, 1]),
+    "fields-order": (
+        "var hits=0;class A{x=++hits;constructor(){hits=hits*10+2}}class B extends A{y=++hits;"
+        "constructor(){super();hits=hits*10+4}}let b=new B();b.x===1&&b.y===13&&hits===134",
+        "Boolean(true)", 134, [1, 1, 1, 1, 1]),
+    "computed-keys": (
+        "var hits=0;class A{[++hits]=20;static [++hits]=2} new A()[1]+new A()[1]+A[2]",
+        "number:42", 2, [1, 2, 2, 1]),
+    "static-block": (
+        "class A{static x=20}class B extends A{static #y=2;static {this.x=super.x*2+this.#y}}B.x",
+        "number:42", -1, [1, 0, 1, 0, 1, 1]),
+    "super-method": (
+        "class A{read(){return this.x}}class B extends A{x=40;read(){return super.read()+2}}"
+        "new B().read()",
+        "number:42", -1, [1, 1, 1, 1, 1, 1, 1, 1]),
+    "super-accessors": (
+        "class A{get value(){return this.x}set value(v){this.x=v}}class B extends A{run(){"
+        "super.value=40;return super.value+2}}new B().run()",
+        "number:42", -1, [1, 1, 1, 1, 1, 1, 1, 1]),
+    "private-fields": (
+        "class A{#x=40;get value(){return this.#x}set value(v){this.#x=v}}let a=new A();a.value+=2;"
+        "a.value",
+        "number:42", -1, [1, 1, 1, 1, 2, 1]),
+    "private-method": (
+        "class A{#x=40;#add(n){return this.#x+n} read(){return this.#add(2)}}new A().read()",
+        "number:42", -1, [1, 1, 1, 1, 1, 1]),
+    "private-accessors": (
+        "class A{#x=40;get #v(){return this.#x}set #v(x){this.#x=x}run(){this.#v+=2;return this.#v}}"
+        "new A().run()",
+        "number:42", -1, [1, 1, 1, 1, 2, 1, 1]),
+    "private-static": (
+        "class A{static #x=40;static #add(n){return this.#x+n}static read(){return A.#add(2)}}"
+        "A.read()",
+        "number:42", -1, [1, 0, 1, 1, 1]),
+    "private-test": (
+        "class A{#x=1;static has(o){return #x in o}}A.has(new A())&&!A.has({})",
+        "Boolean(true)", -1, [1, 1, 1, 1, 2]),
+    "private-wrong-receiver": (
+        "class C{#x=40;read(){return this.#x}}let c=new C();try{c.read.call({})}catch(e){"
+        "if(e instanceof TypeError)c.read()+2}",
+        "number:42", -1, [1, 1, 1, 1, 2]),
+    "brand-isolation": (
+        "function make(n){return class {static #x=n;static read(){return this.#x}}}let A=make(40),"
+        "B=make(2);B.borrow=A.read;try{B.borrow()}catch(e){"
+        "if(e instanceof TypeError)A.read()+B.read()}",
+        "number:42", -1, [1, 2, 0, 2, 3]),
+    "private-arrow": (
+        "class A{#x=40;read(){return n=>this.#x+n}}let f=new A().read();f(2)",
+        "number:42", -1, [1, 1, 1, 1, 1, 1]),
+    "new-spread": (
+        "class A{constructor(a,b){this.n=a+b}}new A(...[40,2]).n",
+        "number:42", -1, [1, 1]),
+    "super-spread": (
+        "class A{constructor(a,b){this.n=a+b}}class B extends A{constructor(...args){super(...args)}"
+        "}new B(...[40,2]).n",
+        "number:42", -1, [1, 1, 1]),
+    "spread-call": (
+        "function f(a,b){return a+b}f(...[40,2])",
+        "number:42", -1, [1, 1]),
+    "spread-method": (
+        "class A{x=40;add(n){return this.x+n}}new A().add(...[2])",
+        "number:42", -1, [1, 1, 1, 1, 1]),
+    "spread-iterator": (
+        "var hits=0;function* g(){hits++;yield 40;hits++;yield 2}function add(a,b){return a+b}"
+        "add(...g())",
+        "number:42", 2, [1, 1, 1]),
+    "bound-new": (
+        "function A(a,b){this.x=a+b}let B=A.bind(null,40);let b=new B(2);b instanceof A&&b.x===42",
+        "Boolean(true)", -1, [1, 1]),
+    "proxy-new": (
+        "var hits=0;class A{constructor(){hits++}}const P=new Proxy(A,{construct(t,args,n){hits+=2;"
+        "return {x:args[0]}}});new P(40).x+hits",
+        "number:42", 2, [1, 0, 1]),
+    "class-ic": (
+        "class A{constructor(x){this.x=x}read(){return this.x}}const a=new A(14);var sum=0;"
+        "for(let i=0;i<3;i++)sum+=a.read();sum",
+        "number:42", -1, [1, 1, 1, 3]),
+    "class-throw": (
+        "var hits=0;class A{constructor(){try{throw 40}finally{hits+=2}}}try{new A()}catch(e){e+hits}",
+        "number:42", 2, [1, 1]),
+    "class-yield": (
+        "class A{#x=40;*g(){yield this.#x;yield 2}}let sum=0;for(let n of new A().g())sum+=n;sum",
+        "number:42", -1, [1, 1, 1, 1, 1]),
+    "class-await": (
+        "var hits=0;class A{#x=40;async read(){await 0;hits=this.#x+2}}new A().read();42",
+        "number:42", 42, [1, 1, 1, 1, 1]),
+    "private-static-accessor": (
+        "class A{static #x=40;static get #v(){return this.#x}static set #v(x){this.#x=x}"
+        "static run(){this.#v+=2;return this.#v}}A.run()",
+        "number:42", -1, [1, 0, 1, 2, 1, 1]),
+    "extends-builtin": (
+        "class A extends Array{read(){return this[0]+this[1]}}new A(40,2).read()",
+        "number:42", -1, [1, 1, 1, 1]),
+    "super-throw": (
+        "var hits=0;class A{constructor(){hits++;throw 41}}class B extends A{x=hits+=10}try{new B()}"
+        "catch(e){e+hits}",
+        "number:42", 1, [1, 1, 1, 0]),
+    "escaped-instance": (
+        "function make(x){return class {#read(){return x}read(){return this.#read()+2}}}"
+        "var saved=new (make(40))();saved.read()",
+        "number:42", -1, [1, 1, 1, 1, 1, 1]),
+    "bad-heritage": (
+        "try{class A extends 1{}}catch(e){e instanceof TypeError}",
+        "Boolean(true)", -1, [1, 0]),
+    "super-arrow": (
+        "class A{constructor(x){this.x=x}}class B extends A{#y=2;constructor(){"
+        "let f=()=>super(40);f()}read(){return this.x+this.#y}}new B().read()",
+        "number:42", -1, [1, 1, 1, 1, 1, 1, 1]),
+    "super-retry": (
+        "var hits=0;class A{constructor(){if(!hits++)throw 1}}class B extends A{"
+        "x=40;constructor(){try{super()}catch{super()}}}new B().x+hits",
+        "number:42", 2, [1, 2, 1, 1]),
+    "initializer-throw": (
+        "var hits=0;function fail(){hits++;throw 41}class A{x=fail();constructor(){hits+=10}}"
+        "try{new A()}catch(e){e+hits}",
+        "number:42", 1, [1, 1, 0, 1]),
+    "derived-field-throw": (
+        "var hits=0;class A{}class B extends A{x=fail();constructor(){try{super()}catch(e){"
+        "hits+=e}}}function fail(){hits++;throw 41}new B();hits",
+        "number:42", 42, [1, 1, 1, 1, 1]),
+    "super-proxy": (
+        "var hits=0;class A{}let P=new Proxy(A,{construct(){hits++;return {x:40}}});"
+        "class B extends P{#y=2;read(){return this.x+this.#y}}B.prototype.read.call(new B())",
+        "number:42", 1, [1, 0, 1, 1, 1, 1, 1]),
+    "uncaught-constructor": (
+        "class C{constructor(){\nthrow new TypeError('bad')}}new C()",
+        "TypeError:2:1", -1, [1, 1]),
+}
+
 # load hits, store hits, dense hits (subset), misses, fills
 IC = {
+    "class-ic": [2, 0, 0, 6, 1],
     "yield-ic": [2, 0, 0, 1, 1],
     "await-ic": [2, 0, 0, 1, 1],
     "resume-ic": [4, 4, 0, 5, 5],
@@ -215,6 +377,7 @@ def main():
     cases.update(PROPERTIES)
     cases.update(UNWIND)
     cases.update(RESUMPTION)
+    cases.update(CLASSES)
     cases["fib10"] = (FIB + "fib(10)", "number:55", -1, [1, 177])
     if args.fib30:
         cases["fib30"] = (FIB + "fib(30)", "number:832040", -1, [1, 2692537])

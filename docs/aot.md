@@ -35,11 +35,12 @@ original script and object have been removed. For an inline script, use
   default arguments, calls and recursion work within that subset. Object
   and array literals, ordinary method calls, getters, setters, property
   loads, stores and deletion use the shared runtime. Closures, throws,
-  `try`/`catch`/`finally`, ordinary `new` expressions and `instanceof`
-  are supported. The VM runs constructor frames. Iteration includes
+  `try`/`catch`/`finally`, `new`, `instanceof`, spread calls and
+  [classes](cranelift.md#classes-and-construction) are supported. Constructors,
+  initializers and methods each use their own linked body. Iteration includes
   `for...of`, `for await...of`, array destructuring, `yield`, `yield*`,
-  async functions and async generators. Class constructors, direct eval,
-  ES modules and calls with spread arguments remain outside the subset.
+  async functions and async generators. Direct eval, tagged templates,
+  RegExp literals and ES modules remain outside the subset.
   A single unsupported opcode rejects the object even on an unreachable
   path. The AOT compiler has no REPL or per-body interpreter fallback.
 - The host accepts `--max-steps N` for the entire invocation. To check the
@@ -87,8 +88,12 @@ on script metadata cannot establish the safety of native code.
 
 ## Runtime contract
 
-**Recompile objects from earlier milestones.** M9 keeps bytecode format 20
-and uses native status 8 for suspension. Use the matching runtime.
+**Recompile objects from earlier milestones.** M10 keeps bytecode format 20
+and uses status 5 for calls, construction and `super()`. The image records
+`class_constructor` on each body. An absent flag defaults to false for
+older images. The verifier checks the constructor flags, private name
+constants and the capture indices of private method and accessor templates.
+Use the matching runtime.
 The import remains `justscript_runtime_v2` and the exported
 `justscript_entry` signature is unchanged. A metadata version mismatch
 fails before the runtime enters the script.
@@ -103,15 +108,17 @@ On ELF, inspect the architecture, symbol bindings and relocations with
 | `justscript_body` | Local | The script's native code using the [shared VM ABI](cranelift.md#entry-and-callback-contract). |
 | `justscript_body_N` | Local | Native code for function index N, starting at 1. |
 | `justscript_entries` | Local | Aligned array of linker-resolved body addresses in bytecode order. |
-| `justscript_script` | Local | [Versioned data](../crates/js-codegen/src/aot/image.rs) with source, constants, declarations, parameter and local layouts, method, generator and async flags, generator body entry, reference slots, capture names and descriptors, handler and jump tables, instructions and spans. |
+| `justscript_script` | Local | [Versioned data](../crates/js-codegen/src/aot/image.rs) with source, constants, declarations, parameter and local layouts, method, class constructor, generator and async flags, generator body entry, reference slots, capture names and descriptors, handler and jump tables, instructions and spans. |
 
 The runtime restores and verifies the VM tables on each invocation. It
 prepares globals and a rooted frame, then selects the script entry. During
 [ordinary calls](cranelift.md#ordinary-calls-and-recursion) the VM selects
 linked code only for this script's `CodeId`. A function installed earlier in
 the same realm can run in the interpreter and call a linked function back.
-The native table lives only for this invocation. Functions retained by
-the realm keep their bytecode for future execution. Each closure holds
+The native table lives only for this invocation. An escaped instance
+keeps its methods, private elements and captured variables alive through GC.
+Private identities belong to each runtime evaluation of the class.
+Functions retained by the realm keep their bytecode for future execution. Each closure holds
 its own references to shared binding cells. The object file records only
 the indices needed to resolve those cells at run time. A closure used in
 a later script uses the engine's normal execution mode. The original linked

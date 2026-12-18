@@ -904,10 +904,9 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         }
         // [base]=newTarget, [base+1]=superConstructor（PrepareSuperCall 产），
         // 参数于 [base+2..base+2+argc)（skip 2）；c == u16::MAX 转发
-        // frame.arguments（无 staging）。
+        // frame.arguments（仅保留双槽前缀）。
         Opcode::CallSuper => {
             e.staging = Some((1, 2, 2));
-            e.reads[3] = Some(1); // base 与 base+1 恒读（newTarget/superCtor）
             e.writes[0] = Some(0);
         }
         Opcode::CallWithArgumentList | Opcode::CallDirectEvalWithArgumentList
@@ -1066,6 +1065,18 @@ pub fn verify_reg(spec: &RegVerifySpec) -> Vec<RegVerifyError> {
         }
     };
 
+    // Even a forwarding super() reads both new.target and the superclass.
+    // A spread list supplies its arguments in a separate register.
+    let staging_range = |ins: &Instruction, (base_slot, prefix, count_slot): (u8, u8, u8)| {
+        let base = slot(ins, base_slot as usize) as usize;
+        let argc = if count_slot == u8::MAX || (ins.op == Opcode::CallSuper && ins.c == u16::MAX) {
+            0
+        } else {
+            slot(ins, count_slot as usize) as usize
+        };
+        base..base + prefix as usize + argc
+    };
+
     // ---- 第一遍：静态角色/上界 ----
     for (pc, ins) in code.iter().enumerate() {
         let sig = signature(ins.op);
@@ -1187,26 +1198,16 @@ pub fn verify_reg(spec: &RegVerifySpec) -> Vec<RegVerifyError> {
         }
         // staging 上界。
         let effects = reg_effects(ins.op);
-        if let Some((base_slot, skip, count_slot)) = effects.staging {
-            if !(ins.op == Opcode::CallSuper && ins.c == u16::MAX) {
-                let base = slot(ins, base_slot as usize) as usize;
-                // count_slot == u8::MAX：固定区宽（只有 skip，无数量槽——
-                // CallSuperWithArgumentList 的 [newTarget, superConstructor]）。
-                let count = if count_slot == u8::MAX {
-                    0
-                } else {
-                    slot(ins, count_slot as usize) as usize
-                };
-                if base + skip as usize + count > rc {
-                    errors.push(RegVerifyError {
-                        pc,
-                        message: format!(
-                            "{:?}: staging [r{base}..r{}) exceeds register_count={rc}",
-                            ins.op,
-                            base + skip as usize + count
-                        ),
-                    });
-                }
+        if let Some(staging) = effects.staging {
+            let range = staging_range(ins, staging);
+            if range.end > rc {
+                errors.push(RegVerifyError {
+                    pc,
+                    message: format!(
+                        "{:?}: staging [r{}..r{}) exceeds register_count={rc}",
+                        ins.op, range.start, range.end
+                    ),
+                });
             }
         }
     }
@@ -1260,20 +1261,16 @@ pub fn verify_reg(spec: &RegVerifySpec) -> Vec<RegVerifyError> {
                 });
             }
         }
-        if let Some((base_slot, skip, count_slot)) = effects.staging {
-            if !(ins.op == Opcode::CallSuper && ins.c == u16::MAX) {
-                let base = slot(ins, base_slot as usize) as usize;
-                let count = slot(ins, count_slot as usize) as usize;
-                for idx in base..base + skip as usize + count {
-                    if idx < rc && !current.contains(idx) {
-                        errors.push(RegVerifyError {
-                            pc,
-                            message: format!(
-                                "{:?}: staging register r{idx} not defined on all paths",
-                                ins.op
-                            ),
-                        });
-                    }
+        if let Some(staging) = effects.staging {
+            for idx in staging_range(ins, staging) {
+                if idx < rc && !current.contains(idx) {
+                    errors.push(RegVerifyError {
+                        pc,
+                        message: format!(
+                            "{:?}: staging register r{idx} not defined on all paths",
+                            ins.op
+                        ),
+                    });
                 }
             }
         }
@@ -1408,6 +1405,21 @@ mod tests {
         ];
         let errors = verify_reg(&spec(&code, 2));
         assert!(errors.iter().any(|e| e.pc == 4 && e.message.contains("not defined")));
+    }
+
+    #[test]
+    fn forwarding_super_needs_a_defined_constructor_pair() {
+        let mut code = [
+            Instruction::a(Opcode::LdaThis, 0),
+            Instruction::abc(Opcode::CallSuper, 0, 0, u16::MAX),
+            Instruction::a(Opcode::Return, 0),
+        ];
+        assert!(verify_reg(&spec(&code, 1)).iter().any(|e| e.message.contains("exceeds")));
+        assert!(verify_reg(&spec(&code, 2)).iter().any(|e| e.message.contains("r1 not defined")));
+        code[0] = Instruction::a(Opcode::PrepareSuperCall, 0);
+        assert!(verify_reg(&spec(&code, 2)).is_empty());
+        code[1] = Instruction::abc(Opcode::CallSuperWithArgumentList, 0, 0, 0);
+        assert!(verify_reg(&spec(&code, 2)).is_empty());
     }
 
     #[test]

@@ -2135,13 +2135,15 @@ impl Interpreter {
             }
 
             // ---- calls（staging 连续寄存器区；dst=ins.a，invoke 记 ret_dst） ----
-            Opcode::Call | Opcode::CallMethod => self.call_ordinary(modules, ins)?,
-            Opcode::CallWithArgumentList | Opcode::CallDirectEvalWithArgumentList => {
+            Opcode::Call | Opcode::CallMethod | Opcode::New
+            | Opcode::CallWithArgumentList | Opcode::CallMethodWithArgumentList
+            | Opcode::CallSuper | Opcode::CallSuperWithArgumentList
+            | Opcode::NewWithArgumentList => self.dispatch_call(modules, ins)?,
+            Opcode::CallDirectEvalWithArgumentList => {
                 let arguments = self.top().registers[ins.c as usize].clone();
                 let args = argument_list_values(&arguments)?;
                 let callee = self.top().registers[ins.b as usize].clone();
-                let intrinsic_eval = ins.op == Opcode::CallDirectEvalWithArgumentList
-                    && self.is_current_realm_eval(&callee);
+                let intrinsic_eval = self.is_current_realm_eval(&callee);
                 if intrinsic_eval {
                     let input = args.into_iter().next().unwrap_or_else(Value::undefined);
                     let site_pc = self.top().pc.saturating_sub(1) as u32;
@@ -2162,15 +2164,6 @@ impl Interpreter {
                 } else {
                     self.invoke(modules, callee, args, Value::undefined(), false, None, ins.a)?;
                 }
-            }
-            Opcode::CallMethodWithArgumentList => {
-                // a=dst, b=this, c=callee, d=list。
-                let arguments = self.top().registers[ins.d as usize].clone();
-                let args = argument_list_values(&arguments)?;
-                let mut callee = self.top().registers[ins.c as usize].clone();
-                let this = self.top().registers[ins.b as usize].clone();
-                inherit_method_context(&this, &mut callee);
-                self.invoke(modules, callee, args, this, false, None, ins.a)?;
             }
             Opcode::PrepareSuperCall => {
                 let frame = self.frames.last().expect("active constructor frame");
@@ -2193,67 +2186,6 @@ impl Interpreter {
                 let frame = self.top();
                 frame.registers[ins.a as usize] = new_target;
                 frame.registers[ins.a as usize + 1] = superclass;
-            }
-            Opcode::CallSuper | Opcode::CallSuperWithArgumentList => {
-                // CallSuper：b=staging base（[newTarget, superConstructor]），
-                // c=argc（u16::MAX = 转发 frame.arguments）；List 变体
-                // b=base、c=list_reg。
-                let args = if ins.op == Opcode::CallSuperWithArgumentList {
-                    let arguments = self.top().registers[ins.c as usize].clone();
-                    argument_list_values(&arguments)?
-                } else if ins.c == u16::MAX {
-                    self.frames.last().unwrap().arguments.clone()
-                } else {
-                    let base = ins.b as usize + 2;
-                    let count = ins.c as usize;
-                    self.frames.last().unwrap().registers[base..base + count].to_vec()
-                };
-                let superclass = self.top().registers[ins.b as usize + 1].clone();
-                let new_target = self.top().registers[ins.b as usize].clone();
-                let derived_constructor = self
-                    .frames
-                    .last()
-                    .and_then(|frame| frame.constructor.clone());
-                let super_base = get_property(&superclass, &Value::string("prototype"));
-                let result = self.construct_value(modules, superclass, args, new_target)?;
-                let effective_this = result.clone();
-                // Evaluate `super()` in spec order: Construct may run even on
-                // a repeated call, but BindThisValue is one-shot and MUST
-                // precede InitializeInstanceElements. Consequently a second
-                // `super()` throws before fields run again, while field
-                // initializers and arrows invoked from them already observe
-                // the initialized derived-constructor `this` binding.
-                // BindThisValue 必须写穿帧上的原 cell。不能 clone：阶段 3a
-                // 起 this_binding 可能是 Inline 形态，clone 是分离副本，
-                // 写副本会让帧上的绑定永远留在 TDZ（`new` 派生构造器必炸）。
-                // Shared 形态下 clone 恰好共享同一 Gc 单元，掩盖了这个写穿
-                // 依赖 —— Inline 化后必须就地借用初始化。
-                {
-                    let frame = self.frames.last().unwrap();
-                    let this_binding = frame
-                        .captured_this
-                        .as_ref()
-                        .unwrap_or(&frame.this_binding);
-                    this_binding
-                        .initialize(effective_this.clone())
-                        .map_err(|_| {
-                            InterpError::Throw(crate::builtins::error_ctor(
-                                &Value::undefined(),
-                                &[Value::string("this binding is already initialized")],
-                                "ReferenceError",
-                            ))
-                        })?;
-                }
-                {
-                    let frame = self.frames.last_mut().unwrap();
-                    frame.super_base = Some(super_base);
-                    frame.this = effective_this.clone();
-                }
-                if let Some(constructor) = derived_constructor {
-                    self.initialize_instance_elements(modules, &constructor, &effective_this)?;
-                }
-                let frame = self.frames.last_mut().unwrap();
-                frame.registers[ins.a as usize] = result;
             }
             Opcode::SetSuperProp => {
                 // a=base, b=receiver, c=key, d=value。
@@ -2881,18 +2813,6 @@ impl Interpreter {
                     "ReferenceError",
                 )));
             }
-            Opcode::New | Opcode::NewWithArgumentList => {
-                let (callee, args) = if ins.op == Opcode::NewWithArgumentList {
-                    let arguments = self.top().registers[ins.c as usize].clone();
-                    let args = argument_list_values(&arguments)?;
-                    let callee = self.top().registers[ins.b as usize].clone();
-                    (callee, args)
-                } else {
-                    staging_args(self, ins.b, 1, ins.c)
-                };
-                let value = self.construct_value(modules, callee.clone(), args, callee)?;
-                self.top().registers[ins.a as usize] = value;
-            }
             Opcode::DynamicImport | Opcode::DynamicImportSource | Opcode::DynamicImportDefer => {
                 // The source expression was evaluated for side effects; its
                 // value (the runtime specifier) is popped only to keep the stack
@@ -3088,6 +3008,7 @@ impl Interpreter {
         let (
             was_construct,
             was_derived_construct,
+            return_action,
             this_obj,
             this_binding,
             gen,
@@ -3099,6 +3020,7 @@ impl Interpreter {
             (
                 f.is_construct,
                 f.is_construct && f.superclass.is_some(),
+                f.return_action,
                 f.this.clone(),
                 f.this_binding.clone(),
                 f.generator.clone(),
@@ -3169,7 +3091,14 @@ impl Interpreter {
         if self.frames.is_empty() {
             return Ok(Step::Done(ret));
         }
-        self.deliver_caller_value(ret_dst, ret);
+        match return_action {
+            ReturnAction::Deliver => self.deliver_caller_value(ret_dst, ret),
+            ReturnAction::BindSuper => {
+                self.deliver_caller_value(ret_dst, ret.clone());
+                self.finish_super_call(modules, &ret)?;
+            }
+            ReturnAction::DiscardInitializer => {}
+        }
         Ok(Step::More)
     }
 

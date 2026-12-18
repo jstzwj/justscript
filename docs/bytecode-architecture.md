@@ -36,6 +36,8 @@ be zero. The following examples use `r` for the current frame's registers.
 | `GetNamedProp a b c` | Read the property named by constant `c` from `r[b]` into `r[a]`. |
 | `JumpIfNullish a b` | Jump to instruction index `a` if `r[b]` is null or undefined. The register retains its value. |
 | `Call a b c` | Call the function in `r[b]` with the next `c` registers as arguments. Write the return value to `r[a]`. |
+| `New a b c` | Construct the function in `r[b]` with the next `c` arguments and write the result to `r[a]`. |
+| `CallSuper a b c` | Construct `r[b+1]` with new target `r[b]`. Forward all incoming arguments for `c = 65535`, otherwise take `c` arguments from `r[b+2]` onward. |
 | `IterValue a b c` | Read the value of iterator result `r[c]` into `r[a]`. The iterator record in `r[b]` tracks abrupt completion. |
 
 The register verifier checks operand roles, table indices, branch targets,
@@ -93,10 +95,17 @@ Objects must match an own slot and the current shape. Arrays must have a
 live dense element. Generic VM operations handle misses and coercion.
 Allocations can yield for a GC poll after writing the new value to the VM.
 
-At an ordinary `Call` or `CallMethod`, generated code returns the call PC to the VM. The
-VM stages arguments, dispatches the target and routes the result to the
-destination register. The caller resumes at the next PC. This keeps JS
-recursion on the VM frame stack.
+For `Call`, `CallMethod`, `New`, `CallSuper` and their argument-list
+forms, generated code returns the call PC to the VM. Dispatch stages the
+arguments and routes the result to the destination register. A forwarding
+`CallSuper` uses the frame's arguments and still reads two registers for
+`new.target` and the superclass. Verification checks both slots on every path.
+
+[Class construction](cranelift.md#classes-and-construction) uses the VM
+frame stack for ordinary constructors, base calls and field initializers.
+On successful return, the callee's `ReturnAction` selects value delivery,
+binding the derived receiver or discarding an initializer result.
+Exception unwinding discards that action with the frame.
 
 Each [closure](cranelift.md#closures) retains the cells it captures after
 the defining frame returns. [Exception handling](cranelift.md#exception-handling)

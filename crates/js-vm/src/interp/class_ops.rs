@@ -19,11 +19,16 @@ impl Interpreter {
         })?;
         let templates = function.object.borrow().private_instance_elements.clone();
         let initializer = function.instance_initializer.as_deref().cloned();
+        drop(function);
         let instance_object = obj_as_object(instance)
             .ok_or_else(|| InterpError::Throw(type_error("constructed value is not an object")))?;
         install_private_elements(instance_object, &templates)?;
         if let Some(initializer) = initializer {
-            self.call_value(modules, initializer, Vec::new(), instance.clone())?;
+            // Run the synthesized bytecode before the next constructor PC.
+            // A field may itself construct another instance. Keep that chain
+            // on the VM stack, and ignore the initializer's return value.
+            self.invoke(modules, initializer, Vec::new(), instance.clone(), false, None, 0)?;
+            self.top().return_action = ReturnAction::DiscardInitializer;
         }
         Ok(())
     }
@@ -300,19 +305,8 @@ impl Interpreter {
         module: &BytecodeModule,
         operand: u16,
     ) -> Result<js_runtime::object::PrivateName, InterpError> {
-        let encoded = match module.constants.get(operand).data() {
-            ValueData::String(value) => value.as_str(),
-            _ => {
-                return Err(InterpError::Internal(
-                    "private-name operand is not a string constant".into(),
-                ))
-            }
-        };
-        let (class_id, description) = encoded.split_once('\0').ok_or_else(|| {
-            InterpError::Internal("private-name constant has no class identity".into())
-        })?;
-        let class_id = class_id.parse::<u32>().map_err(|_| {
-            InterpError::Internal("private-name constant has an invalid class identity".into())
+        let (class_id, description) = module.constants.private_name(operand).ok_or_else(|| {
+            InterpError::Internal("invalid private-name constant".into())
         })?;
         let brand = self
             .frames

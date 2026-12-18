@@ -235,9 +235,9 @@ fn constructors_and_suspended_functions_keep_vm_semantics() {
     "#;
     assert_eq!(number(&mut engine, text), 42.0);
     let f = stat(&engine, "f");
-    assert_eq!(f.fallbacks, [(JitFallback::Constructor, 1)]);
-    assert_eq!((f.calls, f.heat), (2, 1));
-    assert_eq!(f.native_entries, 1);
+    assert!(f.fallbacks.is_empty());
+    assert_eq!((f.calls, f.heat), (2, 2));
+    assert_eq!((f.native_entries, f.compilation_attempts), (2, 1));
     for name in ["a", "g"] {
         assert_eq!(stat(&engine, name).native_entries, 1);
     }
@@ -814,30 +814,39 @@ fn generator_tier_is_selected_once_on_first_next() {
 }
 
 #[test]
-fn resuming_a_generator_does_not_recharge_yield() {
-    let src = "function* g(){return (yield 40)+2} var it=g();it.next();it.next(40).value";
-    let code = jit(1).compile(src).unwrap().bytecode;
-    let len = code.functions[0]
-        .code
-        .iter()
-        .position(|i| i.op == Opcode::Return)
-        .unwrap()
-        + 1;
-    let steps = (code.main.code.len() + len) as u64;
-    for threshold in [1, 100] {
-        for limit in [steps, steps - 1] {
-            let mut engine = Engine::new(EngineConfig {
-                mode: ExecutionMode::Jit,
-                jit_threshold: threshold,
-                max_steps: limit,
-                ..Default::default()
-            });
-            if limit == steps {
-                assert_eq!(number(&mut engine, src), 42.0);
-            } else {
-                assert!(
-                    matches!(engine.run(src), Err(EngineError::Fault(e)) if e.message.contains("budget"))
-                );
+fn construction_and_yield_each_cost_one_step_at_the_call_site() {
+    for (src, extra_steps) in [
+        ("function C(x){this.x=x}new C(42).x", 0),
+        // Exhausting the iterator repeats IterStep and JumpIfFalse.
+        ("function C(x){this.x=x}new C(...[42]).x", 2),
+        (
+            "function* g(){return (yield 40)+2} var it=g();it.next();it.next(40).value",
+            0,
+        ),
+    ] {
+        let code = jit(1).compile(src).unwrap().bytecode;
+        let len = code.functions[0]
+            .code
+            .iter()
+            .position(|i| i.op == Opcode::Return)
+            .unwrap()
+            + 1;
+        let steps = (code.main.code.len() + len + extra_steps) as u64;
+        for threshold in [1, 100] {
+            for limit in [steps, steps - 1] {
+                let mut engine = Engine::new(EngineConfig {
+                    mode: ExecutionMode::Jit,
+                    jit_threshold: threshold,
+                    max_steps: limit,
+                    ..Default::default()
+                });
+                if limit == steps {
+                    assert_eq!(number(&mut engine, src), 42.0);
+                } else {
+                    assert!(
+                        matches!(engine.run(src), Err(EngineError::Fault(e)) if e.message.contains("budget"))
+                    );
+                }
             }
         }
     }
@@ -868,4 +877,61 @@ fn unsupported_resumable_bodies_fall_back_before_effects() {
             )]
         ));
     }
+}
+
+#[test]
+fn recursive_construction_uses_vm_frames_and_recovers_after_overflow() {
+    let mut engine = jit(1);
+    let src = "class Chain {constructor(n){this.n=n===0?0:new Chain(n-1).n+1}}new Chain(800).n";
+    assert_eq!(number(&mut engine, src), 800.0);
+    let f = stat(&engine, "Chain");
+    assert_eq!((f.native_entries, f.compilation_attempts), (801, 1));
+    let err = engine.run("new Chain(3000)").unwrap_err();
+    assert!(matches!(err, EngineError::Fault(e) if e.message.contains("call depth")));
+    assert_eq!(number(&mut engine, "new Chain(42).n"), 42.0);
+}
+
+#[test]
+fn unsupported_constructor_falls_back_before_any_side_effects() {
+    let mut engine = jit(1);
+    let src = r#"
+        var hits=0;
+        class C {
+            constructor(){ hits++; /x/; this.x=41 }
+            read(){return this.x+hits}
+        }
+        new C().read()"#;
+    assert_eq!(number(&mut engine, src), 42.0);
+    let ctor = stat(&engine, "C");
+    assert_eq!((ctor.native_entries, ctor.interpreted_calls), (0, 1));
+    assert!(matches!(
+        ctor.fallbacks[..],
+        [(
+            JitFallback::Unsupported {
+                opcode: Opcode::NewRegex,
+                ..
+            },
+            1
+        )]
+    ));
+    assert_eq!(stat(&engine, "<main>").native_entries, 1);
+    assert_eq!(stat(&engine, "read").native_entries, 1);
+}
+
+#[test]
+fn class_instance_ic_respects_deletion_and_inherited_accessors() {
+    let mut engine = jit(1);
+    let src = r#"
+        class C { x=14; read(){return this.x} }
+        var c=new C();
+        c.read()+c.read()+c.read()"#;
+    assert_eq!(number(&mut engine, src), 42.0);
+    assert_eq!(stat(&engine, "read").property_ic.load_hits, 2);
+    let mutate = r#"
+        delete c.x;
+        Object.defineProperty(C.prototype,'x',{get(){return this.n},set(v){this.n=v+2}});
+        c.x=40;
+        c.read()"#;
+    assert_eq!(number(&mut engine, mutate), 42.0);
+    assert_eq!(stat(&engine, "read").property_ic.load_hits, 2);
 }
