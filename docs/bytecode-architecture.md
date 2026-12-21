@@ -69,14 +69,17 @@ and realm between runs. This lets a function declared in one REPL entry run
 in a later entry. `CodeId` identifies retained bytecode within the engine.
 `ModuleInstanceId` distinguishes module instances and `RealmId` distinguishes
 realms. The [module loader](module-runtime.md) links live import and export
-cells before evaluation.
+cells before evaluation. Live functions and generators retain the code
+registration through an ownership marker. [Between-run maintenance](memory.md)
+can remove entries after their final owner has been collected.
 
 ## Native backend contract
 
 [JIT and AOT share one IR translator](cranelift.md). It verifies the entire
 module, checks the selected function for unsupported opcodes and verifies
-the generated Cranelift function for the target ISA. The IR keeps JS values
-in the VM and generates numeric fast paths and control flow. For dynamic
+the generated Cranelift function for the target ISA. Numeric fast paths
+[access primitive fields](cranelift.md#native-register-access) directly
+in the VM register file. Each callback refreshes the register address. For dynamic
 operands the [VM adapter](../crates/js-vm/src/interp/native.rs) executes a
 single instruction with the original register file and binding cells.
 
@@ -85,7 +88,7 @@ function index as the active frame. [VM dispatch](../crates/js-vm/src/interp/dis
 makes one decision per script or function activation. For generators the
 first body activation follows the synchronous parameter prologue. The
 native path shares the interpreter's local cells, registers, return routing,
-exception stack and budget. Unsupported functions keep executing in the VM.
+exception stack and budget. Cold functions keep executing in the VM.
 The [engine tests](../crates/js-engine/tests/jit.rs) assert native entries,
 operation slow paths and whole-function fallback counts independently.
 
@@ -122,9 +125,11 @@ until resumption, including across scripts in the same engine.
 
 The [AOT compiler](aot.md) bundles a table of native entries with verified
 instructions, constants, declarations, function layouts and source locations.
-The linked runtime restores the script and selects entries by its `CodeId`
-and function index during the invocation. Unsupported opcodes in any body
-fail compilation.
+The linked runtime selects entries by the owning bytecode module and local
+function index. The image includes template sites, direct-eval environments,
+module requests and resolved edges. The verifier checks those tables before
+execution. The register model for both iterator close instructions reads
+only the iterator record in operand A.
 The [Test262 profiles](test262-conformance.md) exercise the interpreter and JIT.
 The [linked tests](../scripts/test-modes.py) compare the three backends on
-scripts within the AOT subset.
+classic scripts. The [link test](../scripts/test-aot.sh) also compares a module graph.

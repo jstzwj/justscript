@@ -598,6 +598,7 @@ fn visit_precise_roots_stats(
     mut stats: Option<&mut MarkStats>,
 ) {
     let mut visitor = MarkingVisitor { queue, mark_value: 1, minor, stats: stats.as_deref_mut() };
+    crate::gc::root::trace_host_roots(&mut visitor);
     crate::gc::root::with_roots(|roots| {
         for v in roots {
             visitor.visit_value(v);
@@ -1451,6 +1452,21 @@ pub fn maybe_collect() {
 /// —— 手动回收入口与自动 GC 遵守同一安全点不变量。
 pub fn gc() {
     request_gc();
+}
+
+/// Engine roots are registered independently of the active dispatch stack.
+/// Never collect from a nested host callback that might hold untraced values.
+pub fn collect_between_runs(force: bool) {
+    if native_depth() != 0 || root_providers_active() {
+        return;
+    }
+    note_stack_base();
+    HEAP.with(|heap| {
+        let mut heap = heap.borrow_mut();
+        if force || heap.major_threshold != usize::MAX {
+            heap.collect_major();
+        }
+    });
 }
 
 fn collect_major_now() {

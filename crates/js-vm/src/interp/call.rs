@@ -675,9 +675,11 @@ impl Interpreter {
         let caller = self.frames.last().expect("active caller");
         let regs = &caller.registers;
         let (callee, args) = match ins.op {
-            Call | New => staging_args(self, ins.b, 1, ins.c),
-            CallMethod => staging_args(self, ins.b, 2, ins.c),
-            CallWithArgumentList | NewWithArgumentList => (
+            Call | New | CallDirectEval => {
+                staging_args(regs, &mut self.spare_arguments, ins.b, 1, ins.c)
+            }
+            CallMethod => staging_args(regs, &mut self.spare_arguments, ins.b, 2, ins.c),
+            CallWithArgumentList | NewWithArgumentList | CallDirectEvalWithArgumentList => (
                 regs[ins.b as usize].clone(),
                 argument_list_values(&regs[ins.c as usize])?,
             ),
@@ -700,6 +702,15 @@ impl Interpreter {
             }
             _ => return Err(InterpError::Internal("invalid call PC".into())),
         };
+        if matches!(ins.op, CallDirectEval | CallDirectEvalWithArgumentList)
+            && self.is_current_realm_eval(&callee)
+        {
+            let site = caller.pc.saturating_sub(1) as u32;
+            let input = args.into_iter().next().unwrap_or_else(Value::undefined);
+            let result = self.eval_value(modules, input, true, Some(site))?;
+            self.top().registers[ins.a as usize] = result;
+            return Ok(());
+        }
         if matches!(ins.op, New | NewWithArgumentList) {
             return self.dispatch_new(modules, callee, args, None, ins.a);
         }
@@ -994,7 +1005,16 @@ impl Interpreter {
         // every use of `module` below.
         let mut callee_retained: Option<Rc<BytecodeModule>> = None;
         if !f.code.is_null() {
-            callee_retained = Some(self.resolve_frame_code(f.code)?);
+            callee_retained = Some(
+                match self
+                    .frames
+                    .last()
+                    .and_then(|frame| frame.share_code(f.code))
+                {
+                    Some(module) => module,
+                    None => self.resolve_frame_code(f.code)?,
+                },
+            );
         }
         let module: &BytecodeModule = match &callee_retained {
             Some(rc) => &**rc,
@@ -1129,7 +1149,7 @@ impl Interpreter {
             return Ok(());
         }
         let (_slot_count, _param_count, span) = func_meta(module, id);
-        let mut nf = CallFrame::for_module(module_index, id, span);
+        let mut nf = CallFrame::with_upvalues(module_index, id, span, f.upvalues.clone());
         nf.realm_id = Some(callee_realm);
         // Inherit the callee's Module Record identity: a function declared in a
         // module body always runs in that module's instance, regardless of where
@@ -1144,15 +1164,17 @@ impl Interpreter {
         // declarator's `InitLocal` runs. 阶段 3a：args 之后的消费端
         //（install_arguments_object）改读 nf.arguments()，args 在这里整体
         // move 进帧 —— 消除一次 N×64B 的深拷贝与 Vec 重分配。
-        nf.locals = build_locals(func, &args);
+        nf.locals = std::mem::take(&mut self.spare_locals);
+        fill_locals(&mut nf.locals, func, &args);
         // 阶段 10：寄存器文件按 register_count 精确分配，入口填 undefined
         //（GC 扫描安全 + verify 的索引上界成立）。
-        nf.registers = vec![Value::undefined(); func.register_count as usize];
+        nf.registers = std::mem::take(&mut self.spare_registers);
+        nf.registers
+            .resize(func.register_count as usize, Value::undefined());
         nf.ret_dst = ret_dst;
         promote_eval_site_locals(func, &mut nf.locals);
         initialize_function_name_binding(func, &callee, &nf.locals)?;
         nf.arguments = args;
-        nf.upvalues = f.upvalues.clone();
         nf.outer_dynamic_environments = f.dynamic_environments.clone();
         nf.with_environments = f.with_environments.clone();
         if func.is_async {
@@ -1417,16 +1439,17 @@ impl Interpreter {
 /// （Call=1 [callee,args]、CallMethod=2 [this,callee,args]）。
 /// 返回 (callee, args)——args 从寄存器区克隆（零反转；完全零分配的
 /// `&[Value]` 借用形态是 M3 优化点）。
-pub(crate) fn staging_args(
-    interp: &Interpreter,
+fn staging_args(
+    regs: &[Value],
+    spare: &mut Vec<Value>,
     base: u16,
     skip: usize,
     argc: u16,
 ) -> (Value, Vec<Value>) {
-    let frame = interp.frames.last().unwrap();
     let start = base as usize + skip;
-    let callee = frame.registers[start - 1].clone();
-    let args = frame.registers[start..start + argc as usize].to_vec();
+    let callee = regs[start - 1].clone();
+    let mut args = std::mem::take(spare);
+    args.extend_from_slice(&regs[start..start + argc as usize]);
     (callee, args)
 }
 
@@ -1572,12 +1595,19 @@ pub(crate) fn func_meta(module: &BytecodeModule, id: usize) -> (u16, u16, js_syn
 /// from the generic `CallFrame::for_module` path), so callers that need the
 /// legacy all-mutable behavior pass an empty kinds slice.
 pub(crate) fn build_locals(func: &BytecodeFunction, args: &[Value]) -> Vec<js_runtime::value::Cell> {
+    let mut locals = Vec::new();
+    fill_locals(&mut locals, func, args);
+    locals
+}
+
+fn fill_locals(locals: &mut Vec<js_runtime::value::Cell>, func: &BytecodeFunction, args: &[Value]) {
     use js_runtime::value::Cell;
     let kinds = func.locals.kinds();
     // 单趟构造（原实现先全量 undefined 再覆写 = 两趟 + 首趟全部丢弃）。
     // kinds 短于 slot_count 的尾部（scratch 槽无 kind）按 Var 语义补齐。
     let slot_count = func.locals.slot_count() as usize;
-    let mut locals: Vec<Cell> = Vec::with_capacity(slot_count);
+    debug_assert!(locals.is_empty());
+    locals.reserve(slot_count);
     for (slot, kind) in kinds.iter().enumerate() {
         if slot >= slot_count {
             break;
@@ -1596,7 +1626,6 @@ pub(crate) fn build_locals(func: &BytecodeFunction, args: &[Value]) -> Vec<js_ru
     for _ in locals.len()..slot_count {
         locals.push(Cell::inline_mutable(Value::undefined()));
     }
-    locals
 }
 
 /// sloppy direct eval 在运行期把帧局部绑定 cell 随 outer_bindings 带出帧

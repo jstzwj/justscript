@@ -184,6 +184,7 @@ impl Interpreter {
             .last()
             .map(|frame| frame.code_id())
             .unwrap_or(js_runtime::code::CodeId::NULL);
+        f.code_owner = self.persistent.borrow().code_owner(f.code);
         f.upvalues = std::rc::Rc::new(upvalues);
         // 闭包创建必须**物化**本帧动态环境再捕获：sloppy eval 的 var
         // 引入可以发生在捕获之后的任何时刻（本帧参数初始化器、或任何

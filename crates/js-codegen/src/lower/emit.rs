@@ -1,3 +1,5 @@
+mod register;
+
 use super::{support, Support};
 use crate::abi::{number, Request, Scratch, Status, UNDEFINED};
 use cranelift_codegen::ir::{
@@ -14,8 +16,6 @@ use std::mem::offset_of;
 
 const PC: i32 = offset_of!(Scratch, pc) as i32;
 const REMAINING: i32 = offset_of!(Scratch, remaining) as i32;
-const LHS: i32 = offset_of!(Scratch, lhs) as i32;
-const RHS: i32 = offset_of!(Scratch, rhs) as i32;
 const RESULT: i32 = offset_of!(Scratch, result) as i32;
 const PREDICATE: i32 = offset_of!(Scratch, predicate) as i32;
 
@@ -24,6 +24,8 @@ fn dispatch_call(op: Opcode) -> bool {
     matches!(
         op,
         Call | CallMethod
+            | CallDirectEval
+            | CallDirectEvalWithArgumentList
             | CallWithArgumentList
             | CallMethodWithArgumentList
             | New
@@ -37,7 +39,7 @@ fn can_suspend(op: Opcode) -> bool {
     use Opcode::*;
     matches!(
         op,
-        Yield | YieldStar | Await | AsyncGeneratorAwaitReturn | AsyncIterClose
+        Yield | YieldStar | Await | AsyncGeneratorAwaitReturn | AsyncIterClose | DisposeResources
     )
 }
 
@@ -48,6 +50,8 @@ fn allocates(op: Opcode) -> bool {
     matches!(
         op,
         NewObject
+            | NewRegex
+            | GetTemplateObject
             | NewArray
             | LdaFunction
             | GetIterator
@@ -126,6 +130,26 @@ fn unwind_targets(func: &BytecodeFunction) -> impl Iterator<Item = usize> + '_ {
         .map(usize::from)
 }
 
+/// Match an in-place local update. Postfix forms whose old result is
+/// observable use a separate register and cannot enter this fast path.
+fn local_update(code: &[Instruction]) -> Option<bool> {
+    use Opcode::*;
+    let [load, convert, update, store, ..] = code else {
+        return None;
+    };
+    (load.op == LdaLocal
+        && convert.op == ToNumeric
+        && matches!(update.op, Inc | Dec)
+        && store.op == StaLocal
+        && load.b == store.a
+        && load.a == store.b
+        && convert.a == load.a
+        && convert.b == load.a
+        && update.a == load.a
+        && update.b == load.a)
+        .then_some(update.op == Inc)
+}
+
 pub(super) fn translate(
     module: &BytecodeModule,
     func: &BytecodeFunction,
@@ -160,9 +184,28 @@ pub(super) fn translate(
         helper,
         helper_sig,
         exit,
+        code: &func.code,
+        entry_points: Vec::new(),
         blocks: vec![None; func.code.len() + 1],
         work: Vec::new(),
     };
+    // All emitted register indices were checked by verify_module. Check
+    // that the host provided at least that many slots before any access.
+    let count = emitter.b.ins().load(
+        I32,
+        MemFlags::new(),
+        scratch,
+        offset_of!(Scratch, register_count) as i32,
+    );
+    let small = emitter.b.ins().icmp_imm(
+        IntCC::UnsignedLessThan,
+        count,
+        i64::from(func.register_count),
+    );
+    let fault = emitter.constant(Status::Fault as u32);
+    let start = emitter.b.create_block();
+    emitter.b.ins().brif(small, exit, &[fault], start, &[]);
+    emitter.b.switch_to_block(start);
     let first = emitter.block(0);
     let runs = literal_runs(func);
     // A call continuation and an unwind target can be the same PC.
@@ -175,8 +218,8 @@ pub(super) fn translate(
     }
     for (pc, ins) in func.code.iter().enumerate() {
         if can_suspend(ins.op) {
-            // A delegated yield can suspend repeatedly at the same PC.
-            if ins.op == Opcode::YieldStar {
+            // Delegation and async disposal can resume repeatedly at one PC.
+            if matches!(ins.op, Opcode::YieldStar | Opcode::DisposeResources) {
                 resumes[pc] = true;
             }
             resumes[pc + 1] = true;
@@ -189,7 +232,7 @@ pub(super) fn translate(
     if resumes.contains(&true) {
         let mut targets = cranelift_frontend::Switch::new();
         targets.set_entry(0, first);
-        for (pc, enabled) in resumes.into_iter().enumerate().skip(1) {
+        for (pc, enabled) in resumes.iter().copied().enumerate().skip(1) {
             if enabled {
                 targets.set_entry(pc as u128, emitter.block(pc));
             }
@@ -203,6 +246,18 @@ pub(super) fn translate(
     } else {
         emitter.b.ins().jump(first, &[]);
     }
+    // Stop constant forwarding at every alternate entry and at the end
+    // of each literal helper, where the host has regained control.
+    for (pc, ins) in func.code.iter().enumerate() {
+        use Opcode::*;
+        if matches!(ins.op, Jump | JumpIfTrue | JumpIfFalse | JumpIfNullish) {
+            resumes[ins.a as usize] = true;
+        }
+        if runs[pc].len != 0 {
+            resumes[pc + usize::from(runs[pc].len)] = true;
+        }
+    }
+    emitter.entry_points = resumes;
     // Only materialize reachable PCs. In particular, the compiler may append
     // an implicit return after an explicit one.
     while let Some((pc, block)) = emitter.work.pop() {
@@ -213,7 +268,35 @@ pub(super) fn translate(
         if let Some(ins) = func.code.get(pc) {
             emitter.charge();
             let run = runs[pc];
-            if run.len != 0 {
+            if let Some(increment) = local_update(&func.code[pc..]) {
+                let packed = emitter.constant(u32::from(ins.b) | (u32::from(increment) << 16));
+                let status = emitter.call(Request::UpdateLocal, ins.a, packed);
+                let slow = emitter.b.create_block();
+                let checked = emitter.b.create_block();
+                let next = emitter.block(pc + 4);
+                let miss =
+                    emitter
+                        .b
+                        .ins()
+                        .icmp_imm(IntCC::Equal, status, Status::NonNumeric as i64);
+                emitter.b.ins().brif(miss, slow, &[], checked, &[]);
+                emitter.b.switch_to_block(checked);
+                emitter.check(status, next);
+                emitter.b.switch_to_block(slow);
+                emitter.emit(module, pc, *ins);
+            } else if ins.op == Opcode::LdaLocal
+                && func
+                    .code
+                    .get(pc + 1)
+                    .is_some_and(|i| i.op == Opcode::LdaLocal)
+            {
+                // Other incoming edges still get their own block at pc + 1.
+                let pack = |i: Instruction| u32::from(i.a) | (u32::from(i.b) << 16);
+                let second = emitter.constant(pack(func.code[pc + 1]));
+                let status = emitter.call_packed(Request::LoadPair, pack(*ins), second);
+                let next = emitter.block(pc + 2);
+                emitter.check(status, next);
+            } else if run.len != 0 {
                 let next = emitter.block(pc + usize::from(run.len));
                 let allocations = emitter.constant(run.allocations.into());
                 let status = emitter.call(Request::Literal, run.len, allocations);
@@ -242,6 +325,8 @@ struct Emitter<'a> {
     helper: Value,
     helper_sig: SigRef,
     exit: Block,
+    code: &'a [Instruction],
+    entry_points: Vec<bool>,
     blocks: Vec<Option<Block>>,
     work: Vec<(usize, Block)>,
 }
@@ -276,8 +361,12 @@ impl Emitter<'_> {
     }
 
     fn call(&mut self, request: Request, a: u16, b: Value) -> Value {
+        self.call_packed(request, a.into(), b)
+    }
+
+    fn call_packed(&mut self, request: Request, a: u32, b: Value) -> Value {
         let action = self.constant(request as u32);
-        let a = self.constant(a.into());
+        let a = self.constant(a);
         let args = [self.host, self.scratch, action, a, b];
         let call = self
             .b
@@ -303,15 +392,6 @@ impl Emitter<'_> {
             .store(MemFlags::new(), result, self.scratch, RESULT);
         let ok = self.constant(Status::Ok as u32);
         self.b.ins().jump(self.exit, &[ok]);
-    }
-
-    fn write_number(&mut self, dst: u16, value: Value, next: Block) {
-        self.b
-            .ins()
-            .store(MemFlags::new(), value, self.scratch, LHS);
-        let zero = self.constant(0);
-        let status = self.call(Request::WriteNumber, dst, zero);
-        self.check(status, next);
     }
 
     fn emit(&mut self, module: &BytecodeModule, pc: usize, ins: Instruction) {
@@ -344,90 +424,30 @@ impl Emitter<'_> {
             Nop => {
                 self.b.ins().jump(next, &[]);
             }
+            LdaLocal | StaLocal => {
+                let request = if ins.op == LdaLocal {
+                    Request::LoadLocal
+                } else {
+                    Request::StoreLocal
+                };
+                let source = self.constant(ins.b.into());
+                let status = self.call(request, ins.a, source);
+                self.check(status, next);
+            }
             LdaConst => {
                 if let Some(n) = number(module.constants.get(ins.b)) {
-                    let value = self.b.ins().f64const(Ieee64::with_bits(n.to_bits()));
-                    self.write_number(ins.a, value, next);
+                    self.load_constant(ins.a, n, next);
                 } else {
                     self.execute(Request::Execute, next);
                 }
             }
-            JumpIfTrue | JumpIfFalse | JumpIfNullish => {
-                let test = if ins.op == JumpIfNullish {
-                    Request::Nullish
-                } else {
-                    Request::Truthy
-                };
-                let zero = self.constant(0);
-                let status = self.call(test, ins.b, zero);
-                let branch = self.b.create_block();
-                self.check(status, branch);
-                self.b.switch_to_block(branch);
-                let cond = self
-                    .b
-                    .ins()
-                    .load(I32, MemFlags::new(), self.scratch, PREDICATE);
-                let target = self.block(ins.a as usize);
-                let (yes, no) = if ins.op == JumpIfFalse {
-                    (next, target)
-                } else {
-                    (target, next)
-                };
-                self.b.ins().brif(cond, yes, &[], no, &[]);
-            }
+            LdaTrue | LdaFalse | LdaUndefined | LdaNull => self.literal(ins, next),
+            JumpIfTrue | JumpIfFalse | JumpIfNullish => self.branch(ins, next),
+            Mov | ToNumeric | Pos => self.copy_number(ins, next),
+            BitAnd | BitOr | BitXor | BitNot | Shl | Shr | Ushr => self.bitwise(ins, next),
             op if support(op) == Support::Cached => self.execute(Request::Property, next),
             op if support(op) == Support::Runtime => self.execute(Request::Execute, next),
-            _ => self.numeric(ins, next),
+            _ => self.numeric(module, pc, ins, next),
         }
-    }
-
-    fn numeric(&mut self, ins: Instruction, next: Block) {
-        use Opcode::*;
-        // Probe without coercion or writes. In particular, a may alias b or c.
-        let unary = matches!(ins.op, Neg | Pos | ToNumeric | Inc | Dec);
-        let rhs = self.constant(if unary { ins.b } else { ins.c }.into());
-        let status = self.call(Request::Numbers, ins.b, rhs);
-        let slow = self.b.create_block();
-        let checked = self.b.create_block();
-        let fast = self.b.create_block();
-        let retry = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::Equal, status, Status::NonNumeric as i64);
-        self.b.ins().brif(retry, slow, &[], checked, &[]);
-        self.b.switch_to_block(slow);
-        self.execute(Request::Execute, next);
-        self.b.switch_to_block(checked);
-        self.check(status, fast);
-        self.b.switch_to_block(fast);
-        let x = self.b.ins().load(F64, MemFlags::new(), self.scratch, LHS);
-        let y = if unary {
-            self.b.ins().f64const(1.0)
-        } else {
-            self.b.ins().load(F64, MemFlags::new(), self.scratch, RHS)
-        };
-        let result = match ins.op {
-            Add | Inc => self.b.ins().fadd(x, y),
-            Sub | Dec => self.b.ins().fsub(x, y),
-            Mul => self.b.ins().fmul(x, y),
-            Div => self.b.ins().fdiv(x, y),
-            Neg => self.b.ins().fneg(x),
-            Pos | ToNumeric => x,
-            op => {
-                let cc = match op {
-                    Eq | StrictEq => FloatCC::Equal,
-                    Lt => FloatCC::LessThan,
-                    Le => FloatCC::LessThanOrEqual,
-                    Gt => FloatCC::GreaterThan,
-                    Ge => FloatCC::GreaterThanOrEqual,
-                    _ => unreachable!("non-numeric opcode admitted to Number path"),
-                };
-                let cond = self.b.ins().fcmp(cc, x, y);
-                let boolean = self.b.ins().uextend(I32, cond);
-                let status = self.call(Request::WriteBoolean, ins.a, boolean);
-                return self.check(status, next);
-            }
-        };
-        self.write_number(ins.a, result, next);
     }
 }

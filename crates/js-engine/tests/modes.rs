@@ -20,6 +20,23 @@ fn execution_modes() -> impl Iterator<Item = ExecutionMode> {
 }
 
 #[test]
+fn primitive_register_results_and_coercion_order() {
+    for mode in execution_modes() {
+        for script in [
+            "Object.is(-1 * 0, -0) && Object.is(0 * -1, -0) && Object.is(0 * 1, 0)",
+            "Object.is(-0 + -0, -0) && 1 / (+(-0)) === -Infinity && !(0/0 >= 0)",
+            "let i=2147483647; ++i === 2147483648 && --i === 2147483647",
+            "(-1 >>> 32) === 4294967295 && (1 << -1) === -2147483648 && (~0) === -1",
+            "let s=''; let x={valueOf(){s+='x';return 3}}, y={valueOf(){s+='y';return 5}}; (x^y)===6 && s==='xy'",
+            "let n=0; try { 1n >>> 0n } catch(e) { if(e instanceof TypeError) n++ } n===1",
+        ] {
+            let value = engine(mode).run(script).unwrap().value;
+            assert!(matches!(value.data(), js_runtime::value::ValueData::Boolean(true)), "{mode:?}: {script}");
+        }
+    }
+}
+
+#[test]
 fn run_and_execute_keep_the_same_error_categories() {
     for mode in execution_modes() {
         for (src, expected) in [
@@ -147,52 +164,52 @@ fn static_and_dynamic_imports_share_host_semantics() {
         #[cfg(feature = "jit")]
         if mode == ExecutionMode::Jit {
             let stats = engine.jit_stats();
-            assert!(stats.iter().any(|f| f
-                .fallbacks
-                .iter()
-                .any(|(r, _)| matches!(r, js_engine::JitFallback::Module))));
-            assert!(stats
-                .iter()
-                .any(|f| f.source.as_deref() == Some("app.js") && f.interpreted_calls > 0));
+            for name in ["dep.js", "main.js", "app.js"] {
+                assert!(
+                    stats.iter().any(|f| f.source.as_deref() == Some(name)
+                        && f.native_entries > 0
+                        && f.interpreted_calls == 0),
+                    "{stats:?}"
+                );
+            }
         }
     }
-    #[cfg(feature = "aot")]
-    assert!(matches!(
-        engine(ExecutionMode::Aot).compile_aot("app.js", "import('./dep.js')"),
-        Err(EngineError::Fault(e)) if e.message.contains("DynamicImport")
-    ));
 }
 
-#[cfg(all(feature = "jit", feature = "aot"))]
 #[test]
-fn unsupported_bodies_are_interpreted_by_jit_and_rejected_by_aot() {
-    use js_bytecode::Opcode;
-    for (src, opcode) in [
-        (
-            "function f(a){return a[0]} f`42`",
-            Opcode::GetTemplateObject,
-        ),
-        ("var x=[42]; /x/.test('x')", Opcode::NewRegex),
-        ("try {throw 42} catch (e) {eval('e')}", Opcode::GetName),
-    ] {
-        let expected = engine(ExecutionMode::Interpret).run(src).unwrap().value;
-        let mut jit = engine(ExecutionMode::Jit);
-        let got = jit.run(src).unwrap().value;
-        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
-        let stats = jit.jit_stats();
-        assert_eq!(stats[0].interpreted_calls, 1);
-        assert_eq!(stats[0].native_entries, 0);
-        assert!(
-            matches!(stats[0].fallbacks.as_slice(), [(js_engine::JitFallback::Unsupported { opcode: op, .. }, 1)] if *op == opcode),
-            "{stats:?}"
-        );
-        let error = engine(ExecutionMode::Aot)
-            .compile_aot("case.js", src)
-            .unwrap_err();
-        assert!(
-            matches!(&error, EngineError::Fault(e) if e.message.contains(&format!("{opcode:?}"))),
-            "{error}"
-        );
+fn module_resumption_preserves_live_imports_and_import_meta() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert("dep.js", "export let n=40; export function inc(){n++}");
+    loader.insert(
+        "main.js",
+        r#"
+        import {inc,n} from './dep.js';
+        const meta=import.meta;
+        inc();
+        const ns=await import('./dep.js');
+        ns.inc();
+        if (meta !== import.meta || n !== ns.n) throw 0;
+        n"#,
+    );
+    for mode in execution_modes() {
+        let mut e = engine(mode);
+        let value = e.run_module("main.js", &loader).unwrap().value;
+        assert_eq!(format!("{value:?}"), "Integer(42)");
+        #[cfg(feature = "jit")]
+        if mode == ExecutionMode::Jit {
+            let stats = e.jit_stats();
+            assert!(stats
+                .iter()
+                .any(|f| f.name == "inc" && f.native_entries == 2));
+            assert_eq!(
+                stats
+                    .iter()
+                    .filter(|f| f.function_index == 0)
+                    .map(|f| f.native_entries)
+                    .sum::<u64>(),
+                2
+            );
+        }
     }
 }
 
@@ -248,7 +265,7 @@ fn linked_script_matches_both_vm_modes() {
         });
         if case == "bridge" {
             // Function 1 of a different script must not pick up entry 1 of
-            // the linked table. The regexp forces JIT fallback.
+            // the linked table. The JIT uses the defining script's own entry.
             engine
                 .run_named(
                     "bridge.js",
@@ -286,7 +303,7 @@ fn linked_script_matches_both_vm_modes() {
             if case == "bridge" {
                 assert!(stats
                     .iter()
-                    .any(|f| f.name == "bridge" && f.interpreted_calls == 1));
+                    .any(|f| f.name == "bridge" && f.native_entries == 1));
             }
             for f in stats
                 .iter()

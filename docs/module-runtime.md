@@ -1,19 +1,28 @@
 # Module Runtime
 
-Status: ordinary modules plus the first asynchronous/deferred execution
-milestone.
+The interpreter, JIT and linked AOT host share module linking and evaluation.
+Use `justscript run --module path/to/entry.mjs` to select the module grammar.
 
 ## Boundaries
 
 | Backend | Static modules | Dynamic `import()` in a classic script |
 | --- | --- | --- |
 | Interpreter | `Engine::run_module` resolves and evaluates the graph with a host loader. | Supply a loader to `run_script_with_loader` or `execute_script_with_loader`. |
-| JIT | The VM runs module bodies and module-defined functions. Script functions remain eligible for compilation. | The importing body falls back on `DynamicImport`. The same loader and Promise jobs resolve its request. |
-| AOT | `emit_object` rejects ES modules. AOT mode returns `EngineError::Module` from `run_module`. | Compilation rejects the opcode. The loader-backed execution APIs return `EngineError::Module` in AOT mode. |
+| JIT | Each module body enters compiled code. Functions use the normal heat threshold. | The compiled caller delegates loading and Promise jobs to the VM. |
+| AOT | Use `compile_module_aot` and link the resulting object. | The opcode is supported. A standalone script object has no external loader. |
 
-The [mode tests](../crates/js-engine/tests/modes.rs) cover static imports,
-the observable result of a dynamic import, JIT fallback, AOT rejection and
-the source identity of each frame in a cross-file exception.
+AOT mode on the value-returning engine APIs still reports a module error.
+Compilation and linked execution are separate operations. A package records
+resolved edges and source text for static and discoverable dynamic JavaScript
+dependencies. The embedded loader has no filesystem access. On invocation it
+reconstructs module metadata by parsing the embedded sources and reuses the
+verified bytecode and native entry table. JSON and text modules are outside
+the package format.
+
+The [mode tests](../crates/js-engine/tests/modes.rs) cover host APIs and
+cross-file exceptions. The [link test](../scripts/test-aot.sh) removes the
+sources and checks live bindings, a cycle, dynamic imports, import metadata,
+top-level await and native invocation counts.
 
 The implementation follows the same compile-time/runtime separation used by
 the bytecode architecture:
@@ -54,22 +63,24 @@ the defining bytecode module.
 - sorted Module Namespace Exotic Objects with live export cells, null
   prototype behavior at the object boundary, and rejected writes/deletes;
 - cross-module function calls, closures and per-frame source rendering;
-- structured resolve, load, link and unsupported-feature errors.
+- structured resolve, load, link and unsupported-feature errors,
 - Test262 module entries, relative `_FIXTURE.js` loading, resolution-negative
   classification, isolated realms and async `$DONE` observation;
 - FIFO Promise reaction jobs, `Promise.resolve/reject`, constructor,
   `then`/`catch`, async function promises and the `Await` bytecode opcode;
 - top-level await for synchronously drainable Promise graphs;
 - `import defer` namespace triggers that skip eager dependency evaluation and
-  evaluate the deferred graph on the first observable namespace operation.
+  evaluate the deferred graph on the first observable namespace operation,
+- dynamic `import()`, including deferred imports and source-phase errors,
+- typed module identities and JSON or text modules with a host loader.
 
 ## Next
 
 - true suspended async module execution for Promises that remain pending after
   the current job queue, including spec DFS async-parent ordering;
 - thenable assimilation, Promise combinators and unhandled rejection tracking;
-- dynamic `import()`, source-phase imports, JSON modules and attribute-aware
-  host module identity;
+- package support for synthetic JSON and text modules and optional external
+  resolution of computed requests from a linked host,
 - the remaining namespace internal methods (`[[DefineOwnProperty]]`, symbol
   keys and complete descriptors) once the common object descriptor layer is
   implemented;
@@ -77,6 +88,6 @@ the defining bytecode module.
 
 The current event loop is deliberately single-threaded and synchronously
 driven. A top-level await whose Promise is still pending after the available
-FIFO jobs is reported as incomplete rather than guessed. Deferred namespace
+FIFO jobs produces a pending-module error. Deferred namespace
 evaluation uses the same interpreter and instantiated cells, but async
 deferred dependencies still need the full suspended-module DFS algorithm.

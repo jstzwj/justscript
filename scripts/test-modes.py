@@ -11,8 +11,27 @@ import tempfile
 # global counter. -1 means no counter should have been installed.
 CASES = {
     "arithmetic": ("40+2", "number:42", -1),
+    "register-product-zero": ("Object.is(0*(-1),-0)&&Object.is(-42*0,-0)", "Boolean(true)", -1),
+    "register-shifts": (
+        "(-1>>>0)===4294967295 && (-4>>33)===-2 && (3<<-1)===-2147483648"
+        " && (17^5)===20 && (8|1)===9 && (~42)===-43 && (42&15)===10",
+        "Boolean(true)", -1),
+    "register-bit-coercion": (
+        "(4294967298.75&3)===2 && (7n^3n)===4n && ('5'<<2)===20 && (NaN|42)===42",
+        "Boolean(true)", -1),
+    "register-mixed": (
+        "let a=0.25,b=2147483647; a+=b; b++; a===2147483647.25&&b===2147483648"
+        " && !(0/0<=a) && 1/(-0)===-Infinity", "Boolean(true)", -1),
+    "register-branches": (
+        "var hits=0; let x=null; if((x??true) && !(false??true))hits++;"
+        "if((undefined??2)>1)hits++; hits", "number:2", 2),
     "signed-zero": ("-0", "number:-0", -1),
     "nan": ("0/0", "number:NaN", -1),
+    "numeric-update": (
+        "let a=2147483647,b=-2147483648,c=42n,d=-0;"
+        "a++; b--; c--; let old=d++;"
+        "a===2147483648&&b===-2147483649&&c===41n&&Object.is(old,-0)&&d===1",
+        "Boolean(true)", -1),
     "overflow": ("2147483647 + 1", "number:2147483648", -1),
     "string": ('"4"+2', "string:[52, 50]", -1),
     "utf16": (r'"\uD800"+"a"', "string:[55296, 97]", -1),
@@ -27,6 +46,9 @@ CASES = {
 
 # Include the main entry at index zero. A resumed caller is not a new entry.
 CALLS = {
+    "register-reentry": (
+        "var hits=0; let x={valueOf(){hits++;return 39}};"
+        "((x|1)+3)===42 && hits===1", "Boolean(true)", 1, [1, 1]),
     "declaration": ("var hits=0; hits+=f(10); hits+=f(11); function f(x){return x*2} hits",
                     "number:42", 42, [1, 2]),
     "arguments": ("function f(x,y){return x+(y??2)} f(20)+f(19,1,0)", "number:42", -1, [1, 2]),
@@ -353,6 +375,118 @@ CLASSES = {
         "TypeError:2:1", -1, [1, 1]),
 }
 
+LITERALS = {
+    "regex-fresh": (
+        "function re(){return /a/g}let a=re(),b=re();"
+        "a.test('a')&&a.lastIndex===1&&b.lastIndex===0&&a!==b",
+        "Boolean(true)", -1, [1, 2]),
+    "regex-named": (
+        "/(?<\\u{1D453}>4)\\k<\\ud835\\udc53>/d.exec(\"44\").indices.groups.𝑓[1]+41",
+        "number:42", -1, [1]),
+    "regex-reentrant": (
+        "var hits=0;let out=\"aa\".replace(/a/g,()=>{hits++;return \"x\"});out===\"xx\"&&hits===2",
+        "Boolean(true)", 2, [1, 2]),
+    "regex-unicode": (
+        "let r=/a:😀/gu; r.test(\"a:😀\")&&r.lastIndex===4",
+        "Boolean(true)", -1, [1]),
+    "template-identity": (
+        "function tag(a){return a}function f(){return tag`x`}let a=f();"
+        "a===f()&&a!==tag`x`&&Object.isFrozen(a)&&Object.isFrozen(a.raw)",
+        "Boolean(true)", -1, [1, 3, 2]),
+    "template-raw": (
+        "function tag(a,n){return a[0]===undefined&&a.raw[0]==='\\\\u{}'&&a[1]==='!'&&n===42}tag`\\u{}${"
+        "42}!`",
+        "Boolean(true)", -1, [1, 1]),
+    "template-receiver": (
+        "let o={n:40,tag(parts,n){return this.n+n}};o.tag`a${2}b`",
+        "number:42", -1, [1, 1]),
+}
+
+SCOPES = {
+    "eval-local": (
+        "function f(x){eval(\"x+=2\");return x}f(40)",
+        "number:42", -1, [1, 1]),
+    "eval-capture": (
+        "function make(x){return ()=>eval(\"x+=2\")}make(40)()",
+        "number:42", -1, [1, 1, 1]),
+    "eval-shadow": (
+        "function f(x){{let x=2;eval(\"x++\")}return eval(\"x+2\")}f(40)",
+        "number:42", -1, [1, 1]),
+    "eval-spread": (
+        "function f(x){return eval(...[\"x+2\"])}f(40)",
+        "number:42", -1, [1, 1]),
+    "eval-rebound": (
+        "function f(eval){return eval(40)}f(n=>n+2)",
+        "number:42", -1, [1, 1, 1]),
+    "eval-strict": (
+        "function f(){var x=40;eval(\"'use strict';var x=1\");return x+2}f()",
+        "number:42", -1, [1, 1]),
+    "eval-sloppy": (
+        "function f(){eval(\"var x=40\");return x+2}f()",
+        "number:42", -1, [1, 1]),
+    "eval-catch": (
+        "try{throw 40}catch(e){eval(\"e+2\")}",
+        "number:42", -1, [1]),
+    "eval-syntax": (
+        "try{eval(\"var !\")}catch(e){e instanceof SyntaxError}",
+        "Boolean(true)", -1, [1]),
+    "eval-private": (
+        "class C{#x=40;read(){return eval(\"this.#x+2\")}}new C().read()",
+        "number:42", -1, [1, 1, 1, 1, 1]),
+    "with-receiver": (
+        "let o={x:40,f(){return this.x+2}};with(o){f()}",
+        "number:42", -1, [1, 1]),
+    "with-unscopables": (
+        "let x=2,o={x:40,[Symbol.unscopables]:{x:true}};with(o){x+o.x}",
+        "number:42", -1, [1]),
+    "with-delete": (
+        "var o={x:1};with(o){delete x}typeof o.x==='undefined'",
+        "Boolean(true)", -1, [1]),
+    "with-capture": (
+        "var f;with({x:40}){f=()=>x+2}f()",
+        "number:42", -1, [1, 1]),
+    "eval-delete": (
+        "eval(\"var removable=1\");delete removable&&typeof removable===\"undefined\"",
+        "Boolean(true)", -1, [1]),
+}
+
+RESOURCES = {
+    "using-order": (
+        "var hits=0;{using a={[Symbol.dispose](){hits+=2}};using b={[Symbol.dispose](){hits=40}}}hits",
+        "number:42", 42, [1, 1, 1]),
+    "using-return": (
+        "var hits=0;function f(){using x={[Symbol.dispose](){hits++}};return 40}f()+hits+1",
+        "number:42", 1, [1, 1, 1]),
+    "using-break": (
+        "var hits=0;for(let x of [40,2,1]){using r={[Symbol.dispose](){hits+=x}};if(x===2)break}hits",
+        "number:42", 42, [1, 2]),
+    "using-throw": (
+        "try{using r={[Symbol.dispose](){throw 2}};throw 40}catch(e){e.error+e.suppressed}",
+        "number:42", -1, [1, 1]),
+    "using-null": (
+        "var hits=0;{using r=null;hits=42}hits",
+        "number:42", 42, [1]),
+    "using-invalid": (
+        "try{using r=1}catch(e){e instanceof TypeError}",
+        "Boolean(true)", -1, [1]),
+    "using-yield": (
+        "var hits=0;function* g(){using r={[Symbol.dispose](){hits+=2}};yield 40}let it=g();"
+        "let x=it.next().value;it.return();x+hits",
+        "number:42", 2, [1, 1, 1]),
+    "using-async": (
+        "var hits=0;async function f(){await using r={[Symbol.asyncDispose](){hits+=2}};return 40}"
+        "f().then(n=>hits+=n);42",
+        "number:42", 42, [1, 1, 1, 1]),
+    "using-async-order": (
+        "var hits=0;async function f(){await using a={[Symbol.dispose](){hits+=2}};await using b={"
+        "async [Symbol.asyncDispose](){await 0;hits=40}}}f();42",
+        "number:42", 42, [1, 1, 1, 1]),
+    "using-async-error": (
+        "var hits=0;async function f(){await using r={[Symbol.asyncDispose](){return Promise.reject(2)}"
+        "};throw 40}f().catch(e=>hits=e.error+e.suppressed);42",
+        "number:42", 42, [1, 1, 1, 1]),
+}
+
 # load hits, store hits, dense hits (subset), misses, fills
 IC = {
     "class-ic": [2, 0, 0, 6, 1],
@@ -378,6 +512,9 @@ def main():
     cases.update(UNWIND)
     cases.update(RESUMPTION)
     cases.update(CLASSES)
+    cases.update(LITERALS)
+    cases.update(SCOPES)
+    cases.update(RESOURCES)
     cases["fib10"] = (FIB + "fib(10)", "number:55", -1, [1, 177])
     if args.fib30:
         cases["fib30"] = (FIB + "fib(30)", "number:832040", -1, [1, 2692537])

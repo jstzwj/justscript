@@ -45,7 +45,7 @@ fn verified_clif_for_real_compiler_output() {
     let cases: &[(&str, usize, &[&str])] = &[
         ("var o={x:1};o.x+=2;o.x", 0, &["call_indirect", "brif"]),
         ("var a=[1,2];a[0]=a[1];a[0]", 0, &["call_indirect", "brif"]),
-        ("40 + 2", 0, &["f64const", "fadd", "call_indirect"]),
+        ("40.25 + 1.75", 0, &["f64const", "fadd", "call_indirect"]),
         ("function add(a,b){return a+b}", 1, &["fadd"]),
         (
             "function branch(n){if(n<2)return 5;else return n*3}",
@@ -71,7 +71,8 @@ fn verified_clif_for_real_compiler_output() {
         let result = lower_function(&module, index, target.as_ref()).unwrap();
         assert_eq!(result.index, index);
         verify_function(&result.ir, target.as_ref()).unwrap();
-        let ir = result.ir.display().to_string();
+        // The printer omits the type suffix for locally defined operands.
+        let ir = result.ir.display().to_string().replace("fcmp.f64 ", "fcmp ");
         for pattern in patterns {
             assert!(ir.contains(pattern), "missing {pattern} in {text}");
         }
@@ -124,23 +125,23 @@ fn verifier_checks_all_functions_before_lowering() {
 }
 
 #[test]
-fn unsupported_opcode_retains_function_pc_and_source() {
+fn regexp_opcode_retains_function_pc_and_source() {
     let target = host_target().unwrap();
     let module = compile("function read(obj) {\n  return /x/.test(obj);\n}");
-    let err = lower_function(&module, 1, target.as_ref()).unwrap_err();
-    let LowerError::Unsupported { site, opcode } = &err else {
-        panic!("{err}")
-    };
-    assert_eq!(*opcode, Opcode::NewRegex);
-    assert_eq!(site.function, "read");
-    let pc = site.pc.unwrap();
-    assert_eq!(module.functions[0].code[pc].op, *opcode);
-    assert_eq!(site.span, module.functions[0].source_map[pc]);
-    assert!(
-        err.to_string()
-            .contains(&format!("pc {pc} at sample.js:2:10")),
-        "{err}"
-    );
+    let body = lower_function(&module, 1, target.as_ref()).unwrap();
+    assert_eq!(body.name, "read");
+    let func = &module.functions[0];
+    let pc = func
+        .code
+        .iter()
+        .position(|i| i.op == Opcode::NewRegex)
+        .unwrap();
+    let loc = module
+        .source
+        .as_ref()
+        .unwrap()
+        .loc(func.source_map[pc].start);
+    assert_eq!((loc.line, loc.column), (2, 10));
     assert!(matches!(
         lower_function(&module, 2, target.as_ref()),
         Err(LowerError::MissingFunction(2))
@@ -202,4 +203,14 @@ fn large_literal_tables_do_not_emit_a_block_per_bytecode() {
     assert!(module.main.code.len() > 10_000);
     let blocks = f.ir.layout.blocks().count();
     assert!(blocks < 2_000, "unexpected IR growth: {blocks} blocks");
+}
+
+#[test]
+fn direct_constant_operands_need_no_numeric_probe() {
+    let target = host_target().unwrap();
+    let module = compile("function f(){return 40+2}");
+    let lowered = lower_function(&module, 1, target.as_ref()).unwrap();
+    let ir = lowered.ir.display().to_string();
+    assert!(ir.contains("fadd"), "{ir}");
+    assert!(!ir.contains("call_indirect"), "{ir}");
 }

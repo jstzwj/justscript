@@ -337,6 +337,7 @@ impl std::error::Error for InterpError {}
 
 /// The bytecode interpreter.
 pub struct Interpreter {
+    regexp_literals: crate::builtins::RegExpLiteralCache,
     ctx: RealmContext,
     /// The stable realm identity this interpreter executes under, cached from
     /// `ctx.realm` at construction (it is immutable for the realm's lifetime).
@@ -344,6 +345,11 @@ pub struct Interpreter {
     /// avoids a `RefCell` borrow of the realm on every `GetTemplateObject`.
     realm_id: js_runtime::code::RealmId,
     frames: Vec<CallFrame>,
+    // Empty buffers only. No cells, GC handles or native continuations are
+    // retained after a call returns. Suspended frames keep their own vectors.
+    spare_locals: Vec<js_runtime::value::Cell>,
+    spare_registers: Vec<Value>,
+    spare_arguments: Vec<Value>,
     /// 阶段7(step 热缓存):当前帧指针 + 帧结构键 `(frames.len(),
     /// frames 基址)` + 帧级常量(模块指针、code 基址/长度)。键是**自验证**
     /// 的:任何 push/pop/take 都改变 len 或基址(push 的 realloc 改基址,
@@ -500,9 +506,13 @@ impl Interpreter {
         let realm_id = ctx.realm.borrow().realm_id;
         persistent.borrow_mut().register_realm(ctx.clone());
         let interp = Interpreter {
+            regexp_literals: Default::default(),
             ctx,
             realm_id,
             frames: Vec::new(),
+            spare_locals: Vec::new(),
+            spare_registers: Vec::new(),
+            spare_arguments: Vec::new(),
             step_frame: std::ptr::null_mut(),
             #[cfg(feature = "jit")]
             jit_threshold: None,
@@ -953,8 +963,8 @@ impl Interpreter {
             .or_else(|| frame.graph_slot.and_then(|slot| modules.get(slot).copied()))
     }
 
-    /// Resolve a non-null `CodeId` to its bytecode. The store never forgets a
-    /// registered id, so a miss is an engine-internal bug — reported as an
+    /// Resolve a live function or generator's non-null `CodeId`. A missing
+    /// owner is an engine-internal bug, reported as an
     /// `InterpError::Internal`, never a silent graph fallback.
     fn resolve_frame_code(
         &self,
@@ -1591,6 +1601,7 @@ impl Interpreter {
         use js_runtime::gc::Trace;
         self.ctx.realm.borrow().trace(v);
         self.persistent.borrow().trace_roots(v);
+        self.regexp_literals.trace(v);
         for frame in &self.frames {
             trace_frame_roots(frame, v);
         }

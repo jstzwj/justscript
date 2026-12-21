@@ -845,12 +845,17 @@ pub(crate) fn num_value(v: Value) -> Value {
 /// string-vs-numeric decision is made in `op_add`, which calls this only on the
 /// numeric branch). Integer fast-path, else f64 add.
 pub(crate) fn numeric_add(a: Value, b: Value) -> Value {
-    if let (Some(x), Some(y)) = (as_int(&a), as_int(&b)) {
+    add_numbers(&a, &b)
+}
+
+#[inline]
+pub(crate) fn add_numbers(a: &Value, b: &Value) -> Value {
+    if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
         if let Some(z) = x.checked_add(y) {
             return Value::integer(z);
         }
     }
-    Value::number(num_f64(&a) + num_f64(&b))
+    Value::number(num_f64(a) + num_f64(b))
 }
 
 pub(crate) fn numeric_sub(a: Value, b: Value) -> Value {
@@ -865,6 +870,10 @@ pub(crate) fn numeric_sub(a: Value, b: Value) -> Value {
 pub(crate) fn numeric_mul(a: Value, b: Value) -> Value {
     if let (Some(x), Some(y)) = (as_int(&a), as_int(&b)) {
         if let Some(z) = x.checked_mul(y) {
+            // An exact integer product still needs the IEEE sign of zero.
+            if z == 0 && (x < 0 || y < 0) {
+                return Value::number(-0.0);
+            }
             return Value::integer(z);
         }
     }
@@ -889,17 +898,14 @@ pub(crate) fn numeric_pow(a: Value, b: Value) -> Value {
     }
 }
 
+#[inline]
 pub(crate) fn as_int(v: &Value) -> Option<i32> {
     match v.data() {
         ValueData::Integer(i) => Some(*i),
-        ValueData::Number(n)
-            if n.fract() == 0.0
-                && n.is_finite()
-                && !(*n == 0.0 && n.is_sign_negative())
-                && *n >= i32::MIN as f64
-                && *n <= i32::MAX as f64 =>
-        {
-            Some(*n as i32)
+        ValueData::Number(n) => {
+            // Same exact round trip as the native register store, including -0.
+            let i = *n as i32;
+            (f64::from(i).to_bits() == n.to_bits()).then_some(i)
         }
         _ => None,
     }

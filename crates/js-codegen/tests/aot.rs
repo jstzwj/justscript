@@ -127,7 +127,7 @@ fn data_restores_constant_indices_bindings_and_source_without_recompiling() {
 }
 
 #[test]
-fn rejects_invalid_targets_bytecode_and_unsupported_script_bodies() {
+fn rejects_invalid_targets_bytecode_and_suspension_sites() {
     let compiler = AotCompiler::new(isa::host_triple());
     let mut script = compile("40+2");
     for triple in [
@@ -145,10 +145,7 @@ fn rejects_invalid_targets_bytecode_and_unsupported_script_bodies() {
         matches!(compiler.compile(&script), Err(AotError::Lowering(e))
         if matches!(*e, LowerError::InvalidBytecode{..}))
     );
-    assert!(
-        matches!(compiler.compile(&compile("var a = /abc/;")), Err(AotError::Lowering(e))
-        if matches!(*e, LowerError::Unsupported{ opcode: Opcode::NewRegex, .. }))
-    );
+    assert!(compiler.compile(&compile("var a = /abc/;")).is_ok());
     let mut script = compile("function* iter(){yield 42}");
     script.functions[0].is_generator = false;
     assert!(matches!(
@@ -265,4 +262,59 @@ fn class_images_validate_constructor_flags_private_names_and_capture_owners() {
         .b = index;
     let errors = js_bytecode::verify_module(&bad).unwrap_err();
     assert!(errors.iter().any(|e| e.message.contains("private-name")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn literal_images_verify_template_layout_and_regexp_boundaries() {
+    let bytes = emit(r"function tag(s){return s.raw} tag`\u{}${1}☃`; /a:😀/gu");
+    let data = script_image(&bytes);
+    let mut module = decode_script(data).unwrap();
+    let site = &module.main.template_sites[0];
+    assert_eq!(site.cooked, [None, Some("☃".to_owned())]);
+    assert_eq!(site.raw, [r"\u{}", "☃"]);
+    let mut image: serde_json::Value = serde_json::from_slice(data).unwrap();
+    image["main"]["templates"][0]["raw"] = serde_json::json!([]);
+    assert!(decode_script(&serde_json::to_vec(&image).unwrap()).is_err());
+    let bad = module.constants.intern_str("9999:x");
+    module
+        .main
+        .code
+        .iter_mut()
+        .find(|i| i.op == Opcode::NewRegex)
+        .unwrap()
+        .b = bad;
+    assert!(js_bytecode::verify_module(&module)
+        .unwrap_err()
+        .iter()
+        .any(|e| e.message.contains("RegExp")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn eval_snapshots_must_match_their_call_and_binding_slots() {
+    let bytes = emit("function f(x){eval('x++');return eval(...['x'])}");
+    let data = script_image(&bytes);
+    let original: serde_json::Value = serde_json::from_slice(data).unwrap();
+    let module = decode_script(data).unwrap();
+    let sites = &module.functions[0].eval_environments;
+    assert_eq!(sites.len(), 2);
+    assert!(sites
+        .iter()
+        .all(|s| s.bindings.iter().any(|b| b.name == "x")));
+    for (field, value) in [
+        ("/functions/0/eval_sites", serde_json::json!([])),
+        ("/functions/0/eval_sites/1/pc", sites[0].pc.into()),
+        (
+            "/functions/0/eval_sites/0/bindings/0/source",
+            serde_json::json!({"Local":65535}),
+        ),
+    ] {
+        let mut image = original.clone();
+        *image.pointer_mut(field).unwrap() = value;
+        assert!(
+            decode_script(&serde_json::to_vec(&image).unwrap()).is_err(),
+            "{field}"
+        );
+    }
 }

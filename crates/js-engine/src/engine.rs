@@ -10,7 +10,7 @@ use crate::module::{
 use js_diagnostics::DiagnosticReport;
 use js_runtime::context::RealmContext;
 use js_runtime::value::Value;
-use js_syntax::{ProgramKind, SourceMap};
+use js_syntax::{ProgramKind, SourceFile, SourceId};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -98,7 +98,9 @@ pub type ExecOutcome = ExecutionOutcome;
 pub struct Engine {
     config: EngineConfig,
     ctx: RealmContext,
-    sources: RefCell<SourceMap>,
+    // Each compiled module and diagnostic owns its source snapshot. Retaining
+    // an additional copy in a permanent SourceMap leaks every REPL submission.
+    next_source: std::cell::Cell<u32>,
     /// Engine-owned, execution-spanning VM state: the retained bytecode store
     /// keyed by `CodeId`, plus identity-bearing caches. Cloned (as an
     /// `Rc<RefCell<...>>`) into every fresh `Interpreter` so a function created
@@ -116,10 +118,13 @@ impl Engine {
             .borrow_mut()
             .allocate_realm_id()
             .expect("engine realm id");
+        let ctx = RealmContext::fresh(realm_id);
+        persistent.borrow_mut().register_realm(ctx.clone());
+        js_vm::persistent::track_engine(&persistent);
         Engine {
             config,
-            ctx: RealmContext::fresh(realm_id),
-            sources: RefCell::new(SourceMap::new()),
+            ctx,
+            next_source: std::cell::Cell::new(0),
             persistent,
         }
     }
@@ -133,7 +138,18 @@ impl Engine {
         &self.config
     }
 
-    /// Per-function counters accumulated across this engine's executions.
+    /// Retained code and cache counts scoped to this engine.
+    pub fn memory_stats(&self) -> js_vm::persistent::MemoryStats {
+        self.persistent.borrow().memory_stats()
+    }
+
+    /// Request a full collection between executions and discard unused code.
+    pub fn collect_garbage(&mut self) -> js_vm::persistent::MemoryStats {
+        js_vm::persistent::maintain(&self.persistent, true);
+        self.memory_stats()
+    }
+
+    /// Per-function counters for the code still retained by this engine.
     #[cfg(feature = "jit")]
     pub fn jit_stats(&self) -> Vec<js_vm::JitStats> {
         self.persistent.borrow().jit_stats()
@@ -148,6 +164,7 @@ impl Engine {
     }
 
     pub(crate) fn new_interpreter(&self) -> js_vm::Interpreter {
+        js_vm::persistent::maintain(&self.persistent, false);
         let mut interpreter =
             js_vm::Interpreter::new(self.ctx_realm_clone(), self.persistent.clone());
         interpreter.set_max_steps(self.config.max_steps);
@@ -170,7 +187,14 @@ impl Engine {
         src: &str,
         kind: ProgramKind,
     ) -> Result<CompiledModule, DiagnosticReport> {
-        let source = self.sources.borrow_mut().add(name, Arc::<str>::from(src));
+        let id = self.next_source.get();
+        self.next_source
+            .set(id.checked_add(1).expect("source id space exhausted"));
+        let source = Arc::new(SourceFile::with_id(
+            SourceId(id),
+            name,
+            Arc::<str>::from(src),
+        ));
         let sess = js_parser::ParseSess::from_shared(source.clone());
         let program = js_parser::Parser::new(&sess)
             .parse(kind)
@@ -237,11 +261,25 @@ impl Engine {
         let compiled = self
             .compile_named(name.clone(), src, ProgramKind::Script)
             .map_err(EngineError::Compile)?;
-        let mut interpreter = self.new_interpreter();
-        let mut graph = ModuleGraph::default();
-        let mut script_resolutions =
-            Vec::with_capacity(compiled.bytecode.dynamic_import_requests.len());
-        for request in &compiled.bytecode.dynamic_import_requests {
+        self.run_script_graph(
+            name,
+            compiled.bytecode,
+            loader,
+            ModuleGraph::default(),
+            &mut self.new_interpreter(),
+        )
+    }
+
+    pub(crate) fn run_script_graph(
+        &self,
+        name: String,
+        bytecode: Rc<js_bytecode::BytecodeModule>,
+        loader: &dyn ModuleLoader,
+        mut graph: ModuleGraph,
+        interpreter: &mut js_vm::Interpreter,
+    ) -> Result<RunResult, EngineError> {
+        let mut script_resolutions = Vec::with_capacity(bytecode.dynamic_import_requests.len());
+        for request in &bytecode.dynamic_import_requests {
             let entry = RequestEntry {
                 specifier: request.specifier.clone(),
                 phase: request.phase,
@@ -270,17 +308,17 @@ impl Engine {
             interpreter.install_host_roots(values, cells);
         }
         let value = interpreter
-            .run_module_report(compiled.bytecode.clone())
+            .run_module_report(bytecode.clone())
             .map_err(EngineError::from)?;
         let mut pending = interpreter.take_dynamic_import_requests();
         self.resolve_dynamic_import_requests(Some(&name), loader, &mut graph, &mut pending);
         let (mut owners, mut code_ids, mut module_instance_ids) =
-            self.prepare_module_graph(&mut graph, &mut interpreter, None)?;
+            self.prepare_module_graph(&mut graph, interpreter, None)?;
         loop {
             interpreter.enqueue_dynamic_import_requests(pending);
             let needs_host = {
                 let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
-                ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
+                ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, interpreter)
                     .evaluate_script_imports()?
             };
             if !needs_host {
@@ -290,7 +328,7 @@ impl Engine {
             self.resolve_dynamic_import_requests(Some(&name), loader, &mut graph, &mut pending);
             self.extend_prepared_module_graph(
                 &mut graph,
-                &mut interpreter,
+                interpreter,
                 &mut owners,
                 &mut code_ids,
                 &mut module_instance_ids,
@@ -378,26 +416,34 @@ impl Engine {
             })
         })?;
         let entry_identity = ModuleIdentity::new(entry_key, ModuleType::JavaScript);
-        // Create the interpreter before loading the graph: its `Interpreter::new`
-        // installs the realm globals and per-realm prototypes on the *shared*
-        // realm (`RealmContext.realm` is `Rc<RefCell<Realm>>`), so synthetic
-        // modules parsed at load time (JSON) can link their values to the
-        // realm's own Array/Object prototypes. The interpreter is configured and
-        // driven later, once the graph is linked.
-        let mut interpreter = self.new_interpreter();
-        let mut graph = ModuleGraph::default();
+        // Install realm prototypes before loading synthetic module values.
+        self.run_module_graph(
+            entry_identity,
+            loader,
+            ModuleGraph::default(),
+            &mut self.new_interpreter(),
+        )
+    }
+
+    pub(crate) fn run_module_graph(
+        &self,
+        entry_identity: ModuleIdentity,
+        loader: &dyn ModuleLoader,
+        mut graph: ModuleGraph,
+        interpreter: &mut js_vm::Interpreter,
+    ) -> Result<RunResult, EngineError> {
         let entry_index = self.load_module_graph(loader, &entry_identity, &mut graph)?;
         let (mut owners, mut code_ids, mut module_instance_ids) =
-            self.prepare_module_graph(&mut graph, &mut interpreter, Some(entry_index))?;
+            self.prepare_module_graph(&mut graph, interpreter, Some(entry_index))?;
         {
             let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
-            ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
+            ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, interpreter)
                 .inner_evaluation(entry_index)?;
         }
         loop {
             let needs_host = {
                 let bytecodes: Vec<_> = owners.iter().map(|module| &*module.bytecode).collect();
-                ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, &mut interpreter)
+                ModuleEvaluator::new(&mut graph, &bytecodes, &code_ids, interpreter)
                     .drive_until_idle(Some(entry_index))?
             };
             if !needs_host {
@@ -407,7 +453,7 @@ impl Engine {
             self.resolve_dynamic_import_requests(None, loader, &mut graph, &mut pending);
             self.extend_prepared_module_graph(
                 &mut graph,
-                &mut interpreter,
+                interpreter,
                 &mut owners,
                 &mut code_ids,
                 &mut module_instance_ids,
@@ -504,6 +550,14 @@ impl Engine {
                     message: format!("module instance id exhausted: {error}"),
                 })
             })?);
+        }
+        for (&code, &instance) in code_ids[first_new..]
+            .iter()
+            .zip(&module_instance_ids[first_new..])
+        {
+            self.persistent
+                .borrow_mut()
+                .bind_module_instance(code, instance);
         }
         interpreter.configure_module_instances(module_instance_ids.clone());
         instantiate_module_functions_from(
@@ -652,10 +706,33 @@ impl Engine {
             }
             ModuleType::Text => synthetic_text_module_source(&source_text),
         };
-        let compiled = Rc::new(
+        // The linker needs the import/export declarations. For a packaged
+        // module parse those declarations from its own source, and reuse its
+        // verified bytecode verbatim so the entry table stays in sync.
+        #[cfg(feature = "aot")]
+        let packaged = graph
+            .precompiled
+            .get(key)
+            .filter(|_| identity.module_type == ModuleType::JavaScript);
+        #[cfg(not(feature = "aot"))]
+        let packaged: Option<&Rc<js_bytecode::BytecodeModule>> = None;
+        let compiled = Rc::new(if let Some(bytecode) = packaged {
+            let source = bytecode.source.clone().expect("validated module source");
+            let sess = js_parser::ParseSess::from_shared(source.clone());
+            let program = js_parser::Parser::new(&sess)
+                .parse(ProgramKind::Module)
+                .map_err(|d| EngineError::Compile(DiagnosticReport::new(source.clone(), d)))?;
+            CompiledModule {
+                source,
+                program,
+                bytecode: bytecode.clone(),
+                #[cfg(any(feature = "aot", feature = "jit"))]
+                native: None,
+            }
+        } else {
             self.compile_named(key, &module_text, ProgramKind::Module)
-                .map_err(EngineError::Compile)?,
-        );
+                .map_err(EngineError::Compile)?
+        });
         let metadata = analyze_module(&compiled).map_err(EngineError::Module)?;
         let requests = metadata.requests.clone();
         let dynamic_requests = metadata.dynamic_requests.clone();
@@ -901,7 +978,68 @@ impl Engine {
         self.emit_object(&compiled)
     }
 
-    /// Emit an object from a previously compiled script.
+    /// Bundle an ES module and the JavaScript dependencies discovered by
+    /// the loader. Graph loading compiles sources without evaluating them.
+    #[cfg(feature = "aot")]
+    pub fn compile_module_aot(
+        &self,
+        entry: &str,
+        loader: &dyn ModuleLoader,
+    ) -> Result<Vec<u8>, EngineError> {
+        let key = loader.resolve(None, entry).map_err(|message| {
+            EngineError::Module(ModuleError::Resolve {
+                referrer: None,
+                specifier: entry.into(),
+                message,
+            })
+        })?;
+        let mut graph = ModuleGraph::default();
+        let root = self.load_module_graph(
+            loader,
+            &ModuleIdentity::new(key, ModuleType::JavaScript),
+            &mut graph,
+        )?;
+        if graph
+            .modules
+            .iter()
+            .any(|m| m.module_type != ModuleType::JavaScript)
+        {
+            return Err(EngineError::Module(ModuleError::Unsupported {
+                module: entry.into(),
+                feature: "AOT bundles require JavaScript sources".into(),
+            }));
+        }
+        let modules: Vec<_> = graph
+            .modules
+            .iter()
+            .map(|m| {
+                let mut resolutions = std::collections::BTreeMap::new();
+                for (req, idx) in &m.dependencies {
+                    resolutions.insert(req.specifier.clone(), graph.modules[*idx].key.clone());
+                }
+                for (req, result) in m
+                    .metadata
+                    .dynamic_requests
+                    .iter()
+                    .zip(&m.dynamic_dependencies)
+                {
+                    if let DynamicResolution::Resolved(idx) = result {
+                        resolutions.insert(req.specifier.clone(), graph.modules[*idx].key.clone());
+                    }
+                }
+                js_codegen::aot::BundleEntry {
+                    bytecode: m.compiled.bytecode.as_ref(),
+                    resolutions,
+                }
+            })
+            .collect();
+        js_codegen::AotCompiler::new(self.aot_target())
+            .compile_bundle(&modules)
+            .and_then(js_codegen::ObjectArtifact::finish)
+            .map_err(|err| self.compilation_fault(&graph.modules[root].compiled, err))
+    }
+
+    /// Emit an object from a previously compiled script or single module.
     #[cfg(feature = "aot")]
     pub fn emit_object(&self, compiled: &CompiledModule) -> Result<Vec<u8>, EngineError> {
         js_codegen::AotCompiler::new(self.aot_target())

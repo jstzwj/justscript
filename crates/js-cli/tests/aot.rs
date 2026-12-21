@@ -84,8 +84,8 @@ fn failed_aot_never_replaces_input_or_leaves_partial_output() {
             "target triple",
         ),
         (
-            vec!["--mode", "aot", "eval", "1;\n/abc/;", "-o", "old.o"],
-            "NewRegex",
+            vec!["--mode", "aot", "eval", "1;\n/[/;", "-o", "old.o"],
+            "<eval>",
         ),
         (
             vec!["--mode", "aot", "eval", "function (", "-o", "bad.o"],

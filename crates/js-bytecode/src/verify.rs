@@ -37,6 +37,26 @@ impl fmt::Display for VerifyError {
 /// Verify all structural invariants required by every execution backend.
 pub fn verify_module(module: &BytecodeModule) -> Result<(), Vec<VerifyError>> {
     let mut errors = Vec::new();
+    if module.is_module && (module.is_global_body || !module.main.is_strict) {
+        errors.push(VerifyError {
+            function: 0,
+            pc: None,
+            message: "invalid module entry flags".into(),
+        });
+    }
+    for &(slot, id) in &module.module_function_initializers {
+        if !module.is_module
+            || slot >= module.main.locals.slot_count()
+            || id == 0
+            || id as usize > module.functions.len()
+        {
+            errors.push(VerifyError {
+                function: 0,
+                pc: None,
+                message: "invalid module function initializer".into(),
+            });
+        }
+    }
     verify_function(module, &module.main, 0, &mut errors);
     for (index, function) in module.functions.iter().enumerate() {
         verify_function(module, function, index + 1, &mut errors);
@@ -90,6 +110,16 @@ fn verify_function(
     }
     for (pc, instruction) in function.code.iter().enumerate() {
         let valid = match instruction.op {
+            Opcode::AddDisposableResource if instruction.b != 0 => {
+                if instruction.b > 1 {
+                    errors.push(VerifyError {
+                        function: function_id,
+                        pc: Some(pc),
+                        message: "invalid disposable resource kind".into(),
+                    });
+                }
+                function.is_async || (function_id == 0 && module.is_module)
+            }
             Opcode::Yield | Opcode::YieldStar => function.is_generator,
             Opcode::AsyncGeneratorAwaitReturn => function.is_generator && function.is_async,
             Opcode::Await | Opcode::AsyncIterClose => {
@@ -127,7 +157,16 @@ fn verify_function(
             ),
         });
     }
+    // Every direct eval must have exactly one lexical snapshot at this PC.
+    let mut eval_sites = std::collections::HashSet::new();
     for site in &function.eval_environments {
+        if !eval_sites.insert(site.pc) {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: Some(site.pc as usize),
+                message: "duplicate direct-eval site".into(),
+            });
+        }
         let instruction = function.code.get(site.pc as usize);
         if !instruction.is_some_and(|instruction| {
             matches!(
@@ -160,6 +199,16 @@ fn verify_function(
                     ),
                 });
             }
+        }
+    }
+
+    for site in &function.template_sites {
+        if site.raw.is_empty() || site.raw.len() != site.cooked.len() {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: None,
+                message: "invalid template site layout".into(),
+            });
         }
     }
 
@@ -196,11 +245,52 @@ fn verify_function(
         }
     }
     if function_id == 0 {
+        for &(_, id) in &module.module_function_initializers {
+            check_capture(id as usize, None);
+        }
         for (_, id) in &module.global_declarations.functions {
             check_capture(*id as usize, None);
         }
     }
     for (pc, ins) in function.code.iter().enumerate() {
+        if matches!(
+            ins.op,
+            Opcode::CallDirectEval | Opcode::CallDirectEvalWithArgumentList
+        ) && !eval_sites.contains(&(pc as u32))
+        {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: Some(pc),
+                message: "missing direct-eval environment".into(),
+            });
+        }
+        let phase = match ins.op {
+            Opcode::DynamicImport => Some(js_syntax::ImportPhase::Eval),
+            Opcode::DynamicImportSource => Some(js_syntax::ImportPhase::Source),
+            Opcode::DynamicImportDefer => Some(js_syntax::ImportPhase::Defer),
+            _ => None,
+        };
+        if phase.is_some()
+            && ins.d != u16::MAX
+            && module
+                .dynamic_import_requests
+                .get(ins.d as usize)
+                .map(|r| r.phase)
+                != phase
+        {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: Some(pc),
+                message: "invalid dynamic import request".into(),
+            });
+        }
+        if ins.op == Opcode::NewRegex && module.constants.regexp_parts(ins.b).is_none() {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: Some(pc),
+                message: "invalid RegExp constant".into(),
+            });
+        }
         let name = match ins.op {
             Opcode::GetPrivate | Opcode::PrivateIn => ins.c,
             Opcode::SetPrivate

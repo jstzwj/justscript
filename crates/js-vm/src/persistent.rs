@@ -43,7 +43,8 @@ use js_runtime::code::{CodeId, ModuleInstanceId, RealmId};
 use js_runtime::context::RealmContext;
 use js_runtime::value::{JsSymbol, Value};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::cell::RefCell;
 
 /// Returned when the store can no longer allocate a fresh id. Practically
 /// unreachable (the id space is 64-bit), but allocation is checked so it never
@@ -59,17 +60,20 @@ impl std::fmt::Display for CodeStoreError {
 
 impl std::error::Error for CodeStoreError {}
 
-/// Retained bytecode modules keyed by a stable, store-scoped [`CodeId`].
-///
-/// A module is registered exactly once (when its host finishes compiling it)
-/// and the returned `CodeId` is what `JsFunction` / `GeneratorState` /
-/// `ConstructorIdentity` carry. The `Rc<BytecodeModule>` stays alive here for
-/// the rest of the engine's lifetime, so a function value resolved in a later
-/// execution still finds valid bytecode.
+/// The store and the JS functions and generators defined by the module
+/// share an ownership marker. Dropping a GC payload releases its marker.
+struct StoredCode {
+    module: Rc<BytecodeModule>,
+    owner: Rc<()>,
+    instance: Option<ModuleInstanceId>,
+}
+
 #[derive(Default)]
 pub struct CodeStore {
     next_id: u64,
-    modules: HashMap<CodeId, Rc<BytecodeModule>>,
+    modules: HashMap<CodeId, StoredCode>,
+    added: usize,
+    retired: u64,
 }
 
 impl CodeStore {
@@ -82,7 +86,15 @@ impl CodeStore {
         let next = self.next_id.checked_add(1).ok_or(CodeStoreError)?;
         self.next_id = next;
         let id = CodeId::from_raw(next);
-        self.modules.insert(id, module);
+        self.modules.insert(
+            id,
+            StoredCode {
+                module,
+                owner: Rc::new(()),
+                instance: None,
+            },
+        );
+        self.added += 1;
         Ok(id)
     }
 
@@ -92,7 +104,7 @@ impl CodeStore {
     /// run VM dispatch while holding the cloned `Rc` — no borrow is carried
     /// across a `RefCell` boundary into the dispatch loop.
     pub fn get(&self, id: CodeId) -> Option<Rc<BytecodeModule>> {
-        self.modules.get(&id).cloned()
+        self.modules.get(&id).map(|entry| entry.module.clone())
     }
 }
 
@@ -180,7 +192,115 @@ pub struct PersistentVmState {
     pub atomics_waiters: HashMap<(usize, usize), Vec<Value>>,
 }
 
+/// Engine-local counts. Heap collections themselves are thread-local.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub code_modules: usize,
+    pub retired_modules: u64,
+    pub template_sites: usize,
+    pub import_meta_objects: usize,
+    pub jit_functions: usize,
+}
+
+thread_local! {
+    // Heap ownership is per thread. A second engine can collect while the
+    // first is idle and has no interpreter on the root-provider stack.
+    static ENGINES: RefCell<Vec<Weak<RefCell<PersistentVmState>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Register one weak root per engine. A single tracer serves the thread.
+pub fn track_engine(state: &Rc<RefCell<PersistentVmState>>) {
+    thread_local! {
+        static INSTALL: () = js_runtime::gc::heap::add_extra_root_tracer(|visitor| {
+            ENGINES.with(|engines| {
+                for engine in engines.borrow().iter().filter_map(Weak::upgrade) {
+                    engine.borrow().trace_roots(visitor);
+                }
+            });
+        });
+    }
+    INSTALL.with(|_| {});
+    ENGINES.with(|engines| {
+        let mut engines = engines.borrow_mut();
+        engines.retain(|weak| weak.strong_count() != 0);
+        engines.push(Rc::downgrade(state));
+    });
+}
+
+/// Only an idle engine may compact the indices used by native continuations.
+/// The engine is the sole owner between runs. Count new registrations so
+/// that retaining many live modules never forces a sweep on every call.
+pub fn maintain(state: &Rc<RefCell<PersistentVmState>>, force: bool) {
+    if Rc::strong_count(state) != 1 {
+        return;
+    }
+    if !force {
+        // A floor bounds overhead on small heaps. On large heaps require
+        // additions comparable in size to the previously retained set.
+        const MIN_BATCH: usize = 256;
+        let state = state.borrow();
+        if state.code.added < MIN_BATCH.max(state.code.modules.len() / 2) {
+            return;
+        }
+    }
+    // A batch of tiny scripts can end before even one dispatch poll.
+    // Run the collector before borrowing persistent metadata for pruning.
+    js_runtime::gc::heap::collect_between_runs(force);
+    let mut state = state.borrow_mut();
+    state.retire_unused();
+}
+
 impl PersistentVmState {
+    pub fn memory_stats(&self) -> MemoryStats {
+        MemoryStats {
+            code_modules: self.code.modules.len(),
+            retired_modules: self.code.retired,
+            template_sites: self.templates.len(),
+            import_meta_objects: self.import_meta_objects.len(),
+            #[cfg(feature = "jit")]
+            jit_functions: self.jit.compiled_count(),
+            #[cfg(not(feature = "jit"))]
+            jit_functions: 0,
+        }
+    }
+
+    pub(crate) fn code_owner(&self, id: CodeId) -> Option<Rc<()>> {
+        self.code.modules.get(&id).map(|entry| entry.owner.clone())
+    }
+
+    pub fn bind_module_instance(&mut self, code: CodeId, instance: ModuleInstanceId) {
+        self.code
+            .modules
+            .get_mut(&code)
+            .expect("registered module")
+            .instance = Some(instance);
+    }
+
+    fn retire_unused(&mut self) {
+        let before = self.code.modules.len();
+        self.code.added = 0;
+        self.code.modules.retain(|_, entry| {
+            if Rc::strong_count(&entry.owner) > 1 {
+                return true;
+            }
+            if let Some(instance) = entry.instance {
+                self.import_meta_objects.remove(&instance);
+            }
+            false
+        });
+        let retired = before - self.code.modules.len();
+        if retired == 0 {
+            return;
+        }
+        self.code.retired += retired as u64;
+        self.templates
+            .retain(|(_, id, _, _), _| self.code.modules.contains_key(id));
+        #[cfg(feature = "jit")]
+        self.jit
+            .retain_code(|id| self.code.modules.contains_key(&id));
+    }
+
     pub fn new() -> PersistentVmState {
         PersistentVmState::default()
     }

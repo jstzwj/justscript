@@ -34,12 +34,35 @@ fn emits_the_same_object_from_an_existing_compilation() {
     let module = engine
         .compile_named("answer.mjs", "40+2", ProgramKind::Module)
         .unwrap();
-    assert!(matches!(
-        engine.emit_object(&module),
-        Err(EngineError::Fault(_))
-    ));
+    assert!(engine.emit_object(&module).is_ok());
     assert!(matches!(
         engine.compile_aot("bad.js", "let = ;"),
         Err(EngineError::Compile(_))
+    ));
+}
+
+#[test]
+fn module_packages_resolve_static_edges_and_do_not_evaluate_bodies() {
+    let engine = Engine::default_interpreter();
+    let mut loader = js_engine::MemoryModuleLoader::new();
+    loader.insert("main.js", "import './dep.js'; throw 1;");
+    assert!(matches!(
+        engine.compile_module_aot("main.js", &loader),
+        Err(EngineError::Module(_))
+    ));
+    loader.insert("dep.js", "export const x=42");
+    let object = engine.compile_module_aot("main.js", &loader).unwrap();
+    assert_eq!(
+        object,
+        engine.compile_module_aot("main.js", &loader).unwrap()
+    );
+    loader.insert(
+        "main.js",
+        "import data from './data.json' with {type:'json'}",
+    );
+    loader.insert("data.json", "{}");
+    assert!(matches!(
+        engine.compile_module_aot("main.js", &loader),
+        Err(EngineError::Module(_))
     ));
 }

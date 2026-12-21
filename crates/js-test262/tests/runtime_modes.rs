@@ -13,7 +13,7 @@ fn runtime_reports_the_selected_backend_and_real_worker_counters() {
     )
     .unwrap();
     fs::write(
-        tests.join("vm.js"),
+        tests.join("regex.js"),
         "/*---\nflags: [noStrict]\n---*/\ntry {/x/} catch(e) {}",
     )
     .unwrap();
@@ -42,8 +42,8 @@ fn runtime_reports_the_selected_backend_and_real_worker_counters() {
             assert_eq!(rows[0]["jit"]["ic_load_hits"], 1);
             assert_eq!(rows[0]["jit"]["ic_store_hits"], 1);
             assert_eq!(rows[0]["jit"]["ic_misses"], 2);
-            assert_eq!(rows[1]["jit"]["native_entries"], 0);
-            assert_eq!(rows[1]["jit"]["interpreted_calls"], 1);
+            assert_eq!(rows[1]["jit"]["native_entries"], 1);
+            assert_eq!(rows[1]["jit"]["interpreted_calls"], 0);
         } else {
             assert!(rows[0].get("jit").is_none());
         }

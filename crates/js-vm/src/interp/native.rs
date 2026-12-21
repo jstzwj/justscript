@@ -32,6 +32,39 @@ impl Host for FrameHost<'_> {
         &mut self.vm.top().registers
     }
 
+    fn try_load_local(&mut self, dst: usize, slot: usize) -> bool {
+        let frame = self.vm.top();
+        let Some(value) = frame.locals[slot].get_inline() else {
+            return false;
+        };
+        frame.registers[dst] = value;
+        true
+    }
+
+    fn try_update_local(&mut self, dst: usize, slot: usize, increment: bool) -> bool {
+        let frame = self.vm.top();
+        let local = &frame.locals[slot];
+        let Some(value) = local.get_inline() else {
+            return false;
+        };
+        let ValueData::Integer(n) = value.data() else {
+            return false;
+        };
+        let Some(result) = n.checked_add(if increment { 1 } else { -1 }) else {
+            return false;
+        };
+        if !local.set_inline_mutable(Value::integer(result)) {
+            return false;
+        }
+        frame.registers[dst] = Value::integer(result);
+        true
+    }
+
+    fn try_store_local(&mut self, slot: usize, src: usize) -> bool {
+        let frame = self.vm.top();
+        frame.locals[slot].set_inline_mutable(frame.registers[src].clone())
+    }
+
     #[cfg(any(feature = "jit", feature = "aot"))]
     fn try_property(&mut self, pc: u32) -> bool {
         let frame = self.vm.frames.last_mut().expect("native frame");
@@ -45,9 +78,8 @@ impl Host for FrameHost<'_> {
                 .properties(*slot)
                 .access(frame, pc),
             #[cfg(feature = "aot")]
-            Some(NativeAction::Linked { .. }) => {
-                self.vm.linked.as_mut().expect("active object").properties[frame.func_index]
-                    .access(frame, pc)
+            Some(NativeAction::Linked { slot, .. }) => {
+                self.vm.linked.as_mut().expect("active object").properties[*slot].access(frame, pc)
             }
             _ => false,
         }
@@ -278,28 +310,20 @@ impl Interpreter {
     /// Called exactly once before fetching the first bytecode of a fresh frame.
     /// None means the interpreter may execute that frame from its current PC.
     fn select_jit_frame(&mut self) -> Result<Option<NativeAction>, InterpError> {
-        use crate::JitFallback;
         let frame = self.frames.last().expect("pending JIT frame");
         let Some(module) = frame.stored_module() else {
             return Ok(None);
         };
         let index = frame.func_index;
-        let special = if module.is_module {
-            Some(JitFallback::Module)
-        } else {
-            None
-        };
         let selected = self.persistent.borrow_mut().jit.select(
             module,
             frame.code_id(),
             index,
             self.jit_threshold.expect("JIT enabled"),
-            special,
         )?;
         let Some((slot, executable)) = selected else {
             return Ok(None);
         };
-        self.persistent.borrow_mut().jit.entered(slot);
         Ok(Some(NativeAction::ResumeJit(slot, executable)))
     }
 }
@@ -323,12 +347,8 @@ impl Interpreter {
             return None;
         }
         #[cfg(feature = "aot")]
-        if self
-            .linked
-            .as_ref()
-            .is_some_and(|code| code.id == frame.code_id())
-        {
-            return Some(NativeAction::Linked { fresh: true });
+        if let Some(slot) = self.linked.as_ref().and_then(|code| code.slot(frame)) {
+            return Some(NativeAction::Linked { slot, fresh: true });
         }
         #[cfg(feature = "jit")]
         if self.jit_threshold.is_some() {
@@ -342,7 +362,7 @@ impl Interpreter {
     pub(super) fn resume_native_action(&self, frame: &CallFrame) -> Option<NativeAction> {
         match self.native_action(frame)? {
             #[cfg(feature = "aot")]
-            NativeAction::Linked { .. } => Some(NativeAction::Linked { fresh: false }),
+            NativeAction::Linked { slot, .. } => Some(NativeAction::Linked { slot, fresh: false }),
             #[cfg(feature = "jit")]
             NativeAction::SelectJit => self
                 .persistent
@@ -385,19 +405,18 @@ impl Interpreter {
                 .entry(index)
                 .map_err(|e| InterpError::Internal(e.to_string()))?,
             #[cfg(feature = "aot")]
-            NativeAction::Linked { fresh } => {
+            NativeAction::Linked { slot, fresh } => {
                 let code = self
                     .linked
                     .as_mut()
-                    .filter(|c| c.id == frame.code_id())
                     .ok_or_else(|| InterpError::Internal("wrong AOT module".into()))?;
                 let entry = *code
                     .entries
-                    .get(index)
+                    .get(*slot)
                     .ok_or_else(|| InterpError::Internal("missing AOT function".into()))?;
                 // A continue through a finally can resume at PC zero.
                 if std::mem::take(fresh) {
-                    code.counts[index] += 1;
+                    code.counts[*slot] += 1;
                 }
                 entry
             }
@@ -450,14 +469,70 @@ impl Interpreter {
 
 #[cfg(feature = "aot")]
 pub(super) struct LinkedCode {
-    id: js_runtime::code::CodeId,
+    // Keep all decoded bodies alive. A retained function from a prior
+    // invocation may have the same filename and local index, but can never
+    // share the identity of one of these live allocations.
+    modules: Vec<(Rc<BytecodeModule>, usize)>,
     entries: Vec<Entry>,
     counts: Vec<u64>,
     properties: Vec<crate::property_ic::PropertyCache>,
 }
 
 #[cfg(feature = "aot")]
+impl LinkedCode {
+    fn slot(&self, frame: &CallFrame) -> Option<usize> {
+        let module = frame.stored_module()?;
+        self.modules.iter().find_map(|(m, base)| {
+            std::ptr::eq(m.as_ref(), module).then_some(*base + frame.func_index)
+        })
+    }
+}
+
+#[cfg(feature = "aot")]
 impl Interpreter {
+    /// Install trusted native bodies for the lifetime of this interpreter.
+    ///
+    /// # Safety
+    /// All pointers must match the verified bytecode in module order and
+    /// remain executable until the interpreter is consumed or dropped.
+    pub unsafe fn install_aot(
+        &mut self,
+        modules: &[Rc<BytecodeModule>],
+        entries: &[Entry],
+    ) -> Result<(), &'static str> {
+        let mut offset = 0;
+        let mut records = Vec::with_capacity(modules.len());
+        for module in modules {
+            records.push((module.clone(), offset));
+            offset += module.functions.len() + 1;
+        }
+        if offset != entries.len() || records.is_empty() || self.linked.is_some() {
+            return Err("invalid AOT entry table");
+        }
+        self.linked = Some(LinkedCode {
+            modules: records,
+            entries: entries.to_vec(),
+            counts: vec![0; offset],
+            properties: entries.iter().map(|_| Default::default()).collect(),
+        });
+        Ok(())
+    }
+
+    /// Consume the VM before returning to the linked caller.
+    pub fn finish_aot(mut self) -> crate::AotStats {
+        let Some(linked) = self.linked.take() else {
+            return Default::default();
+        };
+        crate::AotStats {
+            entries: linked.counts,
+            property_ic: linked
+                .properties
+                .into_iter()
+                .map(|cache| cache.stats)
+                .collect(),
+        }
+    }
+
     /// Run a linked script through normal dispatch. Consume this interpreter
     /// so no entry pointer can outlive the synchronous invocation.
     ///
@@ -487,31 +562,19 @@ impl Interpreter {
         entries: &[Entry],
         stats: &mut crate::AotStats,
     ) -> Result<Value, RuntimeError> {
-        let _roots = GcRoots::install(&mut self);
-        let modules = [&*module];
-        if entries.len() != module.functions.len() + 1 {
+        if module.is_module {
             return Err(self.runtime_error(
-                &modules,
+                &[&module],
                 0,
-                InterpError::Internal("AOT function count mismatch".into()),
+                InterpError::Internal("linked ES modules require the engine module loader".into()),
             ));
         }
-        let id = self.register_script(&module)?;
-        self.linked = Some(LinkedCode {
-            id,
-            entries: entries.to_vec(),
-            counts: vec![0; entries.len()],
-            properties: entries.iter().map(|_| Default::default()).collect(),
-        });
-        let locals = build_locals(&module.main, &[]);
-        let result = self.run_module_in_graph_report(&modules, 0, locals, id);
-        let linked = self.linked.take().unwrap();
-        stats.entries = linked.counts;
-        stats.property_ic = linked
-            .properties
-            .into_iter()
-            .map(|cache| cache.stats)
-            .collect();
+        // SAFETY: the caller supplies matching trusted code for this module.
+        if let Err(msg) = unsafe { self.install_aot(std::slice::from_ref(&module), entries) } {
+            return Err(self.runtime_error(&[&module], 0, InterpError::Internal(msg.into())));
+        }
+        let result = self.run_module_report(module);
+        *stats = self.finish_aot();
         result
     }
 }

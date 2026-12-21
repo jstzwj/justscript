@@ -27,6 +27,9 @@ pub struct GeneratorState {
     /// Stable, store-scoped identity of the defining bytecode. Identifies
     /// bytecode ONLY, never a module instance / realm / graph slot.
     pub code: crate::code::CodeId,
+    /// A live function or suspended generator keeps its defining code registered.
+    /// Native functions have no bytecode. The marker has no GC edges.
+    pub code_owner: Option<std::rc::Rc<()>>,
     pub func_index: u32,
     pub pc: usize,
     pub locals: Vec<Cell>,

@@ -26,12 +26,14 @@ pub struct UpvalueSpec {
 
 /// One binding visible at a particular direct-eval call site.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub struct EvalBinding {
     pub name: String,
     pub source: EvalBindingSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub enum EvalBindingSource {
     Local(u16),
     Upvalue(u16),
@@ -39,6 +41,7 @@ pub enum EvalBindingSource {
 
 /// The lexical environment snapshot associated with a direct-eval opcode.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub struct EvalEnvironmentSite {
     pub pc: u32,
     pub bindings: Vec<EvalBinding>,
@@ -151,6 +154,7 @@ pub struct BytecodeFunction {
 }
 
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub struct TemplateSite {
     pub cooked: Vec<Option<String>>,
     pub raw: Vec<String>,

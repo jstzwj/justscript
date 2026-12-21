@@ -114,7 +114,7 @@ fn code_id_isolates_identical_names_and_function_indices() {
 }
 
 #[test]
-fn unsupported_body_falls_back_before_effects_and_is_not_recompiled() {
+fn regexp_literal_in_native_code_does_not_replay_coercion() {
     let mut engine = jit(1);
     let text = r#"
         let hits = 0;
@@ -124,11 +124,9 @@ fn unsupported_body_falls_back_before_effects_and_is_not_recompiled() {
     "#;
     assert_eq!(number(&mut engine, text), 2.0);
     let read = stat(&engine, "read");
-    assert_eq!((read.native_entries, read.interpreted_calls), (0, 2));
+    assert_eq!((read.native_entries, read.interpreted_calls), (2, 0));
     assert_eq!(read.compilation_attempts, 1);
-    assert!(
-        matches!(read.fallbacks[..], [(JitFallback::Unsupported { opcode: Opcode::NewRegex, pc }, 2)] if pc > 0)
-    );
+    assert!(read.fallbacks.is_empty());
 }
 
 #[test]
@@ -244,7 +242,19 @@ fn constructors_and_suspended_functions_keep_vm_semantics() {
 }
 
 #[test]
-fn module_graph_stays_in_vm_and_script_calls_still_compile() {
+fn module_catch_pattern_awaits_and_closes_the_iterator() {
+    let mut loader = MemoryModuleLoader::new();
+    loader.insert(
+        "m.js",
+        "try {throw []} catch ([x = await 42]) {globalThis.answer=x}",
+    );
+    let mut engine = jit(1);
+    engine.run_module("m.js", &loader).unwrap();
+    assert_eq!(number(&mut engine, "answer"), 42.0);
+}
+
+#[test]
+fn escaped_module_functions_keep_their_own_native_entries() {
     let mut loader = MemoryModuleLoader::new();
     loader.insert(
         "m.js",
@@ -256,7 +266,7 @@ fn module_graph_stays_in_vm_and_script_calls_still_compile() {
         number(&mut engine, "function inc(x){return x+2} inc(get())"),
         42.0
     );
-    assert_eq!(stat(&engine, "get").fallbacks, [(JitFallback::Module, 1)]);
+    assert_eq!(stat(&engine, "get").native_entries, 1);
     assert_eq!(stat(&engine, "inc").native_entries, 1);
 }
 
@@ -348,18 +358,18 @@ fn native_script_results_match_the_interpreter() {
 
 #[test]
 fn native_callers_resume_after_interpreted_and_builtin_calls() {
-    let mut engine = jit(1);
+    let mut engine = jit(2);
     engine.install_test262_harness();
     let source = r#"
         var hits=0;
         function native(x){return x+1}
         function interpreted(x){/x/;hits++; $262.gc(); try{return native(x.value)}catch(e){throw e}}
-        function caller(x){return Number(interpreted(x))+hits}
-        caller({value:40})"#;
+        function caller(x){if(!x)return 0;return Number(interpreted(x))+hits}
+        native(1); caller(null); hits=0; caller({value:40})"#;
     assert_eq!(number(&mut engine, source), 42.0);
     for name in ["caller", "native"] {
         let f = stat(&engine, name);
-        assert_eq!((f.native_entries, f.interpreted_calls), (1, 0), "{f:?}");
+        assert_eq!((f.native_entries, f.interpreted_calls), (1, 1), "{f:?}");
     }
     assert_eq!(stat(&engine, "interpreted").interpreted_calls, 1);
     assert_eq!(number(&mut engine, "hits"), 1.0);
@@ -395,7 +405,7 @@ fn recursion_uses_vm_frames_and_obeys_the_depth_limit() {
 }
 
 #[test]
-fn nested_native_throw_reaches_interpreted_handler_once() {
+fn nested_native_throw_reaches_handler_after_regexp_literal_once() {
     let mut engine = jit(1);
     let script = r#"
         var hits=0;
@@ -406,7 +416,7 @@ fn nested_native_throw_reaches_interpreted_handler_once() {
     assert_eq!(number(&mut engine, script), 42.0);
     assert_eq!(stat(&engine, "outer").native_entries, 1);
     assert_eq!(stat(&engine, "inner").native_entries, 1);
-    assert_eq!(stat(&engine, "<main>").interpreted_calls, 1);
+    assert_eq!(stat(&engine, "<main>").native_entries, 1);
 }
 
 #[test]
@@ -739,12 +749,12 @@ fn saved_returns_and_throws_are_roots_across_gc_and_reentry() {
 
 #[test]
 fn interpreted_callee_unwinds_into_native_handler_without_replay() {
-    let mut engine = jit(1);
+    let mut engine = jit(2);
     let src = r#"
         var hits=0;
         function slow(){ /x/;hits++;throw 40 }
-        function caller(){ try{slow()} catch(e){return e} finally {hits++} }
-        caller()+hits
+        function caller(run){ if(!run)return; try{slow()} catch(e){return e} finally {hits++} }
+        caller(false); caller(true)+hits
     "#;
     assert_eq!(number(&mut engine, src), 42.0);
     assert_eq!(stat(&engine, "slow").interpreted_calls, 1);
@@ -853,7 +863,7 @@ fn construction_and_yield_each_cost_one_step_at_the_call_site() {
 }
 
 #[test]
-fn unsupported_resumable_bodies_fall_back_before_effects() {
+fn resumed_bodies_execute_regexp_literals_without_reentry() {
     let mut engine = jit(1);
     let src = r#"
         var hits=0;
@@ -865,17 +875,8 @@ fn unsupported_resumable_bodies_fall_back_before_effects() {
     assert_eq!(number(&mut engine, "hits"), 4.0);
     for name in ["g", "a"] {
         let f = stat(&engine, name);
-        assert_eq!((f.calls, f.interpreted_calls, f.native_entries), (1, 1, 0));
-        assert!(matches!(
-            f.fallbacks[..],
-            [(
-                JitFallback::Unsupported {
-                    opcode: Opcode::NewRegex,
-                    ..
-                },
-                1
-            )]
-        ));
+        assert_eq!((f.calls, f.interpreted_calls, f.native_entries), (1, 0, 1));
+        assert!(f.fallbacks.is_empty());
     }
 }
 
@@ -892,7 +893,7 @@ fn recursive_construction_uses_vm_frames_and_recovers_after_overflow() {
 }
 
 #[test]
-fn unsupported_constructor_falls_back_before_any_side_effects() {
+fn constructor_runs_regexp_literal_and_effects_once() {
     let mut engine = jit(1);
     let src = r#"
         var hits=0;
@@ -903,17 +904,8 @@ fn unsupported_constructor_falls_back_before_any_side_effects() {
         new C().read()"#;
     assert_eq!(number(&mut engine, src), 42.0);
     let ctor = stat(&engine, "C");
-    assert_eq!((ctor.native_entries, ctor.interpreted_calls), (0, 1));
-    assert!(matches!(
-        ctor.fallbacks[..],
-        [(
-            JitFallback::Unsupported {
-                opcode: Opcode::NewRegex,
-                ..
-            },
-            1
-        )]
-    ));
+    assert_eq!((ctor.native_entries, ctor.interpreted_calls), (1, 0));
+    assert!(ctor.fallbacks.is_empty());
     assert_eq!(stat(&engine, "<main>").native_entries, 1);
     assert_eq!(stat(&engine, "read").native_entries, 1);
 }

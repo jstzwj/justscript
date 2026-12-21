@@ -2,7 +2,7 @@
 //! the complete object atomically, preserving an old file on failure.
 
 use super::Cmd;
-use js_engine::Engine;
+use js_engine::{Engine, FileModuleLoader, ModuleLoader};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -13,20 +13,33 @@ pub(super) fn emit(
     output: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let output = output.ok_or("AOT requires an output path (-o script.o)")?;
-    let (name, source) = match cmd {
-        Cmd::Run { path } => {
+    let bytes = match cmd {
+        Cmd::Run { path, module: true } => {
+            let loader = BundleLoader {
+                output: output.canonicalize().ok(),
+                collision: std::cell::Cell::new(false),
+            };
+            let result = engine.compile_module_aot(&path, &loader);
+            if loader.collision.get() {
+                return Err("AOT output would overwrite an input module".into());
+            }
+            result?
+        }
+        Cmd::Run {
+            path,
+            module: false,
+        } => {
             let src = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
             if let Ok(dest) = output.canonicalize() {
                 if dest == fs::canonicalize(&path)? {
                     return Err("AOT output would overwrite the input script".into());
                 }
             }
-            (path, src)
+            engine.compile_aot(path, &src)?
         }
-        Cmd::Eval { source } => ("<eval>".into(), source),
+        Cmd::Eval { source } => engine.compile_aot("<eval>", &source)?,
         _ => return Err("AOT requires run or eval".into()),
     };
-    let bytes = engine.compile_aot(name, &source)?;
     write_object(output, &bytes)
         .map_err(|e| format!("cannot write AOT object {}: {e}", output.display()))?;
     eprintln!(
@@ -36,6 +49,25 @@ pub(super) fn emit(
         bytes.len()
     );
     Ok(())
+}
+
+// Dynamic imports can fail without aborting graph loading. Record every
+// successfully resolved input so a later output rename cannot replace it.
+struct BundleLoader {
+    output: Option<std::path::PathBuf>,
+    collision: std::cell::Cell<bool>,
+}
+impl ModuleLoader for BundleLoader {
+    fn resolve(&self, referrer: Option<&str>, specifier: &str) -> Result<String, String> {
+        let key = FileModuleLoader.resolve(referrer, specifier)?;
+        if self.output.as_deref() == Some(Path::new(&key)) {
+            self.collision.set(true);
+        }
+        Ok(key)
+    }
+    fn load(&self, key: &str) -> Result<std::sync::Arc<str>, String> {
+        FileModuleLoader.load(key)
+    }
 }
 
 fn write_object(output: &Path, bytes: &[u8]) -> io::Result<()> {

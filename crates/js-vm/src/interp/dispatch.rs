@@ -262,10 +262,19 @@ impl Interpreter {
                         // (valueOf/getter/Proxy),其间的 frames 结构变化由
                         // epoch 兜底;arm 体逐字对应 step() 的同名 arm
                         // (经 self.top() 重取帧)。 ----
-                        Opcode::Add => match self.op_add(modules, ins.a, ins.b, ins.c) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
+                        Opcode::Add => {
+                            // Avoid cloning the operands and reloading the top
+                            // frame for the common numeric accumulator cases.
+                            let regs = &mut frame.registers;
+                            let (a, b) = (&regs[ins.b as usize], &regs[ins.c as usize]);
+                            if matches!(a.data(), ValueData::Integer(_) | ValueData::Number(_))
+                                && matches!(b.data(), ValueData::Integer(_) | ValueData::Number(_))
+                            {
+                                regs[ins.a as usize] = add_numbers(a, b);
+                            } else if let Err(e) = self.op_add(modules, ins.a, ins.b, ins.c) {
+                                break 'fast Some(Err(e));
+                            }
+                        }
                         Opcode::Sub => {
                             match self.op_numeric_binary(modules, NumericBinOp::Sub, ins.a, ins.b, ins.c) {
                                 Ok(()) => {}
@@ -278,43 +287,59 @@ impl Interpreter {
                                 Err(e) => break 'fast Some(Err(e)),
                             }
                         }
-                        Opcode::Inc => match self.op_update(modules, true, ins.a, ins.b) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
-                        Opcode::Dec => match self.op_update(modules, false, ins.a, ins.b) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
-                        Opcode::ToNumeric => match self.op_to_numeric(modules, ins.a, ins.b) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
+                        Opcode::Inc | Opcode::Dec => {
+                            // Keep exact i32 results here. Overflow widens via
+                            // the normal update helper, which also handles BigInt.
+                            let inc = ins.op == Opcode::Inc;
+                            let src = &frame.registers[ins.b as usize];
+                            if let ValueData::Integer(n) = src.data() {
+                                if let Some(result) = n.checked_add(if inc { 1 } else { -1 }) {
+                                    frame.registers[ins.a as usize] = Value::integer(result);
+                                    continue;
+                                }
+                            }
+                            if let Err(e) = self.op_update(modules, inc, ins.a, ins.b) {
+                                break 'fast Some(Err(e));
+                            }
+                        }
+                        Opcode::ToNumeric => {
+                            let src = &frame.registers[ins.b as usize];
+                            if matches!(
+                                src.data(),
+                                ValueData::Integer(_) | ValueData::Number(_) | ValueData::BigInt(_)
+                            ) {
+                                if ins.a != ins.b {
+                                    frame.registers[ins.a as usize] = src.clone();
+                                }
+                            } else if let Err(e) = self.op_to_numeric(modules, ins.a, ins.b) {
+                                break 'fast Some(Err(e));
+                            }
+                        }
                         Opcode::Eq => match self.op_eq_loose(modules, ins.a, ins.b, ins.c) {
                             Ok(()) => {}
                             Err(e) => break 'fast Some(Err(e)),
                         },
                         Opcode::StrictEq => self.cmp_reg(ins.a, ins.b, ins.c, eq_strict),
-                        Opcode::Lt => match self.op_compare(modules, OrdDir::Lt, ins.a, ins.b, ins.c) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
-                        Opcode::Le => match self.op_compare(modules, OrdDir::Le, ins.a, ins.b, ins.c) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
-                        Opcode::Gt => match self.op_compare(modules, OrdDir::Gt, ins.a, ins.b, ins.c) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
-                        Opcode::Ge => match self.op_compare(modules, OrdDir::Ge, ins.a, ins.b, ins.c) {
-                            Ok(()) => {}
-                            Err(e) => break 'fast Some(Err(e)),
-                        },
+                        Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge => {
+                            let dir = match ins.op {
+                                Opcode::Lt => OrdDir::Lt,
+                                Opcode::Le => OrdDir::Le,
+                                Opcode::Gt => OrdDir::Gt,
+                                _ => OrdDir::Ge,
+                            };
+                            let regs = &mut frame.registers;
+                            if let (ValueData::Integer(a), ValueData::Integer(b)) =
+                                (regs[ins.b as usize].data(), regs[ins.c as usize].data())
+                            {
+                                regs[ins.a as usize] = Value::boolean(ord_apply(a.cmp(b), dir));
+                            } else if let Err(e) = self.op_compare(modules, dir, ins.a, ins.b, ins.c) {
+                                break 'fast Some(Err(e));
+                            }
+                        }
                         Opcode::GetNamedProp => {
                             let obj = unsafe { self.top().registers.get_unchecked(ins.b as usize) }.clone();
                             let key = match unsafe { module.constants.get_unchecked(ins.c) }.data() {
-                                ValueData::String(k) => Value::string(k.as_str()),
+                                ValueData::String(k) => Value::string(k.clone()),
                                 _ => Value::string(""),
                             };
                             if obj.is_nullish() {
@@ -386,7 +411,7 @@ impl Interpreter {
                             let obj = unsafe { self.top().registers.get_unchecked(ins.a as usize) }.clone();
                             let value = unsafe { self.top().registers.get_unchecked(ins.c as usize) }.clone();
                             let key = match unsafe { module.constants.get_unchecked(ins.b) }.data() {
-                                ValueData::String(k) => Value::string(k.as_str()),
+                                ValueData::String(k) => Value::string(k.clone()),
                                 _ => Value::string(""),
                             };
                             if obj.is_nullish() {
@@ -709,7 +734,7 @@ impl Interpreter {
                         if let Some(promise) = active_promise {
                             let dst = frame.ret_dst;
                             crate::builtins::reject_promise(self, promise.clone(), thrown);
-                            self.pop_frame();
+                            self.discard_frame();
                             self.take_active_request(&generator);
                             self.finish_async_generator_request(generator);
                             self.deliver_caller_value(dst, Value::object(promise));
@@ -718,12 +743,12 @@ impl Interpreter {
                     } else if let Some(promise) = frame.async_promise.clone() {
                         let dst = frame.ret_dst;
                         crate::builtins::reject_promise(self, promise.clone(), thrown);
-                        self.pop_frame();
+                        self.discard_frame();
                         self.deliver_caller_value(dst, Value::object(promise));
                         return Ok(());
                     }
                     self.error_trace.push(runtime_frame(module, frame));
-                    self.pop_frame(); // no handler here → unwind to caller
+                    self.discard_frame(); // no handler here → unwind to caller
                 }
             }
         }
@@ -738,6 +763,7 @@ impl Interpreter {
         ins: js_bytecode::Instruction,
     ) -> Result<Step, InterpError> {
         match ins.op {
+            Opcode::DisposeResources => self.dispose_scope(modules),
             Opcode::AsyncIterClose => {
                 let record = self.top().registers[ins.a as usize].clone();
                 self.async_iter_close(modules, record)
@@ -942,17 +968,14 @@ impl Interpreter {
                     self.top()
                         .disposable_scopes
                         .last_mut()
-                        .expect("AddDisposableResource outside a DisposableScope")
+                        .ok_or_else(|| {
+                            InterpError::Internal("resource outside a disposable scope".into())
+                        })?
                         .resources
                         .push(record);
                 }
             }
-            Opcode::DisposeResources => {
-                // Disposal may suspend (async resources) or resume a pending
-                // control-flow (`return`/`throw`/`break`/`continue`) after the
-                // disposers run.
-                return self.dispose_scope(modules);
-            }
+            Opcode::DisposeResources => return self.suspend_instruction(modules, ins),
             Opcode::ArrayPush => {
                 let v = self.top().registers[ins.b as usize].clone();
                 let arr = self.top().registers[ins.a as usize].clone();
@@ -2135,36 +2158,16 @@ impl Interpreter {
             }
 
             // ---- calls（staging 连续寄存器区；dst=ins.a，invoke 记 ret_dst） ----
-            Opcode::Call | Opcode::CallMethod | Opcode::New
-            | Opcode::CallWithArgumentList | Opcode::CallMethodWithArgumentList
-            | Opcode::CallSuper | Opcode::CallSuperWithArgumentList
+            Opcode::Call
+            | Opcode::CallMethod
+            | Opcode::New
+            | Opcode::CallWithArgumentList
+            | Opcode::CallMethodWithArgumentList
+            | Opcode::CallSuper
+            | Opcode::CallSuperWithArgumentList
+            | Opcode::CallDirectEval
+            | Opcode::CallDirectEvalWithArgumentList
             | Opcode::NewWithArgumentList => self.dispatch_call(modules, ins)?,
-            Opcode::CallDirectEvalWithArgumentList => {
-                let arguments = self.top().registers[ins.c as usize].clone();
-                let args = argument_list_values(&arguments)?;
-                let callee = self.top().registers[ins.b as usize].clone();
-                let intrinsic_eval = self.is_current_realm_eval(&callee);
-                if intrinsic_eval {
-                    let input = args.into_iter().next().unwrap_or_else(Value::undefined);
-                    let site_pc = self.top().pc.saturating_sub(1) as u32;
-                    let value = self.eval_value(modules, input, true, Some(site_pc))?;
-                    self.top().registers[ins.a as usize] = value;
-                } else {
-                    self.invoke(modules, callee, args, Value::undefined(), false, None, ins.a)?;
-                }
-            }
-            Opcode::CallDirectEval => {
-                let (callee, args) = staging_args(self, ins.b, 1, ins.c);
-                let intrinsic_eval = self.is_current_realm_eval(&callee);
-                if intrinsic_eval {
-                    let input = args.into_iter().next().unwrap_or_else(Value::undefined);
-                    let site_pc = self.top().pc.saturating_sub(1) as u32;
-                    let value = self.eval_value(modules, input, true, Some(site_pc))?;
-                    self.top().registers[ins.a as usize] = value;
-                } else {
-                    self.invoke(modules, callee, args, Value::undefined(), false, None, ins.a)?;
-                }
-            }
             Opcode::PrepareSuperCall => {
                 let frame = self.frames.last().expect("active constructor frame");
                 let new_target = frame.new_target.clone().ok_or_else(|| {
@@ -2234,37 +2237,13 @@ impl Interpreter {
                 self.top().registers[ins.a as usize] = Value::object(o);
             }
             Opcode::NewRegex => {
-                // Constant holds exact UTF-16
-                // "<pattern-code-unit-length>:<pattern><flags>".
-                let combined = match module.constants.get(ins.b).data() {
-                    ValueData::String(s) => s.clone(),
-                    _ => js_runtime::value::JsString::default(),
-                };
-                let colon = combined
-                    .code_units()
-                    .iter()
-                    .position(|unit| *unit == ':' as u16)
-                    .ok_or_else(|| {
-                        InterpError::Internal("malformed RegExp bytecode constant".into())
-                    })?;
-                let length = String::from_utf16(&combined.code_units()[..colon]).map_err(|_| {
-                    InterpError::Internal("malformed RegExp bytecode length".into())
+                let (pattern, flags) = module.constants.regexp_parts(ins.b).ok_or_else(|| {
+                    InterpError::Internal("malformed RegExp bytecode constant".into())
                 })?;
-                let pattern_len = length.parse::<usize>().map_err(|_| {
-                    InterpError::Internal("malformed RegExp bytecode length".into())
-                })?;
-                let payload = &combined.code_units()[colon + 1..];
-                if pattern_len > payload.len() {
-                    return Err(InterpError::Internal(
-                        "RegExp bytecode length is out of bounds".into(),
-                    ));
-                }
-                let (pattern, flags) = payload.split_at(pattern_len);
-                let value = crate::builtins::regexp_object(
-                    js_runtime::value::JsString::from_code_units(pattern.to_vec()),
-                    String::from_utf16_lossy(flags),
-                    self.regexp_prototype(),
-                )?;
+                let prototype = self.regexp_prototype();
+                let value = self
+                    .regexp_literals
+                    .instantiate(pattern, flags, prototype)?;
                 self.top().registers[ins.a as usize] = value;
             }
             Opcode::NewArray => {
@@ -2347,7 +2326,7 @@ impl Interpreter {
                 // 静态名融合：a=dst, b=obj, c=name 常量。
                 let obj = self.top().registers[ins.b as usize].clone();
                 let key = match module.constants.get(ins.c).data() {
-                    ValueData::String(k) => Value::string(k.as_str()),
+                    ValueData::String(k) => Value::string(k.clone()),
                     _ => Value::string(""),
                 };
                 if obj.is_nullish() {
@@ -2364,7 +2343,7 @@ impl Interpreter {
                 let obj = self.top().registers[ins.a as usize].clone();
                 let value = self.top().registers[ins.c as usize].clone();
                 let key = match module.constants.get(ins.b).data() {
-                    ValueData::String(k) => Value::string(k.as_str()),
+                    ValueData::String(k) => Value::string(k.clone()),
                     _ => Value::string(""),
                 };
                 if obj.is_nullish() {
@@ -2921,6 +2900,21 @@ impl Interpreter {
         self.frames.pop()
     }
 
+    // Recycle one call's storage per interpreter. Cap capacities so an
+    // unusually wide function cannot determine the working set indefinitely.
+    fn discard_frame(&mut self) {
+        let mut frame = self.pop_frame().expect("discarding an active frame");
+        fn recycle<T>(spare: &mut Vec<T>, buffer: &mut Vec<T>) {
+            if buffer.capacity() > spare.capacity() && buffer.capacity() <= 256 {
+                buffer.clear();
+                std::mem::swap(spare, buffer);
+            }
+        }
+        recycle(&mut self.spare_arguments, &mut frame.arguments);
+        recycle(&mut self.spare_locals, &mut frame.locals);
+        recycle(&mut self.spare_registers, &mut frame.registers);
+    }
+
     #[inline]
     pub(crate) fn clear_frames(&mut self) {
         self.step_epoch = self.step_epoch.wrapping_add(1);
@@ -3036,7 +3030,7 @@ impl Interpreter {
                 state.done = true;
                 state.executing = false;
             }
-            self.pop_frame();
+            self.discard_frame();
             if let Some(promise) = async_generator_promise {
                 crate::builtins::fulfill_promise(self, promise.clone(), iter_result(ret, true));
                 self.take_active_request(&g);
@@ -3071,7 +3065,7 @@ impl Interpreter {
                 self.drain_jobs(modules)?;
             }
         }
-        self.pop_frame();
+        self.discard_frame();
         let ret = if was_derived_construct && !ret.is_object() {
             if ret.is_undefined() {
                 this_binding.get().map_err(binding_error_value)?

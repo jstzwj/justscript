@@ -20,7 +20,9 @@ pub use module::{
 };
 pub use engine::{Engine, EngineError, ExecOutcome, ExecutionOutcome, RunResult};
 
+pub use js_runtime::gc::root::RootedValue;
 pub use js_runtime::value::Value;
+pub use js_vm::persistent::MemoryStats;
 
 #[cfg(feature = "jit")]
 pub use js_vm::{JitFallback, JitStats};

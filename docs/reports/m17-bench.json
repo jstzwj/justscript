@@ -1,0 +1,893 @@
+{
+  "timings": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "samples": 15,
+    "jit_threshold": 1,
+    "binary_sha256": {
+      "candidate": "0860c365649f453e38d735a989e3dea50e1c5e8fbdee3cf7d00c940e67d0b934",
+      "baseline": "8b9505ebfb99e8407c6b9ebd9ae79b5a6fad73b62f224e622ade08079cdae47e"
+    },
+    "results": {
+      "numeric": {
+        "interpret": {
+          "median_ms": {
+            "candidate": 37.619,
+            "baseline": 44.874
+          },
+          "samples_ms": {
+            "candidate": [
+              37.17,
+              36.851,
+              38.769,
+              38.263,
+              42.536,
+              37.619,
+              36.777,
+              37.936,
+              36.698,
+              37.234,
+              36.434,
+              36.098,
+              58.866,
+              59.455,
+              39.566
+            ],
+            "baseline": [
+              44.678,
+              44.857,
+              44.742,
+              44.874,
+              45.393,
+              45.254,
+              45.808,
+              45.218,
+              46.3,
+              44.727,
+              44.612,
+              44.454,
+              44.609,
+              75.202,
+              61.199
+            ]
+          },
+          "time_saved_percent": 16.2
+        },
+        "jit": {
+          "median_ms": {
+            "candidate": 26.453,
+            "baseline": 33.863
+          },
+          "samples_ms": {
+            "candidate": [
+              29.54,
+              37.073,
+              26.38,
+              26.402,
+              26.453,
+              26.433,
+              26.927,
+              26.291,
+              27.534,
+              26.209,
+              26.192,
+              26.584,
+              26.365,
+              29.725,
+              28.732
+            ],
+            "baseline": [
+              37.2,
+              43.107,
+              33.673,
+              33.665,
+              33.341,
+              35.043,
+              36.396,
+              33.994,
+              33.695,
+              33.371,
+              33.359,
+              34.783,
+              33.422,
+              35.079,
+              33.863
+            ]
+          },
+          "time_saved_percent": 21.9
+        }
+      },
+      "fields": {
+        "interpret": {
+          "median_ms": {
+            "candidate": 51.291,
+            "baseline": 64.927
+          },
+          "samples_ms": {
+            "candidate": [
+              51.381,
+              51.072,
+              51.291,
+              51.239,
+              51.377,
+              51.232,
+              51.312,
+              51.937,
+              51.865,
+              54.516,
+              51.155,
+              51.067,
+              51.188,
+              51.142,
+              51.492
+            ],
+            "baseline": [
+              64.839,
+              65.266,
+              66.476,
+              64.975,
+              64.927,
+              64.927,
+              65.196,
+              64.85,
+              66.634,
+              64.756,
+              65.85,
+              64.485,
+              64.479,
+              64.766,
+              64.743
+            ]
+          },
+          "time_saved_percent": 21.0
+        },
+        "jit": {
+          "median_ms": {
+            "candidate": 55.455,
+            "baseline": 63.923
+          },
+          "samples_ms": {
+            "candidate": [
+              76.799,
+              54.049,
+              53.84,
+              64.71,
+              54.048,
+              55.522,
+              57.563,
+              53.997,
+              54.021,
+              54.166,
+              56.398,
+              57.918,
+              55.455,
+              55.351,
+              58.039
+            ],
+            "baseline": [
+              63.16,
+              66.017,
+              63.8,
+              64.1,
+              63.596,
+              68.935,
+              66.169,
+              63.6,
+              63.313,
+              63.923,
+              63.875,
+              64.564,
+              63.395,
+              67.657,
+              65.583
+            ]
+          },
+          "time_saved_percent": 13.2
+        }
+      },
+      "array": {
+        "interpret": {
+          "median_ms": {
+            "candidate": 49.413,
+            "baseline": 55.407
+          },
+          "samples_ms": {
+            "candidate": [
+              49.169,
+              52.093,
+              49.125,
+              48.997,
+              49.627,
+              49.436,
+              49.716,
+              49.523,
+              49.534,
+              49.413,
+              49.215,
+              49.047,
+              49.35,
+              50.144,
+              49.305
+            ],
+            "baseline": [
+              55.155,
+              54.904,
+              54.924,
+              67.908,
+              56.438,
+              55.407,
+              58.009,
+              55.274,
+              57.961,
+              55.453,
+              58.704,
+              54.966,
+              56.964,
+              55.168,
+              54.902
+            ]
+          },
+          "time_saved_percent": 10.8
+        },
+        "jit": {
+          "median_ms": {
+            "candidate": 33.933,
+            "baseline": 56.173
+          },
+          "samples_ms": {
+            "candidate": [
+              33.933,
+              33.845,
+              33.755,
+              34.067,
+              34.399,
+              34.033,
+              33.764,
+              33.82,
+              33.914,
+              33.758,
+              34.261,
+              33.939,
+              34.133,
+              33.729,
+              35.962
+            ],
+            "baseline": [
+              56.412,
+              56.173,
+              55.747,
+              55.834,
+              55.959,
+              57.172,
+              55.642,
+              56.131,
+              55.672,
+              56.207,
+              57.795,
+              57.992,
+              55.905,
+              58.118,
+              57.869
+            ]
+          },
+          "time_saved_percent": 39.6
+        }
+      },
+      "method": {
+        "interpret": {
+          "median_ms": {
+            "candidate": 52.123,
+            "baseline": 58.966
+          },
+          "samples_ms": {
+            "candidate": [
+              52.309,
+              63.889,
+              51.929,
+              58.503,
+              51.9,
+              51.856,
+              53.739,
+              51.646,
+              52.987,
+              53.0,
+              52.127,
+              52.116,
+              51.71,
+              51.937,
+              52.123
+            ],
+            "baseline": [
+              59.739,
+              58.667,
+              57.924,
+              72.655,
+              60.923,
+              59.548,
+              57.871,
+              57.623,
+              59.687,
+              60.283,
+              59.289,
+              58.111,
+              58.14,
+              58.263,
+              58.966
+            ]
+          },
+          "time_saved_percent": 11.6
+        },
+        "jit": {
+          "median_ms": {
+            "candidate": 69.085,
+            "baseline": 71.061
+          },
+          "samples_ms": {
+            "candidate": [
+              69.092,
+              69.046,
+              69.761,
+              70.084,
+              69.085,
+              69.018,
+              71.676,
+              68.836,
+              69.274,
+              69.059,
+              70.56,
+              70.882,
+              68.91,
+              68.625,
+              68.914
+            ],
+            "baseline": [
+              70.719,
+              72.014,
+              71.351,
+              80.107,
+              71.784,
+              71.061,
+              70.669,
+              71.213,
+              70.703,
+              70.795,
+              71.16,
+              70.571,
+              71.052,
+              71.346,
+              70.955
+            ]
+          },
+          "time_saved_percent": 2.8
+        }
+      },
+      "recursive": {
+        "interpret": {
+          "median_ms": {
+            "candidate": 101.235,
+            "baseline": 107.171
+          },
+          "samples_ms": {
+            "candidate": [
+              100.795,
+              103.561,
+              100.212,
+              100.744,
+              100.796,
+              107.201,
+              106.096,
+              100.364,
+              103.663,
+              101.977,
+              102.746,
+              101.501,
+              100.26,
+              100.351,
+              101.235
+            ],
+            "baseline": [
+              105.825,
+              106.972,
+              107.171,
+              106.095,
+              107.703,
+              107.283,
+              107.413,
+              110.222,
+              107.437,
+              108.259,
+              105.608,
+              105.754,
+              107.163,
+              109.925,
+              105.488
+            ]
+          },
+          "time_saved_percent": 5.5
+        },
+        "jit": {
+          "median_ms": {
+            "candidate": 111.225,
+            "baseline": 119.324
+          },
+          "samples_ms": {
+            "candidate": [
+              111.062,
+              110.917,
+              111.225,
+              110.983,
+              113.761,
+              111.796,
+              110.9,
+              111.774,
+              111.281,
+              111.676,
+              110.896,
+              111.01,
+              111.199,
+              114.252,
+              112.503
+            ],
+            "baseline": [
+              126.476,
+              124.541,
+              118.405,
+              121.332,
+              119.324,
+              118.199,
+              119.63,
+              118.514,
+              119.582,
+              118.255,
+              121.194,
+              118.578,
+              118.258,
+              118.326,
+              120.223
+            ]
+          },
+          "time_saved_percent": 6.8
+        }
+      },
+      "regexp": {
+        "interpret": {
+          "median_ms": {
+            "candidate": 89.574,
+            "baseline": 91.675
+          },
+          "samples_ms": {
+            "candidate": [
+              93.338,
+              90.255,
+              91.125,
+              90.417,
+              89.314,
+              89.574,
+              91.019,
+              90.323,
+              89.401,
+              88.613,
+              89.015,
+              88.487,
+              89.431,
+              88.622,
+              90.95
+            ],
+            "baseline": [
+              91.463,
+              91.111,
+              94.568,
+              90.812,
+              92.468,
+              92.448,
+              91.675,
+              91.085,
+              90.896,
+              93.976,
+              91.658,
+              91.893,
+              92.024,
+              92.348,
+              90.805
+            ]
+          },
+          "time_saved_percent": 2.3
+        },
+        "jit": {
+          "median_ms": {
+            "candidate": 96.463,
+            "baseline": 96.901
+          },
+          "samples_ms": {
+            "candidate": [
+              94.819,
+              94.854,
+              97.415,
+              95.001,
+              102.027,
+              97.214,
+              96.463,
+              96.039,
+              97.695,
+              97.511,
+              96.641,
+              97.14,
+              93.475,
+              94.847,
+              94.181
+            ],
+            "baseline": [
+              97.947,
+              98.632,
+              97.845,
+              96.901,
+              98.885,
+              96.701,
+              97.607,
+              96.767,
+              98.191,
+              96.945,
+              96.19,
+              96.323,
+              95.908,
+              96.694,
+              94.267
+            ]
+          },
+          "time_saved_percent": 0.5
+        }
+      }
+    }
+  },
+  "cold": {
+    "source": "40+2",
+    "submissions": 1000,
+    "binary_sha256": {
+      "baseline": "8b9505ebfb99e8407c6b9ebd9ae79b5a6fad73b62f224e622ade08079cdae47e",
+      "candidate": "0860c365649f453e38d735a989e3dea50e1c5e8fbdee3cf7d00c940e67d0b934"
+    },
+    "median_ms": {
+      "baseline": 377.764,
+      "candidate": 338.878
+    },
+    "samples_ms": {
+      "baseline": [
+        382.753,
+        378.005,
+        377.659,
+        377.55,
+        377.764,
+        375.806,
+        382.472,
+        382.235,
+        377.947,
+        377.357,
+        373.039,
+        375.531,
+        378.708,
+        380.613,
+        376.002
+      ],
+      "candidate": [
+        338.118,
+        338.784,
+        337.594,
+        339.21,
+        339.48,
+        339.445,
+        337.566,
+        342.569,
+        338.878,
+        342.282,
+        339.034,
+        337.842,
+        338.044,
+        337.156,
+        341.28
+      ]
+    },
+    "time_saved_percent": 10.3
+  },
+  "linked": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "binary_sha256": {
+      "baseline": "ed9870fb6ff35d5437baffc42b321cfc9fa0f1d2490b3f279b02dcbf787b6da3",
+      "candidate": "d3c502563825d236820c3c60a55d4ca8d72962959da68eb43c27a5e2f62c399c"
+    },
+    "median_ms": {
+      "baseline": 311.38,
+      "candidate": 267.693
+    },
+    "samples_ms": {
+      "baseline": [
+        308.966,
+        309.847,
+        316.981,
+        312.426,
+        309.214,
+        312.699,
+        320.435,
+        313.85,
+        313.959,
+        314.985,
+        310.687,
+        311.38,
+        309.738,
+        310.228,
+        311.211
+      ],
+      "candidate": [
+        267.762,
+        267.526,
+        265.946,
+        268.512,
+        266.146,
+        267.043,
+        268.116,
+        268.08,
+        267.992,
+        269.374,
+        265.928,
+        265.621,
+        270.755,
+        267.206,
+        267.693
+      ]
+    },
+    "time_saved_percent": 14.0,
+    "stats": [
+      "aot native entries: [1, 1, 1, 1, 1, 1, 1, 100000, 1, 242785]",
+      "aot function 2 ic_load_hits=299999 ic_store_hits=299999 ic_dense_hits=0 ic_misses=3 ic_fills=3",
+      "aot function 3 ic_load_hits=299999 ic_store_hits=0 ic_dense_hits=299999 ic_misses=1 ic_fills=1",
+      "aot function 6 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=0",
+      "aot function 7 ic_load_hits=99999 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=1",
+      "aot function 8 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=100000 ic_fills=0"
+    ],
+    "object_bytes": {
+      "candidate": 35344,
+      "baseline": 34760
+    },
+    "text_bytes": {
+      "candidate": 15708,
+      "baseline": 15127
+    }
+  },
+  "memory": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "source": "40+2",
+    "results": [
+      {
+        "mode": "interpret",
+        "submissions": 1000,
+        "peak_kib": {
+          "candidate": [
+            10536,
+            10532,
+            10532
+          ],
+          "baseline": [
+            10648,
+            10652,
+            10652
+          ]
+        },
+        "median_kib": {
+          "candidate": 10532,
+          "baseline": 10652
+        }
+      },
+      {
+        "mode": "interpret",
+        "submissions": 8000,
+        "peak_kib": {
+          "candidate": [
+            10532,
+            10568,
+            10572
+          ],
+          "baseline": [
+            10684,
+            10652,
+            10648
+          ]
+        },
+        "median_kib": {
+          "candidate": 10568,
+          "baseline": 10652
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 1000,
+        "peak_kib": {
+          "candidate": [
+            14760,
+            14760,
+            14760
+          ],
+          "baseline": [
+            14604,
+            14608,
+            14604
+          ]
+        },
+        "median_kib": {
+          "candidate": 14760,
+          "baseline": 14604
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 8000,
+        "peak_kib": {
+          "candidate": [
+            15640,
+            15620,
+            15656
+          ],
+          "baseline": [
+            14604,
+            14604,
+            14604
+          ]
+        },
+        "median_kib": {
+          "candidate": 15640,
+          "baseline": 14604
+        }
+      }
+    ],
+    "binary_sha256": {
+      "candidate": "0860c365649f453e38d735a989e3dea50e1c5e8fbdee3cf7d00c940e67d0b934",
+      "baseline": "8b9505ebfb99e8407c6b9ebd9ae79b5a6fad73b62f224e622ade08079cdae47e"
+    }
+  },
+  "closures": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "source": "((n)=>()=>n+2)(40)()",
+    "results": [
+      {
+        "mode": "interpret",
+        "submissions": 1000,
+        "peak_kib": {
+          "candidate": [
+            14180,
+            14184,
+            14180
+          ],
+          "baseline": [
+            14300,
+            14300,
+            14300
+          ]
+        },
+        "median_kib": {
+          "candidate": 14180,
+          "baseline": 14300
+        }
+      },
+      {
+        "mode": "interpret",
+        "submissions": 4000,
+        "peak_kib": {
+          "candidate": [
+            14348,
+            14352,
+            14348
+          ],
+          "baseline": [
+            14464,
+            14464,
+            14464
+          ]
+        },
+        "median_kib": {
+          "candidate": 14348,
+          "baseline": 14464
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 1000,
+        "peak_kib": {
+          "candidate": [
+            20104,
+            20104,
+            20104
+          ],
+          "baseline": [
+            20216,
+            20212,
+            20280
+          ]
+        },
+        "median_kib": {
+          "candidate": 20104,
+          "baseline": 20216
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 4000,
+        "peak_kib": {
+          "candidate": [
+            20100,
+            20104,
+            20104
+          ],
+          "baseline": [
+            20212,
+            20276,
+            20276
+          ]
+        },
+        "median_kib": {
+          "candidate": 20104,
+          "baseline": 20276
+        }
+      }
+    ],
+    "binary_sha256": {
+      "candidate": "0860c365649f453e38d735a989e3dea50e1c5e8fbdee3cf7d00c940e67d0b934",
+      "baseline": "8b9505ebfb99e8407c6b9ebd9ae79b5a6fad73b62f224e622ade08079cdae47e"
+    }
+  },
+  "soak": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "source": "40+2",
+    "results": [
+      {
+        "mode": "interpret",
+        "submissions": 50000,
+        "peak_kib": {
+          "candidate": [
+            11008,
+            11008,
+            11228
+          ],
+          "baseline": [
+            11124,
+            11128,
+            11124
+          ]
+        },
+        "median_kib": {
+          "candidate": 11008,
+          "baseline": 11124
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 50000,
+        "peak_kib": {
+          "candidate": [
+            15808,
+            15804,
+            15804
+          ],
+          "baseline": [
+            14608,
+            14604,
+            14608
+          ]
+        },
+        "median_kib": {
+          "candidate": 15804,
+          "baseline": 14608
+        }
+      }
+    ],
+    "binary_sha256": {
+      "candidate": "0860c365649f453e38d735a989e3dea50e1c5e8fbdee3cf7d00c940e67d0b934",
+      "baseline": "8b9505ebfb99e8407c6b9ebd9ae79b5a6fad73b62f224e622ade08079cdae47e"
+    }
+  },
+  "matrix": {
+    "source_sha256": "f109f75a41aea0cbfd9b1e7c10807d74addc7cf17c04b265e648d5a36b420ea6",
+    "node": "v18.7.0",
+    "pairs": 576,
+    "operators": 16,
+    "interpret": 9216,
+    "jit": 9216,
+    "aot": 9216
+  }
+}

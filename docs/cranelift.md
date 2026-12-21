@@ -57,21 +57,21 @@ new `CodeId` even if it reuses the source name. Calling a retained JS function
 in a later execution uses the defining script's identity. The cache retains
 no JS values. Shape identity tokens are compared as integers.
 
-- Script entry index 0 is eager. The default `jit_threshold` is 16
+- Script and module entries at index 0 are eager. The default `jit_threshold` is 16
   activations. Values 0 and 1 both select the first activation. An ordinary
   or async call counts immediately. Generator bodies count on first execution.
   A cold invocation stays interpreted through all its resumptions.
   Ordinary calls and construction share the same entry for a given body.
-  Constructors follow the same cold and unsupported fallback rules.
-  M10 removes the separate `JitFallback::Constructor` variant. ES modules
-  use the interpreter.
+  Constructors and module functions use the same threshold. A closure
+  that escapes module evaluation keeps its defining bytecode identity.
 - The first hot invocation compiles the selected body independently. A
   rejected opcode caches its reason and PC and the whole body runs in the VM
   from the first instruction. Even an interpreted caller can invoke a native
   callee. Invalid bytecode, ISA and code generation errors remain faults.
 - [JitCompiler::compile_function](../crates/js-codegen/src/jit/mod.rs)
   declares, defines and finalizes an entry in a Cranelift `JITModule`. The
-  engine retains the artifact for its lifetime. Dispatch holds a separate
+  engine retains the artifact while the associated bytecode is live.
+  [Between-run maintenance](memory.md) retires unused entries and counters. Dispatch holds a separate
   `Rc` across the entire native call and releases all cache borrows before
   entry. A callback can compile or invoke more functions in the same cache.
   Executable pages are released when the last owner drops. There is no
@@ -142,12 +142,14 @@ invocation. An object file contains no cache state or process addresses.
 ## Opcode coverage
 
 [The admission policy](../crates/js-codegen/src/lower.rs) classifies each
-[register opcode](../crates/js-bytecode/src/reg.rs). New opcodes default to
-unsupported. Native instructions can call helpers to read and write VM values.
+[register opcode](../crates/js-bytecode/src/reg.rs). The match is exhaustive. All 171
+instructions have a lowering rule. There are 54 native control-flow or
+fast-path instructions, 7 cached property operations and 110 runtime
+operations. A native fast path can still call a helper on a guard miss.
 
 | Handling | Opcodes | Behavior |
 | --- | --- | --- |
-| Native | `Nop`, `Jump`, `JumpIfTrue`, `JumpIfFalse`, `JumpIfNullish`, `Return` | Direct control flow with VM truthiness and nullish tests |
+| Native | `Nop`, `Jump`, `JumpIfTrue`, `JumpIfFalse`, `JumpIfNullish`, `Return` | Direct control flow, Boolean and nullish tests, VM fallback for other truthiness tests |
 | Native | `Call`, `CallMethod`, `CallWithArgumentList`, `CallMethodWithArgumentList` | Dispatch a fixed or spread call and resume at the next PC |
 | Native | `New`, `NewWithArgumentList`, `CallSuper`, `CallSuperWithArgumentList` | Dispatch a constructor and resume after instance initialization |
 | Native | `LdaConst` | Emit exact Number bits outside literal runs. Other loads use the VM constant pool. |
@@ -157,11 +159,13 @@ unsupported. Native instructions can call helpers to read and write VM values.
 | Runtime | `NewObject`, `NewArray`, `ArrayPush`, `ArrayExtend`, `CopyDataProperties` | Allocation, array construction and object spread |
 | Runtime | `DefineDataProperty`, `DefineObjectPropertyNamed`, `DefineObjectPropertyComputed`, `DefineObjectMethod`, `DefineObjectGetter`, `DefineObjectSetter`, `SetObjectPrototype` | Define properties, methods, accessors and the prototype |
 | Runtime | `LdaThis`, `PrepareMemberRef`, `LdaRefKey`, `In`, `DeleteProp`, `DeletePropStrict`, `DeleteNamedProp`, `DeleteNamedPropStrict` | Receivers, key conversion, membership and deletion |
-| Runtime | `LdaUndefined`, `LdaNull`, `LdaTrue`, `LdaFalse`, `Mov` | Load or copy a VM value |
+| Native | `LdaUndefined`, `LdaNull`, `LdaTrue`, `LdaFalse` | Write the primitive tag and any Boolean payload outside literal runs |
 | Runtime | `LdaFunction`, `SetFunctionName` | Create a function with the VM's code identity and apply name inference |
-| Runtime | `LdaLocal`, `StaLocal`, `InitLocal`, `RenewLocal` | Preserve lexical cells, initialization checks and strict writes |
+| Native | `LdaLocal`, `StaLocal`, `Mov` | Register copies and guarded inline bindings |
+| Runtime | `InitLocal`, `RenewLocal` | Preserve lexical cells, initialization checks and strict writes |
 | Runtime | `SetCompletionValue`, `SetCompletionUndefined`, `LoadCompletionValue` | Use the script frame's completion record |
-| Runtime | `Mod`, `Exp`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `Shl`, `Shr`, `Ushr`, `Typeof`, `Void`, `NullishCoal`, `ToString` | Use existing JS operators |
+| Native | `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `Shl`, `Shr`, `Ushr` | Guarded i32 operations, with unsigned results above i32 range widened to binary64 |
+| Runtime | `Mod`, `Exp`, `Not`, `Typeof`, `Void`, `NullishCoal`, `ToString` | Use existing JS operators |
 | Runtime | `GetGlobal`, `SetGlobal`, `GetGlobalObject`, `SetGlobalObject`, `GetGlobalLexical`, `SetGlobalLexical`, `InitGlobalLexical`, `TypeofGlobal` | Use the active realm and prepared global bindings |
 | Native | `AbruptJump`, `FinallyEnd` | Exit to VM completion routing and resume at a verified target or leave the frame |
 | Runtime | `LdaUpvalue`, `StaUpvalue`, `InitUpvalue` | Read, write or initialize a shared binding cell |
@@ -177,19 +181,73 @@ unsupported. Native instructions can call helpers to read and write VM values.
 | Runtime | `SetSuperProp`, `GetSuperProp`, `DeleteSuperProp`, `DefineMethod`, `DefineGetter`, `DefineSetter` | Super and property definition |
 | Runtime | `GetPrivate`, `SetPrivate`, `DefinePrivate`, `DefinePrivateMethod`, `DefinePrivateGetter`, `DefinePrivateSetter`, `DefinePrivateMethodTemplate`, `DefinePrivateGetterTemplate`, `DefinePrivateSetterTemplate`, `PrivateIn` | Private elements |
 | Runtime | `SetClassHeritage`, `SetClassInstanceInitializer`, `DefineClassFieldKey`, `LoadClassFieldKey`, `ActivateClassPrivateEnvironment`, `DeactivateClassPrivateEnvironment` | Classes |
-| Unsupported | `NewRegex` | Regular expressions |
-| Unsupported | `CallDirectEval`, `CallDirectEvalWithArgumentList` | Direct eval |
-| Unsupported | `GetTemplateObject`, `GetImportMeta`, `DynamicImport`, `DynamicImportSource`, `DynamicImportDefer`, `EnterWith`, `LeaveWith` | Templates, modules and with scopes |
-| Unsupported | `GetName`, `GetNameForCall`, `SetName`, `SetNameStrict`, `TypeofName`, `DeleteName`, `DeleteGlobal` | Dynamic names and deletion |
-| Unsupported | `EnterDisposableScope`, `AddDisposableResource`, `DisposeResources` | Explicit resource management |
+| Runtime | `NewRegex`, `GetTemplateObject` | Create a fresh matcher object or retrieve the frozen template site |
+| Native | `CallDirectEval`, `CallDirectEvalWithArgumentList` | Call with the lexical environment at this PC |
+| Runtime | `GetImportMeta`, `DynamicImport`, `DynamicImportSource`, `DynamicImportDefer` | Module host requests and import metadata |
+| Runtime | `EnterWith`, `LeaveWith`, `GetName`, `GetNameForCall`, `SetName`, `SetNameStrict`, `TypeofName`, `DeleteName`, `DeleteGlobal` | Dynamic name lookup, receiver selection and deletion |
+| Runtime | `EnterDisposableScope`, `AddDisposableResource` | Track resources and their disposal methods |
+| Native | `DisposeResources` | Hand control to the VM until all disposers have completed |
 
-A numeric probe accepts only `ValueData::Integer` or `ValueData::Number`. It reads
-all inputs before modifying a destination that might alias one of them.
-If any operand fails the probe, the [VM adapter](../crates/js-vm/src/interp/native.rs)
-calls [Interpreter::step](../crates/js-vm/src/interp/dispatch.rs) exactly once
-at the original PC. The VM implements string concatenation, BigInt, object
-coercion and JavaScript exceptions. The generated code resumes at the next
-instruction on success. A numeric probe performs no coercion or observable effects.
+The local access helpers only read initialized inline cells and only write
+mutable initialized inline cells. The VM handles shared bindings, temporal
+dead zones and immutable writes.
+
+## Native register access
+
+The [emitter](../crates/js-codegen/src/lower/emit/register.rs) accesses the
+VM's initialized register array. Each register is a 16-byte transparent
+[`Value`](../crates/js-runtime/src/value/mod.rs) with a `repr(u8)` variant
+tag at byte zero. The active Boolean, i32 and f64 payloads begin at offsets
+1, 4 and 8 respectively. Compile-time assertions check the offsets, stride
+and absence of destructors. The linked ABI depends on these values.
+
+- The verifier bounds register indices. At every entry the generated code
+  also checks the actual slice length against the function's register count.
+  A short slice faults before charging an instruction or writing a register.
+- A tag check precedes each payload read. The code never reads enum padding
+  or dereferences a JS heap handle. It reads both operands before writing a
+  destination, including when the destination aliases either source.
+- Numeric constants, arithmetic, comparisons, numeric `Mov`, unary plus and
+  `ToNumeric` can use the register array without callbacks. For computed
+  Number results, converting to i32 and back must preserve the f64 bits
+  exactly to allow compact storage. This keeps negative zero, NaN and values
+  outside i32 range in floating-point form. Boolean branches and nullish
+  tests inspect tags directly.
+- Arithmetic and comparisons can reuse numeric constants from the two
+  preceding instructions. The scan stops at a different opcode, a
+  non-numeric constant, an incoming jump, an unwind or resume target, or
+  the end of a literal helper. Each original load still publishes its PC,
+  charges its step and writes the register. A budget exit therefore
+  exposes the values of exactly the completed instructions.
+- A failed arithmetic or comparison guard executes the original VM opcode
+  once at its charged PC. The VM handles concatenation, BigInt, coercion,
+  reentry and exceptions. Bitwise operations require i32 inputs and otherwise
+  delegate to the ordinary opcode, including for non-integral Numbers.
+  Their misses are separate from the arithmetic `numeric_slow_paths` counter.
+- Register pointers expire at every callback. Before returning to native
+  code the [helper](../crates/js-codegen/src/abi.rs) reacquires the slice,
+  checks its length and publishes the new address. Every native return
+  clears the pointer. Values stay rooted in the VM throughout.
+
+The [ABI tests](../crates/js-codegen/tests/registers.rs) include a
+callback-free arithmetic and branch sequence, relocated and short register
+arrays, and a budget exit just before a write. See [M17 results](native-registers.md)
+for performance and correctness measurements.
+
+## Reducing VM callbacks
+
+Two consecutive `LdaLocal` instructions can share one callback. The helper
+charges the second load only after the first succeeds. It publishes the
+second PC before checking the remaining budget. An exception at either load
+keeps the original location. Incoming edges to the second instruction still
+have their own block.
+
+A local load, in-place `ToNumeric`, increment or decrement, and store back
+to the same slot can also use one callback. It checks the remaining budget
+and requires a mutable, initialized inline i32 binding. The helper updates
+the local and the register after checking overflow. A failed guard leaves
+both untouched and executes the original sequence with its normal charging
+and coercions. This path is shared by JIT and linked AOT.
 
 ## Literal construction
 
@@ -345,17 +403,17 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   `undefined`. Perform script declaration instantiation before entering a
   global body. On resumption use the verified PC and saved VM frame.
   The host manages handlers, constructor frames and active capture cells.
-- `host` owns access to the VM and module graph. Generated code only sees
-  the scratch area and helper pointer. No Rust enum layout, cell address,
-  heap pointer or host code address is embedded in CLIF.
-- `Scratch` contains `remaining: u64`, `lhs: f64`, `rhs: f64`, `pc: u32`,
-  `predicate: u32`, `result: u32` and `numeric_slow_paths: u64` in that order. Helper requests execute
-  one instruction or a literal group, probe a property cache,
-  test two registers, write a Number or Boolean, or evaluate a branch predicate. The return value stays in register `result`.
-  `UINT32_MAX` selects the implicit `undefined` result.
+- `host` owns access to the VM and module graph. The generated code
+  receives a helper pointer and [temporary register access](#native-register-access)
+  through `Scratch`. Cells and heap objects remain opaque.
+- Runtime v5 uses a C-layout `Scratch` containing `remaining: u64`,
+  `numeric_slow_paths: u64`, `pc: u32`, `predicate: u32`, `result: u32`,
+  `register_count: u32` and `registers: *mut Value` in that order. The
+  result stays in register `result`. `UINT32_MAX` selects the implicit
+  `undefined` result.
 - Status `0` succeeds, `1` propagates a rooted JS throw, `2` reports a fault
-  and `3` stops on budget exhaustion. Probe status `4` selects the VM path
-  inside CLIF. Status `5` requests a call. Status `6` returns to the outer
+  and `3` stops on budget exhaustion. Status `4` retries a missed fused local
+  update as separate instructions. Status `5` requests a call. Status `6` returns to the outer
   dispatcher for a GC poll after a completed literal group. Status `7`
   asks the VM to route a charged `FinallyEnd` or `AbruptJump`. Status `8`
   requests a potentially suspending instruction in the VM dispatcher.
@@ -384,3 +442,23 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
 The [ABI tests](../crates/js-vm/src/interp/native/tests.rs) run the same JIT
 compiler directly with a prepared frame to check individual helper calls and
 the exact PC at throws and budget exits.
+
+## Dynamic scope, resources and modules
+
+A direct eval carries a verified snapshot of the visible bindings at its
+call PC. The dispatcher checks the callee identity, then handles both fixed
+and spread arguments through the same path as the interpreter. Dynamically
+compiled code has its own identity. An AOT caller can evaluate new source
+in the VM. The `with` helpers consult the active object environment on
+each lookup, including receiver and `Symbol.unscopables` checks.
+
+`DisposeResources` exits the native frame with status 8. A pending async
+disposer can resume the same PC multiple times. The frame owns the remaining
+stack of resources and the pending completion. On completion the dispatcher
+continues at the next PC or propagates the exception. The same mechanism
+handles exits through a return, a loop transfer or generator close.
+
+The [module driver](module-runtime.md) links bindings, schedules top-level
+await and resolves import requests. Generated code runs the body of each
+module and its functions. The [linked host](aot.md) uses the packaged
+dependency graph. See [benchmarks](performance.md) for measured costs.

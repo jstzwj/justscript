@@ -3,7 +3,9 @@
 
 use super::AotError;
 use crate::lower::{support, Support};
-use js_bytecode::module::{AbruptJumpSpec, HandlerSpec, UpvalueSpec};
+use js_bytecode::module::{
+    AbruptJumpSpec, EvalEnvironmentSite, HandlerSpec, TemplateSite, UpvalueSpec,
+};
 use js_bytecode::{
     local::BindingKind, verify_module, BytecodeFunction, BytecodeModule, ConstantPool, Instruction,
     LocalTable, BYTECODE_FORMAT_VERSION,
@@ -22,7 +24,29 @@ enum Literal {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Request {
+    specifier: String,
+    phase: Phase,
+    attributes: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Phase {
+    Eval,
+    Source,
+    Defer,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Script {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    resolutions: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    module: bool,
+    #[serde(default)]
+    initializers: Vec<(u16, u32)>,
+    #[serde(default)]
+    requests: Vec<Request>,
     version: u32,
     source: Option<(String, String)>,
     global: bool,
@@ -50,6 +74,10 @@ struct Body {
     method: bool,
     #[serde(default)]
     class_constructor: bool,
+    #[serde(default)]
+    templates: Vec<TemplateSite>,
+    #[serde(default)]
+    eval_sites: Vec<EvalEnvironmentSite>,
     #[serde(default)]
     refs: u16,
     #[serde(default)]
@@ -86,6 +114,8 @@ impl Body {
             prologue_end: f.prologue_end,
             method: f.is_method,
             class_constructor: f.is_class_constructor,
+            templates: f.template_sites.clone(),
+            eval_sites: f.eval_environments.clone(),
             refs: f.ref_count,
             captures: f.upvalues.clone(),
             capture_names: f.upvalue_names.clone(),
@@ -133,6 +163,8 @@ impl Body {
         f.prologue_end = self.prologue_end;
         f.is_method = self.method;
         f.is_class_constructor = self.class_constructor;
+        f.template_sites = self.templates;
+        f.eval_environments = self.eval_sites;
         f.ref_count = self.refs;
         f.upvalues = self.captures;
         f.upvalue_names = self.capture_names;
@@ -170,16 +202,15 @@ fn validate_declarations(declarations: &[(String, u32)], count: usize) -> Result
     Ok(())
 }
 
-pub(super) fn encode(module: &BytecodeModule) -> Result<Vec<u8>, AotError> {
-    if module.is_module
-        || module.main.is_async
+fn encode_body(module: &BytecodeModule) -> Result<Script, AotError> {
+    if module.main.is_async
         || module.main.is_generator
         || !module.main.upvalues.is_empty()
         || module.main.param_count != 0
         || !module.eval_function_initializers.is_empty()
     {
         return Err(AotError::Unsupported(
-            "expected a classic script entry".into(),
+            "invalid script or module entry".into(),
         ));
     }
     validate_declarations(
@@ -198,7 +229,23 @@ pub(super) fn encode(module: &BytecodeModule) -> Result<Vec<u8>, AotError> {
             _ => Err(AotError::Unsupported("unsupported AOT literal".into())),
         })
         .collect::<Result<_, _>>()?;
-    let script = Script {
+    Ok(Script {
+        resolutions: Default::default(),
+        module: module.is_module,
+        initializers: module.module_function_initializers.clone(),
+        requests: module
+            .dynamic_import_requests
+            .iter()
+            .map(|r| Request {
+                specifier: r.specifier.clone(),
+                phase: match r.phase {
+                    js_syntax::ImportPhase::Eval => Phase::Eval,
+                    js_syntax::ImportPhase::Source => Phase::Source,
+                    js_syntax::ImportPhase::Defer => Phase::Defer,
+                },
+                attributes: r.attributes.clone(),
+            })
+            .collect(),
         version: BYTECODE_FORMAT_VERSION,
         source: module
             .source
@@ -211,15 +258,57 @@ pub(super) fn encode(module: &BytecodeModule) -> Result<Vec<u8>, AotError> {
         constants,
         main: Body::encode(&module.main),
         functions: module.functions.iter().map(Body::encode).collect(),
-    };
-    serde_json::to_vec(&script).map_err(|e| AotError::Codegen(e.to_string()))
+    })
 }
 
-/// Decode the metadata packaged with an entry by this version of the compiler.
-/// The host must still trust the linked machine code and its matching data.
+pub(super) fn encode(modules: &[super::BundleEntry<&BytecodeModule>]) -> Result<Vec<u8>, AotError> {
+    let records = modules
+        .iter()
+        .map(|m| {
+            let mut body = encode_body(m.bytecode)?;
+            body.resolutions = m.resolutions.clone();
+            Ok::<_, AotError>(body)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match records.as_slice() {
+        [single] => serde_json::to_vec(single),
+        _ => serde_json::to_vec(&records),
+    }
+    .map_err(|e| AotError::Codegen(e.to_string()))
+}
+
+/// Restore a single script or module. The entry table is always trusted host code.
 pub fn decode_script(data: &[u8]) -> Result<BytecodeModule, AotError> {
-    let script: Script = serde_json::from_slice(data)
-        .map_err(|e| AotError::Codegen(format!("invalid AOT script metadata: {e}")))?;
+    decode_body(
+        serde_json::from_slice(data)
+            .map_err(|e| AotError::Codegen(format!("invalid AOT script metadata: {e}")))?,
+    )
+}
+
+/// Objects with dependencies store a flat list in entry-table order.
+pub fn decode_bundle(data: &[u8]) -> Result<Vec<super::BundleEntry<BytecodeModule>>, AotError> {
+    let records: Vec<Script> = if data.first() == Some(&b'[') {
+        serde_json::from_slice(data)
+    } else {
+        serde_json::from_slice(data).map(|m| vec![m])
+    }
+    .map_err(|e| AotError::Codegen(format!("invalid AOT bundle: {e}")))?;
+    if records.is_empty() || records.iter().skip(1).any(|m| !m.module) {
+        return Err(AotError::Codegen("invalid AOT module list".into()));
+    }
+    records
+        .into_iter()
+        .map(|mut m| {
+            let resolutions = std::mem::take(&mut m.resolutions);
+            Ok(super::BundleEntry {
+                bytecode: decode_body(m)?,
+                resolutions,
+            })
+        })
+        .collect()
+}
+
+fn decode_body(script: Script) -> Result<BytecodeModule, AotError> {
     if script.version != BYTECODE_FORMAT_VERSION {
         return Err(AotError::Unsupported(format!(
             "AOT bytecode version {} differs from runtime {BYTECODE_FORMAT_VERSION}",
@@ -250,6 +339,21 @@ pub fn decode_script(data: &[u8]) -> Result<BytecodeModule, AotError> {
         .into_iter()
         .map(|f| f.decode(false))
         .collect::<Result<_, _>>()?;
+    module.is_module = script.module;
+    module.module_function_initializers = script.initializers;
+    module.dynamic_import_requests = script
+        .requests
+        .into_iter()
+        .map(|r| js_bytecode::module::DynamicModuleRequest {
+            specifier: r.specifier,
+            phase: match r.phase {
+                Phase::Eval => js_syntax::ImportPhase::Eval,
+                Phase::Source => js_syntax::ImportPhase::Source,
+                Phase::Defer => js_syntax::ImportPhase::Defer,
+            },
+            attributes: r.attributes,
+        })
+        .collect();
     module.global_declarations.functions = script.declarations;
     module.source = script
         .source

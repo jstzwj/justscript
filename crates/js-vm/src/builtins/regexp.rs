@@ -734,6 +734,16 @@ pub fn regexp_object(
     flags: String,
     prototype: Option<Value>,
 ) -> Result<Value, InterpError> {
+    Ok(instantiate_regexp(
+        compile_regexp(pattern, flags)?,
+        prototype,
+    ))
+}
+
+fn compile_regexp(
+    pattern: js_runtime::value::JsString,
+    flags: String,
+) -> Result<js_runtime::object::RegExpData, InterpError> {
     let mut seen = HashSet::new();
     if flags.chars().any(|flag| {
         !matches!(flag, 'd' | 'g' | 'i' | 'm' | 's' | 'u' | 'v' | 'y') || !seen.insert(flag)
@@ -749,7 +759,7 @@ pub fn regexp_object(
         .chars()
         .filter(|flag| flags.contains(*flag))
         .collect();
-    crate::regex::compile_js_string(&pattern, &flags).map_err(|message| {
+    let program = crate::regex::compile_js_string(&pattern, &flags).map_err(|message| {
         InterpError::Throw(error_ctor(
             &Value::undefined(),
             &[Value::string(message)],
@@ -757,16 +767,56 @@ pub fn regexp_object(
         ))
     })?;
 
+    Ok(js_runtime::object::RegExpData {
+        pattern,
+        flags,
+        cached_program: Some(std::rc::Rc::new(program)),
+    })
+}
+
+/// Keep at most one compiled literal per interpreter. Compare UTF-16 input
+/// (including flag order), never a borrowed module address. Only immutable
+/// matcher state is shared. Each evaluation gets its own lastIndex and prototype.
+#[derive(Default)]
+pub(crate) struct RegExpLiteralCache {
+    recent: Option<(Vec<u16>, js_runtime::object::RegExpData)>,
+}
+
+impl RegExpLiteralCache {
+    pub(crate) fn trace(&self, visitor: &mut dyn js_runtime::gc::Visitor) {
+        if let Some((_, data)) = &self.recent {
+            visitor.visit_js_string(&data.pattern);
+        }
+    }
+
+
+    pub(crate) fn instantiate(
+        &mut self,
+        pattern: &[u16],
+        flags: &[u16],
+        prototype: Option<Value>,
+    ) -> Result<Value, InterpError> {
+        if let Some((key, data)) = &self.recent {
+            if key == flags && data.pattern.code_units() == pattern {
+                return Ok(instantiate_regexp(data.clone(), prototype));
+            }
+        }
+        let data = compile_regexp(
+            js_runtime::value::JsString::from_code_units(pattern.to_vec()),
+            String::from_utf16_lossy(flags),
+        )?;
+        self.recent = Some((flags.to_vec(), data.clone()));
+        Ok(instantiate_regexp(data, prototype))
+    }
+}
+
+fn instantiate_regexp(matcher: js_runtime::object::RegExpData, prototype: Option<Value>) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = object.borrow_mut();
         data.class = "RegExp";
         data.proto = prototype;
-        data.set_regexp(Some(js_runtime::object::RegExpData {
-            pattern,
-            flags,
-            cached_program: None,
-        }));
+        data.set_regexp(Some(matcher));
         data.insert_string_property(
             "lastIndex".into(),
             PropertyDescriptor::Data {
@@ -779,7 +829,7 @@ pub fn regexp_object(
             },
         );
     }
-    Ok(Value::object(object))
+    Value::object(object)
 }
 
 /// Extract source+flags from a RegExp object and compile.

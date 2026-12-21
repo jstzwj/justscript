@@ -9,12 +9,19 @@ use cranelift_codegen::ir::{types::I32, AbiParam, InstBuilder};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{default_libcall_names, DataDescription, Linkage, Module, ModuleError};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-pub use image::decode_script;
+pub use image::{decode_bundle, decode_script};
 use js_bytecode::BytecodeModule;
 use target_lexicon::{Architecture, BinaryFormat, PointerWidth};
 
 pub const ENTRY_SYMBOL: &str = "justscript_entry";
-pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v2";
+pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v5";
+
+/// Resolution uses the original loader's canonical module keys even when
+/// the linked host has no filesystem or uses a different working directory.
+pub struct BundleEntry<T> {
+    pub bytecode: T,
+    pub resolutions: std::collections::BTreeMap<String, String>,
+}
 
 pub struct ObjectArtifact {
     pub triple: String,
@@ -48,6 +55,23 @@ impl AotCompiler {
     }
 
     pub fn compile(&self, module: &BytecodeModule) -> Result<ObjectArtifact, AotError> {
+        self.compile_bundle(&[BundleEntry {
+            bytecode: module,
+            resolutions: Default::default(),
+        }])
+    }
+
+    /// Emit one table in input order. Each module contributes its top-level
+    /// body followed by its nested functions in local function-index order.
+    pub fn compile_bundle(
+        &self,
+        modules: &[BundleEntry<&BytecodeModule>],
+    ) -> Result<ObjectArtifact, AotError> {
+        if modules.is_empty() || modules.iter().skip(1).any(|m| !m.bytecode.is_module) {
+            return Err(AotError::Unsupported(
+                "expected an entry followed by modules".into(),
+            ));
+        }
         let isa = isa::named_target(&self.triple).map_err(AotError::Target)?;
         let target = isa.triple();
         // ObjectModule chooses the file class by CPU. For example, x32 would
@@ -66,49 +90,54 @@ impl AotCompiler {
         }
         let triple = isa.triple().to_string();
         let ptr = isa.pointer_type();
-        let body =
-            lower_function(module, 0, isa.as_ref()).map_err(|e| AotError::Lowering(Box::new(e)))?;
-        let data = image::encode(module)?;
-        let len = data.len();
         let builder = ObjectBuilder::new(isa.clone(), "justscript", default_libcall_names())?;
         let mut object = ObjectModule::new(builder);
         // Index 0 is the script. The linker fixes up each pointer in a
         // read-only-after-relocation section, including recursive targets.
-        let count = 1 + module.functions.len();
+        let count: usize = modules.iter().map(|m| 1 + m.bytecode.functions.len()).sum();
         let stride = ptr.bytes() as usize;
         let mut table = DataDescription::new();
         table.set_align(stride as u64);
         table.define(vec![0; count * stride].into_boxed_slice());
         let mut ctx = object.make_context();
-        let mut define = |body: LoweredFunction| -> Result<(), AotError> {
-            let name = if body.index == 0 {
+        let mut define = |slot: usize, body: LoweredFunction| -> Result<(), AotError> {
+            let name = if slot == 0 {
                 "justscript_body".into()
             } else {
-                format!("justscript_body_{}", body.index)
+                format!("justscript_body_{slot}")
             };
             let id = object.declare_function(&name, Linkage::Local, &body.ir.signature)?;
             ctx.func = body.ir;
             object.define_function(id, &mut ctx)?;
             object.clear_context(&mut ctx);
             let entry = object.declare_func_in_data(id, &mut table);
-            table.write_function_addr((body.index * stride) as u32, entry);
+            table.write_function_addr((slot * stride) as u32, entry);
             Ok(())
         };
-        define(body)?;
-        for index in 1..count {
-            let func = crate::lower::lower_verified(module, index, isa.as_ref())
+        let mut slot = 0;
+        for entry in modules {
+            let module = entry.bytecode;
+            let body = lower_function(module, 0, isa.as_ref())
                 .map_err(|e| AotError::Lowering(Box::new(e)))?;
-            define(func)?;
+            define(slot, body)?;
+            for index in 1..=module.functions.len() {
+                let func = crate::lower::lower_verified(module, index, isa.as_ref())
+                    .map_err(|e| AotError::Lowering(Box::new(e)))?;
+                define(slot + index, func)?;
+            }
+            slot += 1 + module.functions.len();
         }
         let table_id = object.declare_data("justscript_entries", Linkage::Local, false, false)?;
         object.define_data(table_id, &table)?;
 
+        let data = image::encode(modules)?;
+        let len = data.len();
         let image_id = object.declare_data("justscript_script", Linkage::Local, false, false)?;
         let mut desc = DataDescription::new();
         desc.define(data.into_boxed_slice());
         object.define_data(image_id, &desc)?;
 
-        // uint32_t justscript_runtime_v2(host, data, size_t len, entries, size_t count)
+        // uint32_t justscript_runtime_v5(host, data, size_t len, entries, size_t count)
         let mut runtime_sig = object.make_signature();
         runtime_sig.params.extend([AbiParam::new(ptr); 5]);
         runtime_sig.returns.push(AbiParam::new(I32));

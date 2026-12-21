@@ -1017,6 +1017,12 @@ impl Interpreter {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?);
+        // Eval has its own CodeId. A linked caller never lends its table to
+        // dynamically parsed code, while a JIT engine can compile that body.
+        #[cfg(any(feature = "jit", feature = "aot"))]
+        {
+            frame.native_action = self.native_action(&frame);
+        }
         self.push_frame(frame);
         // EvalDeclarationInstantiation hoists function declarations into the
         // caller's VariableEnvironment. Instantiate them only after the eval

@@ -599,12 +599,12 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             Jump => (R::Jump, R::None, R::None, R::None),
             JumpIfFalse | JumpIfTrue | JumpIfNullish => (R::Jump, R::Reg, R::None, R::None),
             AbruptJump => (R::Abrupt, R::None, R::None, R::None),
-            Return | Throw => (R::Reg, R::None, R::None, R::None),
+            Return | Throw | IterClose | AsyncIterClose => (R::Reg, R::None, R::None, R::None),
             Yield | YieldStar | Await | AsyncGeneratorAwaitReturn => (R::Reg, R::Reg, R::None, R::None),
             TryBegin => (R::Handler, R::None, R::None, R::None),
             // 迭代器
             GetIterator | GetAsyncIterator | IterNext | IterStep | IterCollect
-            | IterClose | AsyncIterNext | AsyncIterClose => (R::Reg, R::Reg, R::None, R::None),
+            | AsyncIterNext => (R::Reg, R::Reg, R::None, R::None),
             IterValue | AsyncIterComplete | AsyncIterValue => (R::Reg, R::Reg, R::Reg, R::None),
             RequireObjectCoercible => (R::Reg, R::Reg, R::None, R::None),
             // 模板/模块
@@ -719,6 +719,8 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         // 纯读 a（副作用/终止指令，无产出）。
         Opcode::Throw
         | Opcode::Return
+        | Opcode::IterClose
+        | Opcode::AsyncIterClose
         | Opcode::ThrowCallTarget
         | Opcode::EnterWith
         | Opcode::SetCompletionValue
@@ -761,8 +763,6 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         | Opcode::IterStep
         | Opcode::IterCollect
         | Opcode::AsyncIterNext
-        | Opcode::IterClose
-        | Opcode::AsyncIterClose
         | Opcode::RequireObjectCoercible
         | Opcode::Yield
         | Opcode::YieldStar
@@ -1367,6 +1367,19 @@ mod tests {
             Instruction::a(Opcode::Return, 0),
         ];
         assert_eq!(verify_reg(&spec(&code, 2)), Vec::<RegVerifyError>::new());
+    }
+
+    #[test]
+    fn iterator_close_only_reads_its_record() {
+        for op in [Opcode::IterClose, Opcode::AsyncIterClose] {
+            let mut code = [
+                Instruction::ab(Opcode::LdaConst, 1, 0),
+                Instruction::a(op, 1),
+            ];
+            assert!(verify_reg(&spec(&code, 2)).is_empty());
+            code[1] = Instruction::a(op, 0);
+            assert!(verify_reg(&spec(&code, 2)).iter().any(|e| e.pc == 1));
+        }
     }
 
     #[test]

@@ -474,6 +474,9 @@ impl ModuleEnvironment {
 
 #[derive(Default)]
 pub(crate) struct ModuleGraph {
+    /// Verified, immutable bodies packaged with a linked invocation.
+    #[cfg(feature = "aot")]
+    pub precompiled: HashMap<String, Rc<BytecodeModule>>,
     pub modules: Vec<RuntimeModule>,
     /// Graph cache keyed by full [`ModuleIdentity`] (canonical URL + module
     /// type). The same URL loaded as both JavaScript and

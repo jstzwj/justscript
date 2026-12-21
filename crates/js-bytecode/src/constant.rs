@@ -108,6 +108,27 @@ impl ConstantPool {
         unsafe { self.items.get_unchecked(idx as usize) }
     }
 
+    /// Length-prefixed UTF-16. Pattern text may contain colons or lone surrogates.
+    pub fn regexp_parts(&self, index: u16) -> Option<(&[u16], &[u16])> {
+        let js_runtime::value::ValueData::String(value) = self.items.get(index as usize)?.data()
+        else {
+            return None;
+        };
+        let units = value.code_units();
+        let colon = units.iter().position(|&u| u == b':' as u16)?;
+        if colon == 0 {
+            return None;
+        }
+        let len = units[..colon].iter().try_fold(0usize, |len, &u| {
+            let digit = u.checked_sub(b'0' as u16)?;
+            if digit > 9 {
+                return None;
+            }
+            len.checked_mul(10)?.checked_add(usize::from(digit))
+        })?;
+        units[colon + 1..].split_at_checked(len)
+    }
+
     /// Private names encode a class identity followed by NUL and the name.
     /// A direct eval may refer to an enclosing script's class identity.
     pub fn private_name(&self, index: u16) -> Option<(u32, &str)> {

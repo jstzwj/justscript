@@ -1,6 +1,6 @@
 # Linking a JustScript AOT object
 
-AOT compiles one classic script into a relocatable native object. The Rust
+AOT compiles a classic script or JavaScript module graph into a relocatable native object. The Rust
 host supplies an engine, a realm and the runtime helpers. Compilation does
 not install bindings, execute JS or require a running JIT.
 
@@ -25,7 +25,7 @@ original script and object have been removed. For an inline script, use
 - `-o` or `--output` is required. The compiler prints the target triple, file
   path and byte count on stderr. It writes a temporary file in the output
   directory and renames it on success. The directory must exist. The CLI
-  refuses to replace the input script, symbolic links or special files.
+  refuses to replace the input script, a resolved dependency, symbolic links or special files.
 - `--target` accepts a full triple and defaults to the host. Only 64-bit
   targets enabled in the Cranelift build with compatible object relocations
   are available. The link script always builds for the host. Cross-linking
@@ -40,7 +40,8 @@ original script and object have been removed. For an inline script, use
   initializers and methods each use their own linked body. Iteration includes
   `for...of`, `for await...of`, array destructuring, `yield`, `yield*`,
   async functions and async generators. Direct eval, tagged templates,
-  RegExp literals and ES modules remain outside the subset.
+  RegExp literals, explicit resource management and module requests use
+  shared VM operations. Newly evaluated strings run as separate code.
   A single unsupported opcode rejects the object even on an unreachable
   path. The AOT compiler has no REPL or per-body interpreter fallback.
 - The host accepts `--max-steps N` for the entire invocation. To check the
@@ -76,8 +77,8 @@ The [example host](../crates/js-engine/examples/aot_host.rs) declares
 `unsafe { engine.run_linked(justscript_entry) }` to obtain the result.
 Use `run_linked_with_stats` to obtain the result and a vector of invocation
 counts, including on failure. The example calls `run_linked_profiled` to get
-`AotStats.entries` and `AotStats.property_ic`. Index zero is the script and
-subsequent indices match bytecode functions. A resumed caller keeps its
+`AotStats.entries` and `AotStats.property_ic`. Index zero is the script or root
+module body. Each module contributes one contiguous range of function slots. A resumed caller keeps its
 original count. With `--stats`, the host prints
 [property cache counters](cranelift.md#property-inline-caches) for each
 function that performed a probe. The caches live for one invocation. The [link script](../scripts/link-aot.sh)
@@ -86,17 +87,29 @@ the same entry name, so link only one per executable. Link trusted native
 code built for the host by the same JustScript revision. The version check
 on script metadata cannot establish the safety of native code.
 
+## Module packages
+
+Use `Engine::compile_module_aot(entry, loader)` or
+`justscript --mode aot run --module main.mjs -o main.o`. Each module
+contributes its top-level body followed by its own functions. The object
+stores canonical keys and resolved specifiers. For example, two imports of
+one file share one live set of bindings. AOT supports JavaScript sources
+and the dependencies discovered by the loader, including literal dynamic
+imports. Computed requests are restricted to packaged modules. The linked
+host reparses embedded sources for module declarations and uses the saved
+bytecode for execution. A missing module cannot be fetched from disk.
+
+`emit_object` on a single compiled module does not collect dependencies.
+Use the loader API for imports. The [integration test](../scripts/test-aot.sh)
+deletes all module sources before linking and checks the per-body counters.
+
 ## Runtime contract
 
-**Recompile objects from earlier milestones.** M10 keeps bytecode format 20
-and uses status 5 for calls, construction and `super()`. The image records
-`class_constructor` on each body. An absent flag defaults to false for
-older images. The verifier checks the constructor flags, private name
-constants and the capture indices of private method and accessor templates.
-Use the matching runtime.
-The import remains `justscript_runtime_v2` and the exported
-`justscript_entry` signature is unchanged. A metadata version mismatch
-fails before the runtime enters the script.
+**Recompile objects from earlier milestones.** The in-memory bytecode
+version remains 20. The host exports `justscript_runtime_v5` for the new
+[`Scratch` and primitive register layout](cranelift.md#native-register-access).
+Rebuild M16 and older objects together with their hosts. The exported `justscript_entry`
+signature is unchanged. A version mismatch fails before execution.
 
 On ELF, inspect the architecture, symbol bindings and relocations with
 `readelf -h -sW -rW target/answer.o`.
@@ -104,16 +117,16 @@ On ELF, inspect the architecture, symbol bindings and relocations with
 | Symbol | Linkage | Purpose |
 | --- | --- | --- |
 | `justscript_entry` | Export | Accepts an opaque invocation pointer from `Engine::run_linked`. Returns 0 on success and 1 on error. |
-| `justscript_runtime_v2` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
-| `justscript_body` | Local | The script's native code using the [shared VM ABI](cranelift.md#entry-and-callback-contract). |
-| `justscript_body_N` | Local | Native code for function index N, starting at 1. |
+| `justscript_runtime_v5` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
+| `justscript_body` | Local | The entry body using the [shared VM ABI](cranelift.md#entry-and-callback-contract). |
+| `justscript_body_N` | Local | Native code for table slot N, starting at 1. |
 | `justscript_entries` | Local | Aligned array of linker-resolved body addresses in bytecode order. |
 | `justscript_script` | Local | [Versioned data](../crates/js-codegen/src/aot/image.rs) with source, constants, declarations, parameter and local layouts, method, class constructor, generator and async flags, generator body entry, reference slots, capture names and descriptors, handler and jump tables, instructions and spans. |
 
 The runtime restores and verifies the VM tables on each invocation. It
 prepares globals and a rooted frame, then selects the script entry. During
 [ordinary calls](cranelift.md#ordinary-calls-and-recursion) the VM selects
-linked code only for this script's `CodeId`. A function installed earlier in
+linked code only for bytecode modules in this invocation. A function installed earlier in
 the same realm can run in the interpreter and call a linked function back.
 The native table lives only for this invocation. An escaped instance
 keeps its methods, private elements and captured variables alive through GC.
@@ -129,7 +142,9 @@ resumptions reuse the existing entry count and property caches. If a later
 script resumes one after the table is gone, the VM can continue with the
 interpreter. Promise jobs run on the engine's queue.
 
-The linked host has no need to parse the source or generate code. VM helpers
+A classic script executes directly from its image. Module packages reparse
+embedded sources for link metadata. Direct eval parses newly supplied
+strings in the VM. No JIT is required for linked execution. VM helpers
 use the original bytecode PC for individual dynamic operations and source
 locations. The host's `EngineConfig::max_steps` controls execution. The
 invocation is synchronous. The object must keep its code and data live and

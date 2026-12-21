@@ -10,7 +10,7 @@ use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Support {
-    /// Native control flow or a native Number fast path with a VM slow path.
+    /// Native control flow, register operations or a guarded fast path.
     Native,
     /// Probe a site-local property cache before generic VM execution.
     Cached,
@@ -19,20 +19,36 @@ pub enum Support {
     Unsupported,
 }
 
-/// The admission policy for the shared lowering. New opcodes fail closed.
+/// The admission policy for the shared lowering. Every new opcode must be classified explicitly.
 pub fn support(op: Opcode) -> Support {
     use Opcode::*;
     match op {
         Nop
         | Call
         | CallMethod
+        | CallDirectEval
+        | CallDirectEvalWithArgumentList
         | CallWithArgumentList
         | CallMethodWithArgumentList
         | New
         | NewWithArgumentList
         | CallSuper
         | CallSuperWithArgumentList
+        | Mov
+        | LdaLocal
+        | StaLocal
         | LdaConst
+        | LdaTrue
+        | LdaFalse
+        | LdaUndefined
+        | LdaNull
+        | BitAnd
+        | BitOr
+        | BitXor
+        | BitNot
+        | Shl
+        | Shr
+        | Ushr
         | Add
         | Sub
         | Mul
@@ -59,12 +75,26 @@ pub fn support(op: Opcode) -> Support {
         | YieldStar
         | Await
         | AsyncGeneratorAwaitReturn
-        | AsyncIterClose => Support::Native,
+        | AsyncIterClose
+        | DisposeResources => Support::Native,
 
         GetNamedProp | SetNamedProp | SetNamedPropStrict | GetProp | SetProp | SetPropStrict
         | GetMemberRef => Support::Cached,
 
-        GetIterator
+        NewRegex
+        | GetTemplateObject
+        | EnterDisposableScope
+        | AddDisposableResource
+        | EnterWith
+        | LeaveWith
+        | GetName
+        | GetNameForCall
+        | SetName
+        | SetNameStrict
+        | TypeofName
+        | DeleteName
+        | DeleteGlobal
+        | GetIterator
         | IterNext
         | IterStep
         | IterValue
@@ -115,6 +145,10 @@ pub fn support(op: Opcode) -> Support {
         | PrepareNameRefStrict
         | GetNameRef
         | PutNameRef
+        | GetImportMeta
+        | DynamicImport
+        | DynamicImportSource
+        | DynamicImportDefer
         | NewObject
         | DefineDataProperty
         | DefineObjectPropertyNamed
@@ -137,13 +171,6 @@ pub fn support(op: Opcode) -> Support {
         | LdaThis
         | LdaFunction
         | SetFunctionName
-        | LdaUndefined
-        | LdaNull
-        | LdaTrue
-        | LdaFalse
-        | Mov
-        | LdaLocal
-        | StaLocal
         | InitLocal
         | RenewLocal
         | SetCompletionValue
@@ -152,13 +179,6 @@ pub fn support(op: Opcode) -> Support {
         | Mod
         | Exp
         | Not
-        | BitAnd
-        | BitOr
-        | BitXor
-        | BitNot
-        | Shl
-        | Shr
-        | Ushr
         | Typeof
         | Void
         | NullishCoal
@@ -171,8 +191,6 @@ pub fn support(op: Opcode) -> Support {
         | SetGlobalLexical
         | InitGlobalLexical
         | TypeofGlobal => Support::Runtime,
-
-        _ => Support::Unsupported,
     }
 }
 

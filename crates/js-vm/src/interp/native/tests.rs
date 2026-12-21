@@ -106,6 +106,88 @@ fn conditional_paths_and_loop_locals() {
 }
 
 #[test]
+fn local_updates_preserve_budget_overflow_and_conversion() {
+    for (op, start, expected) in [
+        ("++", 41, "42"),
+        ("--", 43, "42"),
+        ("++", i32::MAX, "2147483648"),
+        ("--", i32::MIN, "-2147483649"),
+    ] {
+        let text = format!("function f(x){{x{op};return x}}");
+        let args = [Value::integer(start)];
+        let out = run_ir(&text, 1, &args, 64);
+        assert_eq!(to_string(out.result.as_ref().unwrap()), expected);
+        let used = 64 - out.scratch.remaining;
+        for budget in 1..used {
+            let out = run_ir(&text, 1, &args, budget);
+            assert!(matches!(out.result, Err(InterpError::Internal(_))));
+            assert_eq!(u64::from(out.scratch.pc), budget);
+        }
+    }
+    let out = run_ir("function f(x){x++;return x}", 1, &[Value::string("41")], 64);
+    assert_eq!(to_string(out.result.as_ref().unwrap()), "42");
+    assert_eq!(out.scratch.numeric_slow_paths, 1);
+}
+
+#[test]
+fn adjacent_loads_keep_individual_budgets_and_tdz_pcs() {
+    let args = [Value::integer(40), Value::integer(2)];
+    let src = "function f(a,b){return a+b}";
+    let out = run_ir(src, 1, &args, 1);
+    assert!(matches!(out.result, Err(InterpError::Internal(_))));
+    assert_eq!(out.scratch.pc, 1);
+    assert_eq!(out.scratch.remaining, 0);
+    let out = run_ir(src, 1, &args, 4);
+    assert_eq!(to_string(out.result.as_ref().unwrap()), "42");
+    assert_eq!(out.scratch.remaining, 0);
+    for (expr, pc) in [("x+a", 0), ("a+x", 1)] {
+        let text = format!("function f(a){{return {expr};let x}}");
+        let out = run_ir(&text, 1, &args, 10);
+        assert!(matches!(out.result, Err(InterpError::Throw(_))));
+        assert_eq!(out.scratch.pc, pc);
+        assert_eq!(out.scratch.remaining, 9 - u64::from(pc));
+    }
+}
+
+#[test]
+fn numeric_conversion_preserves_negative_zero_and_only_coerces_once() {
+    let out = run_ir(
+        "function f(x){return 1/(+x)}",
+        1,
+        &[Value::number(-0.0)],
+        100,
+    );
+    assert_eq!(to_string(out.result.as_ref().unwrap()), "-Infinity");
+    assert_eq!(out.scratch.numeric_slow_paths, 0);
+    let out = run_ir("function f(x){return +x}", 1, &[Value::string("42")], 100);
+    assert_eq!(to_string(out.result.as_ref().unwrap()), "42");
+    assert_eq!(out.scratch.numeric_slow_paths, 1);
+    assert_eq!(
+        out.executed.iter().filter(|&&op| op == Opcode::Pos).count(),
+        1
+    );
+}
+
+#[test]
+fn inline_locals_skip_dispatch_but_immutable_writes_still_throw() {
+    let out = run_ir(
+        "function f(x){x=x+2; return x}",
+        1,
+        &[Value::integer(40)],
+        100,
+    );
+    assert_eq!(to_string(out.result.as_ref().unwrap()), "42");
+    assert!(!out
+        .executed
+        .iter()
+        .any(|op| matches!(op, Opcode::LdaLocal | Opcode::StaLocal | Opcode::Mov)));
+
+    let out = run_ir("function f(){const x=1; x=2}", 1, &[], 100);
+    assert!(matches!(out.result, Err(InterpError::Throw(_))));
+    assert_eq!(out.executed.last(), Some(&Opcode::StaLocal));
+}
+
+#[test]
 fn vm_exceptions_and_budget_exit_at_the_failing_pc() {
     let out = run_ir("1n + 2", 0, &[], 10);
     assert!(matches!(out.result, Err(InterpError::Throw(_))), "{out:?}");

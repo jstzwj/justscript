@@ -160,16 +160,27 @@ fn successful_native_call_in_finally_preserves_original_stack() {
 
 #[cfg(feature = "aot")]
 #[test]
-fn unsupported_aot_lowering_reports_the_instruction_span() {
+fn invalid_aot_lowering_reports_the_instruction_span() {
     let engine = Engine::new(EngineConfig {
         mode: ExecutionMode::Aot,
         ..EngineConfig::default()
     });
-    let outcome = engine.compile_aot("native.js", "1 + 2;\n/abc/;");
+    let mut script = engine
+        .compile_named("native.js", "1 + 2;\n/abc/;", ProgramKind::Script)
+        .unwrap();
+    let module = std::rc::Rc::get_mut(&mut script.bytecode).unwrap();
+    let ins = module
+        .main
+        .code
+        .iter_mut()
+        .find(|i| i.op == js_bytecode::Opcode::NewRegex)
+        .unwrap();
+    ins.b = 0; // Numeric constant instead of a regexp.
+    let outcome = engine.emit_object(&script);
     let Err(EngineError::Fault(error)) = outcome else {
         panic!("expected a lowering error")
     };
-    assert!(error.message.contains("NewRegex"), "{error}");
+    assert!(error.message.contains("invalid RegExp constant"), "{error}");
     assert!(error.message.contains("pc "), "{error}");
     assert_eq!(error.stack[0].function, "<main>");
     assert_eq!(

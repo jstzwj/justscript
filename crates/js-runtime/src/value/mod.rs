@@ -78,6 +78,7 @@ pub use generator::*;
 /// `Value` is intentionally a thin wrapper: it clones in O(1) (object handles
 /// are refcounted/GC-managed). Equality and type tests go through methods so
 /// that the NaN-boxing rewrite doesn't break call sites.
+#[repr(transparent)]
 #[derive(Clone)]
 pub struct Value {
     data: ValueData,
@@ -272,18 +273,31 @@ impl Default for Value {
     }
 }
 
+/// Stable primitive tags for the native register ABI. With repr(u8), each
+/// variant has the layout of a repr(C) struct with the tag as its first
+/// field. Only the payload of the active variant may be accessed.
+#[doc(hidden)]
+pub mod register {
+    pub const UNDEFINED: u8 = 0;
+    pub const NULL: u8 = 1;
+    pub const BOOLEAN: u8 = 2;
+    pub const INTEGER: u8 = 3;
+    pub const NUMBER: u8 = 4;
+}
+
 /// The concrete payload of a [`Value`].
 ///
 /// TODO(future): replace `Value { data: ValueData }` with a NaN-boxed `u64`.
+#[repr(u8)]
 #[derive(Clone, Debug)]
 pub enum ValueData {
-    Undefined,
-    Null,
-    Boolean(bool),
+    Undefined = register::UNDEFINED,
+    Null = register::NULL,
+    Boolean(bool) = register::BOOLEAN,
     /// A small integer. Kept separate from `Number` so the interpreter can
     /// skip floating-point math for the common case.
-    Integer(i32),
-    Number(f64),
+    Integer(i32) = register::INTEGER,
+    Number(f64) = register::NUMBER,
     String(JsString),
     Symbol(JsSymbol),
     /// 阶段 6:BigInt 本体移入 GC 堆(`JsBigInt` 是纯 String,无 GC 子引用),
@@ -335,6 +349,9 @@ pub struct JsFunction {
     /// from a later Script/Module. Identifies bytecode ONLY, never a module
     /// instance / realm / graph slot.
     pub code: crate::code::CodeId,
+    /// A live function or suspended generator keeps its defining code registered.
+    /// Native functions have no bytecode. The marker has no GC edges.
+    pub code_owner: Option<std::rc::Rc<()>>,
     pub id: u32,
     pub param_count: u16,
     /// `Rc` 共享给每次调用的 CallFrame(免每调用一次 Vec 深拷贝);
@@ -468,6 +485,7 @@ impl JsFunction {
             object,
             module_instance: None,
             code: crate::code::CodeId::NULL,
+            code_owner: None,
             id,
             param_count,
             upvalues: std::rc::Rc::new(Vec::new()),

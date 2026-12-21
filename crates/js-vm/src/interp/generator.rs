@@ -213,7 +213,7 @@ impl Interpreter {
                 .top()
                 .disposable_scopes
                 .pop()
-                .expect("DisposeResources outside a DisposableScope");
+                .ok_or_else(|| InterpError::Internal("missing disposable scope".into()))?;
             if scope.resources.is_empty() {
                 // No resources to dispose. A pending `throw` (e.g. a rejected
                 // async disposer that left its reason in `completion`) surfaces
@@ -1489,6 +1489,7 @@ impl Interpreter {
             // carry `None`.
             module_instance: f.module_instance,
             code: f.code,
+            code_owner: f.code_owner.clone(),
             func_index: id as u32,
             pc: 0,
             locals,

@@ -77,6 +77,7 @@ impl Interpreter {
         value.object.borrow_mut().set_function_realm(Some(self.realm_id));
         value.module_instance = module_instance;
         value.code = code_id;
+        value.code_owner = self.persistent.borrow().code_owner(code_id);
         value.upvalues = std::rc::Rc::new(upvalues);
         value.is_generator = function.is_generator;
         value.generator_default_proto = if function.is_generator {

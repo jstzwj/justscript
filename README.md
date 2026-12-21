@@ -28,9 +28,17 @@ target/debug/justscript run target/example.js --mode interpret
 ```
 
 In interpreter and JIT modes, `eval` and `run` print the script completion value in the engine's debug
-format, here `Integer(42)`. The CLI parses files as classic scripts, including
-files with an `.mjs` extension. For ES modules use `Engine::run_module` with a
-`FileModuleLoader` or `MemoryModuleLoader`. See [module loading](docs/module-runtime.md).
+format, here `Integer(42)`. By default, files use the classic script grammar even
+with an `.mjs` extension. Pass `run --module` to load a module graph.
+
+```bash
+echo 'export let n=41; export function inc(){n++}' > target/dep.mjs
+echo 'import {inc} from "./dep.mjs"; inc(); (await import("./dep.mjs")).n' > target/main.mjs
+target/debug/justscript run --module target/main.mjs
+```
+
+This prints `Integer(42)`. The CLI uses the filesystem loader. Hosts can
+also use `Engine::run_module` with a [custom loader](docs/module-runtime.md).
 
 ## Interactive use
 
@@ -86,6 +94,11 @@ slow path for the string argument. The script itself enters native code once.
 For each ordinary call the VM resolves the target and prepares its arguments.
 Generated code resumes after the call, including when the callee ran in the
 interpreter.
+
+JIT and linked AOT share [native register access](docs/cranelift.md#native-register-access).
+Numeric operations can read and write VM registers directly. A failed guard
+hands just the current operation to the VM, preserving the original bytecode
+location and step budget.
 
 With `--mode jit`, `run`, `eval` and `repl` try to compile each script entry
 immediately. Ordinary and async functions compile on call 16 by default.
@@ -183,16 +196,23 @@ target/answer
 The compiler reports the target triple and output path on stderr. Only the
 linked [host](crates/js-engine/examples/aot_host.rs) runs the script and prints
 `Integer(42)`. The object contains the source text for diagnostics and requires
-the matching JustScript runtime. Each object can contain a classic script
-and multiple functions, including recursive functions and object methods.
-Object and array literals, property access, indexed writes, method calls,
-classes with private members, calls with spread arguments, closures,
-`try`/`catch`/`finally`, sync and async iteration, generators and async
-functions are supported. Every body must fit
-the [opcode coverage](docs/cranelift.md#opcode-coverage). Unsupported
-operations fail compilation. Regenerate older objects for bytecode format
-20 with the matching runtime. See the [AOT guide](docs/aot.md)
-for the Rust API, linking requirements and limitations.
+the matching JustScript runtime. Objects can contain a script or a JavaScript module graph.
+All 171 [register opcodes](docs/cranelift.md#opcode-coverage) have lowering
+rules. Runtime helpers implement operations such as RegExp literals, tagged
+templates, direct eval and resource disposal. Rebuild older objects for
+the `justscript_runtime_v5` ABI, including the host executable.
+
+To package the module files from the quick start, run
+
+```bash
+target/debug/justscript --mode aot run --module target/main.mjs -o target/main.o
+scripts/link-aot.sh target/main.o target/module-host
+target/module-host --stats
+```
+
+The loader bundles JavaScript dependencies it can discover at compile time.
+A computed import can only load a module already in the package.
+See the [AOT guide](docs/aot.md) for the API and limitations.
 
 ### Check recursive calls
 
@@ -289,5 +309,27 @@ The [five Test262 profiles](docs/test262-conformance.md) separate front-end
 results from runtime execution. The full command compares the interpreter and
 JIT with a pinned interpreter baseline. AOT coverage comes from explicitly
 linked scripts in the [release report](docs/release-checks.md).
+
+## Long-running engines
+
+The engine reclaims unused bytecode and JIT artifacts between batches of
+executions. To keep a returned JS value alive across collections, wrap it
+in `js_engine::RootedValue` before running more code. The [memory guide](docs/memory.md)
+explains host roots, automatic maintenance, `Engine::collect_garbage()` and
+`Engine::memory_stats()`. JIT counters cover retained code.
+
+## Performance measurements
+
+```bash
+cargo build --locked --release -p js-cli --features jit,aot
+scripts/bench-backends.py --samples 15
+scripts/bench-repl.py --counts 1000 8000
+```
+
+The [benchmark](scripts/bench-backends.py) checks each result and measures
+end-to-end CLI latency in interpreter and first-call JIT modes. Pass
+`--baseline /path/to/previous/justscript` to interleave two builds.
+See [M17 native execution measurements](docs/native-registers.md) and
+[M16 memory measurements](docs/memory.md#measurements) for the workloads and limitations.
 
 [Cranelift]: https://github.com/bytecodealliance/wasmtime/tree/main/cranelift

@@ -7,7 +7,7 @@ use crate::{
 use js_bytecode::{BytecodeModule, Opcode};
 use js_codegen::{JitCompiler, JitError, JitModule, LowerError};
 use js_runtime::code::CodeId;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::rc::Rc;
 
 /// Reasons for interpreting an entire invocation, decided before its first PC.
@@ -15,7 +15,6 @@ use std::rc::Rc;
 pub enum JitFallback {
     Cold,
     Unsupported { opcode: Opcode, pc: usize },
-    Module,
 }
 
 /// Cumulative counters for one immutable bytecode function in this engine.
@@ -58,7 +57,7 @@ impl Function {
 #[derive(Default)]
 pub(crate) struct JitCache {
     compiler: Option<JitCompiler>,
-    indices: HashMap<(CodeId, usize), usize>,
+    indices: FxHashMap<(CodeId, usize), usize>,
     functions: Vec<Function>,
 }
 
@@ -77,13 +76,30 @@ impl PersistentVmState {
 }
 
 impl JitCache {
+    pub(crate) fn compiled_count(&self) -> usize {
+        self.functions
+            .iter()
+            .filter(|f| matches!(f.compiled, Some(Ok(_))))
+            .count()
+    }
+
+    // Slots can move only outside dispatch. A surviving function keeps
+    // its heat, machine code and property cache.
+    pub(crate) fn retain_code(&mut self, live: impl Fn(CodeId) -> bool) {
+        self.functions.retain(|f| live(f.stats.code_id));
+        self.indices.clear();
+        for (index, f) in self.functions.iter().enumerate() {
+            self.indices
+                .insert((f.stats.code_id, f.stats.function_index), index);
+        }
+    }
+
     pub(crate) fn select(
         &mut self,
         module: &BytecodeModule,
         code: CodeId,
         index: usize,
         threshold: u64,
-        special: Option<JitFallback>,
     ) -> Result<Option<(usize, Rc<JitModule>)>, InterpError> {
         debug_assert!(!code.is_null());
         let slot = *self.indices.entry((code, index)).or_insert_with(|| {
@@ -115,10 +131,6 @@ impl JitCache {
         });
         let f = &mut self.functions[slot];
         f.stats.calls += 1;
-        if let Some(reason) = special {
-            f.fallback(reason);
-            return Ok(None);
-        }
         // Calls and construction share the body. new.target and this
         // are properties of the invocation, never of the cached code.
         f.stats.heat += 1;
@@ -142,7 +154,10 @@ impl JitCache {
             });
         }
         match f.compiled.as_ref().unwrap() {
-            Ok(executable) => Ok(Some((slot, Rc::clone(executable)))),
+            Ok(executable) => {
+                f.stats.native_entries += 1;
+                Ok(Some((slot, Rc::clone(executable))))
+            }
             Err(reason) => {
                 f.fallback(*reason);
                 Ok(None)
@@ -158,10 +173,6 @@ impl JitCache {
 
     pub(crate) fn properties(&mut self, slot: usize) -> &mut PropertyCache {
         &mut self.functions[slot].properties
-    }
-
-    pub(crate) fn entered(&mut self, slot: usize) {
-        self.functions[slot].stats.native_entries += 1;
     }
 
     pub(crate) fn record_slow_paths(&mut self, slot: usize, count: u64) {

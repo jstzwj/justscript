@@ -222,24 +222,55 @@ fn require_quantifiable(kind: Option<GroupKind>, unicode: bool) -> Result<(), &'
 /// char). The name is an ECMAScript identifier: first char ID_Start, the rest
 /// ID_Continue, terminated by `>`. Returns `(end_after_gt, name)`.
 fn read_group_name(chars: &[char], start: usize) -> Option<(usize, String)> {
-    let first = *chars.get(start)?;
-    // The lexer's identifier classifier (not the bare Unicode tables) treats
-    // `_` and `$` as identifier start/continue, matching ECMAScript
-    // RegExpIdentifierName.
-    if !js_lexer::lexer::is_id_start(first) {
-        return None;
-    }
-    let mut end = start + 1;
-    while let Some(&c) = chars.get(end) {
-        if c == '>' {
-            return Some((end + 1, chars[start..end].iter().collect()));
-        }
-        if !js_lexer::lexer::is_id_continue(c) {
+    let mut name = String::new();
+    let mut pos = start;
+    loop {
+        let c = match *chars.get(pos)? {
+            '>' => return (!name.is_empty()).then_some((pos + 1, name)),
+            '\\' if chars.get(pos + 1) == Some(&'u') => {
+                pos += 2;
+                let end = unicode_escape(chars, pos).ok()?;
+                let braced = chars[pos] == '{';
+                let hex = |digits: &[char]| {
+                    digits
+                        .iter()
+                        .try_fold(0u32, |v, c| v.checked_mul(16)?.checked_add(c.to_digit(16)?))
+                };
+                let mut code = if braced {
+                    hex(&chars[pos + 1..end - 1])?
+                } else {
+                    hex(&chars[pos..end])?
+                };
+                pos = end;
+                // Group names always use UnicodeMode, even without /u.
+                if !braced && (0xd800..=0xdbff).contains(&code) {
+                    if chars.get(pos..pos + 2)? != ['\\', 'u'] {
+                        return None;
+                    }
+                    let low = hex(chars.get(pos + 2..pos + 6)?)?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return None;
+                    }
+                    code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                    pos += 6;
+                }
+                char::from_u32(code)?
+            }
+            c => {
+                pos += 1;
+                c
+            }
+        };
+        let valid = if name.is_empty() {
+            js_lexer::lexer::is_id_start(c)
+        } else {
+            js_lexer::lexer::is_id_continue(c)
+        };
+        if !valid {
             return None;
         }
-        end += 1;
+        name.push(c);
     }
-    None
 }
 
 fn group_prefix(chars: &[char], pos: usize) -> Result<(GroupKind, usize), &'static str> {
@@ -809,6 +840,33 @@ mod tests {
         }
         for pattern in ["(?-:a)", "(?ii:a)", "(?i-ii:a)", "(?i-i:a)", "(?g:a)"] {
             assert!(validate_pattern(pattern, "").is_err(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn decodes_capture_identifiers_before_comparing_them() {
+        for flags in ["", "u", "v"] {
+            for pattern in [
+                r"(?<\u0061>b)\k<a>",
+                r"(?<𝑓>a)\k<\ud835\udc53>",
+                r"(?<\u{1D453}>a)\k<𝑓>",
+            ] {
+                assert!(
+                    validate_pattern(pattern, flags).is_ok(),
+                    "{pattern}/{flags}"
+                );
+            }
+            for pattern in [
+                r"(?<a>a)(?<\u0061>b)",
+                r"(?<\ud800>a)",
+                r"(?<\u{110000}>a)",
+                r"(?<\u0030>a)",
+            ] {
+                assert!(
+                    validate_pattern(pattern, flags).is_err(),
+                    "{pattern}/{flags}"
+                );
+            }
         }
     }
 

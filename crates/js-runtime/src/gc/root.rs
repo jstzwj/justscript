@@ -10,9 +10,49 @@
 
 use crate::value::Value;
 use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 thread_local! {
+    // Host handles can be dropped in arbitrary order, independently of the
+    // stack used by the VM. Sweep weak entries during root enumeration.
+    static HOST_ROOTS: RefCell<Vec<Weak<Value>>> = const { RefCell::new(Vec::new()) };
     pub(crate) static ROOT_STACK: RefCell<Vec<Value>> = RefCell::new(Vec::new());
+}
+
+/// A host-owned JS value that survives GC between engine calls on this thread.
+/// Clones share the registration. Dropping the last handle releases the root.
+#[derive(Clone)]
+pub struct RootedValue(Rc<Value>);
+
+impl RootedValue {
+    pub fn new(value: Value) -> Self {
+        let root = Rc::new(value);
+        HOST_ROOTS.with(|roots| {
+            let mut roots = roots.borrow_mut();
+            if roots.len() == roots.capacity() {
+                roots.retain(|weak| weak.strong_count() != 0);
+            }
+            roots.push(Rc::downgrade(&root));
+        });
+        Self(root)
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.0
+    }
+}
+
+pub(crate) fn trace_host_roots(visitor: &mut dyn super::Visitor) {
+    HOST_ROOTS.with(|roots| {
+        roots.borrow_mut().retain(|weak| {
+            if let Some(value) = weak.upgrade() {
+                visitor.visit_value(&value);
+                true
+            } else {
+                false
+            }
+        });
+    });
 }
 
 /// 压入一个临时根。

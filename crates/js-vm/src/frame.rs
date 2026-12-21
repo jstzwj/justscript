@@ -67,7 +67,7 @@ pub(crate) enum NativeAction {
     #[cfg(feature = "jit")]
     ResumeJit(usize, Rc<js_codegen::JitModule>),
     #[cfg(feature = "aot")]
-    Linked { fresh: bool },
+    Linked { slot: usize, fresh: bool },
 }
 
 pub struct CallFrame {
@@ -244,6 +244,15 @@ impl CallFrame {
     /// 压栈前用 `build_locals`/`with_locals` 覆盖，预分配的 Shared cell
     /// 从未被读就被丢弃（每 slot 一次白费的 Gc 分配）。
     pub fn for_module(graph_slot: Option<usize>, func_index: usize, span: Span) -> CallFrame {
+        Self::with_upvalues(graph_slot, func_index, span, Rc::new(Vec::new()))
+    }
+
+    pub(crate) fn with_upvalues(
+        graph_slot: Option<usize>,
+        func_index: usize,
+        span: Span,
+        upvalues: Rc<Vec<Cell>>,
+    ) -> CallFrame {
         CallFrame {
             realm_id: None,
             graph_slot,
@@ -255,7 +264,7 @@ impl CallFrame {
             native_action: None,
             locals: Vec::new(),
             arguments: Vec::new(),
-            upvalues: std::rc::Rc::new(Vec::new()),
+            upvalues,
             dynamic_environment: None,
             outer_dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
@@ -320,6 +329,14 @@ impl CallFrame {
         match &self.code_source {
             FrameCodeSource::Stored { module, .. } => Some(&**module),
             FrameCodeSource::ModuleGraph => None,
+        }
+    }
+
+    /// A call within the same module can share the frame's existing handle.
+    pub(crate) fn share_code(&self, id: CodeId) -> Option<Rc<BytecodeModule>> {
+        match &self.code_source {
+            FrameCodeSource::Stored { code, module } if *code == id => Some(module.clone()),
+            _ => None,
         }
     }
 

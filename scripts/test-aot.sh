@@ -5,7 +5,7 @@ set -euo pipefail
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cargo build --locked -p js-cli --features aot
+cargo build --locked -p js-cli --features jit,aot
 cli="${CARGO_TARGET_DIR:-target}/debug/justscript"
 
 link_script() {
@@ -63,4 +63,33 @@ if "$work/host" --max-steps 5 > "$work/stdout" 2> "$work/stderr"; then
     exit 1
 fi
 grep -F 'step budget exceeded' "$work/stderr"
+
+# ES modules are bundled in graph order. Remove every JS source before
+# linking to ensure import.meta, live bindings and TLA use the object image.
+echo 'import "./dep.mjs"; export const flag=true' > "$work/cycle.mjs"
+echo 'import "./cycle.mjs"; export let n=40; export function inc(){n++}' > "$work/dep.mjs"
+echo 'import {n} from "./dep.mjs"; export const value=n' > "$work/extra.mjs"
+cat > "$work/main.mjs" <<'JS'
+import {n, inc} from 'dep.mjs';
+const meta=import.meta;
+inc();
+const ns=await import('./dep.mjs');
+const {value}=await import('./extra.mjs');
+ns.inc();
+if (meta !== import.meta || n !== ns.n || value !== 41) throw 0;
+n
+JS
+for mode in interpret jit; do
+    test "$("$cli" --mode "$mode" --jit-threshold 1 run --module "$work/main.mjs")" = 'Integer(42)'
+done
+if "$cli" --mode aot run --module "$work/main.mjs" -o "$work/dep.mjs" 2>"$work/error"; then
+    echo "AOT overwrote an imported module" >&2
+    exit 1
+fi
+grep -F 'overwrite' "$work/error"
+"$cli" --mode aot run --module "$work/main.mjs" -o "$work/script.o"
+rm "$work/cycle.mjs" "$work/main.mjs" "$work/dep.mjs" "$work/extra.mjs"
+scripts/link-aot.sh "$work/script.o" "$work/host"
+test "$("$work/host" --stats 2>"$work/entries")" = 'Integer(42)'
+grep -F 'aot native entries: [1, 1, 2, 1, 1]' "$work/entries"
 echo 'AOT link and execution checks passed'

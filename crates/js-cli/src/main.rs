@@ -53,8 +53,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run or compile a classic JavaScript file (Script goal).
-    Run { path: String },
+    /// Run or compile a JavaScript file.
+    Run {
+        path: String,
+        /// Use the Module goal and resolve imports relative to this file.
+        #[arg(long)]
+        module: bool,
+    },
     /// Evaluate or compile a source string.
     Eval { source: String },
     /// Evaluate successive inputs in one engine until EOF.
@@ -116,7 +121,14 @@ fn main() {
     }
     let mut engine = Engine::new(config);
     let result: Result<(), Box<dyn std::error::Error>> = match cli.cmd {
-        Cmd::Run { path } => {
+        Cmd::Run { path, module: true } => engine
+            .run_module(&path, &js_engine::FileModuleLoader)
+            .map(|result| println!("{:?}", result.value))
+            .map_err(Into::into),
+        Cmd::Run {
+            path,
+            module: false,
+        } => {
             let src = match std::fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(e) => {
