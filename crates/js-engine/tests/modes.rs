@@ -245,6 +245,16 @@ fn linked_script_matches_both_vm_modes() {
         serde_json::from_str(&std::env::var("EXPECTED_ENTRIES").unwrap()).unwrap();
     let expected_ic: Option<[u64; 5]> =
         serde_json::from_str(&std::env::var("EXPECTED_IC").unwrap()).unwrap();
+    let check_site = |ic: js_engine::CallIcStats| {
+        if case.starts_with("site-") {
+            assert!(ic.hits > 0 && ic.fills > 0, "{case}: {ic:?}");
+            assert_eq!(
+                ic.leaf_calls > 0,
+                matches!(case.as_str(), "site-fixed" | "site-poly" | "site-coercion"),
+                "{case}: {ic:?}"
+            );
+        }
+    };
     let mut jit_ic = vec![js_engine::PropertyIcStats::default(); counts.len()];
     let mut traces = Vec::new();
     for mode in [
@@ -279,6 +289,7 @@ fn linked_script_matches_both_vm_modes() {
             // same workspace for the host, kept alive throughout the call.
             let (result, stats) = unsafe { engine.run_linked_profiled(justscript_entry) };
             assert_eq!(stats.entries, counts, "AOT: {src}");
+            check_site(stats.call_ic[0]);
             assert_eq!(stats.property_ic, jit_ic, "AOT and JIT probes: {src}");
             if let Some(expected) = expected_ic {
                 let mut totals = [0; 5];
@@ -315,6 +326,9 @@ fn linked_script_matches_both_vm_modes() {
                     "{f:?}"
                 );
                 entries[f.function_index] = f.native_entries;
+                if f.function_index == 0 {
+                    check_site(f.call_ic);
+                }
                 jit_ic[f.function_index] = f.property_ic;
             }
             assert_eq!(entries, counts, "JIT: {src}");

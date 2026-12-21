@@ -2902,8 +2902,11 @@ impl Interpreter {
 
     // Recycle one call's storage per interpreter. Cap capacities so an
     // unusually wide function cannot determine the working set indefinitely.
-    fn discard_frame(&mut self) {
-        let mut frame = self.pop_frame().expect("discarding an active frame");
+    pub(super) fn discard_frame(&mut self) {
+        // Recycle in place before dropping the frame. Moving the full frame
+        // out of the vector just to discard it is costly on short calls.
+        self.step_epoch = self.step_epoch.wrapping_add(1);
+        let frame = self.frames.last_mut().expect("discarding an active frame");
         fn recycle<T>(spare: &mut Vec<T>, buffer: &mut Vec<T>) {
             if buffer.capacity() > spare.capacity() && buffer.capacity() <= 256 {
                 buffer.clear();
@@ -2913,6 +2916,7 @@ impl Interpreter {
         recycle(&mut self.spare_arguments, &mut frame.arguments);
         recycle(&mut self.spare_locals, &mut frame.locals);
         recycle(&mut self.spare_registers, &mut frame.registers);
+        self.frames.truncate(self.frames.len() - 1);
     }
 
     #[inline]
@@ -2999,6 +3003,19 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         ret: Value,
     ) -> Result<Step, InterpError> {
+        if self.frames.len() > 1 {
+            let f = self.frames.last().unwrap();
+            if !f.is_construct
+                && f.generator.is_none()
+                && f.async_promise.is_none()
+                && matches!(f.return_action, ReturnAction::Deliver)
+            {
+                let dst = f.ret_dst;
+                self.discard_frame();
+                self.deliver_caller_value(dst, ret);
+                return Ok(Step::More);
+            }
+        }
         let (
             was_construct,
             was_derived_construct,

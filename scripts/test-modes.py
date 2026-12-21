@@ -488,6 +488,27 @@ RESOURCES = {
 }
 
 # load hits, store hits, dense hits (subset), misses, fills
+CALL_SITES = {
+    "site-fixed": ("function add(a,b){return a+b}let n=0;for(let i=0;i<21;i++)n=add(n,2);n",
+                   "number:42", -1, [1, 21]),
+    "site-coercion": ("var hits=0;function add(a,b){return a+b}"
+                      "let obj={valueOf(){hits++;return 13}},n=0;"
+                      "for(let i=0;i<10;i++)n+=add(i===7?obj:1,2);n", "number:42", 1, [1, 10, 1]),
+    "site-method": ("function get(){return this.x}let a={x:1,get},b={x:2,get},n=0;"
+                    "for(let i=0;i<28;i++)n+=(i&1?a:b).get();n", "number:42", -1, [1, 28]),
+    "site-closures": ("function make(x){return y=>x+y}let a=make(1),b=make(2),n=0;"
+                      "for(let i=0;i<28;i++)n=(i&1?a:b)(n);n", "number:42", -1, [1, 2, 28]),
+    "site-poly": ("function a(x){return x+1}function b(x){return x-1}let n=42;"
+                  "for(let i=0;i<30;i++)n=(i&1?a:b)(n);n", "number:42", -1, [1, 15, 15]),
+    "site-throw": ("var hits=0;function f(x){try{if(x===9)throw x;return x}finally{hits++}}"
+                   "let n=0;for(let i=0;i<10;i++){try{n+=f(i)}catch(e){n+=e-3}}n",
+                   "number:42", 10, [1, 10]),
+    "site-rest": ("function sum(x,...xs){return x+xs[0]}let n=0;"
+                  "for(let i=0;i<7;i++)n+=sum(2,4);n", "number:42", -1, [1, 7]),
+    "site-arguments": ("function f(x){arguments[0]++;return x+arguments.length}let n=0;"
+                       "for(let i=0;i<7;i++)n+=f(3,9);n", "number:42", -1, [1, 7]),
+}
+
 IC = {
     "class-ic": [2, 0, 0, 6, 1],
     "yield-ic": [2, 0, 0, 1, 1],
@@ -508,6 +529,7 @@ def main():
     args = parser.parse_args()
     cases = {name: (*row, [1]) for name, row in CASES.items()}
     cases.update(CALLS)
+    cases.update(CALL_SITES)
     cases.update(PROPERTIES)
     cases.update(UNWIND)
     cases.update(RESUMPTION)

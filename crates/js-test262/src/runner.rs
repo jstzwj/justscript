@@ -323,6 +323,14 @@ pub struct JitCounts {
     pub ic_misses: u64,
     #[serde(default)]
     pub ic_fills: u64,
+    #[serde(default)]
+    pub call_ic_hits: u64,
+    #[serde(default)]
+    pub call_ic_misses: u64,
+    #[serde(default)]
+    pub call_ic_fills: u64,
+    #[serde(default)]
+    pub leaf_calls: u64,
 }
 
 impl JitCounts {
@@ -340,6 +348,10 @@ impl JitCounts {
                 counts.ic_dense_hits += f.property_ic.dense_hits;
                 counts.ic_misses += f.property_ic.misses;
                 counts.ic_fills += f.property_ic.fills;
+                counts.call_ic_hits += f.call_ic.hits;
+                counts.call_ic_misses += f.call_ic.misses;
+                counts.call_ic_fills += f.call_ic.fills;
+                counts.leaf_calls += f.call_ic.leaf_calls;
             }
             return Some(counts);
         }

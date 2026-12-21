@@ -45,8 +45,8 @@ variants. Only architectures built into Cranelift are available.
 
 ## JIT execution
 
-With `js-engine/jit` and `ExecutionMode::Jit`, the VM prepares the same
-frame and bindings it uses for interpretation. The [call path](../crates/js-vm/src/interp/call.rs)
+With `js-engine/jit` and `ExecutionMode::Jit`, the general entry path prepares
+the same frame and bindings as the interpreter. The [call path](../crates/js-vm/src/interp/call.rs)
 marks a fresh frame for selection. The [dispatcher](../crates/js-vm/src/interp/dispatch.rs)
 consumes that request before fetching the first opcode. A loop targeting PC zero
 cannot select the frame a second time.
@@ -76,9 +76,10 @@ no JS values. Shape identity tokens are compared as integers.
   entry. A callback can compile or invoke more functions in the same cache.
   Executable pages are released when the last owner drops. There is no
   eviction policy yet.
-- A successful return uses the existing `complete_return` path, including
-  callback return slots and top-level job draining. Errors propagate through
-  the normal JS exception or engine fault path.
+- Ordinary returns deliver a value to the caller's destination. The
+  `complete_return` path also handles callback slots, construction, async
+  completion and top-level job draining. Errors propagate through the normal
+  JS exception or engine fault path.
 
 ### Observing execution
 
@@ -97,6 +98,7 @@ operations.
 | `interpreted_calls`, `fallbacks` | Entire invocations handled by the interpreter and counts by reason |
 | `numeric_slow_paths` | Non-number probes handled by a single VM operation inside native code |
 | `property_ic` | Property loads, stores and cache misses by function, described below |
+| `call_ic` | Probes, installations and numeric leaf calls originating in this function. See [call-site counters](#call-site-counters). |
 
 ## Property inline caches
 
@@ -274,16 +276,78 @@ a call or an allocating group, [suspension targets](#suspension-and-resumption)
 and [unwind targets](#exception-handling). Other entry PCs fault. The VM uses the original receiver for `CallMethod`, including inherited methods.
 Generated code charges the call once and returns status `5` with the call site in `Scratch.pc`.
 The [adapter](../crates/js-vm/src/interp/native.rs) saves the next PC and
-the selected code on the caller's VM frame. Its native scope ends before
-[ordinary dispatch](../crates/js-vm/src/interp/call.rs) resolves the callee
-from the register file and passes the staged arguments.
+selected code on the caller frame. The native scope ends before resolving
+the callee. A single iterative loop can then run the callee's native entry
+and resume the caller, without another visit to the general dispatcher.
+Each segment still enters through the host ABI. The generated object and
+`justscript_runtime_v5` calling convention are unchanged.
 
-Each callee can run native code, interpreted code or a builtin. Normal return
-writes the destination register before the caller resumes. A throw unwinds
-through the same VM frames as an interpreted call, preserving the source
-locations of suspended callers. Ordinary JS recursion uses the VM depth
-limit and needs no nested machine stack for each JS frame. The dispatch
-work remains part of every call, including calls between two native bodies.
+### Call-site caches
+
+For fixed-argument `Call` and `CallMethod`, the [fast path](../crates/js-vm/src/interp/native/direct.rs)
+checks the current callable, realm, code and module instance. A
+[site](../crates/js-vm/src/call_ic.rs) belongs to a caller body and bytecode
+PC. It holds at most four distinct compiled bodies. A fifth body uses
+[ordinary dispatch](../crates/js-vm/src/interp/call.rs) and leaves those
+four available. Cold JIT targets go through tier selection, so the compilation
+threshold and the first native entry have their usual meaning.
+
+- A hit identifies code by `CodeId` and function index. The VM reads the
+  current closure, captures, method receiver and home object for this call.
+  A property read can still change the target or throw before this step.
+- A cache entry contains a slot and preparation flags. It retains no JS
+  values or machine code pointers. The JIT takes an owning reference for
+  immediate execution. Between-run compaction clears slot mappings and keeps
+  counters for surviving code. AOT slots live in the current linked table.
+- For simple parameters the VM can copy the values from the caller's
+  registers straight into locals. Rest, forwarded arguments and an
+  `arguments` object keep the full argument vector. An initialized inline
+  `this` binding can satisfy the existing `LdaThis` request directly.
+- Bound functions, proxies, builtins, constructors, generators, async
+  functions, spread and direct eval use general dispatch. The same applies
+  across modules or realms, to sloppy receiver boxing and to methods on
+  function objects, which may need static initializer setup.
+
+Ordinary calls retain full VM frames for roots, stack traces and unwinding.
+A recursive call does not nest a machine stack frame. Return writes the
+destination register before resumption. An internal transfer consumes the
+usual dispatch polling tick. The loop stops at a GC boundary, a suspension,
+an exception, or the frame that entered this step. A reentrant host callback
+can therefore drive its own JS work without resuming an outer caller.
+
+### Compact numeric frames
+
+On installation the cache checks for a straight-line prefix ending in
+`Return` within eight instructions. The limit is four parameters and
+eight registers. Every input must be a numeric literal, a parameter or a
+register already proven numeric. Only moves, numeric conversions and simple
+arithmetic are allowed. There are no nested calls, handlers, object access
+or writes to bindings. The check also excludes functions that need argument
+storage, a function name binding or an eval environment.
+
+On every invocation the VM checks exact arity, Number arguments, depth,
+polling distance and enough remaining steps for the entire prefix. The
+callee then uses the same compiled body with initialized local register
+storage and borrows the rooted caller arguments. A failed guard uses a full
+frame so a conversion can invoke JS and a short budget reports the exact
+failing instruction. Both entries charge the same bytecode steps.
+
+### Call-site counters
+
+`JitStats.call_ic` and `AotStats.call_ic` attribute activity to the caller.
+The callee still counts one native entry for every activation.
+
+| Rust field | CLI and host field | Meaning |
+| --- | --- | --- |
+| `hits` | `call_ic_hits` | An installed target ran directly |
+| `misses` | `call_ic_misses` | An eligible probe had no match, including cold and fifth targets |
+| `fills` | `call_ic_fills` | A miss installed a compiled target and ran it immediately |
+| `leaf_calls` | `leaf_calls` | A direct transfer completed with a compact numeric frame |
+
+Direct transfers equal hits plus fills. The miss count includes fills.
+Calls excluded before probing, including calls at a polling boundary,
+contribute no probe. See the [regression tests](../crates/js-engine/tests/call_sites.rs)
+and [measurements](native-calls.md).
 
 ## Classes and construction
 
@@ -420,7 +484,9 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   Rust helper panics are caught at the C boundary in unwind
   builds. The host retains the original exception and uses `pc + 1` for the
   interpreter's stack convention. The caller routes the outcome before
-  polling the GC. A failure never restarts the function.
+  polling the GC. A failure after an observable effect never restarts the
+  function. A refused compact numeric frame can retry with the original
+  arguments and budget because it can have no observable effects.
 - Every native instruction publishes its PC and decrements the shared
   budget before effects. A zero balance exits immediately. For VM operations,
   `step` charges the current instruction, so the adapter credits that step
@@ -433,7 +499,8 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   covers registers, locals and completion records. Helpers can reenter JS.
   They reacquire the top frame after a callback and check depth and next PC.
   Ordinary calls expose rooted, suspended callers to the usual GC polls.
-  Native returns request a poll at the next outer dispatch boundary.
+  Pure native returns advance the normal countdown. Returns after VM work
+  request a poll at the next outer dispatch boundary.
   In the outermost dispatch, object, array and closure allocation advances the GC
   countdown. The result is rooted in a register before the generated code
   yields. After a poll the caller resumes at the following PC. Other native

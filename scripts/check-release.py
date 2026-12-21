@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-BASE = "61a89e5be569309cb433faf74c0402643d7df91b"
+BASE = "cc88e8c438883a271b9321532278690823df1908"
 REVISION = Path("test262-revision.txt").read_text().strip()
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
 CLI = TARGET / "debug/justscript"
@@ -90,6 +90,11 @@ def local_checks(folder, quick):
                                  "eval", 'function add(a,b){return a+b} add("4",2); add(40,2)')
             require(stdout == "Integer(42)\n" and "native=2 interpreted=0 numeric_slow_paths=1" in stderr
                     and "<main> calls=1 compile_attempts=1 native=1 interpreted=0" in stderr, f"JIT counters missing in {stderr}")
+            stdout, stderr = cli("--mode", "jit", "--jit-threshold", "1", "--jit-stats",
+                                 "eval", "function add(a,b){return a+b}let n=0;for(let i=0;i<21;i++)n=add(n,2);n")
+            require(stdout == "Integer(42)\n" and re.search(
+                    r"call_ic_hits=[1-9]\d* call_ic_misses=\d+ call_ic_fills=1 leaf_calls=[1-9]", stderr),
+                    f"Unexpected call cache counts in {stderr}")
             stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
                                  "var o={x:40}; for(let i=0;i<2;i++)o.x=o.x+1; o.x")
             require(stdout == "Integer(42)\n" and
@@ -127,10 +132,15 @@ def summarize(path, backend, total):
                 f"Missing JIT data in {path}")
         stats["jit"] = {k: sum(r[k] for r in counters) for k in
                         ("native_entries", "interpreted_calls", "numeric_slow_paths", "compilation_attempts",
-                         "ic_load_hits", "ic_store_hits", "ic_dense_hits", "ic_misses", "ic_fills")}
+                         "ic_load_hits", "ic_store_hits", "ic_dense_hits", "ic_misses", "ic_fills",
+                         "call_ic_hits", "call_ic_misses", "call_ic_fills", "leaf_calls")}
         stats["jit"]["variants_with_native_entry"] = sum(r["native_entries"] > 0 for r in counters)
         stats["jit"]["variants_with_ic_hit"] = sum(
             r["ic_load_hits"] + r["ic_store_hits"] > 0 for r in counters)
+        stats["jit"]["variants_with_call_ic_hit"] = sum(r["call_ic_hits"] > 0 for r in counters)
+        require(all(r["leaf_calls"] <= r["call_ic_hits"] + r["call_ic_fills"] <= r["native_entries"]
+                    and r["call_ic_fills"] <= r["call_ic_misses"] for r in counters),
+                f"Inconsistent call-site counters in {path}")
         require(stats["jit"]["native_entries"] > 0, f"No native code ran in {path}")
     # Fingerprint statuses by normalized path and variant, independent of the
     # checkout location and worker completion order.

@@ -21,6 +21,7 @@ struct FrameHost<'a> {
     vm: &'a mut Interpreter,
     modules: &'a BytecodeGraph<'a>,
     error: Option<InterpError>,
+    ran_vm: bool,
     #[cfg(any(feature = "jit", feature = "aot"))]
     action: Option<&'a NativeAction>,
     #[cfg(all(test, feature = "native-tests"))]
@@ -32,6 +33,7 @@ impl Host for FrameHost<'_> {
         &mut self.vm.top().registers
     }
 
+    #[inline(always)]
     fn try_load_local(&mut self, dst: usize, slot: usize) -> bool {
         let frame = self.vm.top();
         let Some(value) = frame.locals[slot].get_inline() else {
@@ -41,6 +43,7 @@ impl Host for FrameHost<'_> {
         true
     }
 
+    #[inline(always)]
     fn try_update_local(&mut self, dst: usize, slot: usize, increment: bool) -> bool {
         let frame = self.vm.top();
         let local = &frame.locals[slot];
@@ -60,6 +63,7 @@ impl Host for FrameHost<'_> {
         true
     }
 
+    #[inline(always)]
     fn try_store_local(&mut self, slot: usize, src: usize) -> bool {
         let frame = self.vm.top();
         frame.locals[slot].set_inline_mutable(frame.registers[src].clone())
@@ -100,6 +104,20 @@ impl Host for FrameHost<'_> {
 
     fn execute(&mut self, pc: u32, remaining: &mut u64) -> Status {
         let depth = self.vm.frames.len();
+        // LdaThis uses the existing Execute request, so older v5 objects
+        // also benefit. Only an initialized, unshared binding may skip step.
+        let frame = self.vm.top();
+        if let Some(module) = frame.stored_module() {
+            let ins = func_ref(module, frame.func_index).code[pc as usize];
+            if ins.op == Opcode::LdaThis {
+                let binding = frame.captured_this.as_ref().unwrap_or(&frame.this_binding);
+                if let Some(value) = binding.get_inline() {
+                    frame.registers[ins.a as usize] = value;
+                    return Status::Ok;
+                }
+            }
+        }
+        self.ran_vm = true;
         self.vm.top().pc = pc as usize;
         #[cfg(all(test, feature = "native-tests"))]
         {
@@ -160,6 +178,7 @@ impl<'a> FrameHost<'a> {
             vm,
             modules,
             error: None,
+            ran_vm: false,
             #[cfg(any(feature = "jit", feature = "aot"))]
             action: None,
             #[cfg(all(test, feature = "native-tests"))]
@@ -231,7 +250,9 @@ impl<'a> FrameHost<'a> {
         if self.vm.frames.len() == depth {
             self.vm.top().pc = scratch.pc as usize + 1;
         }
-        if status != Status::Call {
+        // A pure native return can use the regular countdown. Preserve
+        // prompt polls after VM work, suspension, unwinding and allocations.
+        if status != Status::Call && (status != Status::Ok || self.ran_vm) {
             self.vm.poll_countdown = 1;
         }
         match status {
@@ -375,9 +396,9 @@ impl Interpreter {
         }
     }
 
-    /// Dispatch one native segment. No Rust or machine stack frame stays
-    /// live across an ordinary JS call. The existing VM return path fills
-    /// ret_dst before dispatch resumes the caller at its saved PC.
+    /// Run compiled segments iteratively. Only direct ordinary calls push
+    /// above the starting depth. Any other transfer returns to VM dispatch.
+    /// This bounds Rust stack use even for deep recursive JS calls.
     pub(super) fn native_step(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -391,18 +412,72 @@ impl Interpreter {
             },
             resume => resume,
         };
-        let frame = self.frames.last().expect("active native frame");
-        let index = frame.func_index;
-        let realm = frame
-            .realm_id
-            .ok_or_else(|| InterpError::Internal("native frame lacks realm".into()))?;
+        let floor = self.frames.len();
         let mut action = action;
-        let entry = match &mut action {
+        loop {
+            let result = self.run_segment(modules, &mut action);
+            match result {
+                Err(error) => {
+                    if matches!(error, InterpError::Throw(_)) {
+                        self.top().native_action = Some(action);
+                    }
+                    return Err(error);
+                }
+                Ok(Exit::Resume) => {
+                    self.top().native_action = Some(action);
+                    return Ok(Some(Step::More));
+                }
+                Ok(Exit::Suspend(ins)) => {
+                    self.top().native_action = Some(action);
+                    return self.suspend_instruction(modules, ins).map(Some);
+                }
+                Ok(Exit::Return(value)) => {
+                    // Never resume below the frame that entered this step.
+                    // A native builtin can be driving only its own callback.
+                    if self.frames.len() == floor {
+                        return self.complete_return(modules, value).map(Some);
+                    }
+                    let dst = self.top().ret_dst;
+                    self.discard_frame();
+                    self.deliver_caller_value(dst, value);
+                    if !self.can_chain() {
+                        return Ok(Some(Step::More));
+                    }
+                    action = self.top().native_action.take().expect("compiled caller");
+                }
+                Ok(Exit::Call(ins)) => {
+                    self.top().native_action = Some(action);
+                    if let Some(next) = self.direct_call(ins)? {
+                        action = next;
+                    } else {
+                        self.dispatch_call(modules, ins)?;
+                        return Ok(Some(Step::More));
+                    }
+                }
+            }
+            // Each internal transfer replaces one Step::More. At the last
+            // tick the outer dispatcher must get a real GC safe point.
+            if self.dispatch_depth == 1 {
+                self.poll_countdown -= 1;
+            }
+        }
+    }
+
+    fn can_chain(&self) -> bool {
+        self.dispatch_depth != 1 || self.poll_countdown > 1
+    }
+
+    fn native_entry(
+        &mut self,
+        _index: usize,
+        action: &mut NativeAction,
+    ) -> Result<Entry, InterpError> {
+        Ok(match action {
             #[cfg(feature = "jit")]
             NativeAction::SelectJit => unreachable!(),
             #[cfg(feature = "jit")]
             NativeAction::ResumeJit(_, code) => code
-                .entry(index)
+                .entry(_index)
                 .map_err(|e| InterpError::Internal(e.to_string()))?,
             #[cfg(feature = "aot")]
             NativeAction::Linked { slot, fresh } => {
@@ -420,17 +495,30 @@ impl Interpreter {
                 }
                 entry
             }
-        };
+        })
+    }
+
+    fn run_segment(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        action: &mut NativeAction,
+    ) -> Result<Exit, InterpError> {
+        let frame = self.frames.last().expect("active native frame");
+        let index = frame.func_index;
+        let realm = frame
+            .realm_id
+            .ok_or_else(|| InterpError::Internal("native frame lacks realm".into()))?;
+        let entry = self.native_entry(index, action)?;
         self.activate_realm(realm)?;
         let mut scratch = Scratch::default();
         let mut host = FrameHost::new(self, modules);
-        host.action = Some(&action);
+        host.action = Some(action);
         // SAFETY: the selected Rc owns the JIT entry, or the synchronous
         // linked invocation owns the matching table. Both use the verified
         // module of this frame. All cache and frame borrows end before entry.
         let result = unsafe { host.segment(entry, &mut scratch) };
         #[cfg(feature = "jit")]
-        if let NativeAction::ResumeJit(slot, _) = &action {
+        if let NativeAction::ResumeJit(slot, _) = action {
             if scratch.numeric_slow_paths != 0 {
                 self.persistent
                     .borrow_mut()
@@ -438,34 +526,12 @@ impl Interpreter {
                     .record_slow_paths(*slot, scratch.numeric_slow_paths);
             }
         }
-        // A throwing helper leaves this frame installed. The dispatcher
-        // either pops it, or selects its catch/finally PC before reentry.
-        match result {
-            Err(error) => {
-                if matches!(error, InterpError::Throw(_)) {
-                    self.top().native_action = Some(action);
-                }
-                Err(error)
-            }
-            Ok(Exit::Resume) => {
-                self.top().native_action = Some(action);
-                Ok(Some(Step::More))
-            }
-            Ok(Exit::Suspend(ins)) => {
-                // NativeScope has ended. Save the tier before a generator
-                // check-in or an await reaction takes ownership of this frame.
-                self.top().native_action = Some(action);
-                self.suspend_instruction(modules, ins).map(Some)
-            }
-            Ok(Exit::Return(value)) => self.complete_return(modules, value).map(Some),
-            Ok(Exit::Call(ins)) => {
-                self.top().native_action = Some(action);
-                self.dispatch_call(modules, ins)?;
-                Ok(Some(Step::More))
-            }
-        }
+        result
     }
 }
+
+#[cfg(any(feature = "jit", feature = "aot"))]
+mod direct;
 
 #[cfg(feature = "aot")]
 pub(super) struct LinkedCode {
@@ -476,6 +542,7 @@ pub(super) struct LinkedCode {
     entries: Vec<Entry>,
     counts: Vec<u64>,
     properties: Vec<crate::property_ic::PropertyCache>,
+    sites: Vec<crate::call_ic::CallCache>,
 }
 
 #[cfg(feature = "aot")]
@@ -514,6 +581,7 @@ impl Interpreter {
             entries: entries.to_vec(),
             counts: vec![0; offset],
             properties: entries.iter().map(|_| Default::default()).collect(),
+            sites: entries.iter().map(|_| Default::default()).collect(),
         });
         Ok(())
     }
@@ -525,6 +593,7 @@ impl Interpreter {
         };
         crate::AotStats {
             entries: linked.counts,
+            call_ic: linked.sites.into_iter().map(|cache| cache.stats).collect(),
             property_ic: linked
                 .properties
                 .into_iter()

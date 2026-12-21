@@ -16,6 +16,13 @@ CASES = {
                "Integer(300000)"),
     "array": ("function f(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}f(300000)",
               "Integer(450000)"),
+    "fixed": ("function add(a,b){return a+b}function f(n){let s=0;"
+              "for(let i=0;i<n;i++)s=add(s,1);return s}f(200000)", "Integer(200000)"),
+    "polymorphic": ("function inc(x){return x+1}function dec(x){return x-1}"
+                    "function f(n){let s=42;for(let i=0;i<n;i++){let g=i&1?inc:dec;s=g(s)}"
+                    "return s}f(200000)", "Integer(42)"),
+    "closure": ("function make(x){return y=>x+y}function f(n){let a=make(1),b=make(2),s=0;"
+                "for(let i=0;i<n;i++){let g=i&1?a:b;s=g(s)}return s}f(200000)", "Integer(300000)"),
     "method": ("class C{x=1;get(){return this.x}}function f(n){let o=new C(),s=0;"
                "for(let i=0;i<n;i++)s+=o.get();return s}f(100000)", "Integer(100000)"),
     "recursive": ("function fib(n){return n<2?n:fib(n-1)+fib(n-2)}fib(25)", "Integer(75025)"),

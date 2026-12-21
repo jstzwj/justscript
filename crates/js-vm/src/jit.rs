@@ -1,6 +1,7 @@
 //! Execution-spanning state for tier selection. A CodeId is meaningful only
 //! inside its owning PersistentVmState. No JS values are cached here.
 
+use crate::call_ic::{CallCache, CallIcStats};
 use crate::{
     persistent::PersistentVmState, property_ic::PropertyCache, InterpError, PropertyIcStats,
 };
@@ -34,11 +35,13 @@ pub struct JitStats {
     /// Non-number operations executed by the VM within native invocations.
     pub numeric_slow_paths: u64,
     pub property_ic: PropertyIcStats,
+    pub call_ic: CallIcStats,
 }
 
 struct Function {
     stats: JitStats,
     properties: PropertyCache,
+    sites: CallCache,
     compiled: Option<Result<Rc<JitModule>, JitFallback>>,
 }
 
@@ -69,6 +72,7 @@ impl PersistentVmState {
             .iter()
             .map(|f| JitStats {
                 property_ic: f.properties.stats,
+                call_ic: f.sites.stats,
                 ..f.stats.clone()
             })
             .collect()
@@ -88,7 +92,9 @@ impl JitCache {
     pub(crate) fn retain_code(&mut self, live: impl Fn(CodeId) -> bool) {
         self.functions.retain(|f| live(f.stats.code_id));
         self.indices.clear();
-        for (index, f) in self.functions.iter().enumerate() {
+        for (index, f) in self.functions.iter_mut().enumerate() {
+            // Compaction changes callee slot numbers. Keep the counters.
+            f.sites.invalidate();
             self.indices
                 .insert((f.stats.code_id, f.stats.function_index), index);
         }
@@ -123,8 +129,10 @@ impl JitCache {
                     fallbacks: Vec::new(),
                     numeric_slow_paths: 0,
                     property_ic: PropertyIcStats::default(),
+                    call_ic: CallIcStats::default(),
                 },
                 properties: PropertyCache::default(),
+                sites: CallCache::default(),
                 compiled: None,
             });
             slot
@@ -169,6 +177,46 @@ impl JitCache {
         let slot = *self.indices.get(&(code, index))?;
         let entry = self.functions[slot].compiled.as_ref()?.as_ref().ok()?;
         Some((slot, Rc::clone(entry)))
+    }
+
+    pub(crate) fn record_leaf(&mut self, slot: usize) {
+        self.functions[slot].sites.stats.leaf_calls += 1;
+    }
+
+    pub(crate) fn call_target(
+        &mut self,
+        caller: usize,
+        pc: u32,
+        code: CodeId,
+        index: usize,
+        module: &BytecodeModule,
+    ) -> Option<(crate::frame::NativeAction, crate::call_ic::Target)> {
+        let sites = &mut self.functions[caller].sites;
+        let target = match sites.probe(pc, code, index) {
+            Some(target) => target,
+            None => {
+                // A cold or rejected callee must go through normal selection,
+                // including its heat and compilation accounting.
+                let slot = *self.indices.get(&(code, index))?;
+                self.functions[slot].compiled.as_ref()?.as_ref().ok()?;
+                self.functions[caller]
+                    .sites
+                    .fill(pc, code, index, slot, module)?
+            }
+        };
+        let function = &mut self.functions[target.slot];
+        debug_assert_eq!(
+            (function.stats.code_id, function.stats.function_index),
+            (code, index)
+        );
+        let executable = function.compiled.as_ref()?.as_ref().ok()?.clone();
+        function.stats.calls += 1;
+        function.stats.heat += 1;
+        function.stats.native_entries += 1;
+        Some((
+            crate::frame::NativeAction::ResumeJit(target.slot, executable),
+            target,
+        ))
     }
 
     pub(crate) fn properties(&mut self, slot: usize) -> &mut PropertyCache {

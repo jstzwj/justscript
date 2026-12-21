@@ -38,14 +38,16 @@ The other directories contain one report each. The CLI defaults to
 `execute --mode jit`. The parent forwards the mode to each fresh worker,
 including the scripts used to install harness helpers. The runtime JSON
 records `backend`, and JIT workers report compilation attempts, native
-entries, interpreted calls, numeric slow paths and
-[property cache activity](cranelift.md#property-inline-caches) per variant. A variant
+entries, interpreted calls, numeric slow paths,
+[property cache activity](cranelift.md#property-inline-caches) and
+[call-site counters](cranelift.md#call-site-counters) per variant. A variant
 can contain both native and interpreted calls. A missing worker counter
 record for a judged JIT outcome makes that variant incomplete.
 
 The historical snapshots below describe earlier revisions. Use the
-[M17 report](reports/m17.json) for current totals and status checksums.
-The [M16](reports/m16.json) and [M15](reports/m15.json) results cover the same fixed revision.
+[M18 report](reports/m18.json) for current totals and status checksums.
+The [M17](reports/m17.json), [M16](reports/m16.json) and [M15](reports/m15.json)
+results cover the same fixed revision.
 Compared with [M10](reports/m10.json), ten previously incomplete built-in
 variants now pass after decoding Unicode escapes in RegExp group names.
 The [M9](reports/m9.json), [M8](reports/m8.json), [M7](reports/m7.json), [M6](reports/m6.json)

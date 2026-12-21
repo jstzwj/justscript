@@ -1148,33 +1148,56 @@ impl Interpreter {
             }
             return Ok(());
         }
-        let (_slot_count, _param_count, span) = func_meta(module, id);
-        let mut nf = CallFrame::with_upvalues(module_index, id, span, f.upvalues.clone());
+        let mut nf = CallFrame::with_upvalues(module_index, id, func.span, f.upvalues.clone());
         nf.realm_id = Some(callee_realm);
-        // Inherit the callee's Module Record identity: a function declared in a
-        // module body always runs in that module's instance, regardless of where
-        // it is invoked from. Script/eval functions carry `None`.
         nf.module_instance = f.module_instance;
         if let Some(rc) = &callee_retained {
             nf.set_stored_code(f.code, rc.clone());
         }
-        // Instantiate locals honoring per-slot BindingKind (TDZ for let/const,
-        // argument for parameters, undefined for var/scratch). This is what
-        // gives a `let`/`const` binding its Temporal Dead Zone before the
-        // declarator's `InitLocal` runs. 阶段 3a：args 之后的消费端
-        //（install_arguments_object）改读 nf.arguments()，args 在这里整体
-        // move 进帧 —— 消除一次 N×64B 的深拷贝与 Vec 重分配。
+        nf.arguments = args;
+        nf.ret_dst = ret_dst;
+        nf.is_construct = is_construct;
+        nf.new_target = new_target;
+        self.initialize_call_frame(&mut nf, func, &callee, &f, this, None)?;
+        #[cfg(any(feature = "jit", feature = "aot"))]
+        {
+            nf.native_action = self.native_action(&nf);
+        }
+        let initialize = is_construct && func.is_class_constructor && f.superclass.is_none();
+        self.push_frame(nf);
+        if initialize {
+            drop(f);
+            let instance = self.top().this.clone();
+            self.initialize_instance_elements(modules, &callee, &instance)?;
+        }
+        Ok(())
+    }
+
+    /// Shared by generic calls and native cache hits. Only the latter may
+    /// use staging registers directly, after ruling out uses of the original
+    /// argument vector. Nothing here retains a slice into the caller.
+    pub(super) fn initialize_call_frame(
+        &mut self,
+        nf: &mut CallFrame,
+        func: &BytecodeFunction,
+        callee: &Value,
+        f: &JsFunction,
+        this: Value,
+        staged: Option<std::ops::Range<usize>>,
+    ) -> Result<(), InterpError> {
         nf.locals = std::mem::take(&mut self.spare_locals);
-        fill_locals(&mut nf.locals, func, &args);
+        let args = match staged {
+            Some(range) => &self.frames.last().expect("staged caller").registers[range],
+            None => nf.arguments.as_slice(),
+        };
+        fill_locals(&mut nf.locals, func, args);
         // 阶段 10：寄存器文件按 register_count 精确分配，入口填 undefined
         //（GC 扫描安全 + verify 的索引上界成立）。
         nf.registers = std::mem::take(&mut self.spare_registers);
         nf.registers
             .resize(func.register_count as usize, Value::undefined());
-        nf.ret_dst = ret_dst;
         promote_eval_site_locals(func, &mut nf.locals);
-        initialize_function_name_binding(func, &callee, &nf.locals)?;
-        nf.arguments = args;
+        initialize_function_name_binding(func, callee, &nf.locals)?;
         nf.outer_dynamic_environments = f.dynamic_environments.clone();
         nf.with_environments = f.with_environments.clone();
         if func.is_async {
@@ -1186,25 +1209,22 @@ impl Interpreter {
             nf.this = this.clone();
             // Inline 形态：普通调用的 this 绑定极少被捕获（箭头函数捕获
             // 时 class_ops::function_value 的捕获点负责 ensure_shared）。
-            nf.this_binding = if is_construct && f.superclass.is_some() {
+            nf.this_binding = if nf.is_construct && f.superclass.is_some() {
                 js_runtime::value::Cell::inline_uninitialized(true)
             } else {
                 js_runtime::value::Cell::inline_mutable(this)
             };
         }
-        nf.is_construct = is_construct;
-        nf.constructor = if is_construct {
+        nf.constructor = if nf.is_construct {
             Some(callee.clone())
         } else if func.is_arrow {
             f.lexical_constructor.as_deref().cloned()
         } else {
             None
         };
-        nf.new_target = if func.is_arrow {
-            f.lexical_new_target.as_deref().cloned()
-        } else {
-            new_target
-        };
+        if func.is_arrow {
+            nf.new_target = f.lexical_new_target.as_deref().cloned();
+        }
         nf.superclass = f.superclass.as_deref().cloned();
         nf.home_object = f.home_object.as_deref().cloned();
         nf.reject_eval_arguments = f.reject_eval_arguments
@@ -1222,18 +1242,7 @@ impl Interpreter {
         // Non-arrow functions get an Arguments exotic object bound to the
         // `arguments` local slot. Arrows resolve `arguments` lexically.
         if !func.is_arrow {
-            self.install_arguments_object(func, &callee, &nf.arguments, &mut nf.locals);
-        }
-        #[cfg(any(feature = "jit", feature = "aot"))]
-        {
-            nf.native_action = self.native_action(&nf);
-        }
-        let initialize = is_construct && func.is_class_constructor && f.superclass.is_none();
-        self.push_frame(nf);
-        if initialize {
-            drop(f);
-            let instance = self.top().this.clone();
-            self.initialize_instance_elements(modules, &callee, &instance)?;
+            self.install_arguments_object(func, callee, &nf.arguments, &mut nf.locals);
         }
         Ok(())
     }
@@ -1569,12 +1578,6 @@ pub(crate) fn runtime_frame(module: &BytecodeModule, frame: &CallFrame) -> Runti
         span: function.source_span(frame.pc.saturating_sub(1)),
         source: module.source.clone(),
     }
-}
-
-/// `(slot_count, param_count, span)` for a function by table id.
-pub(crate) fn func_meta(module: &BytecodeModule, id: usize) -> (u16, u16, js_syntax::Span) {
-    let f = func_ref(module, id);
-    (f.locals.slot_count(), f.param_count, f.span)
 }
 
 /// Build a fresh local-cell vector for `func`, honoring per-slot

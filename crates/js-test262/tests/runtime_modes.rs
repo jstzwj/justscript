@@ -17,6 +17,11 @@ fn runtime_reports_the_selected_backend_and_real_worker_counters() {
         "/*---\nflags: [noStrict]\n---*/\ntry {/x/} catch(e) {}",
     )
     .unwrap();
+    fs::write(
+        tests.join("sites.js"),
+        "/*---\nflags: [noStrict]\n---*/\nfunction inc(x){return x+1}let n=0;for(let i=0;i<42;i++)n=inc(n);",
+    )
+    .unwrap();
     let path = root.join("report.json");
     for mode in ["interpret", "jit", "aot"] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_js-test262"));
@@ -34,7 +39,7 @@ fn runtime_reports_the_selected_backend_and_real_worker_counters() {
         let report: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         fs::remove_file(&path).unwrap();
         assert_eq!(report["backend"], mode);
-        assert_eq!(report["stats"]["pass"], 2, "{report}");
+        assert_eq!(report["stats"]["pass"], 3, "{report}");
         let rows = &report["results"];
         if mode == "jit" {
             assert_eq!(rows[0]["jit"]["native_entries"], 1);
@@ -44,6 +49,11 @@ fn runtime_reports_the_selected_backend_and_real_worker_counters() {
             assert_eq!(rows[0]["jit"]["ic_misses"], 2);
             assert_eq!(rows[1]["jit"]["native_entries"], 1);
             assert_eq!(rows[1]["jit"]["interpreted_calls"], 0);
+            let calls = &rows[2]["jit"];
+            assert_eq!(calls["call_ic_fills"], 1);
+            assert!(calls["call_ic_hits"].as_u64().unwrap() > 0);
+            assert!(calls["call_ic_misses"].as_u64().unwrap() > 0);
+            assert!(calls["leaf_calls"].as_u64().unwrap() > 0);
         } else {
             assert!(rows[0].get("jit").is_none());
         }

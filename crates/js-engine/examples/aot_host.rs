@@ -43,6 +43,12 @@ fn main() {
     let (result, counts) = unsafe { engine.run_linked_profiled(justscript_entry) };
     if stats {
         eprintln!("aot native entries: {:?}", counts.entries);
+        for (i, ic) in counts.call_ic.iter().enumerate() {
+            if *ic != Default::default() {
+                eprintln!("aot function {i} call_ic_hits={} call_ic_misses={} call_ic_fills={} leaf_calls={}",
+                    ic.hits, ic.misses, ic.fills, ic.leaf_calls);
+            }
+        }
         for (i, ic) in counts.property_ic.iter().enumerate() {
             if *ic != Default::default() {
                 eprintln!("aot function {i} ic_load_hits={} ic_store_hits={} ic_dense_hits={} ic_misses={} ic_fills={}",

@@ -28,6 +28,6 @@ pub use js_vm::persistent::MemoryStats;
 pub use js_vm::{JitFallback, JitStats};
 
 #[cfg(any(feature = "jit", feature = "aot"))]
-pub use js_vm::PropertyIcStats;
+pub use js_vm::{CallIcStats, PropertyIcStats};
 #[cfg(feature = "aot")]
 pub use js_vm::AotStats;

@@ -91,9 +91,9 @@ target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
 This prints `Integer(42)` on stdout. The statistics on stderr show two
 native entries for `add`, a single compilation attempt and one numeric
 slow path for the string argument. The script itself enters native code once.
-For each ordinary call the VM resolves the target and prepares its arguments.
-Generated code resumes after the call, including when the callee ran in the
-interpreter.
+Generated code resumes after a call, including when the callee ran in the
+interpreter. Repeated calls between compiled functions in the same module
+can use a [call-site cache](docs/cranelift.md#ordinary-calls-and-recursion).
 
 JIT and linked AOT share [native register access](docs/cranelift.md#native-register-access).
 Numeric operations can read and write VM registers directly. A failed guard
@@ -111,6 +111,19 @@ code lifetime and the instruction budget.
 
 The interpreter remains the default. Use `justscript info` to see which
 features the binary includes.
+
+### Inspect calls between compiled functions
+
+```bash
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'function add(a,b){return a+b}let n=0;for(let i=0;i<21;i++)n=add(n,2);n'
+```
+
+This returns `Integer(42)`. The `<main>` line reports `call_ic_hits=19`,
+`call_ic_misses=2`, `call_ic_fills=1` and `leaf_calls=20`. The first call
+compiles `add`. The second installs the target and already uses the compact
+numeric frame. The `add` line counts all 21 native entries. Linked AOT hosts
+expose the same counters through `--stats`.
 
 ### Inspect property caching
 
@@ -329,7 +342,7 @@ scripts/bench-repl.py --counts 1000 8000
 The [benchmark](scripts/bench-backends.py) checks each result and measures
 end-to-end CLI latency in interpreter and first-call JIT modes. Pass
 `--baseline /path/to/previous/justscript` to interleave two builds.
-See [M17 native execution measurements](docs/native-registers.md) and
+See [M18 function calls](docs/native-calls.md), [M17 native register access](docs/native-registers.md) and
 [M16 memory measurements](docs/memory.md#measurements) for the workloads and limitations.
 
 [Cranelift]: https://github.com/bytecodealliance/wasmtime/tree/main/cranelift

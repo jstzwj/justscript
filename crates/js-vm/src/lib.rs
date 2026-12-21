@@ -14,6 +14,10 @@ mod jit;
 #[cfg(feature = "jit")]
 pub use jit::{JitFallback, JitStats};
 #[cfg(any(feature = "jit", feature = "aot"))]
+mod call_ic;
+#[cfg(any(feature = "jit", feature = "aot"))]
+pub use call_ic::CallIcStats;
+#[cfg(any(feature = "jit", feature = "aot"))]
 mod property_ic;
 #[cfg(any(feature = "jit", feature = "aot"))]
 pub use property_ic::PropertyIcStats;

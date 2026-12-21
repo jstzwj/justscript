@@ -25,6 +25,7 @@ pub struct PropertyIcStats {
 pub struct AotStats {
     pub entries: Vec<u64>,
     pub property_ic: Vec<PropertyIcStats>,
+    pub call_ic: Vec<crate::CallIcStats>,
 }
 
 #[derive(Default)]

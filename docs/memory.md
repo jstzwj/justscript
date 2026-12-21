@@ -46,6 +46,9 @@ prevent a nested between-run collection.
   small submissions which individually finish before a regular GC poll.
 - Pruning retires unused bytecode, the associated template and import
   metadata caches, and corresponding native entries and property caches.
+  Compaction invalidates cached call targets because their slot indices
+  may move. Each [call site](cranelift.md#call-site-caches) holds at most
+  four targets and retains no JS values or executable code.
   Surviving JIT slots retain their counters and heat. `jit_stats()` only
   enumerates retained functions. Code identities are never recycled.
   Conservatively marked objects can survive additional passes.
