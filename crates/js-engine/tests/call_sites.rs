@@ -46,12 +46,13 @@ fn cold_target_warms_once_and_each_pc_has_its_own_feedback() {
         (
             inc.calls,
             inc.heat,
-            inc.native_entries,
+            inc.native_entries + inc.optimizations.inlined_calls,
             inc.interpreted_calls
         ),
         (20, 20, 18, 2)
     );
     assert_eq!(inc.compilation_attempts, 1);
+    assert!(inc.optimizations.inlined_calls > 0);
     let ic = stats(&engine, "<main>").call_ic;
     assert_eq!(ic.fills, 2);
     assert!(ic.hits >= 14 && ic.misses >= 5, "{ic:?}");

@@ -120,10 +120,24 @@ target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
 ```
 
 This returns `Integer(42)`. The `<main>` line reports `call_ic_hits=19`,
-`call_ic_misses=2`, `call_ic_fills=1` and `leaf_calls=20`. The first call
-compiles `add`. The second installs the target and already uses the compact
-numeric frame. The `add` line counts all 21 native entries. Linked AOT hosts
-expose the same counters through `--stats`.
+`call_ic_misses=2`, `call_ic_fills=1` and `leaf_calls=1`. The first call
+compiles `add`. The second installs the target and uses a compact numeric
+frame. The next 19 calls run the addition inline in the caller. The `add`
+line reports `calls=21`, `native=2` and `inlined_calls=19`. Linked AOT
+hosts expose the same optimization counters through `--stats`.
+
+### Inspect a counted loop
+
+```bash
+target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+  'function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}sum(400000)'
+```
+
+This returns `Number(79999800000.0)`. After the first iteration the JIT
+checks the live local variables and the remaining step budget. It runs the
+remaining `loop_iterations=399999` with the index and sum in native registers.
+The [optimization guide](docs/loop-optimizations.md) covers eligibility,
+fallbacks and measurements.
 
 ### Inspect property caching
 
@@ -213,7 +227,7 @@ the matching JustScript runtime. Objects can contain a script or a JavaScript mo
 All 171 [register opcodes](docs/cranelift.md#opcode-coverage) have lowering
 rules. Runtime helpers implement operations such as RegExp literals, tagged
 templates, direct eval and resource disposal. Rebuild older objects for
-the `justscript_runtime_v5` ABI, including the host executable.
+the `justscript_runtime_v6` ABI, including the host executable.
 
 To package the module files from the quick start, run
 
@@ -342,7 +356,8 @@ scripts/bench-repl.py --counts 1000 8000
 The [benchmark](scripts/bench-backends.py) checks each result and measures
 end-to-end CLI latency in interpreter and first-call JIT modes. Pass
 `--baseline /path/to/previous/justscript` to interleave two builds.
-See [M18 function calls](docs/native-calls.md), [M17 native register access](docs/native-registers.md) and
+See [M19 loops and inlining](docs/loop-optimizations.md),
+[M18 function calls](docs/native-calls.md), [M17 native register access](docs/native-registers.md) and
 [M16 memory measurements](docs/memory.md#measurements) for the workloads and limitations.
 
 [Cranelift]: https://github.com/bytecodealliance/wasmtime/tree/main/cranelift

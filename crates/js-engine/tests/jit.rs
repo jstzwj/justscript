@@ -53,7 +53,8 @@ fn forced_jit_reuses_add_and_only_coerces_non_numbers() {
     assert_eq!(number(&mut engine, script), 42.0);
     let add = stat(&engine, "add");
     assert_eq!(add.calls, 21);
-    assert_eq!(add.native_entries, 21);
+    assert_eq!(add.native_entries + add.optimizations.inlined_calls, 21);
+    assert!(add.optimizations.inlined_calls > 0);
     assert_eq!(add.numeric_slow_paths, 0);
     assert_eq!(add.compilation_attempts, 1);
     let main = stat(&engine, "<main>");
@@ -64,7 +65,13 @@ fn forced_jit_reuses_add_and_only_coerces_non_numbers() {
     assert!(matches!(value.data(), ValueData::String(s) if s.as_str() == "42"));
     assert_eq!(number(&mut engine, "add(40,2)"), 42.0);
     let add = stat(&engine, "add");
-    assert_eq!((add.native_entries, add.interpreted_calls), (23, 0));
+    assert_eq!(
+        (
+            add.native_entries + add.optimizations.inlined_calls,
+            add.interpreted_calls
+        ),
+        (23, 0)
+    );
     assert_eq!((add.compilation_attempts, add.numeric_slow_paths), (1, 1));
 }
 

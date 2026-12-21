@@ -7,6 +7,8 @@ use crate::frame::NativeAction;
 
 use js_codegen::abi::{self, Entry, Host, Scratch, Status};
 
+mod loops;
+
 enum Exit {
     Resume,
     Return(Value),
@@ -45,22 +47,35 @@ impl Host for FrameHost<'_> {
 
     #[inline(always)]
     fn try_update_local(&mut self, dst: usize, slot: usize, increment: bool) -> bool {
+        fusion::update_local(self.vm.top(), dst, slot, increment)
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn try_inline(&mut self, pc: u32, index: u32, steps: u32) -> bool {
+        self.guard_inline(pc, index, steps)
+    }
+
+    #[inline(always)]
+    fn try_integer_branch(&mut self, pc: u32) -> Option<bool> {
         let frame = self.vm.top();
-        let local = &frame.locals[slot];
-        let Some(value) = local.get_inline() else {
-            return false;
+        let crate::frame::FrameCodeSource::Stored { module, .. } = &frame.code_source else {
+            return None;
         };
-        let ValueData::Integer(n) = value.data() else {
-            return false;
-        };
-        let Some(result) = n.checked_add(if increment { 1 } else { -1 }) else {
-            return false;
-        };
-        if !local.set_inline_mutable(Value::integer(result)) {
-            return false;
-        }
-        frame.registers[dst] = Value::integer(result);
-        true
+        let code = &func_ref(module, frame.func_index).code;
+        fusion::integer_branch(
+            &mut frame.registers,
+            &frame.locals,
+            module,
+            &code[pc as usize..],
+        )
+    }
+
+    fn loop_inputs(&mut self, pc: u32) -> Option<abi::LoopInputs> {
+        loops::prepare(self.vm.top(), pc as usize)
+    }
+
+    fn finish_loop(&mut self, pc: u32, stop: i32, value: f64) -> bool {
+        loops::finish(self.vm.top(), pc as usize, stop, value)
     }
 
     #[inline(always)]
@@ -71,22 +86,17 @@ impl Host for FrameHost<'_> {
 
     #[cfg(any(feature = "jit", feature = "aot"))]
     fn try_property(&mut self, pc: u32) -> bool {
-        let frame = self.vm.frames.last_mut().expect("native frame");
-        match self.action {
-            #[cfg(feature = "jit")]
-            Some(NativeAction::ResumeJit(slot, _)) => self
-                .vm
-                .persistent
-                .borrow_mut()
-                .jit
-                .properties(*slot)
-                .access(frame, pc),
-            #[cfg(feature = "aot")]
-            Some(NativeAction::Linked { slot, .. }) => {
-                self.vm.linked.as_mut().expect("active object").properties[*slot].access(frame, pc)
-            }
-            _ => false,
-        }
+        self.with_properties(|cache, frame| cache.access(frame, pc))
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn try_element_add(&mut self, pc: u32) -> bool {
+        self.with_properties(|cache, frame| cache.element_add(frame, pc).is_some())
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn try_update_field(&mut self, pc: u32) -> bool {
+        self.with_properties(|cache, frame| cache.update(frame, pc).is_some())
     }
 
     #[cfg(any(feature = "jit", feature = "aot"))]
@@ -104,8 +114,8 @@ impl Host for FrameHost<'_> {
 
     fn execute(&mut self, pc: u32, remaining: &mut u64) -> Status {
         let depth = self.vm.frames.len();
-        // LdaThis uses the existing Execute request, so older v5 objects
-        // also benefit. Only an initialized, unshared binding may skip step.
+        // LdaThis uses the existing Execute request. Only an initialized,
+        // unshared binding may skip step.
         let frame = self.vm.top();
         if let Some(module) = frame.stored_module() {
             let ins = func_ref(module, frame.func_index).code[pc as usize];
@@ -173,6 +183,27 @@ impl Interpreter {
 }
 
 impl<'a> FrameHost<'a> {
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    #[inline]
+    fn with_properties(
+        &mut self,
+        run: impl FnOnce(&mut crate::property_ic::PropertyCache, &mut CallFrame) -> bool,
+    ) -> bool {
+        let frame = self.vm.frames.last_mut().expect("native frame");
+        match self.action {
+            #[cfg(feature = "jit")]
+            Some(NativeAction::ResumeJit(slot, _)) => {
+                run(self.vm.persistent.borrow_mut().jit.properties(*slot), frame)
+            }
+            #[cfg(feature = "aot")]
+            Some(NativeAction::Linked { slot, .. }) => run(
+                &mut self.vm.linked.as_mut().expect("active object").properties[*slot],
+                frame,
+            ),
+            _ => false,
+        }
+    }
+
     fn new(vm: &'a mut Interpreter, modules: &'a BytecodeGraph<'a>) -> Self {
         Self {
             vm,
@@ -517,13 +548,26 @@ impl Interpreter {
         // linked invocation owns the matching table. Both use the verified
         // module of this frame. All cache and frame borrows end before entry.
         let result = unsafe { host.segment(entry, &mut scratch) };
-        #[cfg(feature = "jit")]
-        if let NativeAction::ResumeJit(slot, _) = action {
-            if scratch.numeric_slow_paths != 0 {
-                self.persistent
+        if scratch.numeric_slow_paths
+            | scratch.loop_iterations
+            | scratch.integer_branches
+            | scratch.field_updates
+            | scratch.element_adds
+            != 0
+        {
+            match action {
+                #[cfg(feature = "jit")]
+                NativeAction::ResumeJit(slot, _) => self
+                    .persistent
                     .borrow_mut()
                     .jit
-                    .record_slow_paths(*slot, scratch.numeric_slow_paths);
+                    .record_segment(*slot, &scratch),
+                #[cfg(feature = "jit")]
+                NativeAction::SelectJit => unreachable!(),
+                #[cfg(feature = "aot")]
+                NativeAction::Linked { slot, .. } => {
+                    self.linked.as_mut().unwrap().optimizations[*slot].record(&scratch)
+                }
             }
         }
         result
@@ -543,6 +587,7 @@ pub(super) struct LinkedCode {
     counts: Vec<u64>,
     properties: Vec<crate::property_ic::PropertyCache>,
     sites: Vec<crate::call_ic::CallCache>,
+    optimizations: Vec<crate::OptimizationStats>,
 }
 
 #[cfg(feature = "aot")]
@@ -582,6 +627,7 @@ impl Interpreter {
             counts: vec![0; offset],
             properties: entries.iter().map(|_| Default::default()).collect(),
             sites: entries.iter().map(|_| Default::default()).collect(),
+            optimizations: vec![Default::default(); entries.len()],
         });
         Ok(())
     }
@@ -593,6 +639,7 @@ impl Interpreter {
         };
         crate::AotStats {
             entries: linked.counts,
+            optimizations: linked.optimizations,
             call_ic: linked.sites.into_iter().map(|cache| cache.stats).collect(),
             property_ic: linked
                 .properties
@@ -645,5 +692,15 @@ impl Interpreter {
         let result = self.run_module_report(module);
         *stats = self.finish_aot();
         result
+    }
+}
+
+#[cfg(any(feature = "jit", feature = "aot"))]
+impl crate::OptimizationStats {
+    pub(crate) fn record(&mut self, s: &Scratch) {
+        self.loop_iterations += s.loop_iterations;
+        self.integer_branches += s.integer_branches;
+        self.field_updates += s.field_updates;
+        self.element_adds += s.element_adds;
     }
 }

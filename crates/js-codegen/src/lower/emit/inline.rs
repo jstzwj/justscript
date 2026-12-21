@@ -1,0 +1,171 @@
+//! Bounded speculative inlining of short numeric bodies at loop call sites.
+//! The producer is a hint only. The host must validate the actual callable
+//! and its warmed cache entry every time, including after argument effects.
+use super::*;
+use js_bytecode::fusion::{numeric_leaf, LEAF_REGISTERS};
+use js_runtime::value::ValueData;
+
+/// A direct load, possibly forwarded through a local, can be the join of
+/// two simple conditional arms. This only suggests which bodies to emit.
+/// The runtime still checks the live callee, even on the second arm.
+fn producers(code: &[Instruction], pc: usize) -> Option<[Option<Instruction>; 2]> {
+    use Opcode::*;
+    let start = pc.saturating_sub(16);
+    let window = &code[start..pc];
+    let mut pos = window.iter().rposition(|i| i.a == code[pc].b)?;
+    if window[pos].op == LdaLocal {
+        let slot = window[pos].b;
+        let store = window[..pos]
+            .iter()
+            .rposition(|i| matches!(i.op, InitLocal | StaLocal) && i.a == slot)?;
+        pos = store.checked_sub(1)?;
+        if window[pos].a != window[store].b {
+            return None;
+        }
+    }
+    let load = window[pos];
+    let other = match &window[..pos] {
+        [.., branch, first, jump]
+            if branch.op == JumpIfFalse
+                && branch.a as usize == start + pos
+                && first.a == load.a
+                && jump.op == Jump
+                && jump.a as usize == start + pos + 1 =>
+        {
+            Some(*first)
+        }
+        _ => None,
+    };
+    Some([Some(load), other])
+}
+
+fn target_index(module: &BytecodeModule, load: Instruction) -> Option<u32> {
+    match load.op {
+        Opcode::LdaFunction => Some(u32::from(load.b)),
+        Opcode::GetGlobal | Opcode::GetGlobalObject => {
+            let ValueData::String(name) = module.constants.get(load.b).data() else {
+                return None;
+            };
+            module
+                .global_declarations
+                .functions
+                .iter()
+                .rev()
+                .find(|(n, _)| n == name.as_str())
+                .map(|(_, id)| *id)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn candidates(
+    module: &BytecodeModule,
+    code: &[Instruction],
+    loops: &[bool],
+) -> Vec<(usize, u32, u8)> {
+    let mut result = Vec::new();
+    // Bound compile-time work and code size across all sites and arms.
+    let mut probes = 0;
+    for (pc, call) in code.iter().enumerate().rev() {
+        if !loops[pc] || call.op != Opcode::Call || call.c > 4 {
+            continue;
+        }
+        let Some(loads) = producers(code, pc) else {
+            continue;
+        };
+        for load in loads.into_iter().flatten() {
+            probes += 1;
+            if probes > 32 {
+                return result;
+            }
+            let Some(index) = target_index(module, load) else {
+                continue;
+            };
+            if index == 0
+                || result
+                    .iter()
+                    .any(|&(site, id, _)| site == pc && id == index)
+            {
+                continue;
+            }
+            let Some(target) = module.functions.get(index as usize - 1) else {
+                continue;
+            };
+            if target.param_count == call.c {
+                let steps = numeric_leaf(module, target);
+                if steps != 0 {
+                    result.push((pc, index, steps));
+                    if result.len() == 8 {
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+impl Emitter<'_> {
+    pub(super) fn inline_call(
+        &mut self,
+        module: &BytecodeModule,
+        pc: usize,
+        index: u32,
+        steps: u8,
+    ) {
+        use Opcode::*;
+        let call = self.code[pc];
+        let body = &module.functions[index as usize - 1];
+        let miss = self.b.create_block();
+        let base = self.registers();
+        let mut args = Vec::with_capacity(usize::from(call.c));
+        for offset in 0..call.c {
+            args.push(self.read_number(base, call.b + 1 + offset, miss));
+        }
+        let cost = self.constant(u32::from(steps));
+        let status = self.call_packed(Request::InlineCall, index, cost);
+        let accepted = self.b.create_block();
+        let refused = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, status, Status::NonNumeric as i64);
+        self.b.ins().brif(refused, miss, &[], accepted, &[]);
+        self.b.switch_to_block(accepted);
+        let emit = self.b.create_block();
+        self.check(status, emit);
+        self.b.switch_to_block(emit);
+
+        // Only scalar SSA values cross the guard. numeric_leaf verifies
+        // every read, including aliases. The helper may move the caller.
+        let mut regs = [None; LEAF_REGISTERS];
+        for i in &body.code[..usize::from(steps)] {
+            let dst = i.a as usize;
+            let src = i.b as usize;
+            let value = match i.op {
+                LdaLocal => args[src],
+                LdaConst => {
+                    let n = number(module.constants.get(i.b)).unwrap();
+                    self.b.ins().f64const(Ieee64::with_bits(n.to_bits()))
+                }
+                Mov | Pos | ToNumeric => regs[src].unwrap(),
+                Inc | Dec | Neg => {
+                    let one = self.b.ins().f64const(Ieee64::with_bits(1.0f64.to_bits()));
+                    self.arithmetic(i.op, regs[src].unwrap(), one)
+                }
+                Add | Sub | Mul | Div => {
+                    self.arithmetic(i.op, regs[src].unwrap(), regs[i.c as usize].unwrap())
+                }
+                Return => {
+                    let base = self.registers();
+                    let next = self.block(pc + 1);
+                    self.write_number(base, call.a, regs[dst].unwrap(), next);
+                    self.b.switch_to_block(miss);
+                    return;
+                }
+                _ => unreachable!("unverified inline opcode"),
+            };
+            regs[dst] = Some(value);
+        }
+        unreachable!("a numeric leaf must return")
+    }
+}

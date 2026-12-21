@@ -1,9 +1,8 @@
 //! Bounded call-site feedback. No closure, receiver, heap pointer or
 //! executable is retained by a site. Native slot ownership stays with the
 //! caller's engine (JIT) or the current linked invocation (AOT).
-use js_bytecode::{local::BindingKind, BytecodeFunction, BytecodeModule, Opcode};
+use js_bytecode::{fusion::numeric_leaf, BytecodeModule, Opcode};
 use js_runtime::code::CodeId;
-use js_runtime::value::{Value, ValueData};
 use rustc_hash::FxHashMap;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -16,6 +15,18 @@ pub struct CallIcStats {
     pub fills: u64,
     /// Subset of hits + fills completed with a compact numeric frame.
     pub leaf_calls: u64,
+}
+
+/// Optimizations actually executed, by function body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OptimizationStats {
+    /// Callee activations served by code embedded in another function.
+    pub inlined_calls: u64,
+    /// Complete trips in the register-only reduction loop.
+    pub loop_iterations: u64,
+    pub integer_branches: u64,
+    pub field_updates: u64,
+    pub element_adds: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +48,25 @@ impl CallCache {
     #[cfg(feature = "jit")]
     pub fn invalidate(&mut self) {
         self.sites.clear();
+    }
+
+    // Only an already installed target is eligible for inline execution.
+    // On refusal, leave counters to the ordinary call path.
+    pub fn inline_slot(
+        &mut self,
+        pc: u32,
+        code: CodeId,
+        index: usize,
+        steps: u32,
+    ) -> Option<usize> {
+        let target = self.sites.get(&pc)?.iter().find(|t| {
+            t.code == code
+                && t.index == index
+                && t.leaf_steps != 0
+                && u32::from(t.leaf_steps) == steps
+        })?;
+        self.stats.hits += 1;
+        Some(target.slot)
     }
 
     pub fn probe(&mut self, pc: u32, code: CodeId, index: usize) -> Option<Target> {
@@ -90,41 +120,4 @@ impl CallCache {
         self.stats.fills += 1;
         Some(target)
     }
-}
-
-pub(crate) const LEAF_REGISTERS: usize = 8;
-
-pub(crate) fn is_number(v: &Value) -> bool {
-    matches!(v.data(), ValueData::Integer(_) | ValueData::Number(_))
-}
-
-// Prove a straight-line prefix ending at the first Return. Every register
-// read must have a numeric producer. No user code, allocation, handler,
-// environment lookup, observable call frame or other VM work is allowed.
-fn numeric_leaf(module: &BytecodeModule, body: &BytecodeFunction) -> u8 {
-    use Opcode::*;
-    if body.register_count as usize > LEAF_REGISTERS
-        || body.param_count > 4
-        || body.function_name_slot.is_some()
-        || !body.eval_environments.is_empty()
-        || !body.handlers.is_empty()
-    {
-        return 0;
-    }
-    let mut known = [false; LEAF_REGISTERS];
-    for (pc, i) in body.code.iter().take(8).enumerate() {
-        let dst = i.a as usize;
-        match i.op {
-            LdaLocal
-                if i.b < body.param_count
-                    && body.locals.kinds().get(i.b as usize) == Some(&BindingKind::Parameter) => {}
-            LdaConst if is_number(module.constants.get(i.b)) => {}
-            Mov | Neg | Pos | Inc | Dec | ToNumeric if known[i.b as usize] => {}
-            Add | Sub | Mul | Div if known[i.b as usize] && known[i.c as usize] => {}
-            Return if known[dst] => return (pc + 1) as u8,
-            _ => return 0,
-        }
-        known[dst] = true;
-    }
-    0
 }

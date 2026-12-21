@@ -77,15 +77,18 @@ The [example host](../crates/js-engine/examples/aot_host.rs) declares
 `unsafe { engine.run_linked(justscript_entry) }` to obtain the result.
 Use `run_linked_with_stats` to obtain the result and a vector of invocation
 counts, including on failure. The example calls `run_linked_profiled` to get
-`AotStats.entries`, `AotStats.property_ic` and `AotStats.call_ic`. Index zero is the script or root
+`AotStats.entries`, `AotStats.property_ic`, `AotStats.call_ic` and
+`AotStats.optimizations`. Index zero is the script or root
 module body. Each module contributes one contiguous range of function slots. A resumed caller keeps its
 original count. With `--stats`, the host prints
 [property counters](cranelift.md#property-inline-caches) and
 [call-site counters](cranelift.md#call-site-counters) for the functions
 that performed those probes. Both caches live for one invocation.
+The [optimization counters](cranelift.md#loop-optimizations) include
+`inlined_calls` on the callee. Add those calls to its physical entry count
+to count compiled activations.
 A compiled caller can select a same-module entry from the linked table
-on the first call. The runtime owns these caches and the v5 object
-format is unchanged. The [link script](../scripts/link-aot.sh)
+on the first call. The runtime owns these caches. The [link script](../scripts/link-aot.sh)
 passes one object to the Rust linker with `-C link-arg`. Each object exports
 the same entry name, so link only one per executable. Link trusted native
 code built for the host by the same JustScript revision. The version check
@@ -110,9 +113,9 @@ deletes all module sources before linking and checks the per-body counters.
 ## Runtime contract
 
 **Recompile objects from earlier milestones.** The in-memory bytecode
-version remains 20. The host exports `justscript_runtime_v5` for the new
-[`Scratch` and primitive register layout](cranelift.md#native-register-access).
-Rebuild M16 and older objects together with their hosts. The exported `justscript_entry`
+version remains 20. The host exports `justscript_runtime_v6` for the extended
+[`Scratch` layout](cranelift.md#entry-and-callback-contract).
+Rebuild M18 and older objects together with their hosts. The exported `justscript_entry`
 signature is unchanged. A version mismatch fails before execution.
 
 On ELF, inspect the architecture, symbol bindings and relocations with
@@ -121,7 +124,7 @@ On ELF, inspect the architecture, symbol bindings and relocations with
 | Symbol | Linkage | Purpose |
 | --- | --- | --- |
 | `justscript_entry` | Export | Accepts an opaque invocation pointer from `Engine::run_linked`. Returns 0 on success and 1 on error. |
-| `justscript_runtime_v5` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
+| `justscript_runtime_v6` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
 | `justscript_body` | Local | The entry body using the [shared VM ABI](cranelift.md#entry-and-callback-contract). |
 | `justscript_body_N` | Local | Native code for table slot N, starting at 1. |
 | `justscript_entries` | Local | Aligned array of linker-resolved body addresses in bytecode order. |

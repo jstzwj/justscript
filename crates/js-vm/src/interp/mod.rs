@@ -472,6 +472,7 @@ const MAX_FRAMES: usize = 2000;
 mod native;
 mod operators;
 mod dispatch;
+mod fusion;
 pub use dispatch::*;
 mod class_ops;
 pub use class_ops::*;

@@ -1,0 +1,110 @@
+//! All miss edges branch to the original lowering of the charged PC.
+//! Neither an unsuccessful guard nor an unexecuted loop has JS effects.
+use super::*;
+use crate::abi::LoopInputs;
+use js_bytecode::fusion::{self, REDUCTION_LEN};
+
+impl Emitter<'_> {
+    /// Enter the accepted block, leaving a separate slow block for the caller.
+    pub(super) fn guard(&mut self, status: Value) -> Block {
+        let slow = self.b.create_block();
+        let checked = self.b.create_block();
+        let fast = self.b.create_block();
+        let miss = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, status, Status::NonNumeric as i64);
+        self.b.ins().brif(miss, slow, &[], checked, &[]);
+        self.b.switch_to_block(checked);
+        self.check(status, fast);
+        self.b.switch_to_block(fast);
+        slow
+    }
+
+    pub(super) fn fused_request(&mut self, request: Request, resume: usize) {
+        let zero = self.constant(0);
+        let status = self.call(request, 0, zero);
+        let slow = self.guard(status);
+        let next = self.block(resume);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(slow);
+    }
+
+    pub(super) fn local_branch(&mut self, pc: usize) {
+        let zero = self.constant(0);
+        let status = self.call(Request::LocalBranch, 0, zero);
+        let slow = self.guard(status);
+        let taken = self.block(self.code[pc + 3].a as usize);
+        let next = self.block(pc + 4);
+        let test = self
+            .b
+            .ins()
+            .load(I32, MemFlags::new(), self.scratch, PREDICATE);
+        self.b.ins().brif(test, taken, &[], next, &[]);
+        self.b.switch_to_block(slow);
+    }
+
+    // At a back edge, after one full ordinary trip, the VM can check live
+    // bindings and the budget for the entire remaining reduction. The loop
+    // itself has only SSA values, no loads, stores, callbacks or allocations.
+    pub(super) fn reduction(&mut self, pc: usize, head: usize) {
+        if pc + 1 != head + REDUCTION_LEN || !fusion::reduction(self.code, head) {
+            return;
+        }
+        let increment = self.code[head + 10].op == Opcode::Inc;
+        let zero = self.constant(0);
+        let status = self.call(Request::BeginLoop, u16::from(increment), zero);
+        let slow = self.guard(status);
+        let data = offset_of!(Scratch, inputs) as i32;
+        let mut load = |ty, offset: usize| {
+            self.b
+                .ins()
+                .load(ty, MemFlags::new(), self.scratch, data + offset as i32)
+        };
+        let first = load(I32, offset_of!(LoopInputs, start));
+        let stop = load(I32, offset_of!(LoopInputs, stop));
+        let initial = load(F64, offset_of!(LoopInputs, accumulator));
+        let rhs = self.code[head + 5];
+        let invariant = if rhs.op == Opcode::LdaLocal && rhs.b == self.code[head].b {
+            None
+        } else {
+            Some(load(F64, offset_of!(LoopInputs, operand)))
+        };
+        let body = self.b.create_block();
+        let done = self.b.create_block();
+        let index = self.b.append_block_param(body, I32);
+        let sum = self.b.append_block_param(body, F64);
+        self.b.ins().jump(body, &[first, initial]);
+        self.b.switch_to_block(body);
+        // Ordered IEEE operations. No reassociation or closed-form summation.
+        let x = invariant.unwrap_or_else(|| self.b.ins().fcvt_from_sint(F64, index));
+        let value = self.arithmetic(self.code[head + 6].op, sum, x);
+        let next = self.b.ins().iadd_imm(index, if increment { 1 } else { -1 });
+        let more = self.b.ins().icmp(IntCC::NotEqual, next, stop);
+        self.b.ins().brif(more, body, &[next, value], done, &[]);
+        self.b.switch_to_block(done);
+        self.b.ins().store(
+            MemFlags::new(),
+            value,
+            self.scratch,
+            data + offset_of!(LoopInputs, accumulator) as i32,
+        );
+        let zero = self.constant(0);
+        let status = self.call(Request::EndLoop, 0, zero);
+        let header = self.block(head);
+        self.check(status, header);
+        self.b.switch_to_block(slow);
+    }
+
+    pub(super) fn arithmetic(&mut self, op: Opcode, x: Value, y: Value) -> Value {
+        use Opcode::*;
+        match op {
+            Add | Inc => self.b.ins().fadd(x, y),
+            Sub | Dec => self.b.ins().fsub(x, y),
+            Mul => self.b.ins().fmul(x, y),
+            Div => self.b.ins().fdiv(x, y),
+            Neg => self.b.ins().fneg(x),
+            _ => unreachable!("unsupported numeric operation"),
+        }
+    }
+}

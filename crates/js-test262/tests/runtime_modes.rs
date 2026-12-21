@@ -54,6 +54,8 @@ fn runtime_reports_the_selected_backend_and_real_worker_counters() {
             assert!(calls["call_ic_hits"].as_u64().unwrap() > 0);
             assert!(calls["call_ic_misses"].as_u64().unwrap() > 0);
             assert!(calls["leaf_calls"].as_u64().unwrap() > 0);
+            assert!(calls["inlined_calls"].as_u64().unwrap() > 0);
+            assert!(calls["integer_branches"].as_u64().unwrap() > 0);
         } else {
             assert!(rows[0].get("jit").is_none());
         }

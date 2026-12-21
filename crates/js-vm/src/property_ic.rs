@@ -26,6 +26,7 @@ pub struct AotStats {
     pub entries: Vec<u64>,
     pub property_ic: Vec<PropertyIcStats>,
     pub call_ic: Vec<crate::CallIcStats>,
+    pub optimizations: Vec<crate::OptimizationStats>,
 }
 
 #[derive(Default)]
@@ -101,9 +102,8 @@ impl PropertyCache {
             if element.is_array_hole() {
                 return None;
             }
-            let site = self.sites.entry(pc).or_default();
-            if !site.dense {
-                site.dense = true;
+            if !self.sites.get(&pc).is_some_and(|site| site.dense) {
+                self.sites.entry(pc).or_default().dense = true;
                 self.stats.fills += 1;
                 return None;
             }
@@ -165,5 +165,130 @@ impl PropertyCache {
             .properties
             .shape_slot_store(slot, regs[ins.c as usize].clone())
             .then_some(Hit::Store)
+    }
+}
+
+impl PropertyCache {
+    /// A hit at both warmed sites can share one object and shape check.
+    /// Do not populate either site or change registers on a guard miss.
+    pub fn update(&mut self, frame: &mut CallFrame, pc: u32) -> Option<()> {
+        use js_runtime::gc::Gc;
+        let module = frame.stored_module()?;
+        let code = &func_ref(module, frame.func_index).code[pc as usize..];
+        debug_assert!(js_bytecode::fusion::field_update(code));
+        let (get, constant, op, store) = (code[0], code[1], code[2], code[3]);
+        let regs = &frame.registers;
+        let ValueData::Object(handle) = regs[get.b as usize].data() else {
+            return None;
+        };
+        let ValueData::Object(target) = regs[store.a as usize].data() else {
+            return None;
+        };
+        if !Gc::ptr_eq(handle, target) {
+            return None;
+        }
+        let key = if matches!(store.op, Opcode::SetProp | Opcode::SetPropStrict) {
+            let ValueData::String(key) = regs[store.b as usize].data() else {
+                return None;
+            };
+            Some(key.as_str())
+        } else {
+            None
+        };
+        let object = handle.borrow();
+        if !object.plain_for_ic() {
+            return None;
+        }
+        let shape = object.shape_addr()?;
+        let slot = self
+            .sites
+            .get(&pc)?
+            .shapes
+            .iter()
+            .find(|entry| entry.shape == shape)?
+            .slot;
+        // Both site keys are fixed by the bytecode or matched against the
+        // current computed string. Equal slots on the same immutable shape
+        // prove this is the same own data property.
+        self.sites.get(&(pc + 3))?.shapes.iter().find(|entry| {
+            entry.shape == shape && entry.slot == slot && entry.computed_key.as_deref() == key
+        })?;
+        let PropertyDescriptor::Data { value, attr } = object.properties.shape_slot(slot)? else {
+            return None;
+        };
+        if !attr.writable {
+            return None;
+        }
+        let ValueData::Integer(x) = value.data() else {
+            return None;
+        };
+        let ValueData::Integer(y) = module.constants.get(constant.b).data() else {
+            return None;
+        };
+        let result = if op.op == Opcode::Add {
+            x.checked_add(*y)
+        } else {
+            x.checked_sub(*y)
+        }?;
+        let rhs = *y;
+        drop(object);
+        if !handle
+            .borrow_mut()
+            .properties
+            .shape_slot_store(slot, Value::integer(result))
+        {
+            return None;
+        }
+        frame.registers[constant.a as usize] = Value::integer(rhs);
+        frame.registers[op.a as usize] = Value::integer(result);
+        self.stats.load_hits += 1;
+        self.stats.store_hits += 1;
+        Some(())
+    }
+}
+
+impl PropertyCache {
+    pub fn element_add(&mut self, frame: &mut CallFrame, pc: u32) -> Option<()> {
+        if !self.sites.get(&pc)?.dense {
+            return None;
+        }
+        let module = frame.stored_module()?;
+        let code = &func_ref(module, frame.func_index).code[pc as usize..];
+        debug_assert!(js_bytecode::fusion::element_add(code));
+        let (get, add, store) = (code[0], code[1], code[2]);
+        let regs = &frame.registers;
+        let ValueData::Integer(lhs) = regs[add.b as usize].data() else {
+            return None;
+        };
+        let ValueData::Integer(index) = regs[get.c as usize].data() else {
+            return None;
+        };
+        let ValueData::Object(handle) = regs[get.b as usize].data() else {
+            return None;
+        };
+        let object = handle.borrow();
+        if !object.is_exotic_array() || object.cold.is_some() || object.non_extensible() {
+            return None;
+        }
+        // Only a present i32 element can pass. Holes must check prototypes.
+        let ValueData::Integer(value) = object
+            .elements
+            .as_ref()?
+            .get(usize::try_from(*index).ok()?)?
+            .data()
+        else {
+            return None;
+        };
+        let result = lhs.checked_add(*value)?;
+        let value = *value;
+        drop(object);
+        if !frame.locals[store.a as usize].set_inline_mutable(Value::integer(result)) {
+            return None;
+        }
+        frame.registers[get.a as usize] = Value::integer(value);
+        frame.registers[add.a as usize] = Value::integer(result);
+        self.stats.dense_hits += 1;
+        self.stats.load_hits += 1;
+        Some(())
     }
 }

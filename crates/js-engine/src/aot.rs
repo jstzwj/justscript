@@ -83,7 +83,7 @@ impl Engine {
             result: None,
         };
         // SAFETY: the entry contract guarantees exclusive access to this live
-        // invocation through justscript_runtime_v5 for the duration of the call.
+        // invocation through justscript_runtime_v6 for the duration of the call.
         let status = unsafe { entry((&mut call as *mut Invocation).cast()) };
         let result = match (status, call.result) {
             (0, Some(Ok(value))) => Ok(value),
@@ -102,7 +102,7 @@ impl Engine {
 /// be the exclusive live invocation from Engine::run_linked. The byte slice
 /// and matching table of count entries must be valid for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn justscript_runtime_v5(
+pub unsafe extern "C" fn justscript_runtime_v6(
     host: *mut c_void,
     data: *const u8,
     len: usize,

@@ -99,6 +99,7 @@ operations.
 | `numeric_slow_paths` | Non-number probes handled by a single VM operation inside native code |
 | `property_ic` | Property loads, stores and cache misses by function, described below |
 | `call_ic` | Probes, installations and numeric leaf calls originating in this function. See [call-site counters](#call-site-counters). |
+| `optimizations` | Inlined activations of this body and successful loop optimizations within it. See [loop optimizations](#loop-optimizations). |
 
 ## Property inline caches
 
@@ -274,13 +275,13 @@ group and dispatch resumes at the next instruction after the poll.
 For resumable bodies, the entry switch accepts PC zero, the instruction after
 a call or an allocating group, [suspension targets](#suspension-and-resumption)
 and [unwind targets](#exception-handling). Other entry PCs fault. The VM uses the original receiver for `CallMethod`, including inherited methods.
-Generated code charges the call once and returns status `5` with the call site in `Scratch.pc`.
+Generated code charges the call once. Unless the call completes inline,
+it returns status `5` with the call site in `Scratch.pc`.
 The [adapter](../crates/js-vm/src/interp/native.rs) saves the next PC and
 selected code on the caller frame. The native scope ends before resolving
 the callee. A single iterative loop can then run the callee's native entry
 and resume the caller, without another visit to the general dispatcher.
-Each segment still enters through the host ABI. The generated object and
-`justscript_runtime_v5` calling convention are unchanged.
+Each segment enters through the [host ABI](#entry-and-callback-contract).
 
 ### Call-site caches
 
@@ -335,19 +336,64 @@ failing instruction. Both entries charge the same bytecode steps.
 ### Call-site counters
 
 `JitStats.call_ic` and `AotStats.call_ic` attribute activity to the caller.
-The callee still counts one native entry for every activation.
+The callee counts physical entries and inlined activations separately.
 
 | Rust field | CLI and host field | Meaning |
 | --- | --- | --- |
-| `hits` | `call_ic_hits` | An installed target ran directly |
+| `hits` | `call_ic_hits` | An installed target ran directly or inline |
 | `misses` | `call_ic_misses` | An eligible probe had no match, including cold and fifth targets |
 | `fills` | `call_ic_fills` | A miss installed a compiled target and ran it immediately |
 | `leaf_calls` | `leaf_calls` | A direct transfer completed with a compact numeric frame |
 
-Direct transfers equal hits plus fills. The miss count includes fills.
+Hits plus fills count all successful cache uses. Subtract inlined calls
+across the same execution to count physical transfers. The miss count includes fills.
 Calls excluded before probing, including calls at a polling boundary,
 contribute no probe. See the [regression tests](../crates/js-engine/tests/call_sites.rs)
-and [measurements](native-calls.md).
+and [measurements](loop-optimizations.md).
+
+### Loop optimizations
+
+The [shared matchers](../crates/js-bytecode/src/fusion.rs) describe short
+instruction sequences. The interpreter can combine adjacent local reads,
+comparisons, updates and additions while retaining each original entry PC.
+It checks the budget and polling distance before combining instructions.
+Native lowering also identifies ranges covered by backward branches.
+Within those ranges, checked i32 addition and subtraction can use the
+original Number path on overflow. Multiplication retains floating-point
+semantics for signed zero.
+
+At the back edge of a [counted reduction](../crates/js-codegen/src/lower/emit/optimize.rs),
+the first iteration has already run. The [VM](../crates/js-vm/src/interp/native/loops.rs)
+checks live bindings, direction, the exclusive i32 stop and enough steps for
+every remaining iteration plus the exit test. Each iteration costs 13 original
+instructions. The generated loop carries an i32 index and f64 accumulator
+in SSA and performs the original operations in order. It commits both
+locals once and reruns the four-instruction test to restore the exit registers.
+
+The [inliner](../crates/js-codegen/src/lower/emit/inline.rs) looks back up to
+16 instructions for a function load or a declared global at a fixed `Call`.
+It also follows a local assignment and recognizes two loads joined by a
+conditional expression. It checks up to 32 candidates and emits at most
+eight bodies per caller, counting each conditional arm separately.
+The same numeric proof used by compact frames supplies the arithmetic prefix.
+After argument evaluation the runtime checks the live callable against the
+installed target, including realm and module identity. An accepted call
+charges the callee steps and both polling ticks. The caller executes the
+arithmetic directly and stores the result. A refused guard leaves ordinary
+call dispatch available at the same PC without repeating argument effects.
+
+`JitStats.optimizations` and `AotStats.optimizations` count successful work.
+
+| Field | Counted event |
+| --- | --- |
+| `inlined_calls` | Callee activation completed inside the caller |
+| `loop_iterations` | Trip through the scalar reduction after the initial iteration |
+| `integer_branches` | Fused local reads, integer comparison and conditional branch |
+| `field_updates` | Checked integer update with warmed load and store caches for the same writable own slot |
+| `element_adds` | Warm dense integer load followed by checked addition and local store |
+
+The last four counters belong to the function containing the sequence.
+Property cache totals still include the individual fused accesses.
 
 ## Classes and construction
 
@@ -470,14 +516,17 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
 - `host` owns access to the VM and module graph. The generated code
   receives a helper pointer and [temporary register access](#native-register-access)
   through `Scratch`. Cells and heap objects remain opaque.
-- Runtime v5 uses a C-layout `Scratch` containing `remaining: u64`,
+- Runtime v6 uses a C-layout `Scratch` containing `remaining: u64`,
   `numeric_slow_paths: u64`, `pc: u32`, `predicate: u32`, `result: u32`,
-  `register_count: u32` and `registers: *mut Value` in that order. The
+  `register_count: u32`, `registers: *mut Value`, `inputs: LoopInputs`,
+  then four u64 counters in order `loop_iterations`, `integer_branches`,
+  `field_updates` and `element_adds`. The C-layout `LoopInputs` contains
+  `start: i32`, `stop: i32`, `accumulator: f64` and `operand: f64`. The
   result stays in register `result`. `UINT32_MAX` selects the implicit
   `undefined` result.
 - Status `0` succeeds, `1` propagates a rooted JS throw, `2` reports a fault
-  and `3` stops on budget exhaustion. Status `4` retries a missed fused local
-  update as separate instructions. Status `5` requests a call. Status `6` returns to the outer
+  and `3` stops on budget exhaustion. Status `4` declines a guarded
+  optimization before effects. Status `5` requests a call. Status `6` returns to the outer
   dispatcher for a GC poll after a completed literal group. Status `7`
   asks the VM to route a charged `FinallyEnd` or `AbruptJump`. Status `8`
   requests a potentially suspending instruction in the VM dispatcher.
@@ -487,8 +536,9 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   polling the GC. A failure after an observable effect never restarts the
   function. A refused compact numeric frame can retry with the original
   arguments and budget because it can have no observable effects.
-- Every native instruction publishes its PC and decrements the shared
-  budget before effects. A zero balance exits immediately. For VM operations,
+- Native instructions publish their PC and charge the shared budget before
+  effects. A proven sequence may charge multiple steps together when it
+  can complete. A short budget retains individual PC checks. For VM operations,
   `step` charges the current instruction, so the adapter credits that step
   before entry and synchronizes the remaining count after reentry. JIT and
   linked AOT check the same budget at each interpreted or native instruction, including

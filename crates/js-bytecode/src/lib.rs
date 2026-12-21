@@ -7,6 +7,7 @@
 pub mod compiler;
 pub mod constant;
 pub mod disasm;
+pub mod fusion;
 pub mod local;
 pub mod module;
 pub mod opcode;

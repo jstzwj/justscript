@@ -15,7 +15,7 @@ Annex B and ECMA-402 measure different contracts and have different skip rules.
 Use the complete Git checkout at `test262/test262`. The matrix checks
 [the pinned revision](../test262-revision.txt) and requires clean `test` and
 `harness` directories. It builds a release runner once per invocation.
-The [M17 report](release-checks.md) records the latest validated results.
+The [M19 report](release-checks.md) records the latest validated results.
 
 ```bash
 # One profile
@@ -39,14 +39,15 @@ The other directories contain one report each. The CLI defaults to
 including the scripts used to install harness helpers. The runtime JSON
 records `backend`, and JIT workers report compilation attempts, native
 entries, interpreted calls, numeric slow paths,
-[property cache activity](cranelift.md#property-inline-caches) and
-[call-site counters](cranelift.md#call-site-counters) per variant. A variant
+[property cache activity](cranelift.md#property-inline-caches),
+[call-site counters](cranelift.md#call-site-counters) and
+[loop optimizations](cranelift.md#loop-optimizations) per variant. A variant
 can contain both native and interpreted calls. A missing worker counter
 record for a judged JIT outcome makes that variant incomplete.
 
 The historical snapshots below describe earlier revisions. Use the
-[M18 report](reports/m18.json) for current totals and status checksums.
-The [M17](reports/m17.json), [M16](reports/m16.json) and [M15](reports/m15.json)
+[M19 report](reports/m19.json) for current totals and status checksums.
+The [M18](reports/m18.json), [M17](reports/m17.json), [M16](reports/m16.json) and [M15](reports/m15.json)
 results cover the same fixed revision.
 Compared with [M10](reports/m10.json), ten previously incomplete built-in
 variants now pass after decoding Unicode escapes in RegExp group names.

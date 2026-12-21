@@ -5,6 +5,16 @@ use js_runtime::value::{Value, ValueData};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+/// Guarded scalar inputs for a counted loop. The stop value is exclusive.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LoopInputs {
+    pub start: i32,
+    pub stop: i32,
+    pub accumulator: f64,
+    pub operand: f64,
+}
+
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct Scratch {
@@ -19,6 +29,11 @@ pub struct Scratch {
     pub result: u32,
     pub(crate) register_count: u32,
     pub(crate) registers: *mut Value,
+    pub(crate) inputs: LoopInputs,
+    pub loop_iterations: u64,
+    pub integer_branches: u64,
+    pub field_updates: u64,
+    pub element_adds: u64,
 }
 
 pub const UNDEFINED: u32 = u32::MAX;
@@ -56,6 +71,12 @@ pub(crate) enum Request {
     Move,
     LoadPair,
     UpdateLocal,
+    LocalBranch,
+    FieldUpdate,
+    ElementAdd,
+    BeginLoop,
+    EndLoop,
+    InlineCall,
 }
 
 pub type Helper = unsafe extern "C" fn(*mut c_void, *mut Scratch, u32, u32, u32) -> u32;
@@ -84,8 +105,39 @@ pub trait Host {
         false
     }
 
+    /// Execute two loads, integer comparison and branch. None leaves
+    /// the frame untouched. A successful result says whether to jump.
+    fn try_integer_branch(&mut self, _pc: u32) -> Option<bool> {
+        None
+    }
+
+    /// A non-empty, side-effect-free reduction ending at the charged Jump.
+    fn loop_inputs(&mut self, _pc: u32) -> Option<LoopInputs> {
+        None
+    }
+
+    /// Install results into the previously guarded, mutable, unshared locals.
+    fn finish_loop(&mut self, _pc: u32, _stop: i32, _value: f64) -> bool {
+        false
+    }
+
+    /// Guard the live callable against the body inlined by the compiler.
+    /// The generated code has already checked numeric inputs and arity.
+    fn try_inline(&mut self, _pc: u32, _index: u32, _steps: u32) -> bool {
+        false
+    }
+
     /// Attempt a guarded load or store. A miss must have no JS side effects.
     fn try_property(&mut self, _pc: u32) -> bool {
+        false
+    }
+
+    /// Attempt a guarded four-op property update without effects on refusal.
+    fn try_update_field(&mut self, _pc: u32) -> bool {
+        false
+    }
+
+    fn try_element_add(&mut self, _pc: u32) -> bool {
         false
     }
 
@@ -171,6 +223,67 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
     }
     if request == Request::Execute as u32 {
         return host.execute(s.pc, &mut s.remaining);
+    }
+    if request == Request::ElementAdd as u32 {
+        if s.remaining < 2 || !host.try_element_add(s.pc) {
+            return Status::NonNumeric;
+        }
+        s.remaining -= 2;
+        s.pc += 2;
+        s.element_adds += 1;
+        return Status::Ok;
+    }
+    if request == Request::FieldUpdate as u32 {
+        if s.remaining < 3 || !host.try_update_field(s.pc) {
+            return Status::NonNumeric;
+        }
+        s.remaining -= 3;
+        s.pc += 3;
+        s.field_updates += 1;
+        return Status::Ok;
+    }
+    if request == Request::LocalBranch as u32 {
+        if s.remaining < 3 {
+            return Status::NonNumeric;
+        }
+        let Some(jump) = host.try_integer_branch(s.pc) else {
+            return Status::NonNumeric;
+        };
+        s.remaining -= 3;
+        s.pc += 3;
+        s.predicate = u32::from(jump);
+        s.integer_branches += 1;
+        return Status::Ok;
+    }
+    if request == Request::BeginLoop as u32 {
+        let Some(input) = host.loop_inputs(s.pc) else {
+            return Status::NonNumeric;
+        };
+        let trips = u64::from(input.start.abs_diff(input.stop));
+        let cost = trips * js_bytecode::fusion::REDUCTION_LEN as u64;
+        // Always rerun the final four-instruction condition so its register
+        // writes and fallthrough PC are exactly those of ordinary execution.
+        if trips == 0 || (input.start < input.stop) != (a != 0) || cost + 4 > s.remaining {
+            return Status::NonNumeric;
+        }
+        s.inputs = input;
+        s.remaining -= cost;
+        s.loop_iterations += trips;
+        return Status::Ok;
+    }
+    if request == Request::EndLoop as u32 {
+        return if host.finish_loop(s.pc, s.inputs.stop, s.inputs.accumulator) {
+            Status::Ok
+        } else {
+            Status::Fault
+        };
+    }
+    if request == Request::InlineCall as u32 {
+        if s.remaining < u64::from(b) || !host.try_inline(s.pc, a, b) {
+            return Status::NonNumeric;
+        }
+        s.remaining -= u64::from(b);
+        return Status::Ok;
     }
     if request == Request::UpdateLocal as u32 {
         // The caller already charged LdaLocal. A short budget takes the

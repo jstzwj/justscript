@@ -36,6 +36,7 @@ pub struct JitStats {
     pub numeric_slow_paths: u64,
     pub property_ic: PropertyIcStats,
     pub call_ic: CallIcStats,
+    pub optimizations: crate::OptimizationStats,
 }
 
 struct Function {
@@ -130,6 +131,7 @@ impl JitCache {
                     numeric_slow_paths: 0,
                     property_ic: PropertyIcStats::default(),
                     call_ic: CallIcStats::default(),
+                    optimizations: Default::default(),
                 },
                 properties: PropertyCache::default(),
                 sites: CallCache::default(),
@@ -179,6 +181,27 @@ impl JitCache {
         Some((slot, Rc::clone(entry)))
     }
 
+    pub(crate) fn try_inline(
+        &mut self,
+        caller: usize,
+        pc: u32,
+        code: CodeId,
+        index: usize,
+        steps: u32,
+    ) -> bool {
+        let Some(slot) = self.functions[caller]
+            .sites
+            .inline_slot(pc, code, index, steps)
+        else {
+            return false;
+        };
+        let stats = &mut self.functions[slot].stats;
+        stats.calls += 1;
+        stats.heat += 1;
+        stats.optimizations.inlined_calls += 1;
+        true
+    }
+
     pub(crate) fn record_leaf(&mut self, slot: usize) {
         self.functions[slot].sites.stats.leaf_calls += 1;
     }
@@ -223,7 +246,9 @@ impl JitCache {
         &mut self.functions[slot].properties
     }
 
-    pub(crate) fn record_slow_paths(&mut self, slot: usize, count: u64) {
-        self.functions[slot].stats.numeric_slow_paths += count;
+    pub(crate) fn record_segment(&mut self, slot: usize, scratch: &js_codegen::abi::Scratch) {
+        let stats = &mut self.functions[slot].stats;
+        stats.numeric_slow_paths += scratch.numeric_slow_paths;
+        stats.optimizations.record(scratch);
     }
 }

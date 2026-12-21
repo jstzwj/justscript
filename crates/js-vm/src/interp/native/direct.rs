@@ -1,7 +1,7 @@
 //! Transfer between compiled bodies without another dispatch or native stack
 //! frame. The caller has already paid for this call and saved its continuation.
 use super::*;
-use crate::call_ic::{is_number, LEAF_REGISTERS};
+use js_bytecode::fusion::{is_number, LEAF_REGISTERS};
 
 struct NumericFrame<'a> {
     args: &'a [Value],
@@ -46,27 +46,11 @@ impl Interpreter {
         let Some(f) = callee.as_function() else {
             return Ok(None);
         };
-        // A bound wrapper or Proxy can share its target's bytecode id.
-        // Static initializer calls can also change the callee's home object.
-        if f.native.is_some()
-            || f.bound_target.is_some()
-            || f.bound_this.is_some()
-            || !f.bound_args.is_empty()
-            || f.code != caller.code_id()
-            || f.module_instance != caller.module_instance
+        // Static initializers on function receivers may change home objects.
+        if !ordinary_target(caller, &f, self.realm_id)
             || (method && caller.registers[base].is_function())
         {
             return Ok(None);
-        }
-        {
-            let object = f.object.borrow();
-            if object.proxy().is_some()
-                || object
-                    .function_realm()
-                    .is_some_and(|id| *id != self.realm_id)
-            {
-                return Ok(None);
-            }
         }
         let index = f.id as usize;
         let Some(module) = caller.share_code(f.code) else {
@@ -213,5 +197,64 @@ impl Interpreter {
             return Ok(Some(result));
         }
         Ok(None)
+    }
+}
+
+// Bound functions and proxies may share their target's code identity.
+fn ordinary_target(caller: &CallFrame, f: &JsFunction, realm: js_runtime::code::RealmId) -> bool {
+    if f.native.is_some()
+        || f.bound_target.is_some()
+        || f.bound_this.is_some()
+        || !f.bound_args.is_empty()
+        || f.code != caller.code_id()
+        || f.module_instance != caller.module_instance
+    {
+        return false;
+    }
+    let obj = f.object.borrow();
+    obj.proxy().is_none() && obj.function_realm().is_none_or(|id| *id == realm)
+}
+
+impl FrameHost<'_> {
+    pub(super) fn guard_inline(&mut self, pc: u32, index: u32, steps: u32) -> bool {
+        let vm = &mut self.vm;
+        if vm.frames.len() >= MAX_FRAMES || (vm.dispatch_depth == 1 && vm.poll_countdown <= 2) {
+            return false;
+        }
+        let caller = vm.frames.last().unwrap();
+        let Some(module) = caller.stored_module() else {
+            return false;
+        };
+        let ins = func_ref(module, caller.func_index).code[pc as usize];
+        let Some(f) = caller.registers[ins.b as usize].as_function() else {
+            return false;
+        };
+        if f.id != index || !ordinary_target(caller, &f, vm.realm_id) {
+            return false;
+        }
+        let code = f.code;
+        let index = index as usize;
+        let accepted = match self.action {
+            #[cfg(feature = "jit")]
+            Some(NativeAction::ResumeJit(slot, _)) => vm
+                .persistent
+                .borrow_mut()
+                .jit
+                .try_inline(*slot, pc, code, index, steps),
+            #[cfg(feature = "aot")]
+            Some(NativeAction::Linked { slot, .. }) => {
+                let linked = vm.linked.as_mut().unwrap();
+                let Some(target) = linked.sites[*slot].inline_slot(pc, code, index, steps) else {
+                    return false;
+                };
+                linked.optimizations[target].inlined_calls += 1;
+                true
+            }
+            _ => false,
+        };
+        if accepted && vm.dispatch_depth == 1 {
+            vm.poll_countdown -= 2; // original call and return
+        }
+        accepted
     }
 }

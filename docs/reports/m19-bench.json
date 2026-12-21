@@ -1,0 +1,3199 @@
+{
+  "source_sha256": "bc90364364592a51120d03512da7623a56775d600477da955cf7a2be09576252",
+  "compared_sources": {
+    "m17": "c8e6ab3ac485c68cfcb5803c0eb28dbbe601e339d7731e6875ea537edee7f3db",
+    "m18": "2b14c80977a57633e0760bfc49af5bcecf94005d854adf767ca869d90c89deab"
+  },
+  "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+  "timings": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "binary_sha256": {
+      "m17": "0860c365649f453e38d735a989e3dea50e1c5e8fbdee3cf7d00c940e67d0b934",
+      "m18": "8831731abe7947d8a8f18aa01c0b29b58bb0eb335ee01fc0cb3119e97c7d518f",
+      "m19": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6"
+    },
+    "samples": 15,
+    "results": {
+      "numeric": {
+        "interpret": {
+          "median_ms": {
+            "m17": 35.906,
+            "m18": 40.343,
+            "m19": 32.945
+          },
+          "change_percent": {
+            "m17": -8.2,
+            "m18": -18.3
+          },
+          "samples_ms": {
+            "m17": [
+              38.074,
+              36.503,
+              36.418,
+              36.116,
+              35.808,
+              36.087,
+              35.734,
+              35.828,
+              35.756,
+              35.906,
+              35.695,
+              35.662,
+              35.488,
+              36.291,
+              36.22
+            ],
+            "m18": [
+              40.391,
+              39.975,
+              40.79,
+              40.575,
+              43.551,
+              40.869,
+              39.374,
+              40.065,
+              40.268,
+              39.882,
+              40.343,
+              39.612,
+              40.602,
+              40.081,
+              40.497
+            ],
+            "m19": [
+              33.087,
+              35.412,
+              33.482,
+              33.56,
+              33.168,
+              32.809,
+              32.945,
+              32.765,
+              32.938,
+              32.689,
+              32.791,
+              32.867,
+              32.421,
+              33.147,
+              33.325
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 25.018,
+            "m18": 24.412,
+            "m19": 7.293
+          },
+          "change_percent": {
+            "m17": -70.8,
+            "m18": -70.1
+          },
+          "samples_ms": {
+            "m17": [
+              24.884,
+              25.248,
+              24.844,
+              25.018,
+              24.53,
+              25.151,
+              25.154,
+              29.392,
+              25.871,
+              26.746,
+              25.313,
+              24.893,
+              24.854,
+              24.549,
+              24.462
+            ],
+            "m18": [
+              26.047,
+              24.412,
+              24.24,
+              24.363,
+              24.434,
+              25.534,
+              26.528,
+              24.831,
+              26.874,
+              24.486,
+              23.976,
+              23.838,
+              23.847,
+              23.841,
+              24.295
+            ],
+            "m19": [
+              7.36,
+              7.2,
+              7.117,
+              6.8,
+              7.289,
+              7.623,
+              8.214,
+              7.894,
+              8.494,
+              8.235,
+              7.293,
+              7.416,
+              7.1,
+              6.755,
+              6.496
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 0,
+              "loop_iterations": 399999,
+              "integer_branches": 2,
+              "field_updates": 0,
+              "element_adds": 0,
+              "leaf_calls": 0,
+              "call_ic_hits": 0,
+              "call_ic_misses": 1,
+              "call_ic_fills": 0
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 f calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=399999 integer_branches=2 field_updates=0 element_adds=0 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}f(400000)",
+        "expected": "Number(79999800000.0)"
+      },
+      "fields": {
+        "interpret": {
+          "median_ms": {
+            "m17": 51.556,
+            "m18": 54.093,
+            "m19": 50.278
+          },
+          "change_percent": {
+            "m17": -2.5,
+            "m18": -7.1
+          },
+          "samples_ms": {
+            "m17": [
+              51.556,
+              57.591,
+              51.945,
+              51.251,
+              51.288,
+              51.12,
+              51.135,
+              51.089,
+              51.197,
+              52.006,
+              51.8,
+              52.374,
+              51.347,
+              51.76,
+              51.601
+            ],
+            "m18": [
+              54.456,
+              54.093,
+              55.997,
+              54.57,
+              53.737,
+              53.292,
+              53.301,
+              53.137,
+              53.642,
+              54.897,
+              53.772,
+              55.554,
+              53.894,
+              54.287,
+              55.438
+            ],
+            "m19": [
+              57.773,
+              50.844,
+              53.368,
+              50.639,
+              50.053,
+              49.622,
+              49.668,
+              49.867,
+              49.718,
+              49.913,
+              50.278,
+              50.51,
+              51.709,
+              51.979,
+              49.96
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 53.642,
+            "m18": 57.054,
+            "m19": 42.35
+          },
+          "change_percent": {
+            "m17": -21.1,
+            "m18": -25.8
+          },
+          "samples_ms": {
+            "m17": [
+              53.138,
+              53.642,
+              60.648,
+              53.836,
+              54.94,
+              53.04,
+              53.444,
+              52.231,
+              52.482,
+              53.316,
+              54.091,
+              54.126,
+              53.945,
+              54.895,
+              53.288
+            ],
+            "m18": [
+              57.617,
+              56.888,
+              59.048,
+              57.333,
+              56.141,
+              55.719,
+              55.52,
+              55.34,
+              56.107,
+              57.054,
+              57.728,
+              61.357,
+              58.18,
+              58.014,
+              56.169
+            ],
+            "m19": [
+              42.168,
+              42.938,
+              43.258,
+              51.343,
+              42.123,
+              42.01,
+              41.656,
+              42.077,
+              41.12,
+              43.13,
+              44.542,
+              42.981,
+              42.806,
+              42.35,
+              42.103
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 0,
+              "loop_iterations": 0,
+              "integer_branches": 300001,
+              "field_updates": 299999,
+              "element_adds": 0,
+              "leaf_calls": 0,
+              "call_ic_hits": 0,
+              "call_ic_misses": 1,
+              "call_ic_fills": 0
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 f calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=299999 ic_store_hits=299999 ic_dense_hits=0 ic_misses=3 ic_fills=3 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=300001 field_updates=299999 element_adds=0 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "function f(n){let o={x:0};for(let i=0;i<n;i++)o.x=o.x+1;return o.x}f(300000)",
+        "expected": "Integer(300000)"
+      },
+      "array": {
+        "interpret": {
+          "median_ms": {
+            "m17": 48.655,
+            "m18": 52.382,
+            "m19": 47.348
+          },
+          "change_percent": {
+            "m17": -2.7,
+            "m18": -9.6
+          },
+          "samples_ms": {
+            "m17": [
+              48.482,
+              53.084,
+              49.288,
+              49.078,
+              49.212,
+              49.231,
+              48.655,
+              48.334,
+              48.326,
+              48.576,
+              48.874,
+              48.623,
+              49.975,
+              48.488,
+              47.467
+            ],
+            "m18": [
+              53.345,
+              53.808,
+              52.941,
+              52.017,
+              52.382,
+              55.882,
+              51.941,
+              51.798,
+              52.636,
+              52.273,
+              52.039,
+              51.814,
+              54.722,
+              52.462,
+              51.561
+            ],
+            "m19": [
+              59.65,
+              48.409,
+              51.292,
+              47.263,
+              47.575,
+              47.344,
+              46.961,
+              46.593,
+              46.835,
+              47.851,
+              47.306,
+              47.348,
+              47.856,
+              47.438,
+              46.146
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 33.06,
+            "m18": 33.457,
+            "m19": 30.11
+          },
+          "change_percent": {
+            "m17": -8.9,
+            "m18": -10.0
+          },
+          "samples_ms": {
+            "m17": [
+              33.155,
+              32.931,
+              32.911,
+              34.78,
+              32.747,
+              34.18,
+              33.198,
+              33.152,
+              33.866,
+              33.06,
+              32.595,
+              33.212,
+              32.796,
+              32.723,
+              32.722
+            ],
+            "m18": [
+              33.41,
+              33.581,
+              33.572,
+              36.895,
+              46.39,
+              37.804,
+              33.492,
+              33.457,
+              33.491,
+              33.368,
+              33.161,
+              33.065,
+              32.772,
+              32.415,
+              32.54
+            ],
+            "m19": [
+              30.11,
+              30.319,
+              29.836,
+              30.844,
+              31.843,
+              30.605,
+              30.493,
+              30.259,
+              29.677,
+              30.098,
+              29.857,
+              30.308,
+              29.638,
+              29.528,
+              29.568
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 0,
+              "loop_iterations": 0,
+              "integer_branches": 300001,
+              "field_updates": 0,
+              "element_adds": 299999,
+              "leaf_calls": 0,
+              "call_ic_hits": 0,
+              "call_ic_misses": 1,
+              "call_ic_fills": 0
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 f calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=299999 ic_store_hits=0 ic_dense_hits=299999 ic_misses=1 ic_fills=1 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=300001 field_updates=0 element_adds=299999 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "function f(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}f(300000)",
+        "expected": "Integer(450000)"
+      },
+      "fixed": {
+        "interpret": {
+          "median_ms": {
+            "m17": 81.327,
+            "m18": 82.705,
+            "m19": 82.034
+          },
+          "change_percent": {
+            "m17": 0.9,
+            "m18": -0.8
+          },
+          "samples_ms": {
+            "m17": [
+              81.063,
+              80.886,
+              81.327,
+              81.423,
+              83.568,
+              84.141,
+              80.922,
+              82.883,
+              82.323,
+              80.713,
+              83.398,
+              80.89,
+              79.732,
+              80.808,
+              82.447
+            ],
+            "m18": [
+              81.995,
+              82.766,
+              87.168,
+              84.03,
+              83.301,
+              83.317,
+              82.029,
+              81.19,
+              83.331,
+              81.691,
+              82.19,
+              82.588,
+              83.983,
+              82.705,
+              81.681
+            ],
+            "m19": [
+              81.61,
+              81.563,
+              82.034,
+              82.5,
+              82.077,
+              85.213,
+              82.908,
+              79.78,
+              90.893,
+              81.438,
+              84.652,
+              82.065,
+              81.328,
+              81.296,
+              81.69
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 92.279,
+            "m18": 53.901,
+            "m19": 40.637
+          },
+          "change_percent": {
+            "m17": -56.0,
+            "m18": -24.6
+          },
+          "samples_ms": {
+            "m17": [
+              92.024,
+              92.279,
+              91.461,
+              93.859,
+              93.821,
+              91.997,
+              92.5,
+              91.578,
+              89.611,
+              94.316,
+              92.137,
+              90.254,
+              92.937,
+              92.502,
+              92.837
+            ],
+            "m18": [
+              53.87,
+              53.549,
+              54.08,
+              53.901,
+              53.987,
+              53.723,
+              54.576,
+              61.553,
+              52.913,
+              53.313,
+              52.801,
+              52.032,
+              55.571,
+              55.069,
+              54.425
+            ],
+            "m19": [
+              40.24,
+              40.555,
+              40.819,
+              40.35,
+              40.839,
+              42.676,
+              40.765,
+              40.947,
+              40.132,
+              39.239,
+              40.27,
+              39.722,
+              40.637,
+              41.517,
+              40.851
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 193748,
+              "loop_iterations": 0,
+              "integer_branches": 200001,
+              "field_updates": 0,
+              "element_adds": 0,
+              "leaf_calls": 1,
+              "call_ic_hits": 193748,
+              "call_ic_misses": 3,
+              "call_ic_fills": 1
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/2 f calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=193748 call_ic_misses=2 call_ic_fills=1 leaf_calls=1 inlined_calls=0 loop_iterations=0 integer_branches=200001 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 add calls=200000 compile_attempts=1 native=6252 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=193748 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "function add(a,b){return a+b}function f(n){let s=0;for(let i=0;i<n;i++)s=add(s,1);return s}f(200000)",
+        "expected": "Integer(200000)"
+      },
+      "polymorphic": {
+        "interpret": {
+          "median_ms": {
+            "m17": 106.731,
+            "m18": 108.377,
+            "m19": 107.134
+          },
+          "change_percent": {
+            "m17": 0.4,
+            "m18": -1.1
+          },
+          "samples_ms": {
+            "m17": [
+              115.875,
+              108.028,
+              111.679,
+              106.955,
+              109.559,
+              106.731,
+              105.21,
+              106.504,
+              105.834,
+              105.735,
+              106.275,
+              106.389,
+              106.714,
+              108.109,
+              106.905
+            ],
+            "m18": [
+              109.616,
+              107.022,
+              108.275,
+              114.612,
+              126.582,
+              109.147,
+              107.263,
+              109.361,
+              106.544,
+              107.365,
+              108.377,
+              107.535,
+              108.326,
+              108.801,
+              110.613
+            ],
+            "m19": [
+              107.779,
+              107.465,
+              107.872,
+              105.302,
+              110.298,
+              110.891,
+              105.536,
+              109.965,
+              105.849,
+              105.325,
+              106.185,
+              106.601,
+              107.134,
+              107.714,
+              106.67
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 110.125,
+            "m18": 67.763,
+            "m19": 53.651
+          },
+          "change_percent": {
+            "m17": -51.3,
+            "m18": -20.8
+          },
+          "samples_ms": {
+            "m17": [
+              109.467,
+              119.19,
+              109.253,
+              109.873,
+              109.804,
+              109.997,
+              109.206,
+              110.245,
+              117.868,
+              110.125,
+              110.339,
+              110.218,
+              110.044,
+              110.475,
+              110.283
+            ],
+            "m18": [
+              67.964,
+              66.325,
+              67.09,
+              66.927,
+              67.189,
+              67.069,
+              67.895,
+              86.991,
+              67.744,
+              67.455,
+              69.317,
+              67.763,
+              67.848,
+              69.096,
+              68.106
+            ],
+            "m19": [
+              52.837,
+              55.159,
+              53.841,
+              52.884,
+              53.309,
+              53.238,
+              53.425,
+              53.651,
+              54.68,
+              53.814,
+              53.94,
+              53.778,
+              53.469,
+              53.509,
+              53.977
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 193746,
+              "loop_iterations": 0,
+              "integer_branches": 200001,
+              "field_updates": 0,
+              "element_adds": 0,
+              "leaf_calls": 2,
+              "call_ic_hits": 193746,
+              "call_ic_misses": 5,
+              "call_ic_fills": 2
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/3 f calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=193746 call_ic_misses=4 call_ic_fills=2 leaf_calls=2 inlined_calls=0 loop_iterations=0 integer_branches=200001 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/2 dec calls=100000 compile_attempts=1 native=2 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=99998 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 inc calls=100000 compile_attempts=1 native=6252 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=93748 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "function inc(x){return x+1}function dec(x){return x-1}function f(n){let s=42;for(let i=0;i<n;i++){let g=i&1?inc:dec;s=g(s)}return s}f(200000)",
+        "expected": "Integer(42)"
+      },
+      "closure": {
+        "interpret": {
+          "median_ms": {
+            "m17": 96.44,
+            "m18": 94.502,
+            "m19": 94.147
+          },
+          "change_percent": {
+            "m17": -2.4,
+            "m18": -0.4
+          },
+          "samples_ms": {
+            "m17": [
+              105.139,
+              94.484,
+              95.066,
+              96.942,
+              95.314,
+              96.408,
+              97.625,
+              96.315,
+              97.397,
+              96.45,
+              97.386,
+              96.44,
+              94.532,
+              99.804,
+              95.686
+            ],
+            "m18": [
+              95.469,
+              93.649,
+              93.999,
+              94.251,
+              93.546,
+              94.339,
+              94.502,
+              96.961,
+              95.647,
+              94.869,
+              109.125,
+              94.23,
+              99.238,
+              93.136,
+              94.983
+            ],
+            "m19": [
+              94.074,
+              92.986,
+              93.193,
+              93.346,
+              93.119,
+              94.24,
+              94.147,
+              94.302,
+              95.993,
+              95.408,
+              93.989,
+              95.737,
+              95.076,
+              91.431,
+              95.65
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 100.032,
+            "m18": 96.498,
+            "m19": 92.782
+          },
+          "change_percent": {
+            "m17": -7.2,
+            "m18": -3.9
+          },
+          "samples_ms": {
+            "m17": [
+              99.17,
+              102.952,
+              99.498,
+              103.336,
+              105.934,
+              124.082,
+              99.036,
+              98.261,
+              103.321,
+              100.032,
+              97.762,
+              98.327,
+              104.467,
+              98.891,
+              100.793
+            ],
+            "m18": [
+              95.401,
+              95.607,
+              99.971,
+              94.963,
+              97.981,
+              95.934,
+              96.354,
+              96.498,
+              97.893,
+              96.802,
+              96.702,
+              96.089,
+              96.547,
+              95.817,
+              97.855
+            ],
+            "m19": [
+              91.509,
+              92.873,
+              89.449,
+              90.986,
+              93.407,
+              93.211,
+              93.666,
+              91.015,
+              91.585,
+              94.884,
+              93.112,
+              93.559,
+              91.524,
+              92.176,
+              92.782
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 0,
+              "loop_iterations": 0,
+              "integer_branches": 200001,
+              "field_updates": 0,
+              "element_adds": 0,
+              "leaf_calls": 0,
+              "call_ic_hits": 199998,
+              "call_ic_misses": 5,
+              "call_ic_fills": 2
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/3 f calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=199998 call_ic_misses=4 call_ic_fills=2 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=200001 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 make calls=2 compile_attempts=1 native=2 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/2  calls=200000 compile_attempts=1 native=200000 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "function make(x){return y=>x+y}function f(n){let a=make(1),b=make(2),s=0;for(let i=0;i<n;i++){let g=i&1?a:b;s=g(s)}return s}f(200000)",
+        "expected": "Integer(300000)"
+      },
+      "method": {
+        "interpret": {
+          "median_ms": {
+            "m17": 52.194,
+            "m18": 52.127,
+            "m19": 51.81
+          },
+          "change_percent": {
+            "m17": -0.7,
+            "m18": -0.6
+          },
+          "samples_ms": {
+            "m17": [
+              51.292,
+              52.84,
+              52.755,
+              56.128,
+              51.516,
+              52.828,
+              53.047,
+              51.419,
+              52.194,
+              52.146,
+              51.074,
+              52.301,
+              52.019,
+              54.451,
+              51.594
+            ],
+            "m18": [
+              52.449,
+              51.603,
+              52.321,
+              51.664,
+              51.698,
+              51.258,
+              51.655,
+              51.482,
+              52.421,
+              52.556,
+              52.127,
+              52.386,
+              53.237,
+              53.221,
+              51.588
+            ],
+            "m19": [
+              51.941,
+              51.192,
+              50.993,
+              51.951,
+              51.785,
+              54.213,
+              51.629,
+              51.234,
+              51.374,
+              52.366,
+              53.605,
+              52.701,
+              50.907,
+              51.81,
+              52.162
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 68.316,
+            "m18": 60.531,
+            "m19": 59.367
+          },
+          "change_percent": {
+            "m17": -13.1,
+            "m18": -1.9
+          },
+          "samples_ms": {
+            "m17": [
+              68.788,
+              68.89,
+              96.522,
+              68.212,
+              68.013,
+              67.95,
+              68.094,
+              68.043,
+              70.038,
+              68.316,
+              68.341,
+              67.638,
+              68.495,
+              67.955,
+              69.333
+            ],
+            "m18": [
+              60.888,
+              60.383,
+              62.588,
+              60.531,
+              59.559,
+              59.401,
+              60.918,
+              59.798,
+              60.741,
+              60.275,
+              59.76,
+              59.875,
+              60.647,
+              61.238,
+              62.454
+            ],
+            "m19": [
+              60.001,
+              59.855,
+              60.172,
+              62.021,
+              59.095,
+              59.405,
+              59.284,
+              59.065,
+              59.298,
+              59.367,
+              58.915,
+              58.282,
+              59.522,
+              58.549,
+              62.456
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 0,
+              "loop_iterations": 0,
+              "integer_branches": 100001,
+              "field_updates": 0,
+              "element_adds": 0,
+              "leaf_calls": 0,
+              "call_ic_hits": 99998,
+              "call_ic_misses": 3,
+              "call_ic_fills": 1
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/3 <class-static-initializer> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/5 f calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=100000 ic_fills=0 call_ic_hits=99998 call_ic_misses=2 call_ic_fills=1 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=100001 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/2 <class-instance-initializer> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 C calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/4 get calls=100000 compile_attempts=1 native=100000 interpreted=0 numeric_slow_paths=0 ic_load_hits=99999 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=1 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "class C{x=1;get(){return this.x}}function f(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s}f(100000)",
+        "expected": "Integer(100000)"
+      },
+      "recursive": {
+        "interpret": {
+          "median_ms": {
+            "m17": 100.087,
+            "m18": 100.38,
+            "m19": 101.862
+          },
+          "change_percent": {
+            "m17": 1.8,
+            "m18": 1.5
+          },
+          "samples_ms": {
+            "m17": [
+              99.943,
+              99.47,
+              99.471,
+              103.874,
+              100.087,
+              100.119,
+              102.275,
+              99.794,
+              102.977,
+              102.472,
+              101.846,
+              103.334,
+              99.449,
+              99.494,
+              98.831
+            ],
+            "m18": [
+              100.406,
+              100.38,
+              99.309,
+              99.621,
+              100.367,
+              102.511,
+              101.25,
+              102.527,
+              103.278,
+              97.688,
+              99.765,
+              132.602,
+              99.519,
+              99.901,
+              100.514
+            ],
+            "m19": [
+              101.486,
+              101.092,
+              101.862,
+              100.818,
+              102.561,
+              101.559,
+              102.524,
+              101.025,
+              101.244,
+              99.946,
+              103.449,
+              102.432,
+              102.095,
+              107.69,
+              110.321
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 111.956,
+            "m18": 94.291,
+            "m19": 95.799
+          },
+          "change_percent": {
+            "m17": -14.4,
+            "m18": 1.6
+          },
+          "samples_ms": {
+            "m17": [
+              124.342,
+              111.055,
+              107.068,
+              113.464,
+              113.596,
+              110.308,
+              111.956,
+              110.447,
+              110.943,
+              126.802,
+              115.896,
+              113.817,
+              110.335,
+              110.724,
+              114.181
+            ],
+            "m18": [
+              93.971,
+              94.115,
+              97.454,
+              95.414,
+              94.941,
+              93.747,
+              96.308,
+              94.08,
+              94.291,
+              110.147,
+              93.967,
+              93.598,
+              94.85,
+              94.066,
+              94.594
+            ],
+            "m19": [
+              94.995,
+              95.482,
+              96.262,
+              94.9,
+              96.848,
+              97.794,
+              95.447,
+              94.987,
+              94.845,
+              97.812,
+              95.799,
+              96.136,
+              95.211,
+              96.494,
+              96.2
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 0,
+              "loop_iterations": 0,
+              "integer_branches": 0,
+              "field_updates": 0,
+              "element_adds": 0,
+              "leaf_calls": 0,
+              "call_ic_hits": 239014,
+              "call_ic_misses": 3,
+              "call_ic_fills": 2
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 fib calls=242785 compile_attempts=1 native=242785 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=239014 call_ic_misses=2 call_ic_fills=2 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "function fib(n){return n<2?n:fib(n-1)+fib(n-2)}fib(25)",
+        "expected": "Integer(75025)"
+      },
+      "regexp": {
+        "interpret": {
+          "median_ms": {
+            "m17": 88.829,
+            "m18": 89.849,
+            "m19": 89.787
+          },
+          "change_percent": {
+            "m17": 1.1,
+            "m18": -0.1
+          },
+          "samples_ms": {
+            "m17": [
+              85.055,
+              90.131,
+              87.573,
+              90.618,
+              89.413,
+              95.968,
+              89.582,
+              88.829,
+              88.19,
+              86.681,
+              86.87,
+              88.175,
+              88.356,
+              88.975,
+              91.305
+            ],
+            "m18": [
+              88.658,
+              89.817,
+              88.996,
+              90.341,
+              90.873,
+              90.138,
+              90.416,
+              93.931,
+              89.607,
+              89.156,
+              89.849,
+              89.684,
+              93.512,
+              89.7,
+              91.988
+            ],
+            "m19": [
+              88.129,
+              88.711,
+              91.419,
+              89.787,
+              89.541,
+              91.076,
+              93.463,
+              90.096,
+              88.517,
+              89.068,
+              90.689,
+              89.901,
+              90.633,
+              89.408,
+              89.313
+            ]
+          }
+        },
+        "jit": {
+          "median_ms": {
+            "m17": 93.774,
+            "m18": 95.42,
+            "m19": 95.706
+          },
+          "change_percent": {
+            "m17": 2.1,
+            "m18": 0.3
+          },
+          "samples_ms": {
+            "m17": [
+              93.232,
+              92.983,
+              93.498,
+              95.242,
+              93.209,
+              94.866,
+              93.774,
+              92.147,
+              92.159,
+              92.955,
+              135.666,
+              94.764,
+              94.377,
+              110.809,
+              99.634
+            ],
+            "m18": [
+              94.318,
+              93.607,
+              94.383,
+              115.469,
+              95.754,
+              95.42,
+              95.124,
+              95.674,
+              93.864,
+              92.873,
+              95.702,
+              94.614,
+              98.055,
+              100.673,
+              101.43
+            ],
+            "m19": [
+              93.972,
+              95.859,
+              96.284,
+              91.717,
+              95.624,
+              95.706,
+              95.297,
+              94.761,
+              95.301,
+              95.394,
+              97.435,
+              96.094,
+              96.072,
+              103.904,
+              99.392
+            ]
+          },
+          "counters": {
+            "total": {
+              "inlined_calls": 0,
+              "loop_iterations": 0,
+              "integer_branches": 25001,
+              "field_updates": 0,
+              "element_adds": 0,
+              "leaf_calls": 0,
+              "call_ic_hits": 0,
+              "call_ic_misses": 1,
+              "call_ic_fills": 0
+            },
+            "by_function": [
+              "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[]",
+              "jit CodeId(1)/1 f calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=25000 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=25000 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=25001 field_updates=0 element_adds=0 fallbacks=[]"
+            ]
+          }
+        },
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=/ab+c/.test('abbbc');return s}f(25000)",
+        "expected": "Integer(25000)"
+      }
+    },
+    "jit_threshold": 1
+  },
+  "default_build": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "binary_sha256": {
+      "m17": "48009e0e0504e649da48f6c4107a7f829872519834c388907cfcc84200c6d70c",
+      "m18": "db5580c93279760e31c0cf3d70d7f21c0fa6b6ddd7e29125beffb98f61917b86",
+      "m19": "a327984cc4b0c8130dd0b5b15ab27a7f01f945864ec50596505da59a921a4fbf"
+    },
+    "samples": 15,
+    "results": {
+      "numeric": {
+        "interpret": {
+          "median_ms": {
+            "m17": 36.77,
+            "m18": 36.659,
+            "m19": 31.782
+          },
+          "change_percent": {
+            "m17": -13.6,
+            "m18": -13.3
+          },
+          "samples_ms": {
+            "m17": [
+              36.775,
+              40.472,
+              36.618,
+              36.674,
+              36.956,
+              49.526,
+              36.619,
+              36.712,
+              36.741,
+              37.09,
+              36.463,
+              36.902,
+              37.506,
+              36.77,
+              36.559
+            ],
+            "m18": [
+              38.395,
+              36.479,
+              36.593,
+              36.553,
+              36.671,
+              36.797,
+              36.631,
+              36.659,
+              36.641,
+              37.156,
+              39.946,
+              36.463,
+              37.032,
+              37.075,
+              36.638
+            ],
+            "m19": [
+              31.717,
+              33.199,
+              31.782,
+              31.637,
+              31.505,
+              31.776,
+              32.436,
+              32.527,
+              31.681,
+              31.875,
+              31.628,
+              31.816,
+              31.782,
+              31.793,
+              31.89
+            ]
+          }
+        },
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}f(400000)",
+        "expected": "Number(79999800000.0)"
+      },
+      "fields": {
+        "interpret": {
+          "median_ms": {
+            "m17": 50.073,
+            "m18": 49.524,
+            "m19": 47.632
+          },
+          "change_percent": {
+            "m17": -4.9,
+            "m18": -3.8
+          },
+          "samples_ms": {
+            "m17": [
+              50.028,
+              49.929,
+              50.618,
+              50.048,
+              49.979,
+              50.073,
+              50.033,
+              55.753,
+              50.361,
+              50.371,
+              50.064,
+              50.128,
+              50.03,
+              50.088,
+              50.346
+            ],
+            "m18": [
+              49.526,
+              49.272,
+              52.524,
+              49.304,
+              51.399,
+              53.525,
+              49.438,
+              49.361,
+              49.384,
+              49.299,
+              49.76,
+              49.524,
+              49.28,
+              49.598,
+              52.064
+            ],
+            "m19": [
+              47.426,
+              47.582,
+              48.241,
+              49.219,
+              48.897,
+              47.625,
+              48.332,
+              49.302,
+              47.632,
+              47.431,
+              47.435,
+              47.658,
+              47.613,
+              47.678,
+              47.632
+            ]
+          }
+        },
+        "source": "function f(n){let o={x:0};for(let i=0;i<n;i++)o.x=o.x+1;return o.x}f(300000)",
+        "expected": "Integer(300000)"
+      },
+      "array": {
+        "interpret": {
+          "median_ms": {
+            "m17": 50.083,
+            "m18": 49.312,
+            "m19": 45.901
+          },
+          "change_percent": {
+            "m17": -8.4,
+            "m18": -6.9
+          },
+          "samples_ms": {
+            "m17": [
+              52.57,
+              49.96,
+              50.012,
+              50.657,
+              50.316,
+              50.026,
+              49.866,
+              50.103,
+              50.083,
+              51.171,
+              54.254,
+              50.795,
+              49.829,
+              49.817,
+              50.026
+            ],
+            "m18": [
+              49.868,
+              49.598,
+              49.173,
+              49.312,
+              48.986,
+              48.865,
+              49.352,
+              49.401,
+              49.262,
+              49.235,
+              49.584,
+              49.317,
+              49.013,
+              53.817,
+              49.12
+            ],
+            "m19": [
+              45.841,
+              45.719,
+              45.723,
+              46.045,
+              51.665,
+              45.8,
+              45.798,
+              46.507,
+              45.901,
+              46.172,
+              46.02,
+              45.709,
+              46.195,
+              45.891,
+              46.197
+            ]
+          }
+        },
+        "source": "function f(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}f(300000)",
+        "expected": "Integer(450000)"
+      },
+      "fixed": {
+        "interpret": {
+          "median_ms": {
+            "m17": 81.12,
+            "m18": 76.693,
+            "m19": 77.822
+          },
+          "change_percent": {
+            "m17": -4.1,
+            "m18": 1.5
+          },
+          "samples_ms": {
+            "m17": [
+              80.896,
+              82.066,
+              80.968,
+              81.12,
+              87.509,
+              81.026,
+              81.162,
+              80.936,
+              83.09,
+              80.893,
+              82.237,
+              82.325,
+              86.562,
+              80.781,
+              80.89
+            ],
+            "m18": [
+              78.96,
+              76.347,
+              76.514,
+              76.196,
+              77.657,
+              76.693,
+              78.366,
+              76.153,
+              77.373,
+              77.465,
+              76.185,
+              78.096,
+              81.523,
+              76.443,
+              76.422
+            ],
+            "m19": [
+              77.824,
+              79.131,
+              77.6,
+              77.822,
+              77.579,
+              77.891,
+              77.8,
+              77.559,
+              77.976,
+              77.658,
+              77.77,
+              79.532,
+              78.264,
+              77.738,
+              78.443
+            ]
+          }
+        },
+        "source": "function add(a,b){return a+b}function f(n){let s=0;for(let i=0;i<n;i++)s=add(s,1);return s}f(200000)",
+        "expected": "Integer(200000)"
+      },
+      "polymorphic": {
+        "interpret": {
+          "median_ms": {
+            "m17": 106.882,
+            "m18": 101.376,
+            "m19": 103.536
+          },
+          "change_percent": {
+            "m17": -3.1,
+            "m18": 2.1
+          },
+          "samples_ms": {
+            "m17": [
+              107.677,
+              107.916,
+              106.303,
+              105.234,
+              105.033,
+              108.586,
+              111.105,
+              110.281,
+              112.776,
+              105.23,
+              109.437,
+              105.44,
+              106.673,
+              105.479,
+              106.882
+            ],
+            "m18": [
+              101.44,
+              101.376,
+              102.588,
+              101.291,
+              100.973,
+              102.773,
+              106.707,
+              101.061,
+              101.517,
+              101.974,
+              101.341,
+              100.999,
+              101.25,
+              104.304,
+              100.65
+            ],
+            "m19": [
+              102.459,
+              103.115,
+              105.61,
+              107.227,
+              102.204,
+              102.245,
+              105.132,
+              102.035,
+              103.536,
+              103.36,
+              105.381,
+              103.644,
+              104.112,
+              104.912,
+              102.213
+            ]
+          }
+        },
+        "source": "function inc(x){return x+1}function dec(x){return x-1}function f(n){let s=42;for(let i=0;i<n;i++){let g=i&1?inc:dec;s=g(s)}return s}f(200000)",
+        "expected": "Integer(42)"
+      },
+      "closure": {
+        "interpret": {
+          "median_ms": {
+            "m17": 111.079,
+            "m18": 104.438,
+            "m19": 106.354
+          },
+          "change_percent": {
+            "m17": -4.3,
+            "m18": 1.8
+          },
+          "samples_ms": {
+            "m17": [
+              114.497,
+              111.75,
+              127.836,
+              109.692,
+              115.208,
+              126.332,
+              122.126,
+              107.866,
+              111.079,
+              128.25,
+              93.606,
+              95.403,
+              95.055,
+              98.376,
+              92.489
+            ],
+            "m18": [
+              108.388,
+              123.594,
+              102.075,
+              134.09,
+              104.438,
+              106.743,
+              112.846,
+              101.346,
+              112.178,
+              118.011,
+              86.912,
+              90.22,
+              88.809,
+              88.587,
+              90.104
+            ],
+            "m19": [
+              122.744,
+              107.291,
+              110.83,
+              107.307,
+              106.354,
+              113.508,
+              107.938,
+              109.571,
+              103.413,
+              103.7,
+              90.798,
+              89.456,
+              91.392,
+              88.873,
+              89.168
+            ]
+          }
+        },
+        "source": "function make(x){return y=>x+y}function f(n){let a=make(1),b=make(2),s=0;for(let i=0;i<n;i++){let g=i&1?a:b;s=g(s)}return s}f(200000)",
+        "expected": "Integer(300000)"
+      },
+      "method": {
+        "interpret": {
+          "median_ms": {
+            "m17": 62.633,
+            "m18": 60.024,
+            "m19": 60.106
+          },
+          "change_percent": {
+            "m17": -4.0,
+            "m18": 0.1
+          },
+          "samples_ms": {
+            "m17": [
+              74.816,
+              56.389,
+              61.628,
+              62.633,
+              64.243,
+              61.305,
+              64.415,
+              60.216,
+              60.68,
+              67.56,
+              62.085,
+              58.393,
+              64.524,
+              92.823,
+              62.795
+            ],
+            "m18": [
+              79.638,
+              60.583,
+              70.463,
+              57.32,
+              75.526,
+              59.58,
+              63.329,
+              54.635,
+              56.087,
+              62.951,
+              65.566,
+              60.024,
+              55.357,
+              59.326,
+              59.906
+            ],
+            "m19": [
+              57.406,
+              59.768,
+              61.951,
+              56.768,
+              64.537,
+              62.601,
+              54.038,
+              54.761,
+              60.106,
+              63.697,
+              67.397,
+              58.567,
+              61.336,
+              67.363,
+              56.146
+            ]
+          }
+        },
+        "source": "class C{x=1;get(){return this.x}}function f(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s}f(100000)",
+        "expected": "Integer(100000)"
+      },
+      "recursive": {
+        "interpret": {
+          "median_ms": {
+            "m17": 100.478,
+            "m18": 96.667,
+            "m19": 98.69
+          },
+          "change_percent": {
+            "m17": -1.8,
+            "m18": 2.1
+          },
+          "samples_ms": {
+            "m17": [
+              116.526,
+              100.358,
+              101.064,
+              100.478,
+              101.766,
+              100.105,
+              101.085,
+              102.315,
+              100.239,
+              100.189,
+              100.412,
+              100.052,
+              100.232,
+              100.898,
+              101.225
+            ],
+            "m18": [
+              115.89,
+              107.93,
+              95.194,
+              98.785,
+              99.724,
+              96.584,
+              96.667,
+              95.371,
+              97.756,
+              97.507,
+              95.34,
+              96.73,
+              95.363,
+              95.766,
+              95.981
+            ],
+            "m19": [
+              134.077,
+              98.69,
+              97.91,
+              97.617,
+              99.326,
+              98.639,
+              98.948,
+              97.57,
+              99.313,
+              98.924,
+              99.191,
+              100.982,
+              98.251,
+              98.572,
+              98.419
+            ]
+          }
+        },
+        "source": "function fib(n){return n<2?n:fib(n-1)+fib(n-2)}fib(25)",
+        "expected": "Integer(75025)"
+      },
+      "regexp": {
+        "interpret": {
+          "median_ms": {
+            "m17": 90.802,
+            "m18": 93.101,
+            "m19": 90.266
+          },
+          "change_percent": {
+            "m17": -0.6,
+            "m18": -3.0
+          },
+          "samples_ms": {
+            "m17": [
+              90.278,
+              90.797,
+              90.9,
+              90.906,
+              90.539,
+              90.793,
+              90.562,
+              91.031,
+              90.56,
+              91.451,
+              90.802,
+              91.07,
+              93.46,
+              90.711,
+              91.542
+            ],
+            "m18": [
+              92.449,
+              93.068,
+              93.101,
+              92.253,
+              92.737,
+              92.486,
+              93.534,
+              93.48,
+              93.02,
+              93.218,
+              114.647,
+              93.862,
+              96.737,
+              92.864,
+              93.19
+            ],
+            "m19": [
+              89.409,
+              91.126,
+              90.228,
+              90.097,
+              95.799,
+              89.25,
+              90.214,
+              90.642,
+              90.282,
+              90.266,
+              90.304,
+              89.967,
+              90.425,
+              89.621,
+              90.542
+            ]
+          }
+        },
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=/ab+c/.test('abbbc');return s}f(25000)",
+        "expected": "Integer(25000)"
+      }
+    }
+  },
+  "warm": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "binary_sha256": {
+      "m18": "8831731abe7947d8a8f18aa01c0b29b58bb0eb335ee01fc0cb3119e97c7d518f",
+      "m19": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6"
+    },
+    "samples": 15,
+    "results": {
+      "fixed": {
+        "source": "function add(a,b){return a+b}function f(n){let s=0;for(let i=0;i<n;i++)s=add(s,1);return s}let total=0;for(let round=0;round<200;round++)total+=f(1000);total",
+        "expected": "Integer(200000)",
+        "median_ms": {
+          "m18": 60.839,
+          "m19": 48.486
+        },
+        "change_percent": {
+          "m18": -20.3
+        },
+        "samples_ms": {
+          "m18": [
+            64.154,
+            60.839,
+            61.932,
+            63.331,
+            62.011,
+            66.31,
+            60.805,
+            60.527,
+            60.623,
+            60.346,
+            60.547,
+            59.969,
+            61.183,
+            58.391,
+            63.373
+          ],
+          "m19": [
+            54.717,
+            48.486,
+            48.345,
+            48.55,
+            47.742,
+            49.397,
+            49.112,
+            48.743,
+            48.036,
+            47.403,
+            47.623,
+            51.163,
+            46.66,
+            46.718,
+            50.113
+          ]
+        },
+        "counters": {
+          "total": {
+            "inlined_calls": 179264,
+            "loop_iterations": 0,
+            "integer_branches": 185386,
+            "field_updates": 0,
+            "element_adds": 0,
+            "leaf_calls": 1,
+            "call_ic_hits": 179447,
+            "call_ic_misses": 18,
+            "call_ic_fills": 2
+          },
+          "by_function": [
+            "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=183 call_ic_misses=17 call_ic_fills=1 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=201 field_updates=0 element_adds=0 fallbacks=[]",
+            "jit CodeId(1)/2 f calls=200 compile_attempts=1 native=185 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=179264 call_ic_misses=1 call_ic_fills=1 leaf_calls=1 inlined_calls=0 loop_iterations=0 integer_branches=185185 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]",
+            "jit CodeId(1)/1 add calls=200000 compile_attempts=1 native=20721 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=179264 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]"
+          ]
+        }
+      },
+      "polymorphic": {
+        "source": "function inc(x){return x+1}function dec(x){return x-1}function f(n){let s=42;for(let i=0;i<n;i++){let g=i&1?inc:dec;s=g(s)}return s}let total=0;for(let round=0;round<200;round++)total+=f(1000);total",
+        "expected": "Integer(8400)",
+        "median_ms": {
+          "m18": 147.009,
+          "m19": 143.145
+        },
+        "change_percent": {
+          "m18": -2.6
+        },
+        "samples_ms": {
+          "m18": [
+            74.58,
+            74.405,
+            83.818,
+            148.949,
+            192.666,
+            188.867,
+            111.039,
+            147.009,
+            198.14,
+            158.141,
+            142.685,
+            136.957,
+            184.14,
+            211.555,
+            71.827
+          ],
+          "m19": [
+            61.495,
+            62.59,
+            65.021,
+            150.475,
+            180.667,
+            166.225,
+            151.05,
+            145.195,
+            131.114,
+            155.016,
+            125.887,
+            123.893,
+            205.997,
+            143.145,
+            83.523
+          ]
+        },
+        "counters": {
+          "total": {
+            "inlined_calls": 179262,
+            "loop_iterations": 0,
+            "integer_branches": 185386,
+            "field_updates": 0,
+            "element_adds": 0,
+            "leaf_calls": 2,
+            "call_ic_hits": 179445,
+            "call_ic_misses": 19,
+            "call_ic_fills": 3
+          },
+          "by_function": [
+            "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=183 call_ic_misses=17 call_ic_fills=1 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=201 field_updates=0 element_adds=0 fallbacks=[]",
+            "jit CodeId(1)/3 f calls=200 compile_attempts=1 native=185 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=179262 call_ic_misses=2 call_ic_fills=2 leaf_calls=2 inlined_calls=0 loop_iterations=0 integer_branches=185185 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]",
+            "jit CodeId(1)/2 dec calls=100000 compile_attempts=1 native=7486 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=92499 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]",
+            "jit CodeId(1)/1 inc calls=100000 compile_attempts=1 native=13222 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=86763 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]"
+          ]
+        }
+      },
+      "closure": {
+        "source": "function make(x){return y=>x+y}function f(n){let a=make(1),b=make(2),s=0;for(let i=0;i<n;i++){let g=i&1?a:b;s=g(s)}return s}let total=0;for(let round=0;round<200;round++)total+=f(1000);total",
+        "expected": "Integer(300000)",
+        "median_ms": {
+          "m18": 130.815,
+          "m19": 123.074
+        },
+        "change_percent": {
+          "m18": -5.9
+        },
+        "samples_ms": {
+          "m18": [
+            95.171,
+            95.767,
+            95.217,
+            94.911,
+            95.634,
+            105.421,
+            130.815,
+            127.129,
+            208.902,
+            179.378,
+            203.543,
+            221.546,
+            168.931,
+            186.531,
+            166.479
+          ],
+          "m19": [
+            96.258,
+            95.063,
+            95.136,
+            97.837,
+            94.375,
+            93.648,
+            121.094,
+            210.861,
+            224.228,
+            239.95,
+            248.03,
+            196.701,
+            123.074,
+            178.851,
+            193.559
+          ]
+        },
+        "counters": {
+          "total": {
+            "inlined_calls": 0,
+            "loop_iterations": 0,
+            "integer_branches": 185386,
+            "field_updates": 0,
+            "element_adds": 0,
+            "leaf_calls": 0,
+            "call_ic_hits": 185550,
+            "call_ic_misses": 20,
+            "call_ic_fills": 4
+          },
+          "by_function": [
+            "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=183 call_ic_misses=17 call_ic_fills=1 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=201 field_updates=0 element_adds=0 fallbacks=[]",
+            "jit CodeId(1)/3 f calls=200 compile_attempts=1 native=185 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=185367 call_ic_misses=3 call_ic_fills=3 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=185185 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]",
+            "jit CodeId(1)/1 make calls=400 compile_attempts=1 native=385 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]",
+            "jit CodeId(1)/2  calls=200000 compile_attempts=1 native=199985 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]"
+          ]
+        }
+      },
+      "method": {
+        "source": "class C{x=1;get(){return this.x}}function f(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s}let total=0;for(let round=0;round<100;round++)total+=f(1000);total",
+        "expected": "Integer(100000)",
+        "median_ms": {
+          "m18": 59.912,
+          "m19": 58.908
+        },
+        "change_percent": {
+          "m18": -1.7
+        },
+        "samples_ms": {
+          "m18": [
+            90.234,
+            60.371,
+            58.481,
+            58.2,
+            58.508,
+            59.823,
+            67.457,
+            70.349,
+            59.912,
+            58.585,
+            62.394,
+            59.852,
+            60.375,
+            60.459,
+            59.424
+          ],
+          "m19": [
+            98.719,
+            87.102,
+            59.122,
+            58.406,
+            57.431,
+            57.956,
+            57.462,
+            60.408,
+            58.927,
+            58.897,
+            58.908,
+            57.844,
+            58.53,
+            60.282,
+            60.108
+          ]
+        },
+        "counters": {
+          "total": {
+            "inlined_calls": 0,
+            "loop_iterations": 0,
+            "integer_branches": 85186,
+            "field_updates": 0,
+            "element_adds": 0,
+            "leaf_calls": 0,
+            "call_ic_hits": 82447,
+            "call_ic_misses": 18,
+            "call_ic_fills": 2
+          },
+          "by_function": [
+            "jit CodeId(1)/0 <main> calls=1 compile_attempts=1 native=1 interpreted=0 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=83 call_ic_misses=17 call_ic_fills=1 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=101 field_updates=0 element_adds=0 fallbacks=[]",
+            "jit CodeId(1)/3 <class-static-initializer> calls=1 compile_attempts=0 native=0 interpreted=1 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 1)]",
+            "jit CodeId(1)/5 f calls=100 compile_attempts=1 native=85 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=85000 ic_fills=0 call_ic_hits=82364 call_ic_misses=1 call_ic_fills=1 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=85085 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]",
+            "jit CodeId(1)/2 <class-instance-initializer> calls=100 compile_attempts=1 native=85 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]",
+            "jit CodeId(1)/1 C calls=100 compile_attempts=1 native=85 interpreted=15 numeric_slow_paths=0 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=0 ic_fills=0 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]",
+            "jit CodeId(1)/4 get calls=100000 compile_attempts=1 native=99985 interpreted=15 numeric_slow_paths=0 ic_load_hits=99984 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=1 call_ic_hits=0 call_ic_misses=0 call_ic_fills=0 leaf_calls=0 inlined_calls=0 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 fallbacks=[(Cold, 15)]"
+          ]
+        }
+      }
+    },
+    "jit_threshold": 16
+  },
+  "linked": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "binary_sha256": {
+      "m17": "d3c502563825d236820c3c60a55d4ca8d72962959da68eb43c27a5e2f62c399c",
+      "m18": "0b405a713b5b9354ac6fd25374bdf3fd50154768917c4ce57d5d529e2133cdcb",
+      "m19": "113a829b81dcb1f34bfa8612d94bd984fb22e107786f1d8298b77590fcb37973"
+    },
+    "samples": 15,
+    "results": {
+      "median_ms": {
+        "m17": 266.7,
+        "m18": 227.017,
+        "m19": 194.855
+      },
+      "change_percent": {
+        "m17": -26.9,
+        "m18": -14.2
+      },
+      "samples_ms": {
+        "m17": [
+          264.235,
+          265.6,
+          272.588,
+          264.521,
+          267.822,
+          270.139,
+          305.012,
+          266.219,
+          265.634,
+          269.099,
+          264.949,
+          268.381,
+          263.604,
+          268.35,
+          266.7
+        ],
+        "m18": [
+          228.045,
+          231.157,
+          226.654,
+          225.364,
+          228.25,
+          225.171,
+          228.8,
+          226.563,
+          226.163,
+          226.897,
+          232.368,
+          226.175,
+          228.477,
+          228.59,
+          227.017
+        ],
+        "m19": [
+          197.846,
+          194.672,
+          200.246,
+          198.004,
+          195.915,
+          196.428,
+          196.575,
+          193.839,
+          192.383,
+          194.003,
+          192.881,
+          194.855,
+          192.808,
+          192.836,
+          197.102
+        ]
+      }
+    },
+    "stats": [
+      "aot native entries: [1, 1, 1, 1, 1, 1, 1, 100000, 1, 242785]",
+      "aot function 1 inlined_calls=0 loop_iterations=399999 integer_branches=2 field_updates=0 element_adds=0",
+      "aot function 2 inlined_calls=0 loop_iterations=0 integer_branches=300001 field_updates=299999 element_adds=0",
+      "aot function 3 inlined_calls=0 loop_iterations=0 integer_branches=300001 field_updates=0 element_adds=299999",
+      "aot function 8 inlined_calls=0 loop_iterations=0 integer_branches=100001 field_updates=0 element_adds=0",
+      "aot function 0 call_ic_hits=0 call_ic_misses=4 call_ic_fills=4 leaf_calls=0",
+      "aot function 8 call_ic_hits=99999 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+      "aot function 9 call_ic_hits=238989 call_ic_misses=2 call_ic_fills=2 leaf_calls=0",
+      "aot function 2 ic_load_hits=299999 ic_store_hits=299999 ic_dense_hits=0 ic_misses=3 ic_fills=3",
+      "aot function 3 ic_load_hits=299999 ic_store_hits=0 ic_dense_hits=299999 ic_misses=1 ic_fills=1",
+      "aot function 6 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=0",
+      "aot function 7 ic_load_hits=99999 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=1",
+      "aot function 8 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=100000 ic_fills=0"
+    ],
+    "object_bytes": 36016,
+    "source": "{function run_numeric(n){let s=0;for(let i=0;i<n;i++)s+=i;return s} if (run_numeric(400000) !== 79999800000.0) throw 'numeric'; }\n{function run_fields(n){let o={x:0};for(let i=0;i<n;i++)o.x=o.x+1;return o.x} if (run_fields(300000) !== 300000) throw 'fields'; }\n{function run_array(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s} if (run_array(300000) !== 450000) throw 'array'; }\n{class C{x=1;get(){return this.x}}function run_method(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s} if (run_method(100000) !== 100000) throw 'method'; }\n{function fib(n){return n<2?n:fib(n-1)+fib(n-2)} if (fib(25) !== 75025) throw 'recursive'; }\n42\n",
+    "object_sha256": "2748771dd5a669864900c9044d411f99d78d370abf5c1a845f73ba523a409558",
+    "object_bytes_m18": 35344
+  },
+  "focused": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "binary_sha256": {
+      "m17": "a7b681679ebcd5ff98f8fa17f1610d824ebd297dd631934d21f374f0fa8717a0",
+      "m18": "6434ac8df546fd2bf80b3ceada5a79ee64bd295e4bb1b87aa6f99ba36ae6b81d",
+      "m19": "d3b4f74f92566826e9249653bc47b27ed0aff14cf9cb706d30eafe7e0c44af22"
+    },
+    "samples": 15,
+    "results": {
+      "median_ms": {
+        "m17": 189.603,
+        "m18": 103.483,
+        "m19": 73.431
+      },
+      "change_percent": {
+        "m17": -61.3,
+        "m18": -29.0
+      },
+      "samples_ms": {
+        "m17": [
+          189.743,
+          194.035,
+          186.431,
+          190.763,
+          191.432,
+          191.103,
+          190.826,
+          189.603,
+          187.335,
+          189.265,
+          188.19,
+          188.321,
+          191.009,
+          189.423,
+          188.071
+        ],
+        "m18": [
+          106.334,
+          101.52,
+          104.659,
+          101.79,
+          103.546,
+          99.927,
+          105.182,
+          100.618,
+          100.244,
+          104.362,
+          103.483,
+          102.285,
+          100.289,
+          104.019,
+          104.492
+        ],
+        "m19": [
+          73.25,
+          74.102,
+          73.348,
+          73.417,
+          73.582,
+          76.529,
+          73.855,
+          73.221,
+          73.48,
+          73.217,
+          73.431,
+          73.548,
+          73.274,
+          77.324,
+          73.412
+        ]
+      }
+    },
+    "stats": [
+      "aot native entries: [1, 6251, 6251, 1, 1]",
+      "aot function 1 inlined_calls=193749 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0",
+      "aot function 2 inlined_calls=93749 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0",
+      "aot function 3 inlined_calls=99999 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0",
+      "aot function 4 inlined_calls=0 loop_iterations=0 integer_branches=400002 field_updates=0 element_adds=0",
+      "aot function 0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+      "aot function 4 call_ic_hits=387497 call_ic_misses=3 call_ic_fills=3 leaf_calls=3"
+    ],
+    "object_bytes": 16456,
+    "source": "function add(a, b) { return a + b }\nfunction inc(x) { return x + 1 }\nfunction dec(x) { return x - 1 }\nfunction run(n) {\n    let s = 0;\n    for (let i = 0; i < n; i++) s = add(s, 1);\n    if (s !== n) throw \"add\";\n    for (let i = 0; i < n; i++) {\n        const g = i & 1 ? inc : dec;\n        s = g(s);\n    }\n    if (s !== n) throw \"inc/dec\";\n    return 42;\n}\nrun(200000)\n",
+    "object_sha256": "651018c2726598d1eb712a5baa0dcb455bd67ca299c5f416d26ee3406499615d",
+    "object_bytes_m18": 15320
+  },
+  "oracle": {
+    "source_sha256": "7b577addab0c5e6a2fbfaf79539ba3deb1047613346c469c73989c264e0f49e7",
+    "node": "v18.7.0",
+    "pairs": 576,
+    "checks": 4608,
+    "generator": "const values=[0,-0,1,-1,2,-2,1.5,-1.5,2147483647,-2147483648,2147483648,\n  4294967295,9007199254740991,9007199254740992,1e-200,-1e-200,1e200,-1e200,\n  Number.MIN_VALUE,Number.MAX_VALUE,Infinity,-Infinity,NaN,42];\nfunction literal(n){\n  if (Object.is(n,-0)) return \"-0\";\n  if (Number.isNaN(n)) return \"(0/0)\";\n  if (!Number.isFinite(n)) return n<0?\"(-1/0)\":\"(1/0)\";\n  return String(n);\n}\nconst formulas=[\"x+y\",\"x-y\",\"x*y\",\"x/y\",\"-x\",\"+x\",\"(x+y)*y\",\"y\"];\nlet expected=[];\nfor (let x of values) for (let y of values) {\n  for(let expr of formulas) expected.push(literal(eval(expr)));\n}\nconsole.log(formulas.map((expr,i)=>\"function op\"+i+\"(x,y){return \"+expr+\"}\").join(\"\\n\"));\nconsole.log(\"let xs=[\"+values.map(literal)+\"],answers=[\"+expected+\"];\");\nconsole.log(\"let first=[op0,op1,op2,op3],second=[op4,op5,op6,op7];\");\nconsole.log(`let checked=0;\nfor (let i=0;i<xs.length;i++) for (let j=0;j<xs.length;j++) {\n  for(let k=0;k<4;k++){\n    let fn=first[k];\n    if(!Object.is(fn(xs[i],xs[j]),answers[checked]))throw checked;\n    checked++;\n  }\n  for(let k=0;k<4;k++){\n    let fn=second[k];\n    if(!Object.is(fn(xs[i],xs[j]),answers[checked]))throw checked;\n    checked++;\n  }\n}\nchecked`);\n",
+    "interpret": {
+      "value": 4608
+    },
+    "jit1": {
+      "value": 4608,
+      "inlined_calls": 0,
+      "loop_iterations": 0,
+      "integer_branches": 5760,
+      "field_updates": 0,
+      "element_adds": 0,
+      "leaf_calls": 4456,
+      "call_ic_hits": 4520,
+      "call_ic_misses": 16,
+      "call_ic_fills": 8
+    },
+    "jit16": {
+      "value": 4608,
+      "inlined_calls": 0,
+      "loop_iterations": 0,
+      "integer_branches": 5760,
+      "field_updates": 0,
+      "element_adds": 0,
+      "leaf_calls": 4340,
+      "call_ic_hits": 4402,
+      "call_ic_misses": 134,
+      "call_ic_fills": 8
+    },
+    "aot": {
+      "value": 4608,
+      "inlined_calls": 0,
+      "loop_iterations": 0,
+      "integer_branches": 5760,
+      "field_updates": 0,
+      "element_adds": 0,
+      "leaf_calls": 4464,
+      "call_ic_hits": 4528,
+      "call_ic_misses": 8,
+      "call_ic_fills": 8
+    }
+  },
+  "matrix": {
+    "source_sha256": "5983fc4fb59461ef9af5f9035c4a271ea02b80a785a5e1d4ed2f4b67b2231c98",
+    "node": "v18.7.0",
+    "pairs": 576,
+    "checks": 6912,
+    "generator": "const values=[0,-0,1,-1,2,-2,1.5,-1.5,2147483647,-2147483648,2147483648,\n  4294967295,9007199254740991,9007199254740992,1e-200,-1e-200,1e200,-1e200,\n  Number.MIN_VALUE,Number.MAX_VALUE,Infinity,-Infinity,NaN,42];\nfunction literal(n){\n  if (Object.is(n,-0)) return \"-0\";\n  if (Number.isNaN(n)) return \"(0/0)\";\n  if (!Number.isFinite(n)) return n<0?\"(-1/0)\":\"(1/0)\";\n  return String(n);\n}\nconst formulas=[\"x+y\",\"x-y\",\"x*y\",\"x/y\",\"-x\",\"+x\",\"(x+y)*y\",\"y\"];\nlet expected=[];\nfor (let x of values) for (let y of values) {\n  for(let expr of formulas) expected.push(literal(eval(expr)));\n}\nconsole.log(formulas.map((expr,i)=>\"function op\"+i+\"(x,y){return \"+expr+\"}\").join(\"\\n\"));\nconsole.log(\"let xs=[\"+values.map(literal)+\"],answers=[\"+expected+\"];\");\nconst reductions=[\"+\",\"-\",\"*\",\"/\"];\nlet results=[];\nfor(let x of values) for(let y of values) {\n  for(const op of reductions){\n    let s=x;\n    for(let k=0;k<6;k++) s=eval(\"s\"+op+\"y\");\n    results.push(literal(s));\n  }\n}\nconsole.log(\"let sums=[\"+results+\"];\");\nconsole.log(reductions.map((op,i)=>\"function red\"+i+\"(s,y){for(let k=0;k<6;k++)s\"+op+\"=y;return s}\").join(\"\\n\"));\nconsole.log(\"let checked=0,r=0;for(let i=0;i<xs.length;i++)for(let j=0;j<xs.length;j++){let x=xs[i],y=xs[j];\");\nfor(let i=0;i<formulas.length;i++){\n console.log(\"let t\"+i+\"=op\"+i+\"(x,y);if(!Object.is(t\"+i+\",answers[checked]))throw checked;checked++;\");\n}\nfor(let i=0;i<reductions.length;i++){\n console.log(\"if(!Object.is(red\"+i+\"(x,y),sums[r]))throw -1-r;r++;\");\n}\nconsole.log(\"} checked+r\");\n",
+    "interpret": {
+      "value": 6912
+    },
+    "jit1": {
+      "value": 6912,
+      "inlined_calls": 4592,
+      "loop_iterations": 11520,
+      "integer_branches": 4608,
+      "field_updates": 0,
+      "element_adds": 0,
+      "leaf_calls": 8,
+      "call_ic_hits": 6888,
+      "call_ic_misses": 24,
+      "call_ic_fills": 12
+    },
+    "jit16": {
+      "value": 6912,
+      "inlined_calls": 4472,
+      "loop_iterations": 11220,
+      "integer_branches": 4488,
+      "field_updates": 0,
+      "element_adds": 0,
+      "leaf_calls": 8,
+      "call_ic_hits": 6708,
+      "call_ic_misses": 202,
+      "call_ic_fills": 12
+    },
+    "aot": {
+      "value": 6912,
+      "inlined_calls": 4600,
+      "loop_iterations": 11520,
+      "integer_branches": 4608,
+      "field_updates": 0,
+      "element_adds": 0,
+      "leaf_calls": 8,
+      "call_ic_hits": 6900,
+      "call_ic_misses": 12,
+      "call_ic_fills": 12
+    }
+  },
+  "budget_comparison": {
+    "reference": "M18 JIT threshold 1",
+    "modes": [
+      "M19 JIT threshold 1",
+      "M19 JIT threshold 16",
+      "M19 linked AOT"
+    ],
+    "combined": {
+      "minimum": 1,
+      "maximum": 436,
+      "top_frames": {
+        "<main>": 5,
+        "run": 406,
+        "add": 24
+      },
+      "trace_sha256": "932476e939991f853e70017fd69285e84e4b9220b29f57c89f9c23f169b4a8b9",
+      "source": "function add(a,b){return a+b}\nfunction run(n){\n    let sum=0, o={x:0}, a=[1,2,3,4];\n    for (let i=0;i<n;i++) sum+=i;\n    for (let j=0;j<n;j++) o.x=o.x+2;\n    for (let k=0;k<n;k++) sum+=a[k&3];\n    for (let j=0;j<n;j++) sum=add(sum,2);\n    return sum+o.x;\n}\nrun(6)\n",
+      "aot_stats": [
+        "aot native entries: [1, 1, 1]",
+        "aot function 1 inlined_calls=5 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0",
+        "aot function 2 inlined_calls=0 loop_iterations=5 integer_branches=23 field_updates=5 element_adds=5",
+        "aot function 0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+        "aot function 2 call_ic_hits=5 call_ic_misses=1 call_ic_fills=1 leaf_calls=1",
+        "aot function 2 ic_load_hits=10 ic_store_hits=5 ic_dense_hits=5 ic_misses=4 ic_fills=4"
+      ],
+      "value": 52
+    },
+    "focused": {
+      "minimum": 1,
+      "maximum": 300,
+      "top_frames": {
+        "<main>": 2,
+        "run": 234,
+        "add": 64
+      },
+      "trace_sha256": "b7803057406809c84dc6f63c296d8c72c02b0ec294ac220fe24a1ec2baf9ef9f",
+      "source": "function add(a, b) { return a + b }\nfunction inc(x) { return x + 1 }\nfunction dec(x) { return x - 1 }\nfunction run(n) {\n    let s = 0;\n    for (let i = 0; i < n; i++) s = add(s, 1);\n    if (s !== n) throw \"add\";\n    for (let i = 0; i < n; i++) {\n        const g = i & 1 ? inc : dec;\n        s = g(s);\n    }\n    if (s !== n) throw \"inc/dec\";\n    return 42;\n}\nrun(200000)\n"
+    },
+    "two_targets": {
+      "minimum": 1,
+      "maximum": 261,
+      "top_frames": {
+        "<main>": 4,
+        "run": 216,
+        "dec": 20,
+        "inc": 20
+      },
+      "trace_sha256": "ae47d67e31776f8712d3db4c59f62d191c65e52ed80bef4e3dbe6cf2786ad9e5",
+      "source": "function inc(x){return x+1}\nfunction dec(x){return x-1}\nfunction run(){\n    let s=42;\n    for(let i=0;i<10;i++){\n        let g=i&1?inc:dec;\n        s=g(s);\n    }\n    return s;\n}\nrun()\n",
+      "aot_stats": [
+        "aot native entries: [1, 1, 1, 1]",
+        "aot function 1 inlined_calls=4 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0",
+        "aot function 2 inlined_calls=4 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0",
+        "aot function 3 inlined_calls=0 loop_iterations=0 integer_branches=11 field_updates=0 element_adds=0",
+        "aot function 0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+        "aot function 3 call_ic_hits=8 call_ic_misses=2 call_ic_fills=2 leaf_calls=2"
+      ],
+      "value": 42
+    }
+  },
+  "memory": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "source": "((n)=>{let f=x=>n+x,s=0;for(let i=0;i<14;i++)s=f(s);return s})(3)",
+    "results": [
+      {
+        "mode": "interpret",
+        "submissions": 500,
+        "peak_kib": {
+          "candidate": [
+            13900,
+            13900,
+            13900
+          ],
+          "baseline": [
+            13680,
+            13684,
+            13680
+          ]
+        },
+        "median_kib": {
+          "candidate": 13900,
+          "baseline": 13680
+        }
+      },
+      {
+        "mode": "interpret",
+        "submissions": 3000,
+        "peak_kib": {
+          "candidate": [
+            14744,
+            14744,
+            14748
+          ],
+          "baseline": [
+            14532,
+            14528,
+            14524
+          ]
+        },
+        "median_kib": {
+          "candidate": 14744,
+          "baseline": 14528
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 500,
+        "peak_kib": {
+          "candidate": [
+            21600,
+            21600,
+            21596
+          ],
+          "baseline": [
+            21488,
+            21484,
+            21488
+          ]
+        },
+        "median_kib": {
+          "candidate": 21600,
+          "baseline": 21488
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 3000,
+        "peak_kib": {
+          "candidate": [
+            21932,
+            22044,
+            22044
+          ],
+          "baseline": [
+            21772,
+            21796,
+            21756
+          ]
+        },
+        "median_kib": {
+          "candidate": 22044,
+          "baseline": 21772
+        }
+      }
+    ],
+    "binary_sha256": {
+      "candidate": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6",
+      "baseline": "8831731abe7947d8a8f18aa01c0b29b58bb0eb335ee01fc0cb3119e97c7d518f"
+    },
+    "jit_smaps_rollup": {
+      "500": {
+        "m18": {
+          "samples_kib": [
+            {
+              "Rss": 21480,
+              "Pss_Anon": 13392,
+              "Pss_File": 6135,
+              "Private_Dirty": 13392,
+              "Anonymous": 13392
+            },
+            {
+              "Rss": 21480,
+              "Pss_Anon": 13392,
+              "Pss_File": 6135,
+              "Private_Dirty": 13392,
+              "Anonymous": 13392
+            },
+            {
+              "Rss": 21484,
+              "Pss_Anon": 13396,
+              "Pss_File": 6135,
+              "Private_Dirty": 13396,
+              "Anonymous": 13396
+            }
+          ],
+          "median_kib": {
+            "Rss": 21480,
+            "Pss_Anon": 13392,
+            "Pss_File": 6135,
+            "Private_Dirty": 13392,
+            "Anonymous": 13392
+          }
+        },
+        "m19": {
+          "samples_kib": [
+            {
+              "Rss": 21596,
+              "Pss_Anon": 13292,
+              "Pss_File": 6355,
+              "Private_Dirty": 13292,
+              "Anonymous": 13292
+            },
+            {
+              "Rss": 21596,
+              "Pss_Anon": 13292,
+              "Pss_File": 6355,
+              "Private_Dirty": 13292,
+              "Anonymous": 13292
+            },
+            {
+              "Rss": 21596,
+              "Pss_Anon": 13292,
+              "Pss_File": 6355,
+              "Private_Dirty": 13292,
+              "Anonymous": 13292
+            }
+          ],
+          "median_kib": {
+            "Rss": 21596,
+            "Pss_Anon": 13292,
+            "Pss_File": 6355,
+            "Private_Dirty": 13292,
+            "Anonymous": 13292
+          }
+        }
+      },
+      "3000": {
+        "m18": {
+          "samples_kib": [
+            {
+              "Rss": 21400,
+              "Pss_Anon": 13312,
+              "Pss_File": 6135,
+              "Private_Dirty": 13312,
+              "Anonymous": 13312
+            },
+            {
+              "Rss": 20548,
+              "Pss_Anon": 12460,
+              "Pss_File": 6135,
+              "Private_Dirty": 12460,
+              "Anonymous": 12460
+            },
+            {
+              "Rss": 20192,
+              "Pss_Anon": 12104,
+              "Pss_File": 6135,
+              "Private_Dirty": 12104,
+              "Anonymous": 12104
+            }
+          ],
+          "median_kib": {
+            "Rss": 20548,
+            "Pss_Anon": 12460,
+            "Pss_File": 6135,
+            "Private_Dirty": 12460,
+            "Anonymous": 12460
+          }
+        },
+        "m19": {
+          "samples_kib": [
+            {
+              "Rss": 21520,
+              "Pss_Anon": 13216,
+              "Pss_File": 6355,
+              "Private_Dirty": 13216,
+              "Anonymous": 13216
+            },
+            {
+              "Rss": 19620,
+              "Pss_Anon": 11316,
+              "Pss_File": 6355,
+              "Private_Dirty": 11316,
+              "Anonymous": 11316
+            },
+            {
+              "Rss": 19848,
+              "Pss_Anon": 11544,
+              "Pss_File": 6355,
+              "Private_Dirty": 11544,
+              "Anonymous": 11544
+            }
+          ],
+          "median_kib": {
+            "Rss": 19848,
+            "Pss_Anon": 11544,
+            "Pss_File": 6355,
+            "Private_Dirty": 11544,
+            "Anonymous": 11544
+          }
+        }
+      },
+      "8000": {
+        "m18": {
+          "samples_kib": [
+            {
+              "Rss": 21240,
+              "Pss_Anon": 13152,
+              "Pss_File": 6135,
+              "Private_Dirty": 13152,
+              "Anonymous": 13152
+            },
+            {
+              "Rss": 21568,
+              "Pss_Anon": 13480,
+              "Pss_File": 6135,
+              "Private_Dirty": 13480,
+              "Anonymous": 13480
+            },
+            {
+              "Rss": 21536,
+              "Pss_Anon": 13448,
+              "Pss_File": 6135,
+              "Private_Dirty": 13448,
+              "Anonymous": 13448
+            }
+          ],
+          "median_kib": {
+            "Rss": 21536,
+            "Pss_Anon": 13448,
+            "Pss_File": 6135,
+            "Private_Dirty": 13448,
+            "Anonymous": 13448
+          }
+        },
+        "m19": {
+          "samples_kib": [
+            {
+              "Rss": 21748,
+              "Pss_Anon": 13444,
+              "Pss_File": 6355,
+              "Private_Dirty": 13444,
+              "Anonymous": 13444
+            },
+            {
+              "Rss": 21900,
+              "Pss_Anon": 13596,
+              "Pss_File": 6355,
+              "Private_Dirty": 13596,
+              "Anonymous": 13596
+            },
+            {
+              "Rss": 18828,
+              "Pss_Anon": 10524,
+              "Pss_File": 6355,
+              "Private_Dirty": 10524,
+              "Anonymous": 10524
+            }
+          ],
+          "median_kib": {
+            "Rss": 21748,
+            "Pss_Anon": 13444,
+            "Pss_File": 6355,
+            "Private_Dirty": 13444,
+            "Anonymous": 13444
+          }
+        }
+      }
+    }
+  },
+  "conditional_rebinding": {
+    "source": "function inc(x){return x+1}\nfunction dec(x){return x-1}\nfunction triple(x){return x*3}\nfunction run(){\n    let ok=true, up=inc, down=dec;\n    for(let i=0;i<50;i++){\n        if(i===21)inc=triple;\n        if(i===22)dec=up.bind(null,41);\n        if(i===23)inc=new Proxy(down,{apply(){return 9}});\n        if(i===24){inc=up;dec=down}\n        let g=i&1?inc:dec;\n        let x=g(i);\n        ok=ok&&x===(i===21?63:i===22?42:i===23?9:i&1?i+1:i-1);\n    }\n    return ok;\n}\nrun()\n",
+    "aot_stats": [
+      "aot native entries: [1, 3, 1, 1, 1, 1]",
+      "aot function 1 inlined_calls=21 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0",
+      "aot function 2 inlined_calls=23 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0",
+      "aot function 4 inlined_calls=0 loop_iterations=0 integer_branches=51 field_updates=0 element_adds=0",
+      "aot function 0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+      "aot function 4 call_ic_hits=45 call_ic_misses=3 call_ic_fills=3 leaf_calls=3",
+      "aot function 4 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=0"
+    ],
+    "value": true
+  },
+  "choice_numeric": {
+    "generator": "const values=[0,-0,1,-1,2,-2,1.5,-1.5,2147483647,-2147483648,2147483648,\n  4294967295,9007199254740991,9007199254740992,1e-200,-1e-200,1e200,-1e200,\n  Number.MIN_VALUE,Number.MAX_VALUE,Infinity,-Infinity,NaN,42];\nfunction literal(n){\n  if (Object.is(n,-0)) return \"-0\";\n  if (Number.isNaN(n)) return \"(0/0)\";\n  if (!Number.isFinite(n)) return n<0?\"(-1/0)\":\"(1/0)\";\n  return String(n);\n}\nconsole.log(\"function plus(x,y){return x+y}function div(x,y){return x/y}\");\nconsole.log(\"let xs=[\"+values.map(literal)+\"];\");\nlet expected=[];\nfor(let x of values) for(let y of values) expected.push(literal(x/y),literal(x+y));\nconsole.log(\"let answers=[\"+expected+\"];\");\nconsole.log(`function run(){\n let k=0;\n for(let i=0;i<xs.length;i++)\n   for(let j=0;j<xs.length;j++)\n     for(let h=0;h<2;h++){\n       let f=h?plus:div;\n       let r=f(xs[i],xs[j]);\n       if(!Object.is(r,answers[k])) throw k;\n       k++;\n     }\n return k;\n}\nfor(let t=0;t<15;t++) run();run()`);\n",
+    "source_sha256": "732703e89de42c41149c99aad818ea28b5bb0f73d841fadd404c033d90fefae9",
+    "pairs": 576,
+    "checks_per_run": 1152,
+    "runs": 16,
+    "node": "v18.7.0",
+    "interpret": {
+      "value": 1152
+    },
+    "jit1": {
+      "value": 1152,
+      "inlined_calls": 17852
+    },
+    "jit16": {
+      "value": 1152,
+      "inlined_calls": 1114
+    },
+    "aot": {
+      "value": 1152,
+      "inlined_calls": 17854
+    }
+  },
+  "before_conditional_inlining": {
+    "source_sha256": "b154b886e6cf0abeb6c88a411d34991e038657cd61379afd9814f78cd6960751",
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "binary_sha256": {
+      "m17": "0860c365649f453e38d735a989e3dea50e1c5e8fbdee3cf7d00c940e67d0b934",
+      "m18": "8831731abe7947d8a8f18aa01c0b29b58bb0eb335ee01fc0cb3119e97c7d518f",
+      "m19": "d11dabd35481c10838cf237cbd42c33bd2dee66e86baea280c308d19314fe339"
+    },
+    "jit_threshold": 1,
+    "samples": 15,
+    "polymorphic": {
+      "median_ms": {
+        "m17": 110.504,
+        "m18": 67.628,
+        "m19": 69.6
+      },
+      "change_percent": {
+        "m17": -37.0,
+        "m18": 2.9
+      },
+      "samples_ms": {
+        "m17": [
+          110.212,
+          116.117,
+          111.373,
+          113.85,
+          110.174,
+          111.257,
+          110.225,
+          110.361,
+          109.009,
+          113.761,
+          114.989,
+          109.819,
+          109.369,
+          110.504,
+          114.214
+        ],
+        "m18": [
+          67.684,
+          67.628,
+          68.064,
+          71.073,
+          67.573,
+          67.539,
+          69.303,
+          68.205,
+          67.921,
+          67.269,
+          67.4,
+          66.67,
+          66.935,
+          67.05,
+          68.908
+        ],
+        "m19": [
+          69.574,
+          69.982,
+          70.324,
+          69.907,
+          69.022,
+          69.897,
+          68.889,
+          68.936,
+          70.177,
+          69.56,
+          69.965,
+          69.259,
+          68.804,
+          71.294,
+          69.6
+        ]
+      }
+    }
+  },
+  "warm_repeat": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "binary_sha256": {
+      "m18": "8831731abe7947d8a8f18aa01c0b29b58bb0eb335ee01fc0cb3119e97c7d518f",
+      "m19": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6"
+    },
+    "samples": 15,
+    "results": {
+      "fixed": {
+        "source": "function add(a,b){return a+b}function f(n){let s=0;for(let i=0;i<n;i++)s=add(s,1);return s}let total=0;for(let round=0;round<200;round++)total+=f(1000);total",
+        "expected": "Integer(200000)",
+        "median_ms": {
+          "m18": 61.799,
+          "m19": 48.173
+        },
+        "change_percent": {
+          "m18": -22.0
+        },
+        "samples_ms": {
+          "m18": [
+            60.579,
+            62.001,
+            63.527,
+            62.947,
+            60.861,
+            64.023,
+            62.56,
+            62.212,
+            61.048,
+            60.824,
+            63.939,
+            61.799,
+            60.667,
+            60.692,
+            60.653
+          ],
+          "m19": [
+            48.057,
+            47.966,
+            48.062,
+            48.066,
+            48.482,
+            48.173,
+            48.569,
+            47.982,
+            48.529,
+            48.234,
+            49.989,
+            47.747,
+            48.186,
+            47.805,
+            48.312
+          ]
+        }
+      },
+      "polymorphic": {
+        "source": "function inc(x){return x+1}function dec(x){return x-1}function f(n){let s=42;for(let i=0;i<n;i++){let g=i&1?inc:dec;s=g(s)}return s}let total=0;for(let round=0;round<200;round++)total+=f(1000);total",
+        "expected": "Integer(8400)",
+        "median_ms": {
+          "m18": 74.762,
+          "m19": 62.126
+        },
+        "change_percent": {
+          "m18": -16.9
+        },
+        "samples_ms": {
+          "m18": [
+            74.936,
+            75.179,
+            74.752,
+            74.661,
+            74.706,
+            74.738,
+            74.762,
+            75.306,
+            75.449,
+            74.695,
+            74.67,
+            74.748,
+            74.937,
+            78.984,
+            74.839
+          ],
+          "m19": [
+            62.759,
+            62.115,
+            62.096,
+            62.287,
+            62.17,
+            61.948,
+            65.788,
+            62.043,
+            62.014,
+            61.909,
+            62.595,
+            62.257,
+            62.126,
+            62.022,
+            62.909
+          ]
+        }
+      },
+      "closure": {
+        "source": "function make(x){return y=>x+y}function f(n){let a=make(1),b=make(2),s=0;for(let i=0;i<n;i++){let g=i&1?a:b;s=g(s)}return s}let total=0;for(let round=0;round<200;round++)total+=f(1000);total",
+        "expected": "Integer(300000)",
+        "median_ms": {
+          "m18": 95.928,
+          "m19": 95.722
+        },
+        "change_percent": {
+          "m18": -0.2
+        },
+        "samples_ms": {
+          "m18": [
+            95.598,
+            99.791,
+            96.116,
+            99.262,
+            95.622,
+            96.161,
+            98.99,
+            95.462,
+            99.254,
+            95.919,
+            95.928,
+            95.578,
+            95.375,
+            101.52,
+            95.892
+          ],
+          "m19": [
+            95.773,
+            95.435,
+            95.265,
+            96.412,
+            95.666,
+            95.101,
+            96.293,
+            95.932,
+            95.966,
+            95.209,
+            95.105,
+            95.73,
+            95.722,
+            95.085,
+            96.029
+          ]
+        }
+      },
+      "method": {
+        "source": "class C{x=1;get(){return this.x}}function f(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s}let total=0;for(let round=0;round<100;round++)total+=f(1000);total",
+        "expected": "Integer(100000)",
+        "median_ms": {
+          "m18": 61.629,
+          "m19": 60.79
+        },
+        "change_percent": {
+          "m18": -1.4
+        },
+        "samples_ms": {
+          "m18": [
+            61.833,
+            61.646,
+            61.464,
+            61.428,
+            63.476,
+            61.783,
+            61.546,
+            62.816,
+            61.342,
+            61.713,
+            61.629,
+            61.612,
+            61.484,
+            61.975,
+            61.459
+          ],
+          "m19": [
+            60.799,
+            60.946,
+            60.755,
+            60.825,
+            64.898,
+            60.623,
+            60.732,
+            60.196,
+            60.803,
+            61.016,
+            60.753,
+            60.686,
+            64.53,
+            60.632,
+            60.79
+          ]
+        }
+      }
+    },
+    "jit_threshold": 16
+  }
+}

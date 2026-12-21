@@ -488,6 +488,35 @@ RESOURCES = {
 }
 
 # load hits, store hits, dense hits (subset), misses, fills
+OPTIMIZED = {
+    "opt-elements": ("function f(a){let s=0;for(let i=0;i<4;i++)s+=a[i];return s}f([1,2,3,36])",
+                     "number:42", -1, [1, 1]),
+    "opt-hole": ("var hits=0,a=[1,2,,36];Object.defineProperty(Array.prototype,'2',"
+                 "{get(){hits++;return 3},configurable:true});function f(a){let s=0;"
+                 "for(let i=0;i<4;i++)s+=a[i];return s}let n=f(a);delete Array.prototype[2];n",
+                 "number:42", 1, [1, 1, 1]),
+    "opt-sum": ("function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}sum(10)",
+                "number:45", -1, [1, 1]),
+    "opt-countdown": ("function sub(n){let s=100;for(let i=n;i>=1;i--)s-=i;return s}sub(10)",
+                      "number:45", -1, [1, 1]),
+    "opt-fields": ("function f(n){let a={x:12};for(let i=0;i<n;i++)a.x=a.x+3;return a.x}f(10)",
+                   "number:42", -1, [1, 1]),
+    "opt-inline": ("function scale(x){return x*2+1}function sum(n){let s=0;"
+                   "for(let i=0;i<n;i++)s+=scale(i);return s}sum(10)", "number:100", -1, [1, 10, 1]),
+    "opt-rebind": ("function add(x){return x+1}function sub(x){return x-1}let n=0;"
+                   "for(let i=0;i<12;i++){if(i===8)add=sub;n=add(n)}n", "number:4", -1, [1, 8, 4]),
+    "opt-captured": ("function f(n){let s=0;let read=()=>s;for(let i=0;i<n;i++)s+=i;"
+                     "return read()}f(10)", "number:45", -1, [1, 1, 1]),
+    "opt-widen": ("function f(){let s=0;for(let i=2147483645;i<=2147483647;i++)s+=i;"
+                  "return s}f()", "number:6442450938", -1, [1, 1]),
+    "opt-overflow": ("function f(){let s=2147483647;for(let i=0;i<4;i++)s=s+2;return s}f()",
+                     "number:2147483655", -1, [1, 1]),
+    "opt-bigint": ("function f(){let s=0n;for(let i=0;i<7;i++)s+=6n;return s}f()",
+                   "bigint:42", -1, [1, 1]),
+    "opt-zero": ("function f(){let s=-1;for(let i=0;i<5;i++)s*=0;return s}f()",
+                 "number:-0", -1, [1, 1]),
+}
+
 CALL_SITES = {
     "site-fixed": ("function add(a,b){return a+b}let n=0;for(let i=0;i<21;i++)n=add(n,2);n",
                    "number:42", -1, [1, 21]),
@@ -530,6 +559,7 @@ def main():
     cases = {name: (*row, [1]) for name, row in CASES.items()}
     cases.update(CALLS)
     cases.update(CALL_SITES)
+    cases.update(OPTIMIZED)
     cases.update(PROPERTIES)
     cases.update(UNWIND)
     cases.update(RESUMPTION)

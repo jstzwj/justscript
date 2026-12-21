@@ -268,6 +268,15 @@ impl Cell {
         }
     }
 
+    /// Guard a local before a non-reentrant numeric loop. No writes on
+    /// refusal, including for captured or uninitialized bindings.
+    #[inline]
+    pub fn get_inline_mutable(&self) -> Option<Value> {
+        let CellInner::Inline(state) = &self.0 else { return None };
+        let state = state.borrow();
+        if state.mutable { state.value.clone() } else { None }
+    }
+
     /// `StaLocal` 快路径：Inline、可变且已初始化的 cell 直接写入并返回
     /// `true`。`false` = 走 [`Self::set_mutable_with_strict`] 的完整语义
     /// （TDZ 报错、不可变绑定的 strict 判定、Shared 写屏障）。

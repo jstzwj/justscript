@@ -1,3 +1,5 @@
+mod inline;
+mod optimize;
 mod register;
 
 use super::{support, Support};
@@ -11,6 +13,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use js_bytecode::fusion::local_update;
 use js_bytecode::{BytecodeFunction, BytecodeModule, Instruction, Opcode};
 use std::mem::offset_of;
 
@@ -130,26 +133,6 @@ fn unwind_targets(func: &BytecodeFunction) -> impl Iterator<Item = usize> + '_ {
         .map(usize::from)
 }
 
-/// Match an in-place local update. Postfix forms whose old result is
-/// observable use a separate register and cannot enter this fast path.
-fn local_update(code: &[Instruction]) -> Option<bool> {
-    use Opcode::*;
-    let [load, convert, update, store, ..] = code else {
-        return None;
-    };
-    (load.op == LdaLocal
-        && convert.op == ToNumeric
-        && matches!(update.op, Inc | Dec)
-        && store.op == StaLocal
-        && load.b == store.a
-        && load.a == store.b
-        && convert.a == load.a
-        && convert.b == load.a
-        && update.a == load.a
-        && update.b == load.a)
-        .then_some(update.op == Inc)
-}
-
 pub(super) fn translate(
     module: &BytecodeModule,
     func: &BytecodeFunction,
@@ -208,6 +191,18 @@ pub(super) fn translate(
     emitter.b.switch_to_block(start);
     let first = emitter.block(0);
     let runs = literal_runs(func);
+    // Linear-time union of backward branch ranges. This is a profitability
+    // hint only. All guards also work on paths that enter from the middle.
+    let mut loops = vec![false; func.code.len()];
+    let mut first_header = func.code.len();
+    for (pc, ins) in func.code.iter().enumerate().rev() {
+        use Opcode::*;
+        if matches!(ins.op, Jump | JumpIfTrue | JumpIfFalse | JumpIfNullish) {
+            first_header = first_header.min(ins.a as usize);
+        }
+        loops[pc] = pc >= first_header;
+    }
+    let inline_sites = inline::candidates(module, &func.code, &loops);
     // A call continuation and an unwind target can be the same PC.
     let mut resumes = vec![false; func.code.len() + 1];
     for pc in unwind_targets(func) {
@@ -267,21 +262,41 @@ pub(super) fn translate(
         emitter.b.ins().store(MemFlags::new(), pos, scratch, PC);
         if let Some(ins) = func.code.get(pc) {
             emitter.charge();
+            match ins.op {
+                Opcode::LdaLocal
+                    if loops[pc] && js_bytecode::fusion::local_branch(&func.code[pc..]) =>
+                {
+                    emitter.local_branch(pc);
+                }
+                Opcode::Add | Opcode::Sub if loops[pc] => {
+                    let next = emitter.block(pc + 1);
+                    emitter.integer_arithmetic(*ins, next);
+                }
+                Opcode::GetNamedProp
+                    if loops[pc] && js_bytecode::fusion::field_update(&func.code[pc..]) =>
+                {
+                    emitter.fused_request(Request::FieldUpdate, pc + 4);
+                }
+                Opcode::GetProp
+                    if loops[pc] && js_bytecode::fusion::element_add(&func.code[pc..]) =>
+                {
+                    emitter.fused_request(Request::ElementAdd, pc + 3);
+                }
+                Opcode::Call => {
+                    for &(_, index, steps) in inline_sites.iter().filter(|site| site.0 == pc) {
+                        emitter.inline_call(module, pc, index, steps);
+                    }
+                }
+                Opcode::Jump => emitter.reduction(pc, ins.a as usize),
+                _ => {}
+            }
             let run = runs[pc];
             if let Some(increment) = local_update(&func.code[pc..]) {
                 let packed = emitter.constant(u32::from(ins.b) | (u32::from(increment) << 16));
                 let status = emitter.call(Request::UpdateLocal, ins.a, packed);
-                let slow = emitter.b.create_block();
-                let checked = emitter.b.create_block();
+                let slow = emitter.guard(status);
                 let next = emitter.block(pc + 4);
-                let miss =
-                    emitter
-                        .b
-                        .ins()
-                        .icmp_imm(IntCC::Equal, status, Status::NonNumeric as i64);
-                emitter.b.ins().brif(miss, slow, &[], checked, &[]);
-                emitter.b.switch_to_block(checked);
-                emitter.check(status, next);
+                emitter.b.ins().jump(next, &[]);
                 emitter.b.switch_to_block(slow);
                 emitter.emit(module, pc, *ins);
             } else if ins.op == Opcode::LdaLocal

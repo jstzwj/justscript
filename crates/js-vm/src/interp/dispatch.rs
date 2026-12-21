@@ -191,6 +191,24 @@ impl Interpreter {
                     match ins.op {
                         // ---- 纯帧数据操作:经缓存的裸帧直访 ----
                         Opcode::LdaLocal => {
+                            // The first instruction is already charged. Stay on
+                            // the single-step path at any budget or poll edge.
+                            if pc + 4 <= step_code_len
+                                && (self.dispatch_depth != 1 || self.poll_countdown > 3)
+                                && self.max_steps.saturating_sub(self.steps) >= 3
+                            {
+                                // SAFETY: same immutable code and frame as above.
+                                // Only matched, non-reentrant instructions run.
+                                let group = unsafe { std::slice::from_raw_parts(step_code.add(pc), 4) };
+                                let extra = fusion::local_group(frame, module, group);
+                                if extra != 0 {
+                                    self.steps += u64::from(extra);
+                                    if self.dispatch_depth == 1 {
+                                        self.poll_countdown -= extra;
+                                    }
+                                    continue;
+                                }
+                            }
                             let cell = unsafe { frame.locals.get_unchecked(ins.b as usize) };
                             if let Some(v) = cell.get_inline() {
                                 unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = v };

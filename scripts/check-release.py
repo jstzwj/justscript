@@ -95,6 +95,7 @@ def local_checks(folder, quick):
             require(stdout == "Integer(42)\n" and re.search(
                     r"call_ic_hits=[1-9]\d* call_ic_misses=\d+ call_ic_fills=1 leaf_calls=[1-9]", stderr),
                     f"Unexpected call cache counts in {stderr}")
+            require(re.search(r"inlined_calls=[1-9]", stderr), f"No calls inlined in {stderr}")
             stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
                                  "var o={x:40}; for(let i=0;i<2;i++)o.x=o.x+1; o.x")
             require(stdout == "Integer(42)\n" and
@@ -133,12 +134,14 @@ def summarize(path, backend, total):
         stats["jit"] = {k: sum(r[k] for r in counters) for k in
                         ("native_entries", "interpreted_calls", "numeric_slow_paths", "compilation_attempts",
                          "ic_load_hits", "ic_store_hits", "ic_dense_hits", "ic_misses", "ic_fills",
-                         "call_ic_hits", "call_ic_misses", "call_ic_fills", "leaf_calls")}
+                         "call_ic_hits", "call_ic_misses", "call_ic_fills", "leaf_calls",
+                         "inlined_calls", "loop_iterations", "integer_branches", "field_updates", "element_adds")}
         stats["jit"]["variants_with_native_entry"] = sum(r["native_entries"] > 0 for r in counters)
         stats["jit"]["variants_with_ic_hit"] = sum(
             r["ic_load_hits"] + r["ic_store_hits"] > 0 for r in counters)
         stats["jit"]["variants_with_call_ic_hit"] = sum(r["call_ic_hits"] > 0 for r in counters)
-        require(all(r["leaf_calls"] <= r["call_ic_hits"] + r["call_ic_fills"] <= r["native_entries"]
+        require(all(r["leaf_calls"] + r["inlined_calls"] <= r["call_ic_hits"] + r["call_ic_fills"]
+                    <= r["native_entries"] + r["inlined_calls"]
                     and r["call_ic_fills"] <= r["call_ic_misses"] for r in counters),
                 f"Inconsistent call-site counters in {path}")
         require(stats["jit"]["native_entries"] > 0, f"No native code ran in {path}")

@@ -1,0 +1,120 @@
+//! Short non-reentrant sequences. Commit only complete operations. On a
+//! miss normal bytecode handles captures, TDZ, coercions and i32 overflow.
+use super::*;
+use js_bytecode::{fusion, Instruction};
+
+#[inline]
+pub(super) fn update_local(
+    frame: &mut CallFrame,
+    dst: usize,
+    slot: usize,
+    increment: bool,
+) -> bool {
+    let local = &frame.locals[slot];
+    let Some(value) = local.get_inline() else {
+        return false;
+    };
+    let ValueData::Integer(n) = value.data() else {
+        return false;
+    };
+    let Some(result) = n.checked_add(if increment { 1 } else { -1 }) else {
+        return false;
+    };
+    if !local.set_inline_mutable(Value::integer(result)) {
+        return false;
+    }
+    frame.registers[dst] = Value::integer(result);
+    true
+}
+
+#[inline(always)]
+pub(super) fn integer_branch(
+    regs: &mut [Value],
+    locals: &[js_runtime::value::Cell],
+    module: &BytecodeModule,
+    code: &[Instruction],
+) -> Option<bool> {
+    debug_assert!(fusion::local_branch(code));
+    let (left, right, cmp, jump) = (code[0], code[1], code[2], code[3]);
+    let a = locals[left.b as usize].get_inline()?;
+    let b = if right.op == Opcode::LdaConst {
+        module.constants.get(right.b).clone()
+    } else {
+        locals[right.b as usize].get_inline()?
+    };
+    let (ValueData::Integer(x), ValueData::Integer(y)) = (a.data(), b.data()) else {
+        return None;
+    };
+    let result = match cmp.op {
+        Opcode::Lt => x < y,
+        Opcode::Le => x <= y,
+        Opcode::Gt => x > y,
+        Opcode::Ge => x >= y,
+        _ => unreachable!(),
+    };
+    // Preserve all visible register effects, even on the loop exit edge.
+    regs[left.a as usize] = a;
+    regs[right.a as usize] = b;
+    regs[cmp.a as usize] = Value::boolean(result);
+    Some(result == (jump.op == Opcode::JumpIfTrue))
+}
+
+#[inline]
+pub(super) fn local_group(
+    frame: &mut CallFrame,
+    module: &BytecodeModule,
+    code: &[Instruction],
+) -> u32 {
+    if fusion::local_branch(code) {
+        if let Some(taken) = integer_branch(&mut frame.registers, &frame.locals, module, code) {
+            frame.pc = if taken {
+                code[3].a as usize
+            } else {
+                frame.pc + 3
+            };
+            return 3;
+        }
+    }
+    if let Some(increment) = fusion::local_update(code) {
+        if update_local(frame, code[0].a as usize, code[0].b as usize, increment) {
+            frame.pc += 3;
+            return 3;
+        }
+    }
+    // Stage adjacent operands in one dispatch. An uninitialized or shared
+    // binding stops the run before that load so the VM can report its PC.
+    if !matches!(code[1].op, Opcode::LdaLocal | Opcode::LdaConst) {
+        return 0;
+    }
+    let mut loaded = 0;
+    for ins in code {
+        let value = match ins.op {
+            Opcode::LdaLocal => frame.locals[ins.b as usize].get_inline(),
+            Opcode::LdaConst => Some(module.constants.get(ins.b).clone()),
+            _ => break,
+        };
+        let Some(value) = value else { break };
+        frame.registers[ins.a as usize] = value;
+        loaded += 1u32;
+    }
+    // Fuse a numeric add and store after an operand pair. On a miss
+    // retain only the already completed loads, never a partial add.
+    if loaded == 2
+        && code[2].op == Opcode::Add
+        && code[3].op == Opcode::StaLocal
+        && code[2].a == code[3].b
+    {
+        let x = &frame.registers[code[2].b as usize];
+        let y = &frame.registers[code[2].c as usize];
+        if fusion::is_number(x) && fusion::is_number(y) {
+            let result = add_numbers(x, y);
+            if frame.locals[code[3].a as usize].set_inline_mutable(result.clone()) {
+                frame.registers[code[2].a as usize] = result;
+                loaded = 4;
+            }
+        }
+    }
+    let extra = loaded.saturating_sub(1);
+    frame.pc += extra as usize;
+    extra
+}

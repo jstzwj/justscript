@@ -28,7 +28,7 @@ fn offset(reg: u16) -> i32 {
 
 impl Emitter<'_> {
     // Never hoist this across a call. A callback may replace the register file.
-    fn registers(&mut self) -> Value {
+    pub(super) fn registers(&mut self) -> Value {
         let ty = self.b.func.dfg.value_type(self.scratch);
         self.b.ins().load(
             ty,
@@ -137,7 +137,7 @@ impl Emitter<'_> {
         self.b.switch_to_block(ok);
     }
 
-    fn read_number(&mut self, base: Value, reg: u16, slow: Block) -> Value {
+    pub(super) fn read_number(&mut self, base: Value, reg: u16, slow: Block) -> Value {
         let kind = self.tag(base, reg);
         let int = self.b.create_block();
         let other = self.b.create_block();
@@ -166,7 +166,7 @@ impl Emitter<'_> {
         value
     }
 
-    fn write_number(&mut self, base: Value, dst: u16, value: Value, next: Block) {
+    pub(super) fn write_number(&mut self, base: Value, dst: u16, value: Value, next: Block) {
         // Replicate Rust's saturating cast and bitwise round trip. In
         // particular -0, infinities and NaNs must keep their floating bits.
         let i = self.b.ins().fcvt_to_sint_sat(I32, value);
@@ -225,17 +225,38 @@ impl Emitter<'_> {
         }
     }
 
+    fn read_i32(&mut self, base: Value, reg: u16, slow: Block) -> Value {
+        let kind = self.tag(base, reg);
+        self.guard_tag(kind, tag::INTEGER, slow);
+        self.b
+            .ins()
+            .load(I32, MemFlags::new(), base, offset(reg) + INT)
+    }
+
+    // On overflow, resume the ordinary native Number path with both
+    // operands intact. Multiplication is excluded because it can yield -0.
+    pub(super) fn integer_arithmetic(&mut self, ins: Instruction, next: Block) {
+        let base = self.registers();
+        let widen = self.b.create_block();
+        let exact = self.b.create_block();
+        let x = self.read_i32(base, ins.b, widen);
+        let y = self.read_i32(base, ins.c, widen);
+        let (value, overflow) = if ins.op == Opcode::Add {
+            self.b.ins().sadd_overflow(x, y)
+        } else {
+            self.b.ins().ssub_overflow(x, y)
+        };
+        self.b.ins().brif(overflow, widen, &[], exact, &[]);
+        self.b.switch_to_block(exact);
+        self.store(base, ins.a, tag::INTEGER, Some(value), next);
+        self.b.switch_to_block(widen);
+    }
+
     pub(super) fn bitwise(&mut self, ins: Instruction, next: Block) {
         use Opcode::*;
         let base = self.registers();
         let slow = self.b.create_block();
-        let mut read = |reg| {
-            let kind = self.tag(base, reg);
-            self.guard_tag(kind, tag::INTEGER, slow);
-            self.b
-                .ins()
-                .load(I32, MemFlags::new(), base, offset(reg) + INT)
-        };
+        let mut read = |reg| self.read_i32(base, reg, slow);
         let x = read(ins.b);
         let result = if ins.op == BitNot {
             self.b.ins().bnot(x)
@@ -309,13 +330,7 @@ impl Emitter<'_> {
         };
         match ins.op {
             Add | Inc | Sub | Dec | Mul | Div | Neg => {
-                let result = match ins.op {
-                    Add | Inc => self.b.ins().fadd(x, y),
-                    Sub | Dec => self.b.ins().fsub(x, y),
-                    Mul => self.b.ins().fmul(x, y),
-                    Div => self.b.ins().fdiv(x, y),
-                    _ => self.b.ins().fneg(x),
-                };
+                let result = self.arithmetic(ins.op, x, y);
                 self.write_number(base, ins.a, result, next);
             }
             op => {

@@ -14,7 +14,7 @@ use js_bytecode::BytecodeModule;
 use target_lexicon::{Architecture, BinaryFormat, PointerWidth};
 
 pub const ENTRY_SYMBOL: &str = "justscript_entry";
-pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v5";
+pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v6";
 
 /// Resolution uses the original loader's canonical module keys even when
 /// the linked host has no filesystem or uses a different working directory.
@@ -137,7 +137,7 @@ impl AotCompiler {
         desc.define(data.into_boxed_slice());
         object.define_data(image_id, &desc)?;
 
-        // uint32_t justscript_runtime_v5(host, data, size_t len, entries, size_t count)
+        // uint32_t justscript_runtime_v6(host, data, size_t len, entries, size_t count)
         let mut runtime_sig = object.make_signature();
         runtime_sig.params.extend([AbiParam::new(ptr); 5]);
         runtime_sig.returns.push(AbiParam::new(I32));

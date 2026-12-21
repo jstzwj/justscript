@@ -147,11 +147,13 @@ fn main() {
     if cli.jit_stats {
         for f in engine.jit_stats() {
             eprintln!(
-                "jit {:?}/{} {} calls={} compile_attempts={} native={} interpreted={} numeric_slow_paths={} ic_load_hits={} ic_store_hits={} ic_dense_hits={} ic_misses={} ic_fills={} call_ic_hits={} call_ic_misses={} call_ic_fills={} leaf_calls={} fallbacks={:?}",
+                "jit {:?}/{} {} calls={} compile_attempts={} native={} interpreted={} numeric_slow_paths={} ic_load_hits={} ic_store_hits={} ic_dense_hits={} ic_misses={} ic_fills={} call_ic_hits={} call_ic_misses={} call_ic_fills={} leaf_calls={} inlined_calls={} loop_iterations={} integer_branches={} field_updates={} element_adds={} fallbacks={:?}",
                 f.code_id, f.function_index, f.name, f.calls, f.compilation_attempts,
                 f.native_entries, f.interpreted_calls, f.numeric_slow_paths,
                 f.property_ic.load_hits, f.property_ic.store_hits, f.property_ic.dense_hits,
-                f.property_ic.misses, f.property_ic.fills, f.call_ic.hits, f.call_ic.misses, f.call_ic.fills, f.call_ic.leaf_calls, f.fallbacks,
+                f.property_ic.misses, f.property_ic.fills, f.call_ic.hits, f.call_ic.misses, f.call_ic.fills, f.call_ic.leaf_calls,
+                f.optimizations.inlined_calls, f.optimizations.loop_iterations,
+                f.optimizations.integer_branches, f.optimizations.field_updates, f.optimizations.element_adds, f.fallbacks,
             );
         }
     }
