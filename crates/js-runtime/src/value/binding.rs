@@ -268,6 +268,21 @@ impl Cell {
         }
     }
 
+    /// Advance only an initialized, mutable and unshared integer cell.
+    /// Failed checks, including overflow, leave the old value intact.
+    #[inline]
+    pub fn update_inline_integer(&self, delta: i32) -> Option<i32> {
+        let CellInner::Inline(state) = &self.0 else { return None };
+        let mut state = state.borrow_mut();
+        if !state.mutable {
+            return None;
+        }
+        let ValueData::Integer(n) = state.value.as_ref()?.data() else { return None };
+        let next = n.checked_add(delta)?;
+        state.value = Some(Value::integer(next));
+        Some(next)
+    }
+
     /// Guard a local before a non-reentrant numeric loop. No writes on
     /// refusal, including for captured or uninitialized bindings.
     #[inline]

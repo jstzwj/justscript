@@ -45,6 +45,10 @@ struct Cli {
     #[arg(long, global = true)]
     jit_threshold: Option<u64>,
 
+    /// Print engine setup, frontend, JIT compilation and execution times on stderr.
+    #[arg(long, global = true)]
+    timings: bool,
+
     /// Print cumulative per-function JIT statistics to stderr on exit.
     #[cfg(feature = "jit")]
     #[arg(long, global = true)]
@@ -94,6 +98,13 @@ fn main() {
         eprintln!("error: --output and --target require --mode aot with run or eval");
         std::process::exit(1);
     }
+    if cli.timings
+        && (matches!(cli.mode, ModeArg::Aot)
+            || !matches!(cli.cmd, Cmd::Eval { .. } | Cmd::Run { module: false, .. }))
+    {
+        eprintln!("error: --timings requires eval or a classic script in interpreter or JIT mode");
+        std::process::exit(1);
+    }
     let mut config = EngineConfig {
         target_triple: cli.target,
         mode: cli.mode.to_mode(),
@@ -119,7 +130,9 @@ fn main() {
         }
         return;
     }
+    let setup = cli.timings.then(std::time::Instant::now);
     let mut engine = Engine::new(config);
+    let setup = setup.map(|s| s.elapsed());
     let result: Result<(), Box<dyn std::error::Error>> = match cli.cmd {
         Cmd::Run { path, module: true } => engine
             .run_module(&path, &js_engine::FileModuleLoader)
@@ -136,9 +149,9 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            run_once(&mut engine, &path, &src).map_err(Into::into)
+            run_once(&mut engine, &path, &src, setup).map_err(Into::into)
         }
-        Cmd::Eval { source } => run_once(&mut engine, "<eval>", &source).map_err(Into::into),
+        Cmd::Eval { source } => run_once(&mut engine, "<eval>", &source, setup).map_err(Into::into),
         Cmd::Repl => repl::run(&mut engine).map_err(Into::into),
         Cmd::Info => unreachable!(),
     };
@@ -164,8 +177,33 @@ fn main() {
     }
 }
 
-fn run_once(engine: &mut Engine, name: &str, src: &str) -> Result<(), EngineError> {
-    let result = engine.run_named(name, src, ProgramKind::Script)?;
+fn run_once(
+    engine: &mut Engine,
+    name: &str,
+    src: &str,
+    setup: Option<std::time::Duration>,
+) -> Result<(), EngineError> {
+    let result = if let Some(setup) = setup {
+        let start = std::time::Instant::now();
+        let (result, frontend) = engine.run_script_timed(name, src)?;
+        let total = start.elapsed();
+        // This CLI path creates a fresh engine for exactly one script.
+        #[cfg(feature = "jit")]
+        let jit: std::time::Duration = engine.jit_stats().iter().map(|f| f.compilation_time).sum();
+        #[cfg(not(feature = "jit"))]
+        let jit = std::time::Duration::ZERO;
+        let execution = total.saturating_sub(frontend + jit);
+        eprintln!(
+            "timings setup_ns={} frontend_ns={} jit_ns={} execution_ns={}",
+            setup.as_nanos(),
+            frontend.as_nanos(),
+            jit.as_nanos(),
+            execution.as_nanos()
+        );
+        result
+    } else {
+        engine.run_named(name, src, ProgramKind::Script)?
+    };
     println!("{:?}", result.value);
     Ok(())
 }

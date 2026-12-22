@@ -97,6 +97,7 @@ operations.
 | --- | --- |
 | `calls`, `heat` | Observed activations and those eligible for compilation |
 | `compilation_attempts` | Attempts, including a cached rejection |
+| `compilation_time` | Wall time spent creating the compiler and compiling this body, excluding reuse |
 | `native_entries` | Invocations that enter machine code, including calls that throw. Resuming a caller adds no entry. |
 | `interpreted_calls`, `fallbacks` | Entire invocations handled by the interpreter and counts by reason |
 | `osr_entries` | Subset of native entries that began in the interpreter |
@@ -113,8 +114,9 @@ Both backends emit a property helper request at each eligible bytecode PC.
 The [helper](../crates/js-codegen/src/abi.rs) probes the
 [inline cache](../crates/js-vm/src/property_ic.rs) before invoking the
 ordinary VM opcode. A successful probe reads the current slot or writes
-through the GC barrier. On a miss the VM executes the opcode once. Neither
-path charges an extra step. The interpreter keeps its existing property paths.
+through the GC barrier. A miss uses the uncached prototype check below
+or executes the original VM opcode. Each path charges the same step.
+The interpreter keeps its existing property paths.
 
 JIT feedback belongs to a single engine, script `CodeId`, function index
 and bytecode PC. AOT uses the same rules in a fresh table for each linked
@@ -134,9 +136,13 @@ invocation. An object file contains no cache state or process addresses.
   Indices can vary between hits. Array length changes, holes, sparse storage
   and accesses such as `a["01"]` use VM semantics. The cache never saves
   an element pointer.
-- **Observable operations.** The probe never converts an object key, invokes
-  a getter or walks the prototype chain. Accessors, inherited properties,
-  proxies, symbols and other unsupported receivers go through the VM.
+- **Inherited data.** On a static named read, a receiver shape can prove
+  the key is absent. The helper can then read a data descriptor directly
+  on the immediate prototype. It checks both objects and reads the current
+  descriptor each time. This uncached lookup still counts as a miss.
+- **Observable operations.** The probe never converts an object key or
+  invokes a getter. Accessors, deeper prototype chains, proxies, symbols
+  and other unsupported receivers go through the VM.
   This preserves method receivers, throwing conversions and strict writes.
   All cache borrows end before user code can run. Compound assignments use
   the VM's prepared key so the conversion happens only once.
@@ -145,7 +151,7 @@ invocation. An object file contains no cache state or process addresses.
 | --- | --- |
 | `ic_load_hits`, `ic_store_hits` | Loads and stores completed without running the generic opcode |
 | `ic_dense_hits` | Subset of those hits served by dense array elements |
-| `ic_misses` | Probes delegated to the VM, including the first access and failing operations |
+| `ic_misses` | Uncached probes, including the first access, inherited data and failing operations |
 | `ic_fills` | New shape and key entries or a newly installed dense guard |
 
 ## Opcode coverage
@@ -368,6 +374,14 @@ Within those ranges, checked i32 addition and subtraction can use the
 original Number path on overflow. Multiplication retains floating-point
 semantics for signed zero.
 
+The `LoopStep` request can combine an integer local update, back edge
+and next comparison into one callback. It requires eight remaining steps
+after the first load. It leaves counted reductions on their own path.
+`IndexedAdd` combines an integer local, constant mask and bitwise AND,
+OR or XOR with a guarded dense load, addition and store. It requires five
+additional steps. Both requests validate live operands before committing
+any state. See [M29 profiles](performance-regressions.md).
+
 At the back edge of a [counted reduction](../crates/js-codegen/src/lower/emit/optimize.rs),
 the first iteration has already run. The [VM](../crates/js-vm/src/interp/native/loops.rs)
 checks live bindings, direction, the exclusive i32 stop and enough steps for
@@ -526,7 +540,7 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
 - `host` owns access to the VM and module graph. The generated code
   receives a helper pointer and [temporary register access](#native-register-access)
   through `Scratch`. Cells and heap objects remain opaque.
-- Runtime v7 uses a C-layout `Scratch` containing `remaining: u64`,
+- Runtime v8 retains the v7 layout and uses a C-layout `Scratch` containing `remaining: u64`,
   `numeric_slow_paths: u64`, `pc: u32`, `predicate: u32`, `result: u32`,
   `register_count: u32`, `registers: *mut Value`, `inputs: LoopInputs`,
   then six u64 counters in order `loop_iterations`, `integer_branches`,

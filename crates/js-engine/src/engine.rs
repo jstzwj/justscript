@@ -221,21 +221,51 @@ impl Engine {
         src: &str,
         kind: ProgramKind,
     ) -> Result<RunResult, EngineError> {
-        let name = name.into();
-        #[cfg(feature="jit")]
-        let cacheable=self.config.mode==ExecutionMode::Jit && kind==ProgramKind::Script && src.len()<=65536;
-        #[cfg(feature="jit")]
+        self.run_named_inner(name.into(), src, kind, None)
+    }
+
+    /// Run a classic script and return the parsing and bytecode compilation
+    /// time. A live script-cache hit reports zero. Execution includes JIT work.
+    pub fn run_script_timed(
+        &mut self,
+        name: impl Into<String>,
+        src: &str,
+    ) -> Result<(RunResult, std::time::Duration), EngineError> {
+        let mut frontend = std::time::Duration::ZERO;
+        let result = self.run_named_inner(name.into(), src, ProgramKind::Script, Some(&mut frontend))?;
+        Ok((result, frontend))
+    }
+
+    fn run_named_inner(
+        &mut self,
+        name: String,
+        src: &str,
+        kind: ProgramKind,
+        frontend: Option<&mut std::time::Duration>,
+    ) -> Result<RunResult, EngineError> {
+        #[cfg(feature = "jit")]
+        let cacheable = self.config.mode == ExecutionMode::Jit
+            && kind == ProgramKind::Script && src.len() <= 65536;
+        #[cfg(feature = "jit")]
         if cacheable {
-            if let Some(module)=self.recent_script.upgrade().filter(|m|m.source.as_ref().is_some_and(|s|s.name==name && s.src.as_ref()==src)) {
-                let value=self.new_interpreter().run_module_report(module).map_err(EngineError::from)?;
-                return Ok(RunResult{value,mode:self.config.mode});
+            if let Some(module) = self.recent_script.upgrade().filter(|m| {
+                m.source.as_ref().is_some_and(|s| s.name == name && s.src.as_ref() == src)
+            }) {
+                let value = self.new_interpreter().run_module_report(module).map_err(EngineError::from)?;
+                return Ok(RunResult { value, mode: self.config.mode });
             }
         }
+        let started = frontend.as_ref().map(|_| std::time::Instant::now());
         let compiled = self
             .compile_named(name, src, kind)
             .map_err(EngineError::Compile)?;
-        #[cfg(feature="jit")]
-        if cacheable {self.recent_script=Rc::downgrade(&compiled.bytecode);}
+        if let (Some(duration), Some(started)) = (frontend, started) {
+            *duration = started.elapsed();
+        }
+        #[cfg(feature = "jit")]
+        if cacheable {
+            self.recent_script = Rc::downgrade(&compiled.bytecode);
+        }
         let value = match self.config.mode {
             #[cfg(not(feature = "jit"))]
             ExecutionMode::Jit => return Err(self.backend_fault(

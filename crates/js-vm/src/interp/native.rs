@@ -97,6 +97,10 @@ impl Host for FrameHost<'_> {
         )
     }
 
+    fn try_loop_step(&mut self, pc: u32, head: u32) -> Option<bool> {
+        loops::step(self.vm.top(), pc as usize, head as usize)
+    }
+
     fn loop_inputs(&mut self, pc: u32) -> Option<abi::LoopInputs> {
         loops::prepare(self.vm.top(), pc as usize)
     }
@@ -127,7 +131,12 @@ impl Host for FrameHost<'_> {
 
     #[cfg(any(feature = "jit", feature = "aot"))]
     fn try_element_add(&mut self, pc: u32) -> bool {
-        self.with_properties(|cache, frame| cache.element_add(frame, pc).is_some())
+        self.with_properties(|cache, frame| cache.element_add(frame, pc, false).is_some())
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn try_indexed_add(&mut self, pc: u32) -> bool {
+        self.with_properties(|cache, frame| cache.element_add(frame, pc, true).is_some())
     }
 
     #[cfg(any(feature = "jit", feature = "aot"))]
@@ -150,16 +159,23 @@ impl Host for FrameHost<'_> {
 
     fn execute(&mut self, pc: u32, remaining: &mut u64) -> Status {
         let depth = self.vm.frames.len();
-        // LdaThis uses the existing Execute request. Only an initialized,
-        // unshared binding may skip step.
-        let frame = self.vm.top();
+        // Only side-effect-free reads can skip dispatcher reentry. Do not
+        // cache global values, which can change on every recursive call.
+        let frame = self.vm.frames.last().expect("active native frame");
         if let Some(module) = frame.stored_module() {
             let ins = func_ref(module, frame.func_index).code[pc as usize];
             if ins.op == Opcode::LdaThis {
                 let binding = frame.captured_this.as_ref().unwrap_or(&frame.this_binding);
                 if let Some(value) = binding.get_inline() {
-                    frame.registers[ins.a as usize] = value;
+                    self.vm.top().registers[ins.a as usize] = value;
                     return Status::Ok;
+                }
+            } else if ins.op == Opcode::GetGlobal {
+                if let ValueData::String(key) = module.constants.get(ins.b).data() {
+                    if let Some(value) = self.vm.global_data(key.as_str()) {
+                        self.vm.top().registers[ins.a as usize] = value;
+                        return Status::Ok;
+                    }
                 }
             }
         }
@@ -200,6 +216,23 @@ impl Host for FrameHost<'_> {
 }
 
 impl Interpreter {
+    // A dynamic or lexical declaration hides even a non-configurable
+    // global property. Accessors and inherited values need the full VM.
+    fn global_data(&self, name: &str) -> Option<Value> {
+        if self.dynamic_binding_cell(name).is_some() {
+            return None;
+        }
+        let realm = self.ctx.realm.borrow();
+        if realm.global_lexical.borrow().get(name).is_some() {
+            return None;
+        }
+        let global = realm.global_object.borrow();
+        match global.properties.get(name)? {
+            PropertyDescriptor::Data { value, .. } => Some(value.clone()),
+            _ => None,
+        }
+    }
+
     /// Run one already-compiled ordinary frame. The caller must route the
     /// result through the usual VM return/throw machinery before a GC poll.
     ///

@@ -122,11 +122,13 @@ sources. See [adaptive execution](adaptive-execution.md).
 
 ## Runtime contract
 
-**Recompile objects from earlier milestones.** The in-memory bytecode
-version remains 20. The host exports `justscript_runtime_v7` for the extended
-[`Scratch` layout](cranelift.md#entry-and-callback-contract).
-Rebuild M19 and older objects together with their hosts. The exported `justscript_entry`
-signature is unchanged. A version mismatch fails before execution.
+**Use a current host for new objects.** Version 8 adds two helper requests
+for a loop update with its next test and for an indexed addition. The
+[`Scratch` layout](cranelift.md#entry-and-callback-contract), bytecode
+version 20 and exported `justscript_entry` signature are unchanged.
+M28 objects can still link to the compatibility export `justscript_runtime_v7`.
+M19 and older objects require recompilation. New objects reference v8 so
+linking them with an older runtime fails before execution.
 
 On ELF, inspect the architecture, symbol bindings and relocations with
 `readelf -h -sW -rW target/answer.o`.
@@ -134,7 +136,7 @@ On ELF, inspect the architecture, symbol bindings and relocations with
 | Symbol | Linkage | Purpose |
 | --- | --- | --- |
 | `justscript_entry` | Export | Accepts an opaque invocation pointer from `Engine::run_linked`. Returns 0 on success and 1 on error. |
-| `justscript_runtime_v7` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
+| `justscript_runtime_v8` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
 | `justscript_body` | Local | The entry body using the [shared VM ABI](cranelift.md#entry-and-callback-contract). |
 | `justscript_body_N` | Local | Native code for table slot N, starting at 1. |
 | `justscript_entries` | Local | Aligned array of linker-resolved body addresses in bytecode order. |

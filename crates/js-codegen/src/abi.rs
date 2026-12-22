@@ -84,6 +84,8 @@ pub(crate) enum Request {
     InlineImport,
     FieldAdd,
     Projection,
+    LoopStep,
+    IndexedAdd,
 }
 
 pub type Helper = unsafe extern "C" fn(*mut c_void, *mut Scratch, u32, u32, u32) -> u32;
@@ -122,6 +124,12 @@ pub trait Host {
         None
     }
 
+    /// Combine an integer update, a back edge and the next local comparison.
+    /// None leaves the original update uncommitted.
+    fn try_loop_step(&mut self, _pc: u32, _head: u32) -> Option<bool> {
+        None
+    }
+
     /// A non-empty, side-effect-free reduction ending at the charged Jump.
     fn loop_inputs(&mut self, _pc: u32) -> Option<LoopInputs> {
         None
@@ -157,6 +165,11 @@ pub trait Host {
     }
 
     fn try_element_add(&mut self, _pc: u32) -> bool {
+        false
+    }
+
+    /// A bitwise index calculation followed by the same guarded addition.
+    fn try_indexed_add(&mut self, _pc: u32) -> bool {
         false
     }
 
@@ -258,6 +271,15 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
         s.elided_allocations += 1;
         return Status::Ok;
     }
+    if request == Request::IndexedAdd as u32 {
+        if s.remaining < 5 || !host.try_indexed_add(s.pc) {
+            return Status::NonNumeric;
+        }
+        s.remaining -= 5;
+        s.pc += 5;
+        s.element_adds += 1;
+        return Status::Ok;
+    }
     if request == Request::ElementAdd as u32 || request == Request::FieldAdd as u32 {
         if s.remaining < 2 || !host.try_element_add(s.pc) {
             return Status::NonNumeric;
@@ -278,6 +300,21 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
         s.remaining -= 3;
         s.pc += 3;
         s.field_updates += 1;
+        return Status::Ok;
+    }
+    if request == Request::LoopStep as u32 {
+        // The first load is charged. Keep the ordinary PC-by-PC path
+        // whenever the budget could expire inside this sequence.
+        if s.remaining < 8 {
+            return Status::NonNumeric;
+        }
+        let Some(jump) = host.try_loop_step(s.pc, a) else {
+            return Status::NonNumeric;
+        };
+        s.remaining -= 8;
+        s.pc = a + 3;
+        s.predicate = u32::from(jump);
+        s.integer_branches += 1;
         return Status::Ok;
     }
     if request == Request::LocalBranch as u32 {

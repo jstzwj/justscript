@@ -69,6 +69,8 @@ const MAX_KEY_BYTES: usize = 128;
 enum Hit {
     Load(u16, Value),
     Store,
+    // An uncached prototype lookup can still avoid VM reentry.
+    Inherited(u16, Value),
 }
 
 impl PropertyCache {
@@ -79,6 +81,10 @@ impl PropertyCache {
                 self.stats.load_hits += 1;
             }
             Some(Hit::Store) => self.stats.store_hits += 1,
+            Some(Hit::Inherited(dst, value)) => {
+                frame.registers[dst as usize] = value;
+                self.stats.misses += 1;
+            }
             None => {
                 self.stats.misses += 1;
                 return false;
@@ -148,7 +154,26 @@ impl PropertyCache {
                 if site.shapes.len() < MAX_SHAPES
                     && !computed_key.is_some_and(|s| s.len() > MAX_KEY_BYTES)
                 {
-                    let slot = object.properties.shape_key_slot(name.as_str())?;
+                    let Some(slot) = object.properties.shape_key_slot(name.as_str()) else {
+                        // Check both objects on every read. The receiver's
+                        // shape only proves absence on the receiver.
+                        if ins.op != GetNamedProp {
+                            return None;
+                        }
+                        let ValueData::Object(proto) = object.proto.as_ref()?.data() else {
+                            return None;
+                        };
+                        let parent = proto.borrow();
+                        if !parent.plain_for_ic() {
+                            return None;
+                        }
+                        let PropertyDescriptor::Data { value, .. } =
+                            parent.properties.get(name.as_str())?
+                        else {
+                            return None;
+                        };
+                        return Some(Hit::Inherited(ins.a, value.clone()));
+                    };
                     site.recent = site.shapes.len();
                     site.shapes.push(OwnSlot {
                         shape,
@@ -252,10 +277,14 @@ impl PropertyCache {
 }
 
 impl PropertyCache {
-    pub fn element_add(&mut self, frame: &mut CallFrame, pc: u32) -> Option<()> {
-        let site = self.sites.get_mut(&pc)?;
+    #[inline]
+    pub fn element_add(&mut self, frame: &mut CallFrame, pc: u32, indexed: bool) -> Option<()> {
+        // Keep the cache keyed by the original property PC in both forms.
+        let offset = if indexed { 3 } else { 0 };
+        let site = self.sites.get_mut(&(pc + offset))?;
         let module = frame.stored_module()?;
-        let code = &func_ref(module, frame.func_index).code[pc as usize..];
+        let prefix = &func_ref(module, frame.func_index).code[pc as usize..];
+        let code = &prefix[offset as usize..];
         debug_assert!(js_bytecode::fusion::element_add(code));
         let (get, add, store) = (code[0], code[1], code[2]);
         let regs = &frame.registers;
@@ -267,6 +296,7 @@ impl PropertyCache {
         };
         let object = handle.borrow();
         let dense = get.op == Opcode::GetProp;
+        let mut key_writes = None;
         let value = if dense {
             if !site.dense
                 || !object.is_exotic_array()
@@ -275,13 +305,33 @@ impl PropertyCache {
             {
                 return None;
             }
-            let ValueData::Integer(index) = regs[get.c as usize].data() else {
-                return None;
+            let index = if indexed {
+                debug_assert!(js_bytecode::fusion::indexed_add(module, prefix));
+                let (load, mask, op) = (prefix[0], prefix[1], prefix[2]);
+                let key = frame.locals[load.b as usize].get_inline()?;
+                let (ValueData::Integer(x), ValueData::Integer(y)) =
+                    (key.data(), module.constants.get(mask.b).data())
+                else {
+                    return None;
+                };
+                let index = match op.op {
+                    Opcode::BitAnd => x & y,
+                    Opcode::BitOr => x | y,
+                    Opcode::BitXor => x ^ y,
+                    _ => unreachable!(),
+                };
+                key_writes = Some((load.a, index, mask.a, *y));
+                index
+            } else {
+                let ValueData::Integer(index) = regs[get.c as usize].data() else {
+                    return None;
+                };
+                *index
             };
             object
                 .elements
                 .as_ref()?
-                .get(usize::try_from(*index).ok()?)?
+                .get(usize::try_from(index).ok()?)?
         } else {
             if !object.plain_for_ic() {
                 return None;
@@ -300,6 +350,11 @@ impl PropertyCache {
         drop(object);
         if !frame.locals[store.a as usize].set_inline_mutable(Value::integer(result)) {
             return None;
+        }
+        // A guard miss above must leave the original key computation intact.
+        if let Some((dst, index, mask, bits)) = key_writes {
+            frame.registers[dst as usize] = Value::integer(index);
+            frame.registers[mask as usize] = Value::integer(bits);
         }
         frame.registers[get.a as usize] = Value::integer(value);
         frame.registers[add.a as usize] = Value::integer(result);

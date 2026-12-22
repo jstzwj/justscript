@@ -193,13 +193,13 @@ impl Interpreter {
                         Opcode::LdaLocal => {
                             // The first instruction is already charged. Stay on
                             // the single-step path at any budget or poll edge.
-                            if pc + 4 <= step_code_len
-                                && (self.dispatch_depth != 1 || self.poll_countdown > 3)
-                                && self.max_steps.saturating_sub(self.steps) >= 3
+                            if pc + 5 <= step_code_len
+                                && (self.dispatch_depth != 1 || self.poll_countdown > 4)
+                                && self.max_steps.saturating_sub(self.steps) >= 4
                             {
                                 // SAFETY: same immutable code and frame as above.
                                 // Only matched, non-reentrant instructions run.
-                                let group = unsafe { std::slice::from_raw_parts(step_code.add(pc), 4) };
+                                let group = unsafe { std::slice::from_raw_parts(step_code.add(pc), 5) };
                                 let extra = fusion::local_group(frame, module, group);
                                 if extra != 0 {
                                     self.steps += u64::from(extra);
@@ -1715,11 +1715,11 @@ impl Interpreter {
                         value
                     } else {
                         let global = Value::object(global_object);
-                        if let Some(value) =
-                            get_property_string_checked(&global, name)
-                                .map_err(binding_error_value)?
-                        {
-                            value
+                        // Accessor lookup must invoke the getter with the
+                        // global object as receiver, including inherited ones.
+                        let key = module.constants.get(ins.b).clone();
+                        if self.has_property_observable(modules, &global, &key)? {
+                            self.get_property_value(modules, &global, &key, &global)?
                         } else {
                             binding.ok_or_else(|| {
                                 InterpError::Throw(crate::builtins::error_ctor(

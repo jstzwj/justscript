@@ -489,6 +489,15 @@ RESOURCES = {
 
 # load hits, store hits, dense hits (subset), misses, fills
 OPTIMIZED = {
+    "perf-mask": ("function f(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}"
+                  "f([1,2,3,15],8)", "number:42", -1, [1, 1]),
+    "perf-down": ("function f(a,n){let s=0;for(let i=n-1;i>=0;i--)s+=a[i^1];return s}"
+                  "f([1,2,3,36],4)", "number:42", -1, [1, 1]),
+    "perf-global": ("var hits=0;globalThis.probe=40;function read(){return probe}"
+                    "let a=read();Object.defineProperty(globalThis,'probe',{get(){hits++;return 2}});"
+                    "a+read()", "number:42", 1, [1, 2, 1]),
+    "perf-regexp": ("let r=/(a)b/g;r.test('xab')&&r.lastIndex===3&&RegExp.$1==='a'"
+                    "&&!r.test('xab')&&r.lastIndex===0?42:0", "number:42", -1, [1]),
     "tier-product": ("function f(a,b){let s=0;for(let i=0;i<7;i++)s+=a*b;return s}f(2,3)",
                      "number:42", -1, [1,1]),
     "tier-ssa": ("function f(a,b){return a*b+a*b}let s=0;for(let i=0;i<7;i++)s+=f(1,3);s",

@@ -4,6 +4,34 @@ use super::*;
 use js_bytecode::fusion::{is_number, reduction, REDUCTION_LEN};
 use js_codegen::abi::LoopInputs;
 
+/// The lowering proves that the update and header use the same slot
+/// and register, and that the bound is independent of the update.
+pub(super) fn step(frame: &mut CallFrame, pc: usize, head: usize) -> Option<bool> {
+    let crate::frame::FrameCodeSource::Stored { module, .. } = &frame.code_source else {
+        return None;
+    };
+    let code = &func_ref(module, frame.func_index).code;
+    let header = &code[head..];
+    let bound = header[1];
+    let limit = if bound.op == Opcode::LdaConst {
+        module.constants.get(bound.b).clone()
+    } else {
+        frame.locals[bound.b as usize].get_inline()?
+    };
+    let ValueData::Integer(y) = limit.data() else {
+        return None;
+    };
+    // No fallible operations after the update. The comparison restores
+    // all temporary registers even on exit or a branch into shared code.
+    let delta = if code[pc + 2].op == Opcode::Inc {
+        1
+    } else {
+        -1
+    };
+    let x = frame.locals[header[0].b as usize].update_inline_integer(delta)?;
+    Some(fusion::commit_branch(&mut frame.registers, header, x, *y))
+}
+
 pub(super) fn prepare(frame: &CallFrame, pc: usize) -> Option<LoopInputs> {
     let module = frame.stored_module()?;
     let code = &func_ref(module, frame.func_index).code;

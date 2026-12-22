@@ -188,6 +188,29 @@ pub fn element_add(code: &[Instruction]) -> bool {
         && store.b == add.a
 }
 
+/// A local index combined with an integer mask immediately before a
+/// dense addition. No input to the load/add may be clobbered by the key.
+pub fn indexed_add(module: &BytecodeModule, code: &[Instruction]) -> bool {
+    use Opcode::*;
+    let [load, mask, op, get, add, _, ..] = code else {
+        return false;
+    };
+    let independent = |reg| reg != load.a && reg != mask.a;
+    load.op == LdaLocal
+        && mask.op == LdaConst
+        && mask.a != load.a
+        && matches!(op.op, BitAnd | BitOr | BitXor)
+        && op.a == load.a
+        && op.b == load.a
+        && op.c == mask.a
+        && get.op == GetProp
+        && get.c == op.a
+        && independent(get.b)
+        && independent(add.b)
+        && element_add(&code[3..])
+        && matches!(module.constants.get(mask.b).data(), ValueData::Integer(_))
+}
+
 /// A fresh single-property container is immediately projected back into
 /// its own register. Strict register constraints rule out every escape.
 pub fn projection(module: &BytecodeModule, code: &[Instruction]) -> Option<usize> {

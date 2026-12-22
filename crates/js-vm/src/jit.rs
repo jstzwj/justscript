@@ -29,6 +29,8 @@ pub struct JitStats {
     /// Eligible invocations seen, including those below the threshold.
     pub heat: u64,
     pub compilation_attempts: u64,
+    /// Time spent creating the compiler and compiling this function.
+    pub compilation_time: std::time::Duration,
     pub native_entries: u64,
     pub shared_code_hits: u64,
     pub osr_entries: u64,
@@ -136,6 +138,7 @@ impl JitCache {
                     calls: 0,
                     heat: 0,
                     compilation_attempts: 0,
+                    compilation_time: std::time::Duration::ZERO,
                     native_entries: 0,
                     shared_code_hits: 0,
                     osr_entries: 0,
@@ -174,9 +177,12 @@ impl JitCache {
             }
         }
         if f.compiled.is_none() {
+            let started = std::time::Instant::now();
             let compiler = self.compiler.get_or_insert_with(JitCompiler::for_host);
             f.stats.compilation_attempts += 1;
-            f.compiled = Some(match compiler.compile_function(module, index) {
+            let result = compiler.compile_function(module, index);
+            f.stats.compilation_time += started.elapsed();
+            f.compiled = Some(match result {
                 Ok(executable) => {
                     let entry = Rc::new(executable);
                     if self.recent.len() == 32 {

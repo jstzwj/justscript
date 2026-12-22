@@ -872,8 +872,26 @@ pub fn regex_test(
         module,
         args.first().cloned().unwrap_or_else(Value::undefined),
     )?;
-    let result = regexp_exec_value(interp, module, this, &input)?;
-    Ok(NativeResult::Value(Value::boolean(!result.is_null())))
+    // Get exec exactly once, after string conversion. Only the original
+    // same-realm builtin can discard the result array. RegExpBuiltinExec
+    // still updates lastIndex, captures and the legacy match record.
+    let exec = interp.get_property_value(module, this, &Value::string("exec"), this)?;
+    let builtin = exec.as_function().is_some_and(|f| {
+        if f.native != Some(id::REGEX_EXEC) || f.bound_target.is_some()
+            || f.bound_this.is_some() || !f.bound_args.is_empty()
+        {
+            return false;
+        }
+        let object = f.object.borrow();
+        object.proxy().is_none()
+            && object.function_realm().is_none_or(|id| *id == interp.current_realm_id())
+    });
+    let matched = if builtin {
+        regexp_builtin_exec(interp, module, this, input)?.is_some()
+    } else {
+        !exec_with_method(interp, module, this, &input, exec)?.is_null()
+    };
+    Ok(NativeResult::Value(Value::boolean(matched)))
 }
 
 pub fn regexp_builtin_exec(
@@ -1087,6 +1105,16 @@ pub fn regexp_exec_value(
     input: &JsString,
 ) -> Result<Value, InterpError> {
     let exec = interp.get_property_value(module, regexp, &Value::string("exec"), regexp)?;
+    exec_with_method(interp, module, regexp, input, exec)
+}
+
+fn exec_with_method(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    regexp: &Value,
+    input: &JsString,
+    exec: Value,
+) -> Result<Value, InterpError> {
     if interp.is_callable_value(&exec)? {
         let result = interp.call_value(
             module,

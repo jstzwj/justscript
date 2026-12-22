@@ -221,3 +221,95 @@ fn conditional_targets_recheck_both_arms_and_allow_other_callees() {
     }
     assert_eq!(named(&stats, "triple").optimizations.inlined_calls, 0);
 }
+
+#[test]
+fn indexed_add_preserves_keys_holes_and_overflow() {
+    let stats = run(r#"
+        function mask(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}
+        function toggle(a,n){let s=0;for(let i=n-1;i>=0;i--)s+=a[i^1];return s}
+        function odd(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i|1];return s}
+        let hits=0, hole=[1,,3,4];
+        let proto=Object.create(Array.prototype);
+        Object.defineProperty(proto,1,{get(){hits++;return 2}});
+        Object.setPrototypeOf(hole,proto);
+        mask([1,2,3,4],8)===20 && toggle([1,2,3,4],4)===10 &&
+        odd([1,2,3,4],4)===12 && mask(hole,8)===20 && hits===2 &&
+        mask([2147483647,1],2)===2147483648 && mask([1,'x'],2)==='1x'
+    "#);
+    for name in ["mask", "toggle", "odd"] {
+        let f = named(&stats, name);
+        assert!(f.optimizations.element_adds >= 3);
+        assert!(f.optimizations.integer_branches >= 5);
+    }
+}
+
+#[test]
+fn loop_step_respects_live_bounds_cells_and_widening() {
+    run(r#"
+        function changing(n){let s=0;for(let i=0;i<n;i++){s+=i;if(i===1)n=3}return s}
+        function shared(){let i=0, f=()=>i, s=0;for(;i<5;i++)s+=f();return s}
+        function up(){let n=0,i=2147483646;for(;i<=2147483647;i++)n+=i&1;return i+n}
+        function down(){let n=0,i=-2147483647;for(;i>=-2147483648;i--)n+=i&1;return i+n}
+        let count=0,bound={valueOf(){count++;return 3}};
+        function coerce(n){let s=0;for(let i=0;i<n;i++)s+=i&1;return s}
+        changing(100)===3 && shared()===10 && up()===2147483649 &&
+        down()===-2147483648 && coerce(bound)===1 && count===4
+    "#);
+}
+
+#[test]
+fn property_and_global_reads_recheck_bindings() {
+    run(r#"
+        let effects=0;
+        class C{m(){return this.x}}
+        function read(o){return o.m()}
+        let o=new C();o.x=6;
+        let a=read(o);C.prototype.m=function(){return this.x+1};
+        let b=read(o);o.m=()=>8;let c=read(o);delete o.m;
+        Object.defineProperty(C.prototype,'m',{get(){effects++;return ()=>9}});
+        let d=read(o);
+        globalThis.probe=1;
+        function globalRead(){return probe}
+        let e=globalRead();
+        Object.defineProperty(globalThis,'probe',{get(){effects++;return 2}});
+        let f=globalRead();
+        function dynamic(){eval('var probe=3');return probe}
+        a===6 && b===7 && c===8 && d===9 && e===1 && f===2 &&
+        effects===2 && dynamic()===3
+    "#);
+}
+
+#[test]
+fn regexp_boolean_test_preserves_observable_exec() {
+    run(r#"
+        let r=/(a)b/g, original=RegExp.prototype.exec;
+        let ok=r.test('xab') && r.lastIndex===3 && RegExp.$1==='a' &&
+            !r.test('xab') && r.lastIndex===0;
+        let order='';
+        Object.defineProperty(r,'exec',{configurable:true,get(){order+='g';return original}});
+        let m=r.test({toString(){order+='s';return 'ab'}});
+        delete r.exec;
+        r.exec=function(s){order+='c';return null};
+        let missed=!r.test('ab');
+        r.exec=original.bind(/z/);
+        let bound=r.test('z');
+        r.exec=()=>1;
+        let threw=false;try{r.test('x')}catch(e){threw=e instanceof TypeError}
+        ok && m && missed && bound && threw && order==='sgc'
+    "#);
+}
+
+#[test]
+fn timed_scripts_keep_cache_and_identity() {
+    let mut e = jit(1, 1000000);
+    let src = "function plus(x){return x+1}plus(41)";
+    let (first, _) = e.run_script_timed("demo.js", src).unwrap();
+    let (second, front) = e.run_script_timed("demo.js", src).unwrap();
+    assert_eq!(format!("{:?}", first.value), "Integer(42)");
+    assert_eq!(format!("{:?}", second.value), "Integer(42)");
+    assert!(front.is_zero());
+    let stats = e.jit_stats();
+    let hits: Vec<_> = stats.iter().filter(|f| f.shared_code_hits != 0).collect();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|f| f.compilation_time.is_zero()));
+}

@@ -271,6 +271,11 @@ fn linked_script_matches_both_vm_modes() {
                 assert_eq!(total(|o| o.loop_iterations), 9, "{case}: {opt:?}");
                 assert_eq!(total(|o| o.integer_branches), 2);
             }
+            "perf-mask" | "perf-down" => {
+                let trips = if case == "perf-mask" { 8 } else { 4 };
+                assert_eq!(total(|o| o.element_adds), trips - 1);
+                assert_eq!(total(|o| o.integer_branches), trips + 1);
+            }
             "tier-product" => assert_eq!(total(|o| o.loop_iterations), 5),
             "tier-ssa" => assert!(total(|o| o.inlined_calls) > 0),
             "tier-fields" => assert_eq!(total(|o| o.field_adds), 10),

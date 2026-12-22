@@ -115,6 +115,17 @@ code lifetime and the instruction budget.
 The interpreter remains the default. Use `justscript info` to see which
 features the binary includes.
 
+### Measure a script
+
+```bash
+target/debug/justscript --mode jit --timings eval 'function f(x){return x+2}f(40)'
+```
+
+For classic scripts, `--timings` prints engine setup, frontend, JIT compilation
+and remaining execution time in nanoseconds on stderr. It leaves the result
+on stdout. The [performance guide](docs/performance-regressions.md) explains
+how to compare releases, profile CPU hotspots and check for regressions.
+
 ### Inspect calls between compiled functions
 
 ```bash
@@ -229,8 +240,8 @@ linked [host](crates/js-engine/examples/aot_host.rs) runs the script and prints
 the matching JustScript runtime. Objects can contain a script or a JavaScript module graph.
 All 171 [register opcodes](docs/cranelift.md#opcode-coverage) have lowering
 rules. Runtime helpers implement operations such as RegExp literals, tagged
-templates, direct eval and resource disposal. Rebuild older objects for
-the `justscript_runtime_v7` ABI, including the host executable.
+templates, direct eval and resource disposal. New objects require a host with
+`justscript_runtime_v8`. The current host also accepts M28 v7 objects.
 
 To package the module files from the quick start, run
 
@@ -359,7 +370,8 @@ scripts/bench-repl.py --counts 1000 8000
 The [benchmark](scripts/bench-backends.py) checks each result and measures
 end-to-end CLI latency in interpreter and first-call JIT modes. Pass
 `--baseline /path/to/previous/justscript` to interleave two builds.
-See [M20–M28 adaptive execution and release measurements](docs/adaptive-execution.md),
+See [M29 regression checks and profiles](docs/performance-regressions.md),
+[M20–M28 adaptive execution and release measurements](docs/adaptive-execution.md),
 [M19 loops and inlining](docs/loop-optimizations.md),
 [M18 function calls](docs/native-calls.md), [M17 native register access](docs/native-registers.md) and
 [M16 memory measurements](docs/memory.md#measurements) for the workloads and limitations.

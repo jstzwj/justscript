@@ -278,6 +278,11 @@ pub(super) fn translate(
                 {
                     emitter.local_branch(pc);
                 }
+                Opcode::LdaLocal
+                    if loops[pc] && js_bytecode::fusion::indexed_add(module, &func.code[pc..]) =>
+                {
+                    emitter.fused_request(Request::IndexedAdd, pc + 6);
+                }
                 Opcode::Add | Opcode::Sub if loops[pc] => {
                     let next = emitter.block(pc + 1);
                     emitter.integer_arithmetic(*ins, next);
@@ -328,6 +333,7 @@ pub(super) fn translate(
             }
             let run = runs[pc];
             if let Some(increment) = local_update(&func.code[pc..]) {
+                emitter.loop_step(pc);
                 let packed = emitter.constant(u32::from(ins.b) | (u32::from(increment) << 16));
                 let status = emitter.call(Request::UpdateLocal, ins.a, packed);
                 let slow = emitter.guard(status);

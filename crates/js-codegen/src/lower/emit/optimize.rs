@@ -33,6 +33,33 @@ impl Emitter<'_> {
     pub(super) fn local_branch(&mut self, pc: usize) {
         let zero = self.constant(0);
         let status = self.call(Request::LocalBranch, 0, zero);
+        self.branch_result(pc, status);
+    }
+
+    // Do not bypass the back edge of the more profitable SSA reduction.
+    // The header overwrites the update's only destination on both paths.
+    pub(super) fn loop_step(&mut self, pc: usize) {
+        let Some(back) = self.code.get(pc + 4) else {
+            return;
+        };
+        let head = back.a as usize;
+        if back.op != Opcode::Jump
+            || head + 4 > pc
+            || !fusion::local_branch(&self.code[head..])
+            || self.code[head].a != self.code[pc].a
+            || self.code[head].b != self.code[pc].b
+            || (self.code[head + 1].op == Opcode::LdaLocal
+                && self.code[head + 1].b == self.code[head].b)
+            || fusion::reduction(&self.code[head..=pc + 4], head)
+        {
+            return;
+        }
+        let zero = self.constant(0);
+        let status = self.call_packed(Request::LoopStep, head as u32, zero);
+        self.branch_result(head, status);
+    }
+
+    fn branch_result(&mut self, pc: usize, status: Value) {
         let slow = self.guard(status);
         let taken = self.block(self.code[pc + 3].a as usize);
         let next = self.block(pc + 4);

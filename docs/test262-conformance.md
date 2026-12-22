@@ -15,7 +15,7 @@ Annex B and ECMA-402 measure different contracts and have different skip rules.
 Use the complete Git checkout at `test262/test262`. The matrix checks
 [the pinned revision](../test262-revision.txt) and requires clean `test` and
 `harness` directories. It builds a release runner once per invocation.
-The [M28 report](release-checks.md) records the latest validated results.
+The [M29 report](release-checks.md) records the latest validated results.
 
 ```bash
 # One profile
@@ -46,8 +46,8 @@ can contain both native and interpreted calls. A missing worker counter
 record for a judged JIT outcome makes that variant incomplete.
 
 The historical snapshots below describe earlier revisions. Use the
-[M28 report](reports/m28.json) for current totals and status checksums.
-The [M19](reports/m19.json), [M18](reports/m18.json), [M17](reports/m17.json), [M16](reports/m16.json) and [M15](reports/m15.json)
+[M29 report](reports/m29.json) for current totals and status checksums.
+The [M28](reports/m28.json), [M19](reports/m19.json), [M18](reports/m18.json), [M17](reports/m17.json), [M16](reports/m16.json) and [M15](reports/m15.json)
 results cover the same fixed revision.
 Compared with [M10](reports/m10.json), ten previously incomplete built-in
 variants now pass after decoding Unicode escapes in RegExp group names.

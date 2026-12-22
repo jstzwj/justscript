@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-BASE = "566d19d17e3af29fc83855c244c2197a603c665e"
+BASE = "68948eb52d7e689918dc2436bbdc81995bfa78da"
 REVISION = Path("test262-revision.txt").read_text().strip()
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
 CLI = TARGET / "debug/justscript"
@@ -41,7 +41,7 @@ def sources():
     # Identify the exact candidate even when running before the release commit.
     digest = hashlib.sha256()
     files = output("git", "ls-files", "-co", "--exclude-standard", "--",
-                   "Cargo.*", "crates", "scripts", "rust-toolchain.toml", "test262-revision.txt")
+                   "Cargo.*", "benchmarks/native-calls.js", "crates", "scripts", "rust-toolchain.toml", "test262-revision.txt")
     for name in sorted(files.splitlines()):
         path = Path(name)
         if path.is_file():
@@ -82,12 +82,17 @@ def local_checks(folder, quick):
             state = "enabled" if backend in features else "disabled"
             require(f"{backend}: feature {state}" in info, info)
         require(cli("eval", "40 + 2")[0] == "Integer(42)\n", "eval failed")
-        require(cli("run", example, "--mode", "interpret")[0] == "Integer(42)\n", "run failed")
+        stdout, stderr = cli("run", example, "--mode", "interpret", "--timings")
+        require(stdout == "Integer(42)\n" and re.search(
+            r"timings setup_ns=\d+ frontend_ns=\d+ jit_ns=0 execution_ns=\d+", stderr),
+            "run or interpreter timings failed")
         stdout, stderr = cli("repl", stdin="let n = 40\nn + 2\nthrow 1\nn + 3\n")
         require(stdout == "undefined\n42\n43\n" and "<repl:3>:1:1" in stderr, "REPL failed")
         if "jit" in features:
-            stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
+            stdout, stderr = cli("--mode", "jit", "--timings", "--jit-stats", "eval",
                                  "function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}sum(400000)")
+            require(re.search(r"timings setup_ns=\d+ frontend_ns=\d+ jit_ns=[1-9]\d* execution_ns=\d+", stderr),
+                    "JIT timings missing")
             require(stdout.strip() == "Number(79999800000.0)" and "osr_entries=1" in stderr
                     and re.search(r"loop_iterations=39[0-9]{4}", stderr), f"OSR missing in {stderr}")
             stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
@@ -173,6 +178,10 @@ def check_profiles(folder):
             results[profile][mode] = summarize(path, mode, total)
             log = folder / f"diff-{profile.replace('/', '-')}-{mode}.log"
             run(log, sys.executable, "scripts/diff-profile.py", base, path, "--show-flips", "20")
+        if "jit" in modes:
+            require(results[profile]["interpret"]["status_sha256"] ==
+                    results[profile]["jit"]["status_sha256"],
+                    f"Interpreter and JIT outcomes differ for {profile}")
     return results
 
 
@@ -187,13 +196,24 @@ def baseline(folder, root):
             folder / "baseline", cwd=tmp, env=env)
 
 
-def test262(folder, root):
-    # The baseline has its own checkout and build directory. Keep the two
-    # candidate builds sequential because they share a Cargo output binary.
-    with ThreadPoolExecutor(max_workers=2) as pool:
+def test262(folder, root, parallel=False):
+    def candidate(mode, profile):
+        env = os.environ.copy()
+        if parallel:
+            # Cargo writes the same worker name for both feature sets.
+            env["CARGO_TARGET_DIR"] = str(TARGET / f"check-{mode}")
+        run(folder / f"{mode}.log", "scripts/test262-matrix.sh", profile, root,
+            folder / mode, mode, env=env)
+
+    with ThreadPoolExecutor(max_workers=3 if parallel else 2) as pool:
         reference = pool.submit(baseline, folder, root)
-        for mode, profile in [("interpret", "all"), ("jit", "runtime")]:
-            run(folder / f"{mode}.log", "scripts/test262-matrix.sh", profile, root, folder / mode, mode)
+        if parallel:
+            jit = pool.submit(candidate, "jit", "runtime")
+        candidate("interpret", "all")
+        if parallel:
+            jit.result()
+        else:
+            candidate("jit", "runtime")
         reference.result()
     return check_profiles(folder)
 
@@ -201,6 +221,8 @@ def test262(folder, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quick", action="store_true", help="skip the full Test262 runs")
+    parser.add_argument("--parallel", action="store_true",
+                        help="run workspace checks and Test262 builds concurrently in separate targets")
     parser.add_argument("--test262", type=Path, default=Path("test262/test262"))
     args = parser.parse_args()
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -219,10 +241,18 @@ def main():
                 f"Expected Test262 at {REVISION} in {root}")
         require(not output("git", "-C", root, "status", "--porcelain", "--", "test", "harness"),
                 "The Test262 checkout has modified tests or harness files")
-    report["tests"] = local_checks(folder, args.quick)
-    if not args.quick:
-        report.update(baseline=BASE, test262_revision=REVISION)
-        report["profiles"] = test262(folder, root)
+    run(folder / "bench-tests.log", sys.executable, "scripts/test-bench-regressions.py")
+    if args.parallel and not args.quick:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            profiles = pool.submit(test262, folder, root, True)
+            report["tests"] = local_checks(folder, False)
+            report.update(baseline=BASE, test262_revision=REVISION,
+                          parallel=True, profiles=profiles.result())
+    else:
+        report["tests"] = local_checks(folder, args.quick)
+        if not args.quick:
+            report.update(baseline=BASE, test262_revision=REVISION)
+            report["profiles"] = test262(folder, root)
     require(sources() == report["source_sha256"], "Sources changed during validation")
     path = folder / "report.json"
     path.write_text(json.dumps(report, indent=2) + "\n")

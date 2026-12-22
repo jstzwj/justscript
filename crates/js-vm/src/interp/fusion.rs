@@ -10,19 +10,10 @@ pub(super) fn update_local(
     slot: usize,
     increment: bool,
 ) -> bool {
-    let local = &frame.locals[slot];
-    let Some(value) = local.get_inline() else {
+    let Some(result) = frame.locals[slot].update_inline_integer(if increment { 1 } else { -1 })
+    else {
         return false;
     };
-    let ValueData::Integer(n) = value.data() else {
-        return false;
-    };
-    let Some(result) = n.checked_add(if increment { 1 } else { -1 }) else {
-        return false;
-    };
-    if !local.set_inline_mutable(Value::integer(result)) {
-        return false;
-    }
     frame.registers[dst] = Value::integer(result);
     true
 }
@@ -35,7 +26,7 @@ pub(super) fn integer_branch(
     code: &[Instruction],
 ) -> Option<bool> {
     debug_assert!(fusion::local_branch(code));
-    let (left, right, cmp, jump) = (code[0], code[1], code[2], code[3]);
+    let (left, right) = (code[0], code[1]);
     let a = locals[left.b as usize].get_inline()?;
     let b = if right.op == Opcode::LdaConst {
         module.constants.get(right.b).clone()
@@ -45,6 +36,12 @@ pub(super) fn integer_branch(
     let (ValueData::Integer(x), ValueData::Integer(y)) = (a.data(), b.data()) else {
         return None;
     };
+    Some(commit_branch(regs, code, *x, *y))
+}
+
+#[inline]
+pub(super) fn commit_branch(regs: &mut [Value], code: &[Instruction], x: i32, y: i32) -> bool {
+    let (left, right, cmp, jump) = (code[0], code[1], code[2], code[3]);
     let result = match cmp.op {
         Opcode::Lt => x < y,
         Opcode::Le => x <= y,
@@ -53,10 +50,10 @@ pub(super) fn integer_branch(
         _ => unreachable!(),
     };
     // Preserve all visible register effects, even on the loop exit edge.
-    regs[left.a as usize] = a;
-    regs[right.a as usize] = b;
+    regs[left.a as usize] = Value::integer(x);
+    regs[right.a as usize] = Value::integer(y);
     regs[cmp.a as usize] = Value::boolean(result);
-    Some(result == (jump.op == Opcode::JumpIfTrue))
+    result == (jump.op == Opcode::JumpIfTrue)
 }
 
 #[inline]
@@ -77,6 +74,12 @@ pub(super) fn local_group(
     }
     if let Some(increment) = fusion::local_update(code) {
         if update_local(frame, code[0].a as usize, code[0].b as usize, increment) {
+            // The dispatcher reserved budget and polling ticks for all
+            // five instructions. Report the jump PC for OSR accounting.
+            if code[4].op == Opcode::Jump {
+                frame.pc = code[4].a as usize;
+                return 4;
+            }
             frame.pc += 3;
             return 3;
         }
