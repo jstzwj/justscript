@@ -27,6 +27,8 @@ pub struct OptimizationStats {
     pub integer_branches: u64,
     pub field_updates: u64,
     pub element_adds: u64,
+    pub field_adds: u64,
+    pub elided_allocations: u64,
 }
 
 #[derive(Clone, Copy)]

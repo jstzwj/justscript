@@ -304,11 +304,23 @@ pub fn lower_function(
     index: usize,
     isa: &dyn TargetIsa,
 ) -> Result<LoweredFunction, LowerError> {
+    verify(module)?;
+    lower_verified(module, index, isa, &[])
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Imported<'a> {
+    pub local: usize,
+    pub module: &'a BytecodeModule,
+    pub index: u32,
+    pub slot: u32,
+}
+
+pub(crate) fn verify(module: &BytecodeModule) -> Result<(), LowerError> {
     verify_module(module).map_err(|errors| LowerError::InvalidBytecode {
         site: site(module, errors[0].function, errors[0].pc),
         errors,
-    })?;
-    lower_verified(module, index, isa)
+    })
 }
 
 /// AOT compiles every body of the same immutable module after the first
@@ -317,6 +329,7 @@ pub(crate) fn lower_verified(
     module: &BytecodeModule,
     index: usize,
     isa: &dyn TargetIsa,
+    imports: &[Imported<'_>],
 ) -> Result<LoweredFunction, LowerError> {
     let func = function(module, index).ok_or(LowerError::MissingFunction(index))?;
     for (pc, ins) in func.code.iter().enumerate() {
@@ -327,7 +340,7 @@ pub(crate) fn lower_verified(
             });
         }
     }
-    let ir = emit::translate(module, func, index, isa);
+    let ir = emit::translate(module, func, index, isa, imports);
     verify_function(&ir, isa).map_err(|errors| LowerError::InvalidIr {
         site: site(module, index, None),
         message: errors.to_string(),

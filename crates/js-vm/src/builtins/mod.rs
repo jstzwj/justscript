@@ -88,28 +88,6 @@ pub fn native_static_value(obj: &Value, name: &str) -> Option<Value> {
     // via `wire_promise_constructor` / the Array wiring), so the ordinary
     // property walk resolves them to the CURRENT realm's prototype — no
     // thread-local, so two realms on one thread never cross-contaminate.
-    if function.native == Some(id::SYMBOL_FN) {
-        return match name {
-            "toStringTag" => Some(Value::symbol(js_runtime::value::JsSymbol::to_string_tag())),
-            "iterator" => Some(Value::symbol(js_runtime::value::JsSymbol::iterator())),
-            "asyncIterator" => Some(Value::symbol(js_runtime::value::JsSymbol::async_iterator())),
-            "toPrimitive" => Some(Value::symbol(js_runtime::value::JsSymbol::to_primitive())),
-            "unscopables" => Some(Value::symbol(js_runtime::value::JsSymbol::unscopables())),
-            "dispose" => Some(Value::symbol(js_runtime::value::JsSymbol::dispose())),
-            "asyncDispose" => Some(Value::symbol(js_runtime::value::JsSymbol::async_dispose())),
-            "hasInstance" => Some(Value::symbol(js_runtime::value::JsSymbol::has_instance())),
-            "species" => Some(Value::symbol(js_runtime::value::JsSymbol::species())),
-            "isConcatSpreadable" => Some(Value::symbol(
-                js_runtime::value::JsSymbol::is_concat_spreadable(),
-            )),
-            "match" => Some(Value::symbol(js_runtime::value::JsSymbol::r#match())),
-            "matchAll" => Some(Value::symbol(js_runtime::value::JsSymbol::match_all())),
-            "replace" => Some(Value::symbol(js_runtime::value::JsSymbol::replace())),
-            "search" => Some(Value::symbol(js_runtime::value::JsSymbol::search())),
-            "split" => Some(Value::symbol(js_runtime::value::JsSymbol::split())),
-            _ => None,
-        };
-    }
     None
 }
 
@@ -1819,6 +1797,34 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
         &symbol_ctor,
         &[("for", SYMBOL_FOR, 1), ("keyFor", SYMBOL_KEY_FOR, 1)],
     );
+    // These are immutable own data properties. Materialize them once so
+    // reflection, assignment, enumeration and ordinary reads agree.
+    {
+        use js_runtime::{value::JsSymbol, object::{Attribute, PropertyDescriptor}};
+        let f = symbol_ctor.as_function().unwrap();
+        let mut object=f.object.borrow_mut();
+        for (name,symbol) in [
+            ("toStringTag", JsSymbol::to_string_tag()),
+            ("iterator", JsSymbol::iterator()),
+            ("asyncIterator", JsSymbol::async_iterator()),
+            ("toPrimitive", JsSymbol::to_primitive()),
+            ("unscopables", JsSymbol::unscopables()),
+            ("dispose", JsSymbol::dispose()),
+            ("asyncDispose", JsSymbol::async_dispose()),
+            ("hasInstance", JsSymbol::has_instance()),
+            ("species", JsSymbol::species()),
+            ("isConcatSpreadable", JsSymbol::is_concat_spreadable()),
+            ("match", JsSymbol::r#match()),
+            ("matchAll", JsSymbol::match_all()),
+            ("replace", JsSymbol::replace()),
+            ("search", JsSymbol::search()),
+            ("split", JsSymbol::split()),
+        ] {
+            object.insert_string_property(name.into(),PropertyDescriptor::Data {
+                value:Value::symbol(symbol),attr:Attribute::read_only(),
+            });
+        }
+    }
     globals.insert("Symbol".to_string(), symbol_ctor);
 
     // Number.parseInt/parseFloat ARE the global intrinsics — the SAME builtin

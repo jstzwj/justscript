@@ -110,12 +110,22 @@ bytecode for execution. A missing module cannot be fetched from disk.
 Use the loader API for imports. The [integration test](../scripts/test-aot.sh)
 deletes all module sources before linking and checks the per-body counters.
 
+### Cross-module inlining
+
+For a direct named import of a function declaration in the same bundle,
+the compiler can inline a short numeric function at a fixed call site in
+a loop. It checks the actual callable after argument evaluation. Changing
+a live export, replacing the callable with a wrapper or reaching a poll can
+send the call through normal dispatch. The [link test](../scripts/test-aot.sh)
+switches the target during the loop and runs the object after removing the
+sources. See [adaptive execution](adaptive-execution.md).
+
 ## Runtime contract
 
 **Recompile objects from earlier milestones.** The in-memory bytecode
-version remains 20. The host exports `justscript_runtime_v6` for the extended
+version remains 20. The host exports `justscript_runtime_v7` for the extended
 [`Scratch` layout](cranelift.md#entry-and-callback-contract).
-Rebuild M18 and older objects together with their hosts. The exported `justscript_entry`
+Rebuild M19 and older objects together with their hosts. The exported `justscript_entry`
 signature is unchanged. A version mismatch fails before execution.
 
 On ELF, inspect the architecture, symbol bindings and relocations with
@@ -124,7 +134,7 @@ On ELF, inspect the architecture, symbol bindings and relocations with
 | Symbol | Linkage | Purpose |
 | --- | --- | --- |
 | `justscript_entry` | Export | Accepts an opaque invocation pointer from `Engine::run_linked`. Returns 0 on success and 1 on error. |
-| `justscript_runtime_v6` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
+| `justscript_runtime_v7` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
 | `justscript_body` | Local | The entry body using the [shared VM ABI](cranelift.md#entry-and-callback-contract). |
 | `justscript_body_N` | Local | Native code for table slot N, starting at 1. |
 | `justscript_entries` | Local | Aligned array of linker-resolved body addresses in bytecode order. |

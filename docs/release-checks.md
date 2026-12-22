@@ -1,12 +1,11 @@
-# M19 release checks
+# M28 release checks
 
-The [M19 report](reports/m19.json) covers x86-64 Linux. It records the source
+The [M28 report](reports/m28.json) covers x86-64 Linux. It records the source
 digest, Git HEAD, compiler versions, build settings and per-profile results.
-The reference is the [M17 interpreter](reports/m17.json) at
-`cc88e8c438883a271b9321532278690823df1908`. The candidate working tree is
-identified by `source_sha256`. The [M18 report](reports/m18.json) used the
-same reference. The M19 and M18 status fingerprints were also compared
-directly for every profile and execution mode. Earlier [M17](reports/m17.json),
+The reference is the [M19 interpreter](reports/m19.json) at
+`566d19d17e3af29fc83855c244c2197a603c665e`. The candidate working tree is
+identified by `source_sha256`. The M19 and [M18](reports/m18.json)
+checks used M17 as their reference. Earlier [M17](reports/m17.json),
 [M16](reports/m16.json) and [M15](reports/m15.json) checks used
 the [M10 interpreter](reports/m10.json).
 The [M9 report](reports/m9.json) used M8.
@@ -17,7 +16,7 @@ interpreter. The [M5 report](reports/m5.json) compared against M4.
 ## Reproduce the checks
 
 Run from the workspace root with the repository's Rust toolchain, Git, Bash,
-Python 3 and the host linker. The quick check includes 190 linked comparisons
+Python 3 and the host linker. The quick check includes 197 linked comparisons
 through `fib(10)` and needs no Test262 data. To include `fib(30)` without
 running Test262, invoke `scripts/test-modes.py --fib30` separately.
 
@@ -25,7 +24,7 @@ running Test262, invoke `scripts/test-modes.py --fib30` separately.
 scripts/check-release.py --quick
 ```
 
-The full check also needs the M17 commit in the local Git history and a complete
+The full check also needs the M19 commit in the local Git history and a complete
 Test262 checkout. To set up an empty checkout location and run it, use
 
 ```bash
@@ -48,11 +47,11 @@ packages.
 | Check | Result |
 | --- | --- |
 | Default workspace | 1,434 passed, 0 failed, 1 ignored |
-| All features | 1,536 passed, 0 failed, 1 ignored |
+| All features | 1,544 passed, 0 failed, 1 ignored |
 | CLI | Default, JIT, AOT and combined builds passed. Verified backend info, file evaluation, inline evaluation, REPL recovery and both IR examples. |
-| JIT | The README example compiled `add` once and entered it twice. String addition used one VM slow path. The calling script entered native code once. |
+| JIT | The README example compiled `add` once and entered it twice. String addition used one VM slow path. The calling script entered native code once. Separate default-threshold checks exercised OSR and numeric deoptimization. |
 | Linked AOT | The Rust host ran after the source file was removed. It returned 42 and preserved exception and budget diagnostics. |
-| Three modes | 191 linked cases matched their expected completion or exception and the final global state in all three modes. |
+| Three modes | 198 linked cases matched their expected completion or exception and the final global state in all three modes. |
 
 The existing ignored test is `verify::disasm_probe::dump`.
 [The linked driver](../scripts/test-modes.py) generates a distinct object
@@ -127,6 +126,11 @@ The test verifies that the compiler refuses to overwrite a dependency.
 After deleting all four sources, the linked host reports native counts
 `[1, 1, 2, 1, 1]`. Each module body runs once and the exported function runs twice.
 
+A second linked graph calls a named import from a loop. A live binding
+changes after 25 of the 30 calls. The host reports 24 inlined calls,
+takes the ordinary path at the polling boundary and returns 42 after both
+source files have been deleted.
+
 A separate local check combined `import.defer`, a rejected `import.source`
 of a JavaScript module, a missing dynamic dependency, an `await using`
 block and direct eval of a tagged template. The imported tag used a RegExp
@@ -134,7 +138,7 @@ with an escaped group name. All three modes returned 42. The AOT host ran
 with both source files removed.
 
 See [module boundaries](module-runtime.md#boundaries), the [opcode
-classification](cranelift.md#opcode-coverage) and [M19 measurements](loop-optimizations.md).
+classification](cranelift.md#opcode-coverage) and [M28 measurements](adaptive-execution.md).
 
 ### Classes and construction
 
@@ -494,7 +498,7 @@ produces a fault. Use the [object API](aot.md#rust-api) for compilation.
 ## Test262 regression results
 
 The [fixed revision](../test262-revision.txt) is
-`64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`. The table shows M19 results.
+`64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`. The table shows M28 results.
 The interpreter and JIT agreed on every runtime status. The two front-end
 profiles use the parser and early error checker.
 
@@ -502,14 +506,18 @@ profiles use the parser and early error checker.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Language front-end | 44,475 | 44,475 | 0 | 0 | 0 |
 | Language runtime | 44,475 | 36,122 | 0 | 0 | 8,353 |
-| Built-ins runtime | 47,031 | 46,078 | 157 | 0 | 796 |
+| Built-ins runtime | 47,031 | 46,122 | 113 | 0 | 796 |
 | Annex B front-end | 1,377 | 1,377 | 0 | 0 | 0 |
 | Annex B runtime | 1,377 | 761 | 516 | 0 | 100 |
 | Intl402 runtime | 6,682 | 3,334 | 2,998 | 0 | 350 |
 
 [The comparison](../scripts/diff-profile.py) keys each row by normalized
-path and variant. Both runtime backends matched M17 and M18 on all 99,565
-variants, and both front-end profiles retained the baseline statuses.
+path and variant. Both runtime backends agreed on all 99,565 variants.
+Compared with M19, 42 Symbol variants and both variants of
+`built-ins/String/symbol-string-coercion.js` moved from fail to pass.
+All other statuses stayed the same in the runtime and front-end profiles.
+Runtime totals were 86,339 passes, 3,627 failures, 9,599 skips and no
+incomplete outcomes.
 The release gate rejects any pass becoming a failure,
 incomplete or skip, any lost or duplicated row, wrong revision, wrong
 backend or missing profile coverage. This check measures regressions in the
@@ -517,20 +525,20 @@ backend or missing profile coverage. This check measures regressions in the
 
 Compared with [M10](reports/m10.json), ten previously incomplete
 built-in variants pass. They cover escaped Unicode identifiers in named
-capture groups and backreferences. The largest built-in failure groups are Symbol (42)
-and TypedArrayConstructors (26). Annex B accounts for 426 language and 90
+capture groups and backreferences. The largest remaining built-in failure groups are
+TypedArrayConstructors (26), Array (14) and Reflect (14). Annex B accounts for 426 language and 90
 built-in failures in its own profile. The largest Intl402 failure groups are
 Temporal (764), DateTimeFormat (454) and NumberFormat (408).
 
 ### Observed JIT activity
 
-| Runtime profile | Executed variants | Variants entering native code | Native entries | Interpreted calls | Numeric slow paths |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Language | 36,122 | 36,086 | 838,186 | 153,285 | 4,232,990 |
-| Built-ins | 46,235 | 46,235 | 7,071,380 | 543,156 | 30,557,455 |
-| Annex B | 1,277 | 1,277 | 32,428 | 2,948 | 73,524 |
-| Intl402 | 6,332 | 6,332 | 109,556 | 48,930 | 1,325,276 |
-| Total | 89,966 | 89,930 | 8,051,550 | 748,319 | 36,189,245 |
+| Runtime profile | Executed variants | Variants entering native code | Native entries | Interpreted calls | Numeric slow paths | OSR entries | Deoptimizations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Language | 36,122 | 36,086 | 838,186 | 153,285 | 4,231,722 | 0 | 35 |
+| Built-ins | 46,235 | 46,235 | 7,071,534 | 543,140 | 30,504,491 | 14 | 68 |
+| Annex B | 1,277 | 1,277 | 32,428 | 2,948 | 73,524 | 0 | 0 |
+| Intl402 | 6,332 | 6,332 | 109,556 | 48,930 | 1,325,276 | 0 | 0 |
+| Total | 89,966 | 89,930 | 8,051,704 | 748,303 | 36,135,013 | 14 | 103 |
 
 With the default threshold of 16, 89,930 of the 89,966 executed
 variants entered native code at least once, including harness scripts.
@@ -542,47 +550,42 @@ module graph measure AOT coverage separately.
 
 | Runtime profile | Variants with a hit | Load hits | Store hits | Dense hits | Misses | Fills |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Language | 171 | 527,828 | 14 | 527,474 | 3,078,956 | 9,566 |
-| Built-ins | 1,128 | 6,170,397 | 55,190 | 5,260,563 | 28,658,424 | 16,244 |
+| Language | 171 | 527,145 | 14 | 526,819 | 3,084,478 | 9,549 |
+| Built-ins | 1,126 | 6,139,457 | 55,190 | 5,229,581 | 39,167,498 | 16,240 |
 | Annex B | 6 | 190 | 0 | 0 | 202,852 | 176 |
 | Intl402 | 756 | 113,864 | 0 | 4,902 | 2,015,174 | 2,120 |
-| Total | 2,061 | 6,812,279 | 55,204 | 5,792,939 | 33,955,406 | 28,106 |
+| Total | 2,059 | 6,780,656 | 55,204 | 5,761,302 | 44,470,002 | 28,085 |
 
-The combined hit count was 6,867,483 (16.8% of probes).
+The combined hit count was 6,835,860 (13.3% of probes).
 Dense hits are included in load and store totals. Cold sites, accessors
 and inherited properties can all contribute misses.
-
-All 19,896 fewer property misses relative to M18 came from the two
-variants of `language/expressions/dynamic-import/await-import-evaluation.js`.
-The fixture polls `Date.now()` until more than 100 ms have elapsed, so
-its iteration count varies between runs.
 
 ### Call sites in Test262
 
 | Runtime profile | Variants with a hit | Hits | Misses | Fills | Compact numeric calls |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Language | 12 | 1,296 | 11,355 | 50 | 0 |
-| Built-ins | 1,484 | 614,677 | 13,129 | 5,204 | 0 |
+| Built-ins | 1,484 | 614,683 | 13,171 | 5,210 | 0 |
 | Annex B | 2 | 29,862 | 527 | 6 | 0 |
 | Intl402 | 640 | 46,126 | 1,456 | 1,264 | 0 |
-| Total | 2,138 | 691,961 | 26,467 | 6,524 | 0 |
+| Total | 2,138 | 691,967 | 26,509 | 6,530 | 0 |
 
-The JIT used cached targets 698,485 times, including the first invocation
+The JIT used cached targets 698,497 times, including the first invocation
 of each newly installed target. Fills are a subset of misses. Calls excluded
 before probing are absent from this table. [Call-site counters](cranelift.md#call-site-counters)
 describe how inlined calls contribute to these totals.
 
 ### Optimizations in Test262
 
-| Runtime profile | Inlined calls | Scalar iterations | Integer branches | Field updates | Element additions |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Language | 0 | 0 | 3,803 | 0 | 0 |
-| Built-ins | 0 | 0 | 248,860 | 0 | 0 |
-| Annex B | 0 | 0 | 80 | 0 | 0 |
-| Intl402 | 0 | 0 | 4,436 | 0 | 0 |
-| Total | 0 | 0 | 257,179 | 0 | 0 |
+| Runtime profile | Inlined calls | Scalar iterations | Integer branches | Field updates | Element additions | Field additions | Allocations elided |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Language | 0 | 0 | 3,803 | 0 | 0 | 0 | 1 |
+| Built-ins | 0 | 0 | 248,440 | 0 | 0 | 0 | 0 |
+| Annex B | 0 | 0 | 80 | 0 | 0 | 0 | 0 |
+| Intl402 | 0 | 0 | 4,436 | 0 | 0 | 0 | 0 |
+| Total | 0 | 0 | 256,759 | 0 | 0 | 0 | 1 |
 
-The default JIT threshold of 16 produced 698,485 direct transfers
+The default JIT threshold of 16 produced 698,497 direct transfers
 and 0 inlined calls through the cache. See the [loop and call
 measurements](loop-optimizations.md) for longer loops that repeatedly
 exercise the guarded paths. Counts include harness code.

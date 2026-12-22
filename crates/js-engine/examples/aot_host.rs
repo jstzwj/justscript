@@ -45,8 +45,8 @@ fn main() {
         eprintln!("aot native entries: {:?}", counts.entries);
         for (i, opt) in counts.optimizations.iter().enumerate() {
             if *opt != Default::default() {
-                eprintln!("aot function {i} inlined_calls={} loop_iterations={} integer_branches={} field_updates={} element_adds={}",
-                    opt.inlined_calls, opt.loop_iterations, opt.integer_branches, opt.field_updates, opt.element_adds);
+                eprintln!("aot function {i} inlined_calls={} loop_iterations={} integer_branches={} field_updates={} element_adds={} field_adds={} elided_allocations={}",
+                    opt.inlined_calls, opt.loop_iterations, opt.integer_branches, opt.field_updates, opt.element_adds, opt.field_adds, opt.elided_allocations);
             }
         }
         for (i, ic) in counts.call_ic.iter().enumerate() {

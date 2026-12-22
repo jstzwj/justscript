@@ -78,7 +78,9 @@ fn heap_is_bounded_under_churn() {
         r#"
 let sink = 0;
 for (let i = 0; i < 150000; i++) {
-    sink += ({ x: i }).x;
+    // Store the object before reading so scalar replacement cannot remove GC pressure.
+    let item = { x: i };
+    sink += item.x;
 }
 assert(sink === (150000 * 149999) / 2);
 "#,

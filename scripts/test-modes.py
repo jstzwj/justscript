@@ -489,6 +489,20 @@ RESOURCES = {
 
 # load hits, store hits, dense hits (subset), misses, fills
 OPTIMIZED = {
+    "tier-product": ("function f(a,b){let s=0;for(let i=0;i<7;i++)s+=a*b;return s}f(2,3)",
+                     "number:42", -1, [1,1]),
+    "tier-ssa": ("function f(a,b){return a*b+a*b}let s=0;for(let i=0;i<7;i++)s+=f(1,3);s",
+                 "number:42", -1, [1,7]),
+    "tier-fields": ("function f(a,b){let s=0;for(let i=0;i<12;i++){let o=i&1?a:b;s+=o.x}return s}"
+                    "f({x:3},{y:1,x:4})", "number:42", -1, [1,1]),
+    "tier-projection": ("function f(x){return ({a:x}).a+[x][0]}f(21)", "number:42", -1, [1,1]),
+    "tier-escape": ("function f(x){return {a:x}}let a=f(40),b=f(2);a===b?0:a.a+b.a",
+                    "number:42", -1, [1,2]),
+    "tier-symbol": ("var d=Object.getOwnPropertyDescriptor(Symbol,'iterator');"
+                    "d.value===Symbol.iterator&&!d.writable&&!d.configurable&&!d.enumerable"
+                    "&&Symbol(undefined).description===undefined?42:0", "number:42", -1, [1]),
+    "tier-deopt": ("function f(x){let s=0n;for(let i=0;i<42;i++)s+=x;return s}f(1n)",
+                   "bigint:42", -1, [1,1]),
     "opt-elements": ("function f(a){let s=0;for(let i=0;i<4;i++)s+=a[i];return s}f([1,2,3,36])",
                      "number:42", -1, [1, 1]),
     "opt-hole": ("var hits=0,a=[1,2,,36];Object.defineProperty(Array.prototype,'2',"

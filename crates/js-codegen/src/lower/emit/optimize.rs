@@ -2,7 +2,7 @@
 //! Neither an unsuccessful guard nor an unexecuted loop has JS effects.
 use super::*;
 use crate::abi::LoopInputs;
-use js_bytecode::fusion::{self, REDUCTION_LEN};
+use js_bytecode::fusion;
 
 impl Emitter<'_> {
     /// Enter the accepted block, leaving a separate slow block for the caller.
@@ -48,12 +48,12 @@ impl Emitter<'_> {
     // bindings and the budget for the entire remaining reduction. The loop
     // itself has only SSA values, no loads, stores, callbacks or allocations.
     pub(super) fn reduction(&mut self, pc: usize, head: usize) {
-        if pc + 1 != head + REDUCTION_LEN || !fusion::reduction(self.code, head) {
+        if head > pc || !fusion::reduction(&self.code[head..=pc], head) {
             return;
         }
-        let increment = self.code[head + 10].op == Opcode::Inc;
-        let zero = self.constant(0);
-        let status = self.call(Request::BeginLoop, u16::from(increment), zero);
+        let increment = self.code[pc - 2].op == Opcode::Inc;
+        let stride = self.constant((pc + 1 - head) as u32);
+        let status = self.call(Request::BeginLoop, u16::from(increment), stride);
         let slow = self.guard(status);
         let data = offset_of!(Scratch, inputs) as i32;
         let mut load = |ty, offset: usize| {
@@ -78,7 +78,7 @@ impl Emitter<'_> {
         self.b.switch_to_block(body);
         // Ordered IEEE operations. No reassociation or closed-form summation.
         let x = invariant.unwrap_or_else(|| self.b.ins().fcvt_from_sint(F64, index));
-        let value = self.arithmetic(self.code[head + 6].op, sum, x);
+        let value = self.arithmetic(self.code[pc - 6].op, sum, x);
         let next = self.b.ins().iadd_imm(index, if increment { 1 } else { -1 });
         let more = self.b.ins().icmp(IntCC::NotEqual, next, stop);
         self.b.ins().brif(more, body, &[next, value], done, &[]);

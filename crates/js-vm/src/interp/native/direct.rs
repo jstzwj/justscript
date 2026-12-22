@@ -202,12 +202,14 @@ impl Interpreter {
 
 // Bound functions and proxies may share their target's code identity.
 fn ordinary_target(caller: &CallFrame, f: &JsFunction, realm: js_runtime::code::RealmId) -> bool {
+    f.code == caller.code_id() && f.module_instance == caller.module_instance && unwrapped(f, realm)
+}
+
+fn unwrapped(f: &JsFunction, realm: js_runtime::code::RealmId) -> bool {
     if f.native.is_some()
         || f.bound_target.is_some()
         || f.bound_this.is_some()
         || !f.bound_args.is_empty()
-        || f.code != caller.code_id()
-        || f.module_instance != caller.module_instance
     {
         return false;
     }
@@ -256,5 +258,47 @@ impl FrameHost<'_> {
             vm.poll_countdown -= 2; // original call and return
         }
         accepted
+    }
+}
+
+#[cfg(feature = "aot")]
+impl FrameHost<'_> {
+    /// The table slot identifies one verified pure body. Dynamic import,
+    /// rebinding or a wrapper can supply a different callable at any time.
+    pub(super) fn guard_import(&mut self, pc: u32, slot: usize) -> bool {
+        let vm = &mut self.vm;
+        if !matches!(self.action, Some(NativeAction::Linked { .. }))
+            || vm.frames.len() >= MAX_FRAMES
+            || (vm.dispatch_depth == 1 && vm.poll_countdown <= 2)
+        {
+            return false;
+        }
+        let frame = vm.frames.last().unwrap();
+        let Some(module) = frame.stored_module() else {
+            return false;
+        };
+        let call = func_ref(module, frame.func_index).code[pc as usize];
+        let Some(f) = frame.registers[call.b as usize].as_function() else {
+            return false;
+        };
+        if f.id == 0 || !unwrapped(&f, vm.realm_id) {
+            return false;
+        }
+        let Some(code) = vm.persistent.borrow().resolve_code(f.code) else {
+            return false;
+        };
+        let linked = vm.linked.as_mut().unwrap();
+        if !linked
+            .modules
+            .iter()
+            .any(|(m, base)| *base + f.id as usize == slot && Rc::ptr_eq(m, &code))
+        {
+            return false;
+        }
+        linked.optimizations[slot].inlined_calls += 1;
+        if vm.dispatch_depth == 1 {
+            vm.poll_countdown -= 2;
+        }
+        true
     }
 }

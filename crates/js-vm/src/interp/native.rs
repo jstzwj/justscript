@@ -10,6 +10,7 @@ use js_codegen::abi::{self, Entry, Host, Scratch, Status};
 mod loops;
 
 enum Exit {
+    Deopt,
     Resume,
     Return(Value),
     Call(js_bytecode::Instruction),
@@ -24,6 +25,8 @@ struct FrameHost<'a> {
     modules: &'a BytecodeGraph<'a>,
     error: Option<InterpError>,
     ran_vm: bool,
+    #[cfg(feature = "jit")]
+    misses: [(u32, u8); 4],
     #[cfg(any(feature = "jit", feature = "aot"))]
     action: Option<&'a NativeAction>,
     #[cfg(all(test, feature = "native-tests"))]
@@ -31,6 +34,30 @@ struct FrameHost<'a> {
 }
 
 impl Host for FrameHost<'_> {
+    #[cfg(feature = "jit")]
+    fn numeric_miss(&mut self, pc: u32) -> bool {
+        let Some(NativeAction::ResumeJit(slot, _)) = self.action else {
+            return false;
+        };
+        // Bounded per-segment type feedback. A collision can only delay
+        // a bailout. No borrowed JS values survive a helper call.
+        let entry = &mut self.misses[pc as usize % 4];
+        if entry.0 != pc {
+            *entry = (pc, 0);
+        }
+        entry.1 += 1;
+        if entry.1 < 8 {
+            return false;
+        }
+        self.vm.persistent.borrow_mut().jit.record_deopt(*slot);
+        true
+    }
+
+    #[cfg(feature = "aot")]
+    fn try_import(&mut self, pc: u32, slot: u32) -> bool {
+        self.guard_import(pc, slot as usize)
+    }
+
     fn registers(&mut self) -> &mut [Value] {
         &mut self.vm.top().registers
     }
@@ -87,6 +114,15 @@ impl Host for FrameHost<'_> {
     #[cfg(any(feature = "jit", feature = "aot"))]
     fn try_property(&mut self, pc: u32) -> bool {
         self.with_properties(|cache, frame| cache.access(frame, pc))
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn project(&mut self, pc: u32) -> bool {
+        let frame = self.vm.top();
+        let Some(module) = frame.share_code(frame.code_id()) else {
+            return false;
+        };
+        super::fusion::project(frame, &module, pc as usize).is_some()
     }
 
     #[cfg(any(feature = "jit", feature = "aot"))]
@@ -210,6 +246,8 @@ impl<'a> FrameHost<'a> {
             modules,
             error: None,
             ran_vm: false,
+            #[cfg(feature = "jit")]
+            misses: [(0, 0); 4],
             #[cfg(any(feature = "jit", feature = "aot"))]
             action: None,
             #[cfg(all(test, feature = "native-tests"))]
@@ -226,7 +264,7 @@ impl<'a> FrameHost<'a> {
             let result = match unsafe { self.segment(entry, scratch) } {
                 Ok(Exit::Resume) => continue,
                 Ok(Exit::Return(value)) => return Ok(value),
-                Ok(Exit::Suspend(_)) => {
+                Ok(Exit::Suspend(_) | Exit::Deopt) => {
                     return Err(InterpError::Internal(
                         "suspension requires the VM dispatcher".into(),
                     ))
@@ -323,6 +361,10 @@ impl<'a> FrameHost<'a> {
                     _ => Err(InterpError::Internal("invalid native control PC".into())),
                 }
             }
+            Status::Deopt => {
+                self.vm.top().pc = scratch.pc as usize;
+                Ok(Exit::Deopt)
+            }
             Status::Poll => Ok(Exit::Resume),
             Status::Suspend => {
                 let frame = self.vm.frames.last().expect("active resumable frame");
@@ -363,17 +405,37 @@ impl Interpreter {
     /// None means the interpreter may execute that frame from its current PC.
     fn select_jit_frame(&mut self) -> Result<Option<NativeAction>, InterpError> {
         let frame = self.frames.last().expect("pending JIT frame");
-        let Some(module) = frame.stored_module() else {
+        let Some(module) = frame.share_code(frame.code_id()) else {
             return Ok(None);
         };
         let index = frame.func_index;
+        let threshold = self.jit_threshold.expect("JIT enabled");
+        let body = func_ref(&module, index);
+        let osr = frame.osr_budget == 1;
+        // Large functions are expensive to compile. Skip OSR for suspendable
+        // frames and very large bodies. Respect explicit high thresholds.
+        let cost = body.code.len();
+        let sample = !osr
+            && threshold <= 4096
+            && cost <= 2048
+            && !body.is_generator
+            && !body.is_async
+            && index != 0;
         let selected = self.persistent.borrow_mut().jit.select(
-            module,
+            &module,
             frame.code_id(),
             index,
-            self.jit_threshold.expect("JIT enabled"),
+            threshold,
+            osr,
         )?;
+        self.top().osr_budget = 0;
         let Some((slot, executable)) = selected else {
+            if sample {
+                let trips = (threshold as u32 * 128).max(1024) + (cost as u32 / 32) * 256;
+                if self.max_steps.saturating_sub(self.steps) > u64::from(trips) {
+                    self.top().osr_budget = trips + 1;
+                }
+            }
             return Ok(None);
         };
         Ok(Some(NativeAction::ResumeJit(slot, executable)))
@@ -454,6 +516,9 @@ impl Interpreter {
                     }
                     return Err(error);
                 }
+                // Keep the suspended caller, live locals, handlers and roots.
+                // This frame will finish in the interpreter without OSR churn.
+                Ok(Exit::Deopt) => return Ok(Some(Step::More)),
                 Ok(Exit::Resume) => {
                     self.top().native_action = Some(action);
                     return Ok(Some(Step::More));
@@ -553,6 +618,8 @@ impl Interpreter {
             | scratch.integer_branches
             | scratch.field_updates
             | scratch.element_adds
+            | scratch.field_adds
+            | scratch.elided_allocations
             != 0
         {
             match action {
@@ -702,5 +769,7 @@ impl crate::OptimizationStats {
         self.integer_branches += s.integer_branches;
         self.field_updates += s.field_updates;
         self.element_adds += s.element_adds;
+        self.field_adds += s.field_adds;
+        self.elided_allocations += s.elided_allocations;
     }
 }

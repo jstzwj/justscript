@@ -92,4 +92,23 @@ rm "$work/cycle.mjs" "$work/main.mjs" "$work/dep.mjs" "$work/extra.mjs"
 scripts/link-aot.sh "$work/script.o" "$work/host"
 test "$("$work/host" --stats 2>"$work/entries")" = 'Integer(42)'
 grep -F 'aot native entries: [1, 1, 2, 1, 1]' "$work/entries"
+# AOT may inline an imported numeric leaf only while it is the live binding.
+cat > "$work/math.mjs" <<'JS'
+export function add(a,b){return a+b}
+export function swap(){add=(a,b)=>a-b}
+JS
+cat > "$work/main.mjs" <<'JS'
+import {add as op,swap} from './math.mjs';
+let n=0;
+for(let i=0;i<30;i++){if(i===25) swap();n=op(n,2)}
+n+2
+JS
+for mode in interpret jit;do
+    test "$("$cli" --mode "$mode" --jit-threshold 1 run --module "$work/main.mjs")" = 'Integer(42)'
+done
+"$cli" --mode aot run --module "$work/main.mjs" -o "$work/math.o"
+rm "$work/main.mjs" "$work/math.mjs"
+scripts/link-aot.sh "$work/math.o" "$work/math-host"
+test "$("$work/math-host" --stats 2>"$work/math-stats")" = 'Integer(42)'
+grep -E 'inlined_calls=[1-9]' "$work/math-stats"
 echo 'AOT link and execution checks passed'

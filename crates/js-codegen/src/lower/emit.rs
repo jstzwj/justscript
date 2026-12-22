@@ -138,6 +138,7 @@ pub(super) fn translate(
     func: &BytecodeFunction,
     index: usize,
     isa: &dyn TargetIsa,
+    imports: &[super::Imported<'_>],
 ) -> Function {
     let ptr = isa.pointer_type();
     let signature = |params: &[cranelift_codegen::ir::Type]| {
@@ -203,6 +204,7 @@ pub(super) fn translate(
         loops[pc] = pc >= first_header;
     }
     let inline_sites = inline::candidates(module, &func.code, &loops);
+    let linked = inline::imports(module, func, imports, &loops, 8 - inline_sites.len());
     // A call continuation and an unwind target can be the same PC.
     let mut resumes = vec![false; func.code.len() + 1];
     for pc in unwind_targets(func) {
@@ -212,6 +214,14 @@ pub(super) fn translate(
         resumes[func.prologue_end as usize] = true;
     }
     for (pc, ins) in func.code.iter().enumerate() {
+        // OSR retains the live VM frame and enters at a verified backedge target.
+        if matches!(
+            ins.op,
+            Opcode::Jump | Opcode::JumpIfTrue | Opcode::JumpIfFalse | Opcode::JumpIfNullish
+        ) && ins.a as usize <= pc
+        {
+            resumes[ins.a as usize] = true;
+        }
         if can_suspend(ins.op) {
             // Delegation and async disposal can resume repeatedly at one PC.
             if matches!(ins.op, Opcode::YieldStar | Opcode::DisposeResources) {
@@ -277,18 +287,44 @@ pub(super) fn translate(
                 {
                     emitter.fused_request(Request::FieldUpdate, pc + 4);
                 }
-                Opcode::GetProp
+                Opcode::GetProp | Opcode::GetNamedProp
                     if loops[pc] && js_bytecode::fusion::element_add(&func.code[pc..]) =>
                 {
-                    emitter.fused_request(Request::ElementAdd, pc + 3);
+                    let kind = if ins.op == Opcode::GetProp {
+                        Request::ElementAdd
+                    } else {
+                        Request::FieldAdd
+                    };
+                    emitter.fused_request(kind, pc + 3);
                 }
                 Opcode::Call => {
                     for &(_, index, steps) in inline_sites.iter().filter(|site| site.0 == pc) {
-                        emitter.inline_call(module, pc, index, steps);
+                        emitter.inline_call(module, pc, index, steps, None);
+                    }
+                    for &(site, target, steps) in &linked {
+                        if pc == site {
+                            emitter.inline_call(
+                                target.module,
+                                pc,
+                                target.index,
+                                steps,
+                                Some(target.slot),
+                            );
+                        }
                     }
                 }
                 Opcode::Jump => emitter.reduction(pc, ins.a as usize),
                 _ => {}
+            }
+            if matches!(ins.op, Opcode::NewObject | Opcode::NewArray) {
+                if let Some(len) = js_bytecode::fusion::projection(module, &func.code[pc..]) {
+                    let zero = emitter.constant(0);
+                    let status = emitter.call(Request::Projection, len as u16, zero);
+                    let slow = emitter.guard(status);
+                    let next = emitter.block(pc + len);
+                    emitter.b.ins().jump(next, &[]);
+                    emitter.b.switch_to_block(slow);
+                }
             }
             let run = runs[pc];
             if let Some(increment) = local_update(&func.code[pc..]) {

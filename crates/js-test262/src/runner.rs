@@ -314,6 +314,10 @@ pub struct JitCounts {
     pub interpreted_calls: u64,
     pub numeric_slow_paths: u64,
     #[serde(default)]
+    pub osr_entries: u64,
+    #[serde(default)]
+    pub deoptimizations: u64,
+    #[serde(default)]
     pub ic_load_hits: u64,
     #[serde(default)]
     pub ic_store_hits: u64,
@@ -341,6 +345,10 @@ pub struct JitCounts {
     pub field_updates: u64,
     #[serde(default)]
     pub element_adds: u64,
+    #[serde(default)]
+    pub field_adds: u64,
+    #[serde(default)]
+    pub elided_allocations: u64,
 }
 
 impl JitCounts {
@@ -353,6 +361,8 @@ impl JitCounts {
                 counts.native_entries += f.native_entries;
                 counts.interpreted_calls += f.interpreted_calls;
                 counts.numeric_slow_paths += f.numeric_slow_paths;
+                counts.osr_entries += f.osr_entries;
+                counts.deoptimizations += f.deoptimizations;
                 counts.ic_load_hits += f.property_ic.load_hits;
                 counts.ic_store_hits += f.property_ic.store_hits;
                 counts.ic_dense_hits += f.property_ic.dense_hits;
@@ -367,6 +377,8 @@ impl JitCounts {
                 counts.integer_branches += f.optimizations.integer_branches;
                 counts.field_updates += f.optimizations.field_updates;
                 counts.element_adds += f.optimizations.element_adds;
+                counts.field_adds += f.optimizations.field_adds;
+                counts.elided_allocations += f.optimizations.elided_allocations;
             }
             return Some(counts);
         }

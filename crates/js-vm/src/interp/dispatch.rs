@@ -206,6 +206,8 @@ impl Interpreter {
                                     if self.dispatch_depth == 1 {
                                         self.poll_countdown -= extra;
                                     }
+                                    #[cfg(feature = "jit")]
+                                    if frame.backedge(pc + extra as usize) { break 'fast None; }
                                     continue;
                                 }
                             }
@@ -263,17 +265,23 @@ impl Interpreter {
                             };
                             unsafe { *frame.registers.get_unchecked_mut(ins.a as usize) = v };
                         }
-                        Opcode::Jump => frame.pc = ins.a as usize,
+                        Opcode::Jump => { frame.pc = ins.a as usize;
+                                #[cfg(feature = "jit")]
+                                if frame.backedge(pc) {break 'fast None;} },
                         Opcode::JumpIfTrue => {
                             let v = unsafe { frame.registers.get_unchecked(ins.b as usize) };
                             if is_truthy(v) {
                                 frame.pc = ins.a as usize;
+                                #[cfg(feature = "jit")]
+                                if frame.backedge(pc) {break 'fast None;}
                             }
                         }
                         Opcode::JumpIfFalse => {
                             let v = unsafe { frame.registers.get_unchecked(ins.b as usize) };
                             if is_falsy(v) {
                                 frame.pc = ins.a as usize;
+                                #[cfg(feature = "jit")]
+                                if frame.backedge(pc) {break 'fast None;}
                             }
                         }
                         // ---- 数值/比较/属性:helper 可能重入用户代码
@@ -519,6 +527,8 @@ impl Interpreter {
                         Opcode::JumpIfNullish => {
                             if unsafe { frame.registers.get_unchecked(ins.b as usize) }.is_nullish() {
                                 frame.pc = ins.a as usize;
+                                #[cfg(feature = "jit")]
+                                if frame.backedge(pc) {break 'fast None;}
                                 continue;
                             }
                         }
@@ -968,6 +978,24 @@ impl Interpreter {
         let module: &BytecodeModule = unsafe { &*self.step_module };
         let module_index = frame.graph_slot;
 
+        // Native helpers require a one-PC fallback. Only group standalone
+        // interpreter dispatches with room for all five steps and GC ticks.
+        if matches!(ins.op,Opcode::NewObject | Opcode::NewArray)
+            && self.max_steps.saturating_sub(self.steps)>=4
+            && (self.dispatch_depth!=1 || self.poll_countdown>5) {
+            #[cfg(any(feature="jit",feature="aot"))]
+            let standalone=!self.native_budget();
+            #[cfg(not(any(feature="jit",feature="aot")))]
+            let standalone=true;
+            if standalone {
+                if let Some(len)=fusion::project(frame,module,pc) {
+                    frame.pc=pc+len;
+                    self.steps+=(len-1) as u64;
+                    if self.dispatch_depth==1 {self.poll_countdown-=(len-1) as u32;}
+                    return Ok(Step::More);
+                }
+            }
+        }
         match ins.op {
             Opcode::Nop => {}
             Opcode::EnterDisposableScope => {
@@ -2098,6 +2126,8 @@ impl Interpreter {
             // ---- control flow ----
             Opcode::Jump => {
                 self.top().pc = ins.a as usize;
+                #[cfg(feature = "jit")]
+                self.top().backedge(pc);
             }
             Opcode::AbruptJump => {
                 let spec = func_ref(module, self.top().func_index).abrupt_jumps[ins.a as usize];
@@ -2107,18 +2137,24 @@ impl Interpreter {
                 let v = self.top().registers[ins.b as usize].clone();
                 if is_truthy(&v) {
                     self.top().pc = ins.a as usize;
+                #[cfg(feature = "jit")]
+                self.top().backedge(pc);
                 }
             }
             Opcode::JumpIfFalse => {
                 let v = self.top().registers[ins.b as usize].clone();
                 if is_falsy(&v) {
                     self.top().pc = ins.a as usize;
+                #[cfg(feature = "jit")]
+                self.top().backedge(pc);
                 }
             }
             Opcode::JumpIfNullish => {
                 let value = self.top().registers[ins.b as usize].clone();
                 if value.is_nullish() {
                     self.top().pc = ins.a as usize;
+                #[cfg(feature = "jit")]
+                self.top().backedge(pc);
                 }
             }
             Opcode::Return => {

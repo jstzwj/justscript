@@ -1,0 +1,5237 @@
+{
+  "baseline": "566d19d17e3af29fc83855c244c2197a603c665e",
+  "source_sha256": "86c1bd91fac4f62fbe04fbb599d2431d5f73bd0801ad3819fde7ba55ab41ef1c",
+  "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+  "samples": 15,
+  "step_budget": 30000000,
+  "units": "ms",
+  "cpu_affinity": {
+    "cli": 29,
+    "extra": 43,
+    "linked": 43,
+    "focused": 43,
+    "repl": 43,
+    "default": 43,
+    "second": 43,
+    "reuse": 47,
+    "memory": 45
+  },
+  "repl_submissions": 100,
+  "cli": {
+    "binary_sha256": {
+      "baseline": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6",
+      "candidate": "c904a76002acc08dcbf5ce184553cdc220360d975890e836adb07391d4334e01"
+    },
+    "samples": 15,
+    "results": {
+      "numeric": {
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}f(400000)",
+        "expected": "Number(79999800000.0)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 33.344,
+            "candidate": 31.193
+          },
+          "samples_ms": {
+            "baseline": [
+              33.357,
+              33.231,
+              33.462,
+              33.566,
+              33.344,
+              33.267,
+              33.518,
+              33.056,
+              33.819,
+              33.581,
+              33.494,
+              33.245,
+              32.796,
+              33.122,
+              33.24
+            ],
+            "candidate": [
+              30.897,
+              31.069,
+              30.94,
+              31.73,
+              31.238,
+              31.259,
+              31.145,
+              31.193,
+              31.177,
+              31.344,
+              31.263,
+              31.337,
+              30.872,
+              31.056,
+              31.308
+            ]
+          },
+          "time_saved_percent": 6.5
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 31.891,
+            "candidate": 7.354
+          },
+          "samples_ms": {
+            "baseline": [
+              31.741,
+              31.943,
+              31.768,
+              31.891,
+              31.973,
+              32.63,
+              32.2,
+              32.681,
+              32.013,
+              32.422,
+              31.395,
+              30.481,
+              30.105,
+              29.9,
+              30.106
+            ],
+            "candidate": [
+              7.354,
+              7.723,
+              7.18,
+              8.186,
+              7.622,
+              8.066,
+              7.482,
+              8.051,
+              7.209,
+              7.937,
+              6.954,
+              6.619,
+              6.393,
+              6.684,
+              6.497
+            ]
+          },
+          "time_saved_percent": 76.9,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 397951,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 6.321,
+            "candidate": 6.363
+          },
+          "samples_ms": {
+            "baseline": [
+              6.53,
+              6.286,
+              6.672,
+              6.259,
+              6.458,
+              6.332,
+              6.318,
+              6.305,
+              6.437,
+              6.263,
+              6.321,
+              6.301,
+              6.506,
+              6.294,
+              6.384
+            ],
+            "candidate": [
+              6.29,
+              6.279,
+              6.553,
+              6.363,
+              6.219,
+              6.279,
+              6.37,
+              6.392,
+              6.446,
+              6.234,
+              6.467,
+              6.374,
+              6.265,
+              6.291,
+              6.5
+            ]
+          },
+          "time_saved_percent": -0.7,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 399999,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      },
+      "fields": {
+        "source": "function f(n){let o={x:0};for(let i=0;i<n;i++)o.x=o.x+1;return o.x}f(300000)",
+        "expected": "Integer(300000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 46.959,
+            "candidate": 44.874
+          },
+          "samples_ms": {
+            "baseline": [
+              46.497,
+              46.98,
+              46.749,
+              46.046,
+              46.532,
+              46.327,
+              47.278,
+              47.019,
+              46.437,
+              46.492,
+              46.959,
+              47.707,
+              48.721,
+              48.592,
+              49.293
+            ],
+            "candidate": [
+              44.818,
+              44.193,
+              44.442,
+              45.614,
+              43.916,
+              44.328,
+              43.821,
+              45.063,
+              44.242,
+              44.874,
+              45.81,
+              46.288,
+              46.322,
+              46.372,
+              45.033
+            ]
+          },
+          "time_saved_percent": 4.4
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 44.264,
+            "candidate": 42.298
+          },
+          "samples_ms": {
+            "baseline": [
+              44.146,
+              44.127,
+              44.797,
+              44.115,
+              43.872,
+              43.891,
+              43.772,
+              44.445,
+              45.02,
+              45.641,
+              45.966,
+              44.236,
+              45.114,
+              44.264,
+              44.515
+            ],
+            "candidate": [
+              41.8,
+              41.682,
+              42.298,
+              41.765,
+              41.9,
+              41.577,
+              42.326,
+              42.198,
+              42.227,
+              43.768,
+              44.691,
+              42.881,
+              42.635,
+              42.422,
+              42.439
+            ]
+          },
+          "time_saved_percent": 4.4,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 38.682,
+            "candidate": 41.72
+          },
+          "samples_ms": {
+            "baseline": [
+              41.278,
+              40.817,
+              40.547,
+              39.711,
+              38.353,
+              39.785,
+              38.578,
+              38.682,
+              38.06,
+              38.393,
+              38.204,
+              38.291,
+              38.711,
+              38.094,
+              38.802
+            ],
+            "candidate": [
+              43.864,
+              42.735,
+              43.963,
+              41.72,
+              41.941,
+              41.945,
+              41.072,
+              41.264,
+              41.046,
+              41.726,
+              42.616,
+              41.55,
+              40.872,
+              41.682,
+              41.028
+            ]
+          },
+          "time_saved_percent": -7.9,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      },
+      "array": {
+        "source": "function f(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}f(300000)",
+        "expected": "Integer(450000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 43.816,
+            "candidate": 42.396
+          },
+          "samples_ms": {
+            "baseline": [
+              43.113,
+              44.765,
+              43.214,
+              43.941,
+              46.047,
+              45.949,
+              44.145,
+              43.28,
+              43.621,
+              43.059,
+              43.816,
+              43.154,
+              45.333,
+              44.035,
+              43.063
+            ],
+            "candidate": [
+              42.188,
+              42.918,
+              42.853,
+              44.141,
+              44.397,
+              44.555,
+              43.277,
+              42.427,
+              41.955,
+              42.371,
+              42.357,
+              41.927,
+              42.21,
+              42.396,
+              41.971
+            ]
+          },
+          "time_saved_percent": 3.2
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 42.056,
+            "candidate": 32.153
+          },
+          "samples_ms": {
+            "baseline": [
+              41.801,
+              42.056,
+              41.071,
+              41.115,
+              40.746,
+              43.112,
+              42.685,
+              41.518,
+              41.273,
+              42.73,
+              45.044,
+              45.041,
+              42.836,
+              41.602,
+              42.579
+            ],
+            "candidate": [
+              30.986,
+              32.2,
+              30.821,
+              31.09,
+              31.167,
+              33.795,
+              32.926,
+              31.589,
+              31.32,
+              33.318,
+              32.942,
+              34.113,
+              33.578,
+              32.153,
+              31.914
+            ]
+          },
+          "time_saved_percent": 23.5,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 27.836,
+            "candidate": 31.624
+          },
+          "samples_ms": {
+            "baseline": [
+              27.755,
+              27.836,
+              27.48,
+              27.627,
+              28.533,
+              28.217,
+              27.647,
+              27.631,
+              28.82,
+              28.168,
+              27.826,
+              27.331,
+              28.715,
+              28.21,
+              28.546
+            ],
+            "candidate": [
+              31.856,
+              31.51,
+              31.575,
+              31.624,
+              31.736,
+              31.89,
+              31.61,
+              30.967,
+              31.559,
+              32.287,
+              31.413,
+              31.563,
+              32.787,
+              31.972,
+              31.794
+            ]
+          },
+          "time_saved_percent": -13.6,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      },
+      "fixed": {
+        "source": "function add(a,b){return a+b}function f(n){let s=0;for(let i=0;i<n;i++)s=add(s,1);return s}f(200000)",
+        "expected": "Integer(200000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 78.955,
+            "candidate": 77.116
+          },
+          "samples_ms": {
+            "baseline": [
+              79.819,
+              81.056,
+              81.489,
+              78.343,
+              80.1,
+              79.082,
+              77.599,
+              77.567,
+              78.918,
+              78.955,
+              77.152,
+              78.458,
+              80.672,
+              80.763,
+              77.75
+            ],
+            "candidate": [
+              77.291,
+              81.008,
+              81.062,
+              78.79,
+              78.943,
+              76.897,
+              75.884,
+              76.793,
+              78.3,
+              76.309,
+              75.479,
+              76.19,
+              78.652,
+              77.116,
+              76.488
+            ]
+          },
+          "time_saved_percent": 2.3
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 82.936,
+            "candidate": 38.756
+          },
+          "samples_ms": {
+            "baseline": [
+              82.252,
+              82.184,
+              83.705,
+              82.709,
+              84.288,
+              84.307,
+              82.936,
+              82.276,
+              82.664,
+              82.974,
+              86.86,
+              85.329,
+              82.571,
+              82.684,
+              83.532
+            ],
+            "candidate": [
+              38.291,
+              38.041,
+              38.382,
+              39.963,
+              39.208,
+              38.756,
+              38.257,
+              39.03,
+              37.923,
+              39.609,
+              39.64,
+              39.243,
+              38.798,
+              38.597,
+              38.484
+            ]
+          },
+          "time_saved_percent": 53.3,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 191765,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 8222,
+            "interpreted": 15
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 37.148,
+            "candidate": 37.34
+          },
+          "samples_ms": {
+            "baseline": [
+              37.148,
+              36.534,
+              36.798,
+              36.411,
+              37.406,
+              37.787,
+              37.811,
+              36.869,
+              36.65,
+              36.505,
+              37.313,
+              36.718,
+              37.756,
+              38.043,
+              38.955
+            ],
+            "candidate": [
+              38.31,
+              37.244,
+              36.589,
+              37.491,
+              37.544,
+              37.011,
+              36.711,
+              37.93,
+              37.7,
+              37.12,
+              37.037,
+              37.34,
+              37.01,
+              39.309,
+              38.68
+            ]
+          },
+          "time_saved_percent": -0.5,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 193748,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 6254,
+            "interpreted": 0
+          }
+        }
+      },
+      "polymorphic": {
+        "source": "function inc(x){return x+1}function dec(x){return x-1}function f(n){let s=42;for(let i=0;i<n;i++){let g=i&1?inc:dec;s=g(s)}return s}f(200000)",
+        "expected": "Integer(42)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 100.315,
+            "candidate": 99.214
+          },
+          "samples_ms": {
+            "baseline": [
+              100.315,
+              98.514,
+              98.958,
+              105.005,
+              103.901,
+              102.224,
+              101.95,
+              103.223,
+              99.561,
+              98.045,
+              98.601,
+              97.766,
+              100.046,
+              103.033,
+              100.432
+            ],
+            "candidate": [
+              99.214,
+              98.231,
+              97.938,
+              101.71,
+              101.326,
+              101.517,
+              97.056,
+              101.336,
+              103.682,
+              98.11,
+              97.381,
+              97.272,
+              97.579,
+              102.553,
+              100.502
+            ]
+          },
+          "time_saved_percent": 1.1
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 106.535,
+            "candidate": 53.253
+          },
+          "samples_ms": {
+            "baseline": [
+              110.588,
+              107.198,
+              106.447,
+              107.429,
+              106.639,
+              106.994,
+              106.243,
+              106.126,
+              105.705,
+              106.535,
+              109.598,
+              111.587,
+              106.041,
+              105.255,
+              105.634
+            ],
+            "candidate": [
+              54.87,
+              53.416,
+              52.406,
+              54.017,
+              52.388,
+              54.259,
+              53.557,
+              53.253,
+              52.33,
+              52.41,
+              51.866,
+              56.448,
+              53.577,
+              52.576,
+              52.337
+            ]
+          },
+          "time_saved_percent": 50.0,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 191764,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 8208,
+            "interpreted": 30
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 49.944,
+            "candidate": 52.664
+          },
+          "samples_ms": {
+            "baseline": [
+              50.702,
+              49.944,
+              51.569,
+              49.716,
+              49.26,
+              49.735,
+              49.641,
+              49.627,
+              52.791,
+              52.598,
+              52.049,
+              50.009,
+              51.34,
+              49.248,
+              49.237
+            ],
+            "candidate": [
+              53.814,
+              51.925,
+              53.033,
+              52.365,
+              52.571,
+              52.432,
+              51.704,
+              51.984,
+              53.127,
+              56.482,
+              56.057,
+              55.655,
+              53.792,
+              52.664,
+              51.801
+            ]
+          },
+          "time_saved_percent": -5.4,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 193746,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 6256,
+            "interpreted": 0
+          }
+        }
+      },
+      "closure": {
+        "source": "function make(x){return y=>x+y}function f(n){let a=make(1),b=make(2),s=0;for(let i=0;i<n;i++){let g=i&1?a:b;s=g(s)}return s}f(200000)",
+        "expected": "Integer(300000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 88.523,
+            "candidate": 86.202
+          },
+          "samples_ms": {
+            "baseline": [
+              93.612,
+              88.523,
+              90.166,
+              87.222,
+              91.055,
+              92.153,
+              89.123,
+              89.641,
+              88.422,
+              88.212,
+              88.438,
+              87.845,
+              88.042,
+              87.69,
+              90.796
+            ],
+            "candidate": [
+              86.614,
+              85.363,
+              85.653,
+              85.468,
+              85.433,
+              90.087,
+              91.317,
+              86.202,
+              87.788,
+              86.083,
+              85.925,
+              86.924,
+              87.19,
+              86.135,
+              87.454
+            ]
+          },
+          "time_saved_percent": 2.6
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 99.095,
+            "candidate": 91.425
+          },
+          "samples_ms": {
+            "baseline": [
+              99.256,
+              100.652,
+              100.377,
+              101.354,
+              98.908,
+              99.01,
+              101.582,
+              98.332,
+              103.419,
+              101.122,
+              98.63,
+              98.335,
+              99.095,
+              98.387,
+              98.659
+            ],
+            "candidate": [
+              91.425,
+              91.588,
+              90.849,
+              91.699,
+              90.894,
+              91.311,
+              90.457,
+              92.462,
+              94.828,
+              90.576,
+              91.467,
+              94.567,
+              91.002,
+              93.043,
+              90.44
+            ]
+          },
+          "time_saved_percent": 7.7,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 199987,
+            "interpreted": 17
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 86.879,
+            "candidate": 91.63
+          },
+          "samples_ms": {
+            "baseline": [
+              90.117,
+              89.966,
+              88.04,
+              85.866,
+              86.352,
+              85.718,
+              89.355,
+              90.567,
+              86.516,
+              85.607,
+              90.997,
+              89.824,
+              86.237,
+              86.28,
+              86.879
+            ],
+            "candidate": [
+              91.272,
+              93.201,
+              91.595,
+              91.32,
+              91.322,
+              90.122,
+              93.49,
+              102.802,
+              93.396,
+              91.498,
+              96.229,
+              94.579,
+              91.63,
+              92.95,
+              90.822
+            ]
+          },
+          "time_saved_percent": -5.5,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 200004,
+            "interpreted": 0
+          }
+        }
+      },
+      "method": {
+        "source": "class C{x=1;get(){return this.x}}function f(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s}f(100000)",
+        "expected": "Integer(100000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 48.017,
+            "candidate": 46.212
+          },
+          "samples_ms": {
+            "baseline": [
+              48.486,
+              47.881,
+              47.807,
+              47.684,
+              47.034,
+              47.697,
+              48.017,
+              48.982,
+              50.347,
+              50.11,
+              48.397,
+              48.646,
+              49.233,
+              47.898,
+              46.983
+            ],
+            "candidate": [
+              46.112,
+              46.212,
+              46.689,
+              46.168,
+              45.936,
+              46.622,
+              47.051,
+              48.34,
+              48.055,
+              47.596,
+              46.835,
+              45.88,
+              45.921,
+              46.166,
+              46.142
+            ]
+          },
+          "time_saved_percent": 3.8
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 53.892,
+            "candidate": 57.921
+          },
+          "samples_ms": {
+            "baseline": [
+              54.31,
+              52.622,
+              52.96,
+              52.99,
+              53.445,
+              54.039,
+              55.424,
+              54.964,
+              56.111,
+              56.568,
+              54.137,
+              53.892,
+              53.094,
+              53.495,
+              53.606
+            ],
+            "candidate": [
+              57.981,
+              57.728,
+              57.197,
+              57.711,
+              58.117,
+              57.378,
+              61.631,
+              58.651,
+              59.595,
+              60.147,
+              58.512,
+              57.798,
+              57.921,
+              57.737,
+              57.353
+            ]
+          },
+          "time_saved_percent": -7.5,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 99987,
+            "interpreted": 18
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 55.697,
+            "candidate": 57.536
+          },
+          "samples_ms": {
+            "baseline": [
+              55.19,
+              55.376,
+              55.82,
+              55.164,
+              55.697,
+              55.527,
+              55.89,
+              59.07,
+              58.788,
+              56.496,
+              56.106,
+              55.348,
+              55.645,
+              55.475,
+              55.893
+            ],
+            "candidate": [
+              56.7,
+              58.456,
+              57.113,
+              57.152,
+              57.336,
+              57.89,
+              56.972,
+              60.455,
+              60.188,
+              57.536,
+              57.907,
+              58.436,
+              57.963,
+              57.438,
+              57.322
+            ]
+          },
+          "time_saved_percent": -3.3,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 100005,
+            "interpreted": 0
+          }
+        }
+      },
+      "recursive": {
+        "source": "function fib(n){return n<2?n:fib(n-1)+fib(n-2)}fib(25)",
+        "expected": "Integer(75025)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 96.319,
+            "candidate": 95.225
+          },
+          "samples_ms": {
+            "baseline": [
+              96.035,
+              95.49,
+              94.379,
+              98.94,
+              96.856,
+              99.134,
+              95.071,
+              95.294,
+              96.319,
+              95.048,
+              94.204,
+              98.678,
+              99.023,
+              98.946,
+              98.185
+            ],
+            "candidate": [
+              96.855,
+              94.293,
+              93.975,
+              99.631,
+              98.226,
+              95.225,
+              95.757,
+              93.958,
+              94.689,
+              95.116,
+              94.925,
+              97.394,
+              98.532,
+              95.84,
+              95.053
+            ]
+          },
+          "time_saved_percent": 1.1
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 88.562,
+            "candidate": 93.43
+          },
+          "samples_ms": {
+            "baseline": [
+              89.997,
+              88.801,
+              88.559,
+              88.084,
+              88.562,
+              87.59,
+              93.066,
+              90.48,
+              89.933,
+              88.285,
+              87.674,
+              87.97,
+              89.053,
+              88.913,
+              88.546
+            ],
+            "candidate": [
+              92.142,
+              92.216,
+              91.701,
+              91.985,
+              96.014,
+              94.306,
+              96.501,
+              94.053,
+              93.43,
+              94.613,
+              94.116,
+              93.449,
+              91.571,
+              92.19,
+              92.541
+            ]
+          },
+          "time_saved_percent": -5.5,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 242771,
+            "interpreted": 15
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 89.482,
+            "candidate": 93.412
+          },
+          "samples_ms": {
+            "baseline": [
+              92.065,
+              90.233,
+              92.124,
+              89.627,
+              89.482,
+              90.268,
+              89.264,
+              88.873,
+              93.116,
+              92.259,
+              88.369,
+              88.233,
+              87.499,
+              87.847,
+              88.432
+            ],
+            "candidate": [
+              93.412,
+              93.626,
+              92.157,
+              93.909,
+              94.131,
+              93.423,
+              94.816,
+              93.244,
+              95.259,
+              94.77,
+              92.697,
+              92.923,
+              92.196,
+              92.758,
+              92.533
+            ]
+          },
+          "time_saved_percent": -4.4,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 242786,
+            "interpreted": 0
+          }
+        }
+      },
+      "regexp": {
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=/ab+c/.test('abbbc');return s}f(25000)",
+        "expected": "Integer(25000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 86.212,
+            "candidate": 88.441
+          },
+          "samples_ms": {
+            "baseline": [
+              85.893,
+              87.092,
+              87.66,
+              85.495,
+              85.699,
+              85.126,
+              85.796,
+              85.032,
+              86.445,
+              86.103,
+              86.366,
+              86.212,
+              89.377,
+              88.779,
+              193.111
+            ],
+            "candidate": [
+              85.861,
+              89.702,
+              88.441,
+              86.112,
+              88.706,
+              85.837,
+              86.444,
+              85.816,
+              86.651,
+              87.646,
+              89.071,
+              89.959,
+              90.065,
+              90.035,
+              90.116
+            ]
+          },
+          "time_saved_percent": -2.6
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 87.217,
+            "candidate": 93.901
+          },
+          "samples_ms": {
+            "baseline": [
+              88.535,
+              88.38,
+              87.729,
+              87.285,
+              87.217,
+              87.044,
+              86.882,
+              91.819,
+              87.767,
+              87.195,
+              86.119,
+              109.738,
+              85.457,
+              85.347,
+              85.885
+            ],
+            "candidate": [
+              93.023,
+              94.418,
+              93.901,
+              92.797,
+              94.418,
+              92.879,
+              92.51,
+              95.871,
+              93.998,
+              110.749,
+              261.376,
+              109.18,
+              90.506,
+              91.885,
+              90.845
+            ]
+          },
+          "time_saved_percent": -7.7,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 91.472,
+            "candidate": 91.787
+          },
+          "samples_ms": {
+            "baseline": [
+              90.765,
+              90.256,
+              91.736,
+              91.367,
+              91.444,
+              91.415,
+              91.498,
+              91.472,
+              91.295,
+              90.903,
+              92.001,
+              91.497,
+              94.703,
+              98.502,
+              97.537
+            ],
+            "candidate": [
+              90.304,
+              90.844,
+              93.993,
+              91.787,
+              94.223,
+              91.453,
+              91.514,
+              92.071,
+              91.152,
+              92.782,
+              91.72,
+              91.467,
+              92.654,
+              96.542,
+              96.659
+            ]
+          },
+          "time_saved_percent": -0.3,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      }
+    }
+  },
+  "extra": {
+    "binary_sha256": {
+      "baseline": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6",
+      "candidate": "c904a76002acc08dcbf5ce184553cdc220360d975890e836adb07391d4334e01"
+    },
+    "samples": 15,
+    "results": {
+      "product": {
+        "source": "function f(a,b){let s=0;for(let i=0;i<300000;i++)s+=a*b;return s} f(2,3)",
+        "expected": "Integer(1800000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 35.052,
+            "candidate": 32.81
+          },
+          "samples_ms": {
+            "baseline": [
+              34.926,
+              35.005,
+              92.638,
+              139.309,
+              44.666,
+              100.336,
+              34.953,
+              34.978,
+              35.171,
+              34.928,
+              35.154,
+              35.052,
+              35.571,
+              35.044,
+              35.014
+            ],
+            "candidate": [
+              32.881,
+              32.698,
+              56.733,
+              69.17,
+              59.274,
+              32.741,
+              32.595,
+              34.426,
+              32.754,
+              32.81,
+              32.591,
+              32.554,
+              32.569,
+              32.993,
+              32.887
+            ]
+          },
+          "time_saved_percent": 6.4
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 33.336,
+            "candidate": 8.319
+          },
+          "samples_ms": {
+            "baseline": [
+              33.091,
+              33.391,
+              33.065,
+              33.38,
+              33.21,
+              33.336,
+              33.17,
+              33.144,
+              33.568,
+              33.675,
+              33.551,
+              33.589,
+              32.815,
+              33.464,
+              32.959
+            ],
+            "candidate": [
+              8.135,
+              8.669,
+              7.733,
+              8.541,
+              7.911,
+              8.847,
+              8.319,
+              8.688,
+              7.698,
+              8.665,
+              8.044,
+              8.571,
+              7.879,
+              8.576,
+              7.266
+            ]
+          },
+          "time_saved_percent": 75.0,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 297950,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 25.462,
+            "candidate": 8.199
+          },
+          "samples_ms": {
+            "baseline": [
+              25.462,
+              25.511,
+              25.403,
+              25.43,
+              25.171,
+              25.532,
+              25.1,
+              25.475,
+              25.22,
+              25.787,
+              25.025,
+              25.791,
+              25.334,
+              25.961,
+              25.542
+            ],
+            "candidate": [
+              8.405,
+              8.681,
+              7.831,
+              8.525,
+              7.918,
+              8.399,
+              7.873,
+              8.199,
+              7.546,
+              8.54,
+              7.627,
+              8.575,
+              7.732,
+              8.522,
+              7.79
+            ]
+          },
+          "time_saved_percent": 67.8,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 299998,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      },
+      "shapes": {
+        "source": "function f(a,b){let s=0;for(let i=0;i<200000;i++){let o=i&1?a:b;s+=o.x}return s} f({x:3},{z:1,x:4})",
+        "expected": "Integer(700000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 49.872,
+            "candidate": 46.817
+          },
+          "samples_ms": {
+            "baseline": [
+              49.878,
+              49.899,
+              50.127,
+              49.827,
+              49.896,
+              49.61,
+              49.88,
+              49.564,
+              49.722,
+              49.967,
+              49.614,
+              49.855,
+              50.061,
+              49.71,
+              49.872
+            ],
+            "candidate": [
+              46.734,
+              46.688,
+              46.847,
+              46.798,
+              46.679,
+              46.972,
+              46.884,
+              46.457,
+              46.817,
+              46.895,
+              46.756,
+              46.488,
+              46.823,
+              46.903,
+              47.023
+            ]
+          },
+          "time_saved_percent": 6.1
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 47.805,
+            "candidate": 40.571
+          },
+          "samples_ms": {
+            "baseline": [
+              47.805,
+              47.78,
+              47.634,
+              47.708,
+              47.748,
+              47.708,
+              48.082,
+              48.069,
+              48.161,
+              48.012,
+              47.734,
+              47.784,
+              48.104,
+              48.236,
+              48.119
+            ],
+            "candidate": [
+              40.043,
+              40.439,
+              40.235,
+              40.366,
+              40.468,
+              40.431,
+              40.018,
+              40.571,
+              40.739,
+              40.889,
+              40.711,
+              40.965,
+              40.725,
+              40.844,
+              40.853
+            ]
+          },
+          "time_saved_percent": 15.1,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 197694,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 42.209,
+            "candidate": 40.405
+          },
+          "samples_ms": {
+            "baseline": [
+              42.485,
+              42.1,
+              42.234,
+              42.079,
+              41.975,
+              42.116,
+              42.214,
+              41.771,
+              42.273,
+              42.156,
+              42.274,
+              42.015,
+              42.209,
+              42.319,
+              42.302
+            ],
+            "candidate": [
+              41.222,
+              40.356,
+              41.209,
+              40.379,
+              40.405,
+              40.123,
+              39.758,
+              40.546,
+              40.41,
+              40.516,
+              40.266,
+              40.519,
+              40.41,
+              40.325,
+              40.352
+            ]
+          },
+          "time_saved_percent": 4.3,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 199998,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      },
+      "projection": {
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=({a:i}).a+[i][0];return s} f(100000)",
+        "expected": "Number(9999900000.0)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 109.949,
+            "candidate": 33.147
+          },
+          "samples_ms": {
+            "baseline": [
+              109.677,
+              109.745,
+              109.918,
+              110.366,
+              109.289,
+              110.025,
+              109.949,
+              109.405,
+              109.849,
+              110.099,
+              110.767,
+              110.171,
+              110.405,
+              110.044,
+              108.994
+            ],
+            "candidate": [
+              33.046,
+              33.434,
+              32.526,
+              33.198,
+              33.553,
+              33.334,
+              32.947,
+              33.183,
+              33.547,
+              33.516,
+              33.147,
+              32.958,
+              32.522,
+              32.71,
+              32.963
+            ]
+          },
+          "time_saved_percent": 69.9
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 109.929,
+            "candidate": 21.75
+          },
+          "samples_ms": {
+            "baseline": [
+              108.808,
+              109.418,
+              109.41,
+              109.176,
+              110.786,
+              109.542,
+              110.632,
+              109.662,
+              109.954,
+              110.171,
+              110.042,
+              110.153,
+              109.929,
+              110.109,
+              109.325
+            ],
+            "candidate": [
+              21.561,
+              22.048,
+              21.533,
+              21.75,
+              24.63,
+              21.71,
+              21.298,
+              21.841,
+              21.697,
+              21.915,
+              22.005,
+              21.699,
+              21.725,
+              21.842,
+              22.16
+            ]
+          },
+          "time_saved_percent": 80.2,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 195904,
+            "native": 2,
+            "interpreted": 0
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 117.036,
+            "candidate": 19.684
+          },
+          "samples_ms": {
+            "baseline": [
+              117.137,
+              117.036,
+              118.694,
+              116.915,
+              116.788,
+              118.064,
+              117.837,
+              116.548,
+              118.852,
+              117.615,
+              116.805,
+              117.834,
+              116.358,
+              116.104,
+              116.893
+            ],
+            "candidate": [
+              19.233,
+              19.577,
+              19.33,
+              19.755,
+              19.841,
+              19.884,
+              19.645,
+              19.568,
+              19.521,
+              19.684,
+              19.295,
+              19.69,
+              20.888,
+              24.326,
+              19.822
+            ]
+          },
+          "time_saved_percent": 83.2,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 200000,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      },
+      "tiny": {
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}f(10)",
+        "expected": "Integer(45)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 4.573,
+            "candidate": 4.707
+          },
+          "samples_ms": {
+            "baseline": [
+              4.682,
+              4.532,
+              4.598,
+              5.142,
+              4.872,
+              4.481,
+              4.573,
+              4.328,
+              4.686,
+              4.565,
+              4.995,
+              4.803,
+              4.493,
+              4.405,
+              4.543
+            ],
+            "candidate": [
+              4.707,
+              4.814,
+              4.441,
+              5.234,
+              4.79,
+              4.62,
+              4.515,
+              4.634,
+              4.711,
+              5.112,
+              5.204,
+              4.958,
+              4.463,
+              4.706,
+              4.31
+            ]
+          },
+          "time_saved_percent": -2.9
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 5.293,
+            "candidate": 5.599
+          },
+          "samples_ms": {
+            "baseline": [
+              6.094,
+              5.406,
+              5.214,
+              5.104,
+              5.357,
+              5.022,
+              5.841,
+              5.293,
+              5.358,
+              5.066,
+              5.134,
+              5.198,
+              6.018,
+              5.323,
+              5.251
+            ],
+            "candidate": [
+              5.652,
+              5.999,
+              5.836,
+              5.386,
+              4.849,
+              5.522,
+              5.668,
+              5.731,
+              5.511,
+              5.327,
+              4.998,
+              5.599,
+              5.682,
+              5.789,
+              5.465
+            ]
+          },
+          "time_saved_percent": -5.8,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 1,
+            "interpreted": 1
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 6.722,
+            "candidate": 6.954
+          },
+          "samples_ms": {
+            "baseline": [
+              6.648,
+              7.011,
+              6.872,
+              6.623,
+              6.722,
+              6.457,
+              7.091,
+              6.764,
+              6.628,
+              6.595,
+              7.344,
+              6.919,
+              6.987,
+              6.597,
+              6.638
+            ],
+            "candidate": [
+              6.511,
+              7.779,
+              7.197,
+              7.043,
+              6.383,
+              7.438,
+              7.622,
+              7.076,
+              6.954,
+              6.939,
+              6.733,
+              7.298,
+              6.848,
+              6.914,
+              6.643
+            ]
+          },
+          "time_saved_percent": -3.5,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "loop_iterations": 9,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      },
+      "deopt": {
+        "source": "function f(n){let s=0n;for(let i=0;i<n;i++)s+=1n;return s}f(100000)===100000n",
+        "expected": "Boolean(true)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 27.7,
+            "candidate": 27.563
+          },
+          "samples_ms": {
+            "baseline": [
+              27.7,
+              27.499,
+              27.996,
+              27.347,
+              28.076,
+              27.633,
+              27.787,
+              27.818,
+              27.765,
+              27.429,
+              27.933,
+              27.08,
+              27.825,
+              27.67,
+              27.435
+            ],
+            "candidate": [
+              27.59,
+              27.716,
+              27.439,
+              27.667,
+              27.35,
+              27.178,
+              27.514,
+              27.279,
+              27.81,
+              27.678,
+              27.237,
+              27.756,
+              27.308,
+              27.563,
+              27.752
+            ]
+          },
+          "time_saved_percent": 0.5
+        },
+        "jit16": {
+          "median_ms": {
+            "baseline": 27.803,
+            "candidate": 29.527
+          },
+          "samples_ms": {
+            "baseline": [
+              27.775,
+              31.483,
+              27.898,
+              27.282,
+              28.001,
+              27.841,
+              27.555,
+              27.61,
+              27.781,
+              27.803,
+              27.964,
+              27.716,
+              27.943,
+              27.771,
+              27.835
+            ],
+            "candidate": [
+              29.71,
+              29.464,
+              29.302,
+              29.73,
+              29.186,
+              29.645,
+              29.384,
+              29.576,
+              29.523,
+              29.234,
+              29.53,
+              30.004,
+              29.527,
+              29.736,
+              29.389
+            ]
+          },
+          "time_saved_percent": -6.2,
+          "stats": {
+            "osr_entries": 1,
+            "deoptimizations": 1,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        },
+        "jit1": {
+          "median_ms": {
+            "baseline": 34.825,
+            "candidate": 29.464
+          },
+          "samples_ms": {
+            "baseline": [
+              34.84,
+              34.628,
+              34.667,
+              34.84,
+              35.006,
+              34.8,
+              34.825,
+              34.468,
+              35.006,
+              35.068,
+              34.773,
+              34.967,
+              34.639,
+              34.987,
+              34.514
+            ],
+            "candidate": [
+              29.097,
+              30.227,
+              29.213,
+              29.65,
+              29.271,
+              29.398,
+              29.499,
+              29.712,
+              29.464,
+              29.464,
+              29.736,
+              29.19,
+              29.396,
+              36.501,
+              31.45
+            ]
+          },
+          "time_saved_percent": 15.4,
+          "stats": {
+            "osr_entries": 0,
+            "deoptimizations": 1,
+            "loop_iterations": 0,
+            "inlined_calls": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "native": 2,
+            "interpreted": 0
+          }
+        }
+      }
+    }
+  },
+  "focused": {
+    "binary_sha256": {
+      "baseline": "d3b4f74f92566826e9249653bc47b27ed0aff14cf9cb706d30eafe7e0c44af22",
+      "candidate": "711b2f565c26b6ce8c234247825e5457a9c814cbb95473f885658295f7b05117"
+    },
+    "samples": 15,
+    "results": {
+      "median_ms": {
+        "baseline": 72.394,
+        "candidate": 78.443
+      },
+      "samples_ms": {
+        "baseline": [
+          72.491,
+          74.075,
+          73.345,
+          72.071,
+          72.394,
+          72.197,
+          73.193,
+          72.154,
+          72.165,
+          72.354,
+          72.209,
+          72.649,
+          71.887,
+          72.988,
+          73.971
+        ],
+        "candidate": [
+          78.852,
+          78.348,
+          78.056,
+          78.13,
+          78.362,
+          78.443,
+          78.361,
+          79.102,
+          78.689,
+          78.427,
+          78.584,
+          78.565,
+          78.278,
+          78.53,
+          78.474
+        ]
+      },
+      "time_saved_percent": -8.4
+    },
+    "aot_stats": [
+      "aot native entries: [1, 6251, 6251, 1, 1]",
+      "aot function 1 inlined_calls=193749 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+      "aot function 2 inlined_calls=93749 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+      "aot function 3 inlined_calls=99999 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+      "aot function 4 inlined_calls=0 loop_iterations=0 integer_branches=400002 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+      "aot function 0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+      "aot function 4 call_ic_hits=387497 call_ic_misses=3 call_ic_fills=3 leaf_calls=3"
+    ],
+    "object_bytes": 16648,
+    "source": "function add(a, b) { return a + b }\nfunction inc(x) { return x + 1 }\nfunction dec(x) { return x - 1 }\nfunction run(n) {\n    let s = 0;\n    for (let i = 0; i < n; i++) s = add(s, 1);\n    if (s !== n) throw \"add\";\n    for (let i = 0; i < n; i++) {\n        const g = i & 1 ? inc : dec;\n        s = g(s);\n    }\n    if (s !== n) throw \"inc/dec\";\n    return 42;\n}\nrun(200000)\n"
+  },
+  "linked": {
+    "binary_sha256": {
+      "baseline": "113a829b81dcb1f34bfa8612d94bd984fb22e107786f1d8298b77590fcb37973",
+      "candidate": "e6cef96679810c42eede527ec3834fb04713cf253604fc4caf1adba854702c71"
+    },
+    "samples": 15,
+    "results": {
+      "median_ms": {
+        "baseline": 192.823,
+        "candidate": 197.907
+      },
+      "samples_ms": {
+        "baseline": [
+          195.105,
+          192.78,
+          192.613,
+          195.242,
+          193.055,
+          192.66,
+          192.545,
+          192.823,
+          192.627,
+          192.703,
+          193.589,
+          192.488,
+          208.111,
+          193.107,
+          193.053
+        ],
+        "candidate": [
+          197.964,
+          197.69,
+          197.851,
+          198.293,
+          197.448,
+          198.72,
+          197.08,
+          197.526,
+          198.661,
+          197.562,
+          203.602,
+          197.8,
+          199.816,
+          197.907,
+          198.556
+        ]
+      },
+      "time_saved_percent": -2.6
+    },
+    "aot_stats": [
+      "aot native entries: [1, 1, 1, 1, 1, 1, 1, 100000, 1, 242785]",
+      "aot function 1 inlined_calls=0 loop_iterations=399999 integer_branches=2 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+      "aot function 2 inlined_calls=0 loop_iterations=0 integer_branches=300001 field_updates=299999 element_adds=0 field_adds=0 elided_allocations=0",
+      "aot function 3 inlined_calls=0 loop_iterations=0 integer_branches=300001 field_updates=0 element_adds=299999 field_adds=0 elided_allocations=0",
+      "aot function 8 inlined_calls=0 loop_iterations=0 integer_branches=100001 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+      "aot function 0 call_ic_hits=0 call_ic_misses=4 call_ic_fills=4 leaf_calls=0",
+      "aot function 8 call_ic_hits=99999 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+      "aot function 9 call_ic_hits=238989 call_ic_misses=2 call_ic_fills=2 leaf_calls=0",
+      "aot function 2 ic_load_hits=299999 ic_store_hits=299999 ic_dense_hits=0 ic_misses=3 ic_fills=3",
+      "aot function 3 ic_load_hits=299999 ic_store_hits=0 ic_dense_hits=299999 ic_misses=1 ic_fills=1",
+      "aot function 6 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=0",
+      "aot function 7 ic_load_hits=99999 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=1",
+      "aot function 8 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=100000 ic_fills=0"
+    ],
+    "object_bytes": 37088,
+    "source": "{function run_numeric(n){let s=0;for(let i=0;i<n;i++)s+=i;return s} if (run_numeric(400000) !== 79999800000.0) throw 'numeric'; }\n{function run_fields(n){let o={x:0};for(let i=0;i<n;i++)o.x=o.x+1;return o.x} if (run_fields(300000) !== 300000) throw 'fields'; }\n{function run_array(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s} if (run_array(300000) !== 450000) throw 'array'; }\n{class C{x=1;get(){return this.x}}function run_method(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s} if (run_method(100000) !== 100000) throw 'method'; }\n{function fib(n){return n<2?n:fib(n-1)+fib(n-2)} if (fib(25) !== 75025) throw 'recursive'; }\n42\n"
+  },
+  "default": {
+    "binary_sha256": {
+      "baseline": "a327984cc4b0c8130dd0b5b15ab27a7f01f945864ec50596505da59a921a4fbf",
+      "candidate": "e8dfcd127c2de8640a01da25df93570ae3808644c32423cf72cf0091efa4b503"
+    },
+    "samples": 15,
+    "results": {
+      "numeric": {
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}f(400000)",
+        "expected": "Number(79999800000.0)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 31.631,
+            "candidate": 30.376
+          },
+          "samples_ms": {
+            "baseline": [
+              31.631,
+              31.553,
+              31.445,
+              31.759,
+              31.722,
+              31.537,
+              31.587,
+              31.404,
+              31.649,
+              31.824,
+              31.681,
+              31.542,
+              31.554,
+              31.72,
+              31.645
+            ],
+            "candidate": [
+              30.133,
+              30.36,
+              30.074,
+              30.596,
+              30.006,
+              30.353,
+              30.234,
+              30.438,
+              30.65,
+              30.337,
+              30.592,
+              30.552,
+              30.376,
+              30.444,
+              30.478
+            ]
+          },
+          "time_saved_percent": 4.0
+        }
+      },
+      "fields": {
+        "source": "function f(n){let o={x:0};for(let i=0;i<n;i++)o.x=o.x+1;return o.x}f(300000)",
+        "expected": "Integer(300000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 47.513,
+            "candidate": 46.6
+          },
+          "samples_ms": {
+            "baseline": [
+              47.521,
+              47.158,
+              47.7,
+              47.17,
+              47.513,
+              47.611,
+              47.491,
+              47.685,
+              47.485,
+              47.671,
+              47.294,
+              47.51,
+              47.612,
+              47.494,
+              47.564
+            ],
+            "candidate": [
+              46.593,
+              46.561,
+              48.121,
+              46.508,
+              46.464,
+              46.6,
+              46.38,
+              46.534,
+              46.609,
+              46.626,
+              46.802,
+              53.565,
+              46.671,
+              46.443,
+              46.6
+            ]
+          },
+          "time_saved_percent": 1.9
+        }
+      },
+      "array": {
+        "source": "function f(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}f(300000)",
+        "expected": "Integer(450000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 45.519,
+            "candidate": 45.197
+          },
+          "samples_ms": {
+            "baseline": [
+              45.755,
+              45.726,
+              45.535,
+              45.532,
+              45.513,
+              45.519,
+              45.303,
+              45.226,
+              45.554,
+              45.359,
+              45.37,
+              45.521,
+              45.437,
+              45.638,
+              45.385
+            ],
+            "candidate": [
+              45.338,
+              45.285,
+              45.145,
+              45.554,
+              45.017,
+              44.887,
+              45.193,
+              45.34,
+              45.197,
+              45.006,
+              44.779,
+              45.45,
+              45.309,
+              45.346,
+              45.114
+            ]
+          },
+          "time_saved_percent": 0.7
+        }
+      },
+      "fixed": {
+        "source": "function add(a,b){return a+b}function f(n){let s=0;for(let i=0;i<n;i++)s=add(s,1);return s}f(200000)",
+        "expected": "Integer(200000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 77.96,
+            "candidate": 77.387
+          },
+          "samples_ms": {
+            "baseline": [
+              77.772,
+              78.018,
+              78.036,
+              77.951,
+              77.798,
+              77.751,
+              77.725,
+              77.835,
+              77.96,
+              77.757,
+              78.347,
+              77.994,
+              78.056,
+              78.053,
+              78.087
+            ],
+            "candidate": [
+              77.364,
+              77.631,
+              77.268,
+              77.298,
+              77.049,
+              77.387,
+              77.571,
+              77.367,
+              77.358,
+              77.829,
+              77.737,
+              77.516,
+              77.807,
+              77.348,
+              77.655
+            ]
+          },
+          "time_saved_percent": 0.7
+        }
+      },
+      "polymorphic": {
+        "source": "function inc(x){return x+1}function dec(x){return x-1}function f(n){let s=42;for(let i=0;i<n;i++){let g=i&1?inc:dec;s=g(s)}return s}f(200000)",
+        "expected": "Integer(42)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 101.532,
+            "candidate": 101.027
+          },
+          "samples_ms": {
+            "baseline": [
+              101.774,
+              101.437,
+              101.067,
+              101.398,
+              101.503,
+              103.377,
+              101.532,
+              101.406,
+              101.493,
+              101.867,
+              101.348,
+              101.665,
+              101.698,
+              101.901,
+              103.033
+            ],
+            "candidate": [
+              101.791,
+              101.437,
+              100.235,
+              100.831,
+              101.682,
+              100.653,
+              101.07,
+              100.634,
+              101.011,
+              101.292,
+              101.166,
+              101.582,
+              100.944,
+              100.898,
+              101.027
+            ]
+          },
+          "time_saved_percent": 0.5
+        }
+      },
+      "closure": {
+        "source": "function make(x){return y=>x+y}function f(n){let a=make(1),b=make(2),s=0;for(let i=0;i<n;i++){let g=i&1?a:b;s=g(s)}return s}f(200000)",
+        "expected": "Integer(300000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 89.145,
+            "candidate": 87.891
+          },
+          "samples_ms": {
+            "baseline": [
+              89.831,
+              89.114,
+              89.258,
+              89.144,
+              89.08,
+              89.4,
+              89.203,
+              89.151,
+              89.103,
+              88.896,
+              89.422,
+              88.993,
+              89.145,
+              91.067,
+              88.947
+            ],
+            "candidate": [
+              88.196,
+              87.89,
+              87.785,
+              87.549,
+              89.753,
+              87.891,
+              87.989,
+              87.902,
+              87.615,
+              89.875,
+              87.2,
+              87.621,
+              87.677,
+              88.426,
+              88.181
+            ]
+          },
+          "time_saved_percent": 1.4
+        }
+      },
+      "method": {
+        "source": "class C{x=1;get(){return this.x}}function f(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s}f(100000)",
+        "expected": "Integer(100000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 49.116,
+            "candidate": 48.026
+          },
+          "samples_ms": {
+            "baseline": [
+              49.35,
+              49.164,
+              49.162,
+              49.027,
+              49.303,
+              48.894,
+              49.367,
+              48.968,
+              49.034,
+              49.116,
+              49.322,
+              49.061,
+              48.82,
+              49.051,
+              49.181
+            ],
+            "candidate": [
+              49.27,
+              48.271,
+              48.171,
+              48.245,
+              47.892,
+              48.026,
+              47.785,
+              48.152,
+              47.966,
+              47.897,
+              50.869,
+              47.9,
+              47.989,
+              48.112,
+              47.823
+            ]
+          },
+          "time_saved_percent": 2.2
+        }
+      },
+      "recursive": {
+        "source": "function fib(n){return n<2?n:fib(n-1)+fib(n-2)}fib(25)",
+        "expected": "Integer(75025)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 96.859,
+            "candidate": 98.528
+          },
+          "samples_ms": {
+            "baseline": [
+              97.11,
+              96.94,
+              97.145,
+              97.143,
+              96.728,
+              96.859,
+              97.539,
+              96.811,
+              96.745,
+              96.63,
+              96.547,
+              96.546,
+              96.951,
+              96.765,
+              98.732
+            ],
+            "candidate": [
+              98.193,
+              100.688,
+              98.305,
+              98.776,
+              98.294,
+              98.402,
+              98.286,
+              147.651,
+              98.289,
+              98.219,
+              99.656,
+              98.751,
+              98.663,
+              98.784,
+              98.528
+            ]
+          },
+          "time_saved_percent": -1.7
+        }
+      },
+      "regexp": {
+        "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=/ab+c/.test('abbbc');return s}f(25000)",
+        "expected": "Integer(25000)",
+        "interpret": {
+          "median_ms": {
+            "baseline": 90.107,
+            "candidate": 89.945
+          },
+          "samples_ms": {
+            "baseline": [
+              90.178,
+              90.726,
+              89.75,
+              90.637,
+              90.16,
+              102.842,
+              84.424,
+              84.506,
+              85.099,
+              84.678,
+              85.275,
+              84.828,
+              91.866,
+              90.174,
+              90.107
+            ],
+            "candidate": [
+              89.598,
+              89.859,
+              89.959,
+              90.039,
+              89.945,
+              252.597,
+              115.904,
+              84.988,
+              85.085,
+              85.043,
+              85.142,
+              91.135,
+              90.942,
+              89.473,
+              93.77
+            ]
+          },
+          "time_saved_percent": 0.2
+        }
+      }
+    }
+  },
+  "memory": {
+    "platform": "Linux-5.19.0-47-generic-x86_64-with-glibc2.36",
+    "source": "((n)=>{let f=x=>n+x,s=0;for(let i=0;i<14;i++)s=f(s);return s})(3)",
+    "results": [
+      {
+        "mode": "interpret",
+        "submissions": 500,
+        "peak_kib": {
+          "candidate": [
+            13536,
+            13540,
+            13540
+          ],
+          "baseline": [
+            13900,
+            13904,
+            13900
+          ]
+        },
+        "median_kib": {
+          "candidate": 13540,
+          "baseline": 13900
+        }
+      },
+      {
+        "mode": "interpret",
+        "submissions": 3000,
+        "peak_kib": {
+          "candidate": [
+            14392,
+            14392,
+            14396
+          ],
+          "baseline": [
+            14744,
+            14748,
+            14744
+          ]
+        },
+        "median_kib": {
+          "candidate": 14392,
+          "baseline": 14744
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 500,
+        "peak_kib": {
+          "candidate": [
+            21836,
+            21832,
+            21836
+          ],
+          "baseline": [
+            21600,
+            21600,
+            21600
+          ]
+        },
+        "median_kib": {
+          "candidate": 21836,
+          "baseline": 21600
+        }
+      },
+      {
+        "mode": "jit",
+        "submissions": 3000,
+        "peak_kib": {
+          "candidate": [
+            22092,
+            22136,
+            22020
+          ],
+          "baseline": [
+            22040,
+            22044,
+            21876
+          ]
+        },
+        "median_kib": {
+          "candidate": 22092,
+          "baseline": 22040
+        }
+      }
+    ],
+    "binary_sha256": {
+      "candidate": "c904a76002acc08dcbf5ce184553cdc220360d975890e836adb07391d4334e01",
+      "baseline": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6"
+    }
+  },
+  "reuse": {
+    "source": "use js_engine::{Engine, EngineConfig, ExecutionMode};\nfn main() {\n    let mut engine = Engine::new(EngineConfig {\n        mode: ExecutionMode::Jit, jit_threshold: 1, ..Default::default()\n    });\n    let start = std::time::Instant::now();\n    for _ in 0..100 {\n        let result = engine.run(\"function add(x){return x+1}add(41)\").unwrap();\n        assert_eq!(format!(\"{:?}\", result.value), \"Integer(42)\");\n    }\n    let micros = start.elapsed().as_micros();\n    let stats = engine.jit_stats();\n    println!(\"{} {} {}\", micros, stats.len(), stats.iter().map(|s| s.compilation_attempts).sum::<u64>());\n}\n",
+    "binary_sha256": {
+      "baseline": "b832c7ab060c16efd9414ea1a879128ef80efb7d5d5c727c51a20911676b1a38",
+      "candidate": "031095bcc1a9494d0b3552b59ba695d49e6a7d76c2d8daf4a90295f0bf627d28"
+    },
+    "median_ms": {
+      "baseline": 73.258,
+      "candidate": 6.834
+    },
+    "samples_ms": {
+      "baseline": [
+        72.723,
+        72.279,
+        72.295,
+        71.919,
+        73.177,
+        73.391,
+        73.209,
+        73.258,
+        75.294,
+        74.049,
+        73.418,
+        74.742,
+        75.727,
+        74.889,
+        72.837
+      ],
+      "candidate": [
+        6.778,
+        6.771,
+        6.68,
+        6.729,
+        6.745,
+        6.936,
+        6.911,
+        6.817,
+        6.862,
+        6.861,
+        6.839,
+        7.096,
+        7.142,
+        6.834,
+        6.759
+      ]
+    },
+    "compilation_attempts": {
+      "baseline": 200,
+      "candidate": 2
+    },
+    "time_saved_percent": 90.7
+  },
+  "repl": {
+    "binary_sha256": {
+      "baseline": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6",
+      "candidate": "c904a76002acc08dcbf5ce184553cdc220360d975890e836adb07391d4334e01"
+    },
+    "samples": 15,
+    "results": {
+      "median_ms": {
+        "baseline": 69.317,
+        "candidate": 69.673
+      },
+      "samples_ms": {
+        "baseline": [
+          69.818,
+          70.081,
+          69.817,
+          69.008,
+          69.384,
+          69.274,
+          69.276,
+          69.079,
+          69.728,
+          69.314,
+          69.317,
+          69.137,
+          90.502,
+          90.409,
+          69.131
+        ],
+        "candidate": [
+          69.423,
+          69.993,
+          69.601,
+          69.826,
+          69.454,
+          69.876,
+          69.644,
+          70.104,
+          71.0,
+          70.293,
+          69.673,
+          70.122,
+          69.073,
+          69.192,
+          69.463
+        ]
+      },
+      "time_saved_percent": -0.5
+    },
+    "source": "function add(x){return x+1}add(41)\n"
+  },
+  "budget": {
+    "transfer": {
+      "minimum": 26550,
+      "maximum": 26950,
+      "trace_sha256": "3e2cf4d88dd0340373d33d2e375bee52dd24a33f0bea9ca36183e529d748c750",
+      "source": "function hot(x){let n=0n;for(let i=0;i<5000;i++)n+=x;return n}hot(1n)===5000n"
+    },
+    "product": {
+      "minimum": 1,
+      "maximum": 200,
+      "trace_sha256": "630149790181d18db69a47ddb917e8ce9fb917c31d01218ab35865613ca59b13",
+      "source": "function f(n,a,b){let s=0;for(let i=0;i<n;i++)s+=a*b;return ({x:s}).x+[s][0]}f(7,2,3)"
+    }
+  },
+  "second": {
+    "cli": {
+      "binary_sha256": {
+        "baseline": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6",
+        "candidate": "c904a76002acc08dcbf5ce184553cdc220360d975890e836adb07391d4334e01"
+      },
+      "samples": 15,
+      "results": {
+        "numeric": {
+          "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}f(400000)",
+          "expected": "Number(79999800000.0)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 33.592,
+              "candidate": 32.009
+            },
+            "samples_ms": {
+              "baseline": [
+                33.729,
+                33.37,
+                33.605,
+                33.79,
+                33.661,
+                33.706,
+                33.432,
+                33.759,
+                33.509,
+                33.697,
+                33.5,
+                33.462,
+                33.514,
+                33.445,
+                33.592
+              ],
+              "candidate": [
+                31.972,
+                32.205,
+                31.979,
+                32.036,
+                31.645,
+                32.118,
+                31.965,
+                31.82,
+                32.136,
+                32.046,
+                32.248,
+                32.121,
+                31.799,
+                31.771,
+                32.009
+              ]
+            },
+            "time_saved_percent": 4.7
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 32.382,
+              "candidate": 8.349
+            },
+            "samples_ms": {
+              "baseline": [
+                31.988,
+                32.451,
+                31.807,
+                32.257,
+                32.373,
+                32.101,
+                33.085,
+                32.457,
+                32.199,
+                32.447,
+                32.154,
+                32.604,
+                32.445,
+                32.382,
+                32.424
+              ],
+              "candidate": [
+                8.349,
+                8.595,
+                7.597,
+                8.516,
+                7.587,
+                8.38,
+                7.809,
+                8.681,
+                8.038,
+                8.584,
+                7.834,
+                8.528,
+                7.515,
+                8.355,
+                7.977
+              ]
+            },
+            "time_saved_percent": 74.2,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 397951,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 7.262,
+              "candidate": 7.64
+            },
+            "samples_ms": {
+              "baseline": [
+                7.585,
+                7.369,
+                7.161,
+                6.952,
+                7.523,
+                7.778,
+                7.149,
+                6.894,
+                7.262,
+                7.24,
+                7.543,
+                7.168,
+                7.444,
+                7.016,
+                7.549
+              ],
+              "candidate": [
+                7.722,
+                7.798,
+                7.169,
+                7.663,
+                7.325,
+                7.842,
+                7.612,
+                7.483,
+                7.541,
+                7.992,
+                7.64,
+                7.494,
+                7.359,
+                7.843,
+                8.097
+              ]
+            },
+            "time_saved_percent": -5.2,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 399999,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        },
+        "fields": {
+          "source": "function f(n){let o={x:0};for(let i=0;i<n;i++)o.x=o.x+1;return o.x}f(300000)",
+          "expected": "Integer(300000)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 50.308,
+              "candidate": 48.247
+            },
+            "samples_ms": {
+              "baseline": [
+                50.457,
+                50.372,
+                50.52,
+                50.238,
+                50.489,
+                50.437,
+                50.337,
+                50.222,
+                50.308,
+                53.213,
+                50.185,
+                50.036,
+                50.209,
+                50.205,
+                50.126
+              ],
+              "candidate": [
+                48.365,
+                48.36,
+                48.33,
+                48.218,
+                48.171,
+                48.477,
+                48.156,
+                48.426,
+                48.091,
+                48.427,
+                48.247,
+                48.275,
+                47.927,
+                48.233,
+                48.172
+              ]
+            },
+            "time_saved_percent": 4.1
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 47.913,
+              "candidate": 46.035
+            },
+            "samples_ms": {
+              "baseline": [
+                48.021,
+                47.786,
+                48.168,
+                47.587,
+                48.092,
+                47.838,
+                48.089,
+                47.694,
+                47.726,
+                47.617,
+                47.924,
+                47.993,
+                47.931,
+                47.668,
+                47.913
+              ],
+              "candidate": [
+                46.078,
+                46.307,
+                45.877,
+                46.094,
+                45.711,
+                46.005,
+                45.885,
+                45.854,
+                46.035,
+                46.171,
+                46.089,
+                45.911,
+                46.112,
+                46.091,
+                46.014
+              ]
+            },
+            "time_saved_percent": 3.9,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 42.224,
+              "candidate": 45.704
+            },
+            "samples_ms": {
+              "baseline": [
+                42.224,
+                42.208,
+                42.215,
+                42.327,
+                43.936,
+                42.3,
+                62.787,
+                67.117,
+                42.231,
+                42.09,
+                42.283,
+                42.168,
+                42.151,
+                42.185,
+                42.163
+              ],
+              "candidate": [
+                45.686,
+                45.704,
+                45.585,
+                45.84,
+                45.458,
+                46.04,
+                45.879,
+                45.625,
+                45.561,
+                45.725,
+                45.551,
+                45.896,
+                45.749,
+                45.512,
+                45.728
+              ]
+            },
+            "time_saved_percent": -8.2,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        },
+        "array": {
+          "source": "function f(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}f(300000)",
+          "expected": "Integer(450000)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 47.334,
+              "candidate": 46.636
+            },
+            "samples_ms": {
+              "baseline": [
+                47.334,
+                47.404,
+                46.739,
+                47.469,
+                47.04,
+                47.601,
+                47.364,
+                47.817,
+                47.507,
+                47.295,
+                47.31,
+                47.082,
+                49.144,
+                47.161,
+                47.101
+              ],
+              "candidate": [
+                46.636,
+                46.472,
+                46.695,
+                46.502,
+                46.64,
+                46.532,
+                46.545,
+                46.874,
+                46.679,
+                46.633,
+                46.417,
+                46.7,
+                46.439,
+                46.659,
+                46.697
+              ]
+            },
+            "time_saved_percent": 1.5
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 45.192,
+              "candidate": 35.123
+            },
+            "samples_ms": {
+              "baseline": [
+                44.971,
+                45.224,
+                45.461,
+                45.154,
+                45.448,
+                45.399,
+                44.921,
+                45.192,
+                45.093,
+                44.814,
+                45.417,
+                45.467,
+                45.529,
+                45.153,
+                44.89
+              ],
+              "candidate": [
+                35.283,
+                35.304,
+                35.117,
+                35.209,
+                35.09,
+                34.954,
+                34.977,
+                35.03,
+                34.939,
+                35.169,
+                35.025,
+                35.157,
+                35.242,
+                35.455,
+                35.123
+              ]
+            },
+            "time_saved_percent": 22.3,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 30.42,
+              "candidate": 35.016
+            },
+            "samples_ms": {
+              "baseline": [
+                30.41,
+                30.63,
+                30.415,
+                30.54,
+                30.497,
+                30.216,
+                30.242,
+                29.971,
+                30.44,
+                30.325,
+                30.716,
+                30.516,
+                30.505,
+                30.359,
+                30.42
+              ],
+              "candidate": [
+                35.016,
+                35.252,
+                34.807,
+                34.886,
+                34.967,
+                34.996,
+                35.081,
+                35.195,
+                34.9,
+                35.032,
+                35.109,
+                35.209,
+                34.739,
+                35.098,
+                34.866
+              ]
+            },
+            "time_saved_percent": -15.1,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        },
+        "fixed": {
+          "source": "function add(a,b){return a+b}function f(n){let s=0;for(let i=0;i<n;i++)s=add(s,1);return s}f(200000)",
+          "expected": "Integer(200000)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 82.777,
+              "candidate": 81.798
+            },
+            "samples_ms": {
+              "baseline": [
+                82.923,
+                82.841,
+                83.442,
+                82.651,
+                82.696,
+                82.777,
+                82.605,
+                82.741,
+                83.036,
+                82.953,
+                82.716,
+                82.934,
+                82.213,
+                82.535,
+                82.912
+              ],
+              "candidate": [
+                81.545,
+                81.673,
+                81.641,
+                81.798,
+                81.543,
+                81.834,
+                81.875,
+                81.664,
+                81.832,
+                82.027,
+                81.657,
+                82.025,
+                81.984,
+                82.195,
+                81.723
+              ]
+            },
+            "time_saved_percent": 1.2
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 88.397,
+              "candidate": 42.202
+            },
+            "samples_ms": {
+              "baseline": [
+                88.358,
+                88.651,
+                88.397,
+                88.367,
+                88.197,
+                88.113,
+                91.474,
+                88.576,
+                88.212,
+                88.508,
+                88.649,
+                88.373,
+                88.156,
+                88.611,
+                88.846
+              ],
+              "candidate": [
+                42.419,
+                43.649,
+                41.833,
+                41.97,
+                42.225,
+                42.202,
+                42.043,
+                42.383,
+                42.193,
+                42.122,
+                42.209,
+                42.102,
+                41.947,
+                42.282,
+                42.301
+              ]
+            },
+            "time_saved_percent": 52.3,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 191765,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 8222,
+              "interpreted": 15
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 39.991,
+              "candidate": 41.128
+            },
+            "samples_ms": {
+              "baseline": [
+                40.234,
+                39.741,
+                39.999,
+                40.141,
+                39.904,
+                39.661,
+                39.947,
+                39.766,
+                39.89,
+                39.991,
+                40.08,
+                40.103,
+                40.317,
+                39.881,
+                40.14
+              ],
+              "candidate": [
+                40.617,
+                41.578,
+                40.82,
+                40.989,
+                40.953,
+                41.187,
+                40.952,
+                41.177,
+                41.467,
+                41.261,
+                41.082,
+                41.278,
+                41.037,
+                41.314,
+                41.128
+              ]
+            },
+            "time_saved_percent": -2.8,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 193748,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 6254,
+              "interpreted": 0
+            }
+          }
+        },
+        "polymorphic": {
+          "source": "function inc(x){return x+1}function dec(x){return x-1}function f(n){let s=42;for(let i=0;i<n;i++){let g=i&1?inc:dec;s=g(s)}return s}f(200000)",
+          "expected": "Integer(42)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 105.759,
+              "candidate": 105.064
+            },
+            "samples_ms": {
+              "baseline": [
+                105.551,
+                105.357,
+                105.765,
+                105.629,
+                105.577,
+                105.677,
+                106.164,
+                105.934,
+                105.947,
+                105.42,
+                106.102,
+                105.918,
+                105.759,
+                105.611,
+                108.381
+              ],
+              "candidate": [
+                104.353,
+                105.429,
+                104.801,
+                105.233,
+                105.039,
+                104.94,
+                105.27,
+                105.147,
+                104.871,
+                107.455,
+                105.179,
+                105.064,
+                104.561,
+                104.867,
+                105.067
+              ]
+            },
+            "time_saved_percent": 0.7
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 113.131,
+              "candidate": 57.432
+            },
+            "samples_ms": {
+              "baseline": [
+                112.964,
+                112.979,
+                113.316,
+                112.398,
+                114.232,
+                113.568,
+                113.127,
+                113.304,
+                112.784,
+                113.649,
+                113.321,
+                113.131,
+                113.018,
+                112.863,
+                113.797
+              ],
+              "candidate": [
+                57.088,
+                57.393,
+                57.424,
+                57.432,
+                57.512,
+                57.564,
+                57.538,
+                57.55,
+                58.729,
+                57.675,
+                57.315,
+                57.178,
+                57.094,
+                57.481,
+                57.42
+              ]
+            },
+            "time_saved_percent": 49.2,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 191764,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 8208,
+              "interpreted": 30
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 53.964,
+              "candidate": 57.526
+            },
+            "samples_ms": {
+              "baseline": [
+                54.069,
+                53.857,
+                53.805,
+                53.797,
+                53.913,
+                53.955,
+                54.114,
+                53.681,
+                54.104,
+                56.073,
+                54.074,
+                53.964,
+                54.167,
+                53.88,
+                54.027
+              ],
+              "candidate": [
+                57.689,
+                57.712,
+                57.482,
+                57.575,
+                61.231,
+                57.041,
+                57.253,
+                57.596,
+                57.526,
+                57.41,
+                57.237,
+                57.277,
+                57.654,
+                58.137,
+                57.213
+              ]
+            },
+            "time_saved_percent": -6.6,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 193746,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 6256,
+              "interpreted": 0
+            }
+          }
+        },
+        "closure": {
+          "source": "function make(x){return y=>x+y}function f(n){let a=make(1),b=make(2),s=0;for(let i=0;i<n;i++){let g=i&1?a:b;s=g(s)}return s}f(200000)",
+          "expected": "Integer(300000)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 93.896,
+              "candidate": 92.039
+            },
+            "samples_ms": {
+              "baseline": [
+                94.131,
+                93.872,
+                93.855,
+                93.482,
+                93.868,
+                93.863,
+                93.964,
+                94.389,
+                93.808,
+                93.964,
+                93.896,
+                96.654,
+                93.828,
+                93.947,
+                93.937
+              ],
+              "candidate": [
+                92.039,
+                91.76,
+                91.605,
+                91.909,
+                92.117,
+                93.119,
+                91.593,
+                92.088,
+                92.205,
+                92.356,
+                92.867,
+                92.838,
+                91.861,
+                92.026,
+                91.734
+              ]
+            },
+            "time_saved_percent": 2.0
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 105.151,
+              "candidate": 97.715
+            },
+            "samples_ms": {
+              "baseline": [
+                105.151,
+                105.629,
+                105.075,
+                105.065,
+                105.446,
+                108.023,
+                105.515,
+                105.381,
+                105.094,
+                105.122,
+                104.829,
+                105.354,
+                104.95,
+                105.12,
+                105.519
+              ],
+              "candidate": [
+                100.27,
+                98.743,
+                97.752,
+                98.019,
+                97.287,
+                97.524,
+                98.313,
+                97.382,
+                97.284,
+                97.685,
+                99.627,
+                97.356,
+                97.825,
+                97.715,
+                97.293
+              ]
+            },
+            "time_saved_percent": 7.1,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 199987,
+              "interpreted": 17
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 91.757,
+              "candidate": 97.743
+            },
+            "samples_ms": {
+              "baseline": [
+                91.887,
+                91.643,
+                91.545,
+                92.953,
+                94.181,
+                91.836,
+                91.638,
+                91.635,
+                92.084,
+                92.09,
+                91.706,
+                93.166,
+                91.757,
+                91.302,
+                91.591
+              ],
+              "candidate": [
+                97.298,
+                97.465,
+                97.519,
+                99.364,
+                97.86,
+                97.101,
+                97.815,
+                97.743,
+                97.976,
+                97.772,
+                98.218,
+                96.983,
+                97.551,
+                97.42,
+                99.651
+              ]
+            },
+            "time_saved_percent": -6.5,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 200004,
+              "interpreted": 0
+            }
+          }
+        },
+        "method": {
+          "source": "class C{x=1;get(){return this.x}}function f(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s}f(100000)",
+          "expected": "Integer(100000)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 51.59,
+              "candidate": 49.969
+            },
+            "samples_ms": {
+              "baseline": [
+                51.827,
+                51.614,
+                51.59,
+                51.561,
+                50.663,
+                50.782,
+                54.925,
+                51.68,
+                51.21,
+                51.652,
+                51.952,
+                50.758,
+                51.737,
+                51.032,
+                51.11
+              ],
+              "candidate": [
+                50.055,
+                49.488,
+                49.712,
+                50.022,
+                49.974,
+                50.101,
+                49.844,
+                49.969,
+                50.073,
+                49.917,
+                49.831,
+                50.181,
+                49.894,
+                50.11,
+                49.637
+              ]
+            },
+            "time_saved_percent": 3.1
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 57.145,
+              "candidate": 62.3
+            },
+            "samples_ms": {
+              "baseline": [
+                57.321,
+                57.069,
+                57.545,
+                57.165,
+                57.259,
+                57.145,
+                57.096,
+                56.947,
+                57.15,
+                57.593,
+                56.936,
+                56.9,
+                57.078,
+                57.31,
+                57.041
+              ],
+              "candidate": [
+                63.84,
+                62.47,
+                62.092,
+                63.163,
+                62.17,
+                62.571,
+                62.284,
+                62.114,
+                62.3,
+                62.524,
+                62.333,
+                62.366,
+                62.086,
+                62.174,
+                61.981
+              ]
+            },
+            "time_saved_percent": -9.0,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 99987,
+              "interpreted": 18
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 59.811,
+              "candidate": 62.174
+            },
+            "samples_ms": {
+              "baseline": [
+                59.897,
+                60.047,
+                59.952,
+                59.62,
+                59.811,
+                59.632,
+                59.713,
+                59.504,
+                59.93,
+                60.0,
+                59.745,
+                59.917,
+                59.781,
+                59.654,
+                59.861
+              ],
+              "candidate": [
+                61.852,
+                62.512,
+                62.174,
+                62.226,
+                62.297,
+                62.101,
+                62.325,
+                61.959,
+                61.954,
+                62.023,
+                62.175,
+                62.267,
+                61.836,
+                62.046,
+                62.397
+              ]
+            },
+            "time_saved_percent": -4.0,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 100005,
+              "interpreted": 0
+            }
+          }
+        },
+        "recursive": {
+          "source": "function fib(n){return n<2?n:fib(n-1)+fib(n-2)}fib(25)",
+          "expected": "Integer(75025)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 100.932,
+              "candidate": 101.244
+            },
+            "samples_ms": {
+              "baseline": [
+                101.667,
+                100.788,
+                101.29,
+                101.034,
+                103.461,
+                100.183,
+                100.932,
+                100.807,
+                101.4,
+                101.86,
+                100.791,
+                100.437,
+                100.735,
+                101.7,
+                100.591
+              ],
+              "candidate": [
+                101.166,
+                101.443,
+                100.858,
+                101.202,
+                101.0,
+                104.194,
+                101.244,
+                101.439,
+                101.34,
+                104.092,
+                101.154,
+                101.27,
+                101.476,
+                101.145,
+                101.215
+              ]
+            },
+            "time_saved_percent": -0.3
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 94.349,
+              "candidate": 98.987
+            },
+            "samples_ms": {
+              "baseline": [
+                94.386,
+                94.306,
+                94.349,
+                94.176,
+                94.261,
+                94.597,
+                94.328,
+                94.168,
+                94.275,
+                94.285,
+                94.741,
+                94.809,
+                94.579,
+                94.394,
+                94.56
+              ],
+              "candidate": [
+                99.536,
+                99.209,
+                98.709,
+                98.739,
+                98.987,
+                99.037,
+                99.004,
+                99.047,
+                101.162,
+                98.911,
+                99.024,
+                98.957,
+                98.882,
+                98.577,
+                98.786
+              ]
+            },
+            "time_saved_percent": -4.9,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 242771,
+              "interpreted": 15
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 94.58,
+              "candidate": 99.129
+            },
+            "samples_ms": {
+              "baseline": [
+                94.753,
+                94.575,
+                97.283,
+                94.365,
+                94.58,
+                94.326,
+                94.455,
+                94.501,
+                94.844,
+                94.716,
+                94.714,
+                94.809,
+                94.659,
+                94.529,
+                94.545
+              ],
+              "candidate": [
+                99.13,
+                99.468,
+                111.299,
+                99.293,
+                99.129,
+                99.027,
+                99.061,
+                98.922,
+                98.929,
+                99.255,
+                99.04,
+                99.207,
+                98.983,
+                99.346,
+                98.978
+              ]
+            },
+            "time_saved_percent": -4.8,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 242786,
+              "interpreted": 0
+            }
+          }
+        },
+        "regexp": {
+          "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=/ab+c/.test('abbbc');return s}f(25000)",
+          "expected": "Integer(25000)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 88.889,
+              "candidate": 89.999
+            },
+            "samples_ms": {
+              "baseline": [
+                88.889,
+                88.289,
+                88.946,
+                88.963,
+                88.669,
+                89.676,
+                89.031,
+                88.274,
+                88.239,
+                87.856,
+                89.26,
+                88.525,
+                88.421,
+                89.05,
+                89.164
+              ],
+              "candidate": [
+                89.999,
+                90.775,
+                89.604,
+                89.093,
+                90.408,
+                90.737,
+                90.528,
+                90.491,
+                89.928,
+                90.791,
+                89.785,
+                89.419,
+                90.633,
+                89.94,
+                89.747
+              ]
+            },
+            "time_saved_percent": -1.2
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 89.674,
+              "candidate": 95.962
+            },
+            "samples_ms": {
+              "baseline": [
+                90.096,
+                89.755,
+                89.244,
+                89.674,
+                89.212,
+                90.406,
+                89.554,
+                89.565,
+                90.504,
+                90.056,
+                90.018,
+                89.451,
+                89.874,
+                89.326,
+                89.014
+              ],
+              "candidate": [
+                95.962,
+                95.813,
+                95.72,
+                96.257,
+                96.129,
+                96.048,
+                96.28,
+                96.377,
+                95.08,
+                96.717,
+                95.441,
+                96.068,
+                95.538,
+                95.425,
+                95.691
+              ]
+            },
+            "time_saved_percent": -7.0,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 94.307,
+              "candidate": 95.648
+            },
+            "samples_ms": {
+              "baseline": [
+                94.307,
+                93.446,
+                95.53,
+                94.358,
+                94.267,
+                94.282,
+                93.762,
+                94.49,
+                94.197,
+                94.465,
+                93.993,
+                94.737,
+                94.291,
+                94.576,
+                94.777
+              ],
+              "candidate": [
+                95.289,
+                95.814,
+                95.814,
+                95.737,
+                95.149,
+                95.404,
+                95.643,
+                95.143,
+                95.996,
+                95.285,
+                95.772,
+                95.648,
+                96.458,
+                95.13,
+                95.702
+              ]
+            },
+            "time_saved_percent": -1.4,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        }
+      }
+    },
+    "extra": {
+      "binary_sha256": {
+        "baseline": "6de62a3fe8c84b821fe5104712ea21e680c19cfc226408d7c73a43f492dfbfa6",
+        "candidate": "c904a76002acc08dcbf5ce184553cdc220360d975890e836adb07391d4334e01"
+      },
+      "samples": 15,
+      "results": {
+        "product": {
+          "source": "function f(a,b){let s=0;for(let i=0;i<300000;i++)s+=a*b;return s} f(2,3)",
+          "expected": "Integer(1800000)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 35.017,
+              "candidate": 33.353
+            },
+            "samples_ms": {
+              "baseline": [
+                35.037,
+                35.136,
+                35.049,
+                35.135,
+                34.878,
+                34.936,
+                34.991,
+                34.997,
+                35.153,
+                34.863,
+                35.017,
+                34.816,
+                34.937,
+                35.067,
+                36.112
+              ],
+              "candidate": [
+                33.373,
+                33.442,
+                33.251,
+                33.563,
+                33.334,
+                33.317,
+                33.266,
+                33.551,
+                33.297,
+                33.331,
+                33.482,
+                33.451,
+                33.291,
+                34.64,
+                33.353
+              ]
+            },
+            "time_saved_percent": 4.8
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 33.382,
+              "candidate": 8.205
+            },
+            "samples_ms": {
+              "baseline": [
+                33.075,
+                33.443,
+                33.467,
+                33.492,
+                32.885,
+                33.37,
+                32.869,
+                33.644,
+                33.387,
+                33.325,
+                33.182,
+                33.488,
+                33.169,
+                33.416,
+                33.382
+              ],
+              "candidate": [
+                7.576,
+                8.514,
+                8.205,
+                8.726,
+                7.977,
+                8.639,
+                7.626,
+                8.481,
+                8.168,
+                8.663,
+                7.92,
+                8.656,
+                7.774,
+                8.613,
+                8.029
+              ]
+            },
+            "time_saved_percent": 75.4,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 297950,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 25.472,
+              "candidate": 8.037
+            },
+            "samples_ms": {
+              "baseline": [
+                25.174,
+                25.682,
+                25.299,
+                25.801,
+                25.115,
+                25.802,
+                25.112,
+                25.942,
+                25.309,
+                25.859,
+                25.348,
+                25.976,
+                25.331,
+                25.83,
+                25.472
+              ],
+              "candidate": [
+                8.037,
+                8.443,
+                7.847,
+                8.431,
+                7.795,
+                8.385,
+                7.561,
+                8.366,
+                7.69,
+                8.417,
+                7.676,
+                8.38,
+                7.306,
+                8.422,
+                7.365
+              ]
+            },
+            "time_saved_percent": 68.4,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 299998,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        },
+        "shapes": {
+          "source": "function f(a,b){let s=0;for(let i=0;i<200000;i++){let o=i&1?a:b;s+=o.x}return s} f({x:3},{z:1,x:4})",
+          "expected": "Integer(700000)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 50.204,
+              "candidate": 47.22
+            },
+            "samples_ms": {
+              "baseline": [
+                50.204,
+                50.161,
+                50.432,
+                49.975,
+                50.319,
+                50.267,
+                50.204,
+                50.238,
+                50.254,
+                50.119,
+                50.339,
+                49.999,
+                50.161,
+                50.215,
+                50.201
+              ],
+              "candidate": [
+                47.046,
+                47.414,
+                47.286,
+                47.409,
+                47.107,
+                47.548,
+                47.381,
+                47.286,
+                47.103,
+                47.097,
+                46.865,
+                47.23,
+                47.204,
+                47.22,
+                47.193
+              ]
+            },
+            "time_saved_percent": 5.9
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 48.071,
+              "candidate": 40.506
+            },
+            "samples_ms": {
+              "baseline": [
+                48.207,
+                48.076,
+                49.679,
+                47.906,
+                47.984,
+                47.896,
+                48.26,
+                48.311,
+                48.189,
+                48.023,
+                48.086,
+                47.976,
+                48.071,
+                47.817,
+                48.043
+              ],
+              "candidate": [
+                40.379,
+                41.385,
+                40.98,
+                40.386,
+                40.463,
+                40.615,
+                40.483,
+                40.682,
+                40.486,
+                40.751,
+                40.381,
+                40.575,
+                40.506,
+                40.731,
+                40.12
+              ]
+            },
+            "time_saved_percent": 15.7,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 197694,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 42.263,
+              "candidate": 40.466
+            },
+            "samples_ms": {
+              "baseline": [
+                42.413,
+                42.078,
+                42.405,
+                42.267,
+                42.305,
+                41.888,
+                42.263,
+                42.332,
+                42.151,
+                42.133,
+                42.26,
+                42.109,
+                42.34,
+                42.645,
+                42.243
+              ],
+              "candidate": [
+                40.316,
+                40.554,
+                41.339,
+                40.575,
+                40.32,
+                40.443,
+                40.441,
+                40.612,
+                40.392,
+                40.206,
+                40.276,
+                41.383,
+                40.519,
+                40.693,
+                40.466
+              ]
+            },
+            "time_saved_percent": 4.3,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 199998,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        },
+        "projection": {
+          "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=({a:i}).a+[i][0];return s} f(100000)",
+          "expected": "Number(9999900000.0)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 107.613,
+              "candidate": 33.044
+            },
+            "samples_ms": {
+              "baseline": [
+                107.649,
+                107.244,
+                107.66,
+                107.771,
+                106.995,
+                107.834,
+                107.003,
+                107.443,
+                107.613,
+                108.481,
+                108.203,
+                107.975,
+                107.178,
+                107.314,
+                107.095
+              ],
+              "candidate": [
+                33.286,
+                33.406,
+                32.515,
+                33.337,
+                33.228,
+                33.134,
+                32.785,
+                33.288,
+                32.734,
+                33.306,
+                32.897,
+                32.875,
+                32.786,
+                33.022,
+                33.044
+              ]
+            },
+            "time_saved_percent": 69.3
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 106.904,
+              "candidate": 21.796
+            },
+            "samples_ms": {
+              "baseline": [
+                109.739,
+                106.297,
+                106.84,
+                106.375,
+                106.177,
+                106.447,
+                107.201,
+                107.621,
+                107.097,
+                106.935,
+                106.904,
+                106.84,
+                106.853,
+                107.092,
+                107.22
+              ],
+              "candidate": [
+                21.954,
+                21.738,
+                21.796,
+                21.757,
+                21.501,
+                22.133,
+                21.843,
+                22.116,
+                21.747,
+                21.988,
+                21.782,
+                22.205,
+                21.498,
+                21.83,
+                21.677
+              ]
+            },
+            "time_saved_percent": 79.6,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 195904,
+              "native": 2,
+              "interpreted": 0
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 114.355,
+              "candidate": 19.685
+            },
+            "samples_ms": {
+              "baseline": [
+                113.669,
+                114.311,
+                114.668,
+                114.076,
+                114.355,
+                115.574,
+                113.735,
+                115.103,
+                113.29,
+                113.49,
+                114.237,
+                114.445,
+                114.711,
+                114.798,
+                115.107
+              ],
+              "candidate": [
+                19.634,
+                19.885,
+                19.87,
+                20.087,
+                19.544,
+                19.557,
+                19.52,
+                19.685,
+                19.964,
+                19.932,
+                19.671,
+                19.809,
+                19.329,
+                19.865,
+                19.304
+              ]
+            },
+            "time_saved_percent": 82.8,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 200000,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        },
+        "tiny": {
+          "source": "function f(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}f(10)",
+          "expected": "Integer(45)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 4.609,
+              "candidate": 4.868
+            },
+            "samples_ms": {
+              "baseline": [
+                4.742,
+                4.609,
+                4.54,
+                4.505,
+                5.433,
+                5.275,
+                4.922,
+                4.555,
+                4.512,
+                4.257,
+                4.533,
+                4.769,
+                4.79,
+                4.618,
+                4.573
+              ],
+              "candidate": [
+                4.978,
+                4.861,
+                4.423,
+                4.868,
+                4.669,
+                5.259,
+                5.069,
+                4.9,
+                4.699,
+                4.709,
+                4.497,
+                5.363,
+                5.173,
+                4.891,
+                4.755
+              ]
+            },
+            "time_saved_percent": -5.6
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 5.259,
+              "candidate": 5.509
+            },
+            "samples_ms": {
+              "baseline": [
+                5.145,
+                5.047,
+                5.785,
+                5.412,
+                5.282,
+                5.122,
+                5.259,
+                5.075,
+                5.834,
+                5.303,
+                5.235,
+                5.206,
+                5.259,
+                5.395,
+                6.055
+              ],
+              "candidate": [
+                4.955,
+                5.662,
+                5.773,
+                5.781,
+                5.416,
+                5.532,
+                5.002,
+                5.509,
+                5.804,
+                5.833,
+                5.402,
+                5.487,
+                5.031,
+                5.504,
+                5.996
+              ]
+            },
+            "time_saved_percent": -4.8,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 1,
+              "interpreted": 1
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 6.834,
+              "candidate": 7.073
+            },
+            "samples_ms": {
+              "baseline": [
+                6.701,
+                6.698,
+                7.548,
+                7.042,
+                6.907,
+                6.546,
+                6.799,
+                7.102,
+                7.095,
+                6.834,
+                6.849,
+                6.549,
+                7.202,
+                6.818,
+                6.39
+              ],
+              "candidate": [
+                6.843,
+                7.032,
+                6.748,
+                7.601,
+                6.963,
+                7.073,
+                6.799,
+                7.86,
+                7.143,
+                7.302,
+                6.793,
+                7.596,
+                7.481,
+                7.154,
+                6.533
+              ]
+            },
+            "time_saved_percent": -3.5,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 0,
+              "loop_iterations": 9,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        },
+        "deopt": {
+          "source": "function f(n){let s=0n;for(let i=0;i<n;i++)s+=1n;return s}f(100000)===100000n",
+          "expected": "Boolean(true)",
+          "interpret": {
+            "median_ms": {
+              "baseline": 27.623,
+              "candidate": 27.404
+            },
+            "samples_ms": {
+              "baseline": [
+                27.589,
+                27.277,
+                27.87,
+                27.593,
+                27.666,
+                27.665,
+                27.613,
+                27.708,
+                27.563,
+                27.569,
+                27.918,
+                27.417,
+                27.822,
+                27.857,
+                27.623
+              ],
+              "candidate": [
+                27.285,
+                27.623,
+                27.147,
+                27.404,
+                27.288,
+                27.418,
+                27.578,
+                27.323,
+                27.251,
+                27.659,
+                27.128,
+                27.468,
+                27.676,
+                27.306,
+                27.812
+              ]
+            },
+            "time_saved_percent": 0.8
+          },
+          "jit16": {
+            "median_ms": {
+              "baseline": 27.955,
+              "candidate": 29.572
+            },
+            "samples_ms": {
+              "baseline": [
+                27.685,
+                27.711,
+                28.069,
+                27.381,
+                28.08,
+                27.701,
+                27.769,
+                27.637,
+                27.99,
+                27.955,
+                27.971,
+                28.09,
+                28.324,
+                27.934,
+                28.149
+              ],
+              "candidate": [
+                30.007,
+                29.45,
+                29.375,
+                29.953,
+                29.178,
+                29.638,
+                29.458,
+                29.302,
+                29.572,
+                29.454,
+                29.919,
+                29.521,
+                29.77,
+                30.252,
+                29.786
+              ]
+            },
+            "time_saved_percent": -5.8,
+            "stats": {
+              "osr_entries": 1,
+              "deoptimizations": 1,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          },
+          "jit1": {
+            "median_ms": {
+              "baseline": 34.882,
+              "candidate": 29.422
+            },
+            "samples_ms": {
+              "baseline": [
+                35.009,
+                34.972,
+                34.761,
+                34.909,
+                34.848,
+                35.14,
+                34.667,
+                35.223,
+                34.882,
+                35.051,
+                34.77,
+                34.94,
+                34.862,
+                34.873,
+                34.832
+              ],
+              "candidate": [
+                29.359,
+                29.348,
+                29.381,
+                29.426,
+                29.376,
+                29.463,
+                29.719,
+                29.364,
+                29.677,
+                29.422,
+                29.866,
+                29.277,
+                29.47,
+                29.482,
+                29.275
+              ]
+            },
+            "time_saved_percent": 15.7,
+            "stats": {
+              "osr_entries": 0,
+              "deoptimizations": 1,
+              "loop_iterations": 0,
+              "inlined_calls": 0,
+              "field_adds": 0,
+              "elided_allocations": 0,
+              "native": 2,
+              "interpreted": 0
+            }
+          }
+        }
+      }
+    },
+    "focused": {
+      "binary_sha256": {
+        "baseline": "d3b4f74f92566826e9249653bc47b27ed0aff14cf9cb706d30eafe7e0c44af22",
+        "candidate": "711b2f565c26b6ce8c234247825e5457a9c814cbb95473f885658295f7b05117"
+      },
+      "samples": 15,
+      "results": {
+        "median_ms": {
+          "baseline": 72.466,
+          "candidate": 78.757
+        },
+        "samples_ms": {
+          "baseline": [
+            72.471,
+            72.312,
+            72.778,
+            72.403,
+            72.507,
+            72.458,
+            72.854,
+            72.466,
+            72.564,
+            76.733,
+            72.204,
+            72.31,
+            72.052,
+            72.303,
+            72.62
+          ],
+          "candidate": [
+            78.968,
+            78.889,
+            78.833,
+            78.757,
+            78.963,
+            78.962,
+            78.634,
+            79.062,
+            78.739,
+            85.476,
+            78.556,
+            78.647,
+            78.43,
+            78.52,
+            78.47
+          ]
+        },
+        "time_saved_percent": -8.7
+      },
+      "aot_stats": [
+        "aot native entries: [1, 6251, 6251, 1, 1]",
+        "aot function 1 inlined_calls=193749 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+        "aot function 2 inlined_calls=93749 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+        "aot function 3 inlined_calls=99999 loop_iterations=0 integer_branches=0 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+        "aot function 4 inlined_calls=0 loop_iterations=0 integer_branches=400002 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+        "aot function 0 call_ic_hits=0 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+        "aot function 4 call_ic_hits=387497 call_ic_misses=3 call_ic_fills=3 leaf_calls=3"
+      ],
+      "object_bytes": 16648,
+      "source": "function add(a, b) { return a + b }\nfunction inc(x) { return x + 1 }\nfunction dec(x) { return x - 1 }\nfunction run(n) {\n    let s = 0;\n    for (let i = 0; i < n; i++) s = add(s, 1);\n    if (s !== n) throw \"add\";\n    for (let i = 0; i < n; i++) {\n        const g = i & 1 ? inc : dec;\n        s = g(s);\n    }\n    if (s !== n) throw \"inc/dec\";\n    return 42;\n}\nrun(200000)\n"
+    },
+    "linked": {
+      "binary_sha256": {
+        "baseline": "113a829b81dcb1f34bfa8612d94bd984fb22e107786f1d8298b77590fcb37973",
+        "candidate": "e6cef96679810c42eede527ec3834fb04713cf253604fc4caf1adba854702c71"
+      },
+      "samples": 15,
+      "results": {
+        "median_ms": {
+          "baseline": 193.393,
+          "candidate": 198.741
+        },
+        "samples_ms": {
+          "baseline": [
+            193.393,
+            193.482,
+            193.4,
+            193.382,
+            193.281,
+            193.527,
+            193.34,
+            193.253,
+            193.823,
+            193.153,
+            193.314,
+            193.2,
+            193.782,
+            193.818,
+            195.181
+          ],
+          "candidate": [
+            198.814,
+            198.59,
+            198.741,
+            199.116,
+            198.479,
+            198.597,
+            198.79,
+            198.742,
+            198.659,
+            198.442,
+            198.835,
+            198.797,
+            199.043,
+            198.524,
+            198.267
+          ]
+        },
+        "time_saved_percent": -2.8
+      },
+      "aot_stats": [
+        "aot native entries: [1, 1, 1, 1, 1, 1, 1, 100000, 1, 242785]",
+        "aot function 1 inlined_calls=0 loop_iterations=399999 integer_branches=2 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+        "aot function 2 inlined_calls=0 loop_iterations=0 integer_branches=300001 field_updates=299999 element_adds=0 field_adds=0 elided_allocations=0",
+        "aot function 3 inlined_calls=0 loop_iterations=0 integer_branches=300001 field_updates=0 element_adds=299999 field_adds=0 elided_allocations=0",
+        "aot function 8 inlined_calls=0 loop_iterations=0 integer_branches=100001 field_updates=0 element_adds=0 field_adds=0 elided_allocations=0",
+        "aot function 0 call_ic_hits=0 call_ic_misses=4 call_ic_fills=4 leaf_calls=0",
+        "aot function 8 call_ic_hits=99999 call_ic_misses=1 call_ic_fills=1 leaf_calls=0",
+        "aot function 9 call_ic_hits=238989 call_ic_misses=2 call_ic_fills=2 leaf_calls=0",
+        "aot function 2 ic_load_hits=299999 ic_store_hits=299999 ic_dense_hits=0 ic_misses=3 ic_fills=3",
+        "aot function 3 ic_load_hits=299999 ic_store_hits=0 ic_dense_hits=299999 ic_misses=1 ic_fills=1",
+        "aot function 6 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=0",
+        "aot function 7 ic_load_hits=99999 ic_store_hits=0 ic_dense_hits=0 ic_misses=1 ic_fills=1",
+        "aot function 8 ic_load_hits=0 ic_store_hits=0 ic_dense_hits=0 ic_misses=100000 ic_fills=0"
+      ],
+      "object_bytes": 37088,
+      "source": "{function run_numeric(n){let s=0;for(let i=0;i<n;i++)s+=i;return s} if (run_numeric(400000) !== 79999800000.0) throw 'numeric'; }\n{function run_fields(n){let o={x:0};for(let i=0;i<n;i++)o.x=o.x+1;return o.x} if (run_fields(300000) !== 300000) throw 'fields'; }\n{function run_array(n){let a=[0,1,2,3],s=0;for(let i=0;i<n;i++)s+=a[i&3];return s} if (run_array(300000) !== 450000) throw 'array'; }\n{class C{x=1;get(){return this.x}}function run_method(n){let o=new C(),s=0;for(let i=0;i<n;i++)s+=o.get();return s} if (run_method(100000) !== 100000) throw 'method'; }\n{function fib(n){return n<2?n:fib(n-1)+fib(n-2)} if (fib(25) !== 75025) throw 'recursive'; }\n42\n"
+    }
+  }
+}

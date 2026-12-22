@@ -747,9 +747,17 @@ impl Builtin {
                         "Symbol is not intended to be used as a constructor",
                     )));
                 }
-                Value::symbol(js_runtime::value::JsSymbol::new(
-                    args.first().map(to_string),
-                ))
+                let description = match args.first() {
+                    None => None,
+                    Some(v) if v.is_undefined() => None,
+                    Some(v) => {
+                        let primitive = interp.to_primitive(
+                            module, v.clone(), crate::interp::ToPrimitiveHint::String,
+                        )?;
+                        Some(crate::interp::to_string_of_primitive(&primitive)?)
+                    }
+                };
+                Value::symbol(js_runtime::value::JsSymbol::new(description))
             }
             SYMBOL_FOR => {
                 let value = args.first().cloned().unwrap_or_else(Value::undefined);

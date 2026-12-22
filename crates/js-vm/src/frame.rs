@@ -115,6 +115,9 @@ pub struct CallFrame {
     pub pc: usize,
     #[cfg(any(feature = "jit", feature = "aot"))]
     pub(crate) native_action: Option<NativeAction>,
+    /// Zero disables sampling. One signals a pending transfer at a loop header.
+    #[cfg(feature = "jit")]
+    pub(crate) osr_budget: u32,
     pub locals: Vec<Cell>,
     /// Original arguments supplied to this invocation.
     pub arguments: Vec<Value>,
@@ -262,6 +265,8 @@ impl CallFrame {
             pc: 0,
             #[cfg(any(feature = "jit", feature = "aot"))]
             native_action: None,
+            #[cfg(feature = "jit")]
+            osr_budget: 0,
             locals: Vec::new(),
             arguments: Vec::new(),
             upvalues,
@@ -347,5 +352,20 @@ impl CallFrame {
     /// frame can never be constructed).
     pub fn set_stored_code(&mut self, code: CodeId, module: Rc<BytecodeModule>) {
         self.code_source = FrameCodeSource::Stored { code, module };
+    }
+}
+
+#[cfg(feature = "jit")]
+impl CallFrame {
+    #[inline]
+    pub(crate) fn backedge(&mut self, from: usize) -> bool {
+        if self.osr_budget > 1 && self.pc <= from {
+            self.osr_budget -= 1;
+            if self.osr_budget == 1 {
+                self.native_action = Some(NativeAction::SelectJit);
+                return true;
+            }
+        }
+        false
     }
 }

@@ -38,6 +38,7 @@ pub(crate) struct PropertyCache {
 #[derive(Default)]
 struct Site {
     dense: bool,
+    recent: usize,
     shapes: Vec<OwnSlot>,
 }
 
@@ -48,6 +49,18 @@ struct OwnSlot {
     slot: usize,
     // A named instruction's key is fixed by the verified function and PC.
     computed_key: Option<Box<str>>,
+}
+
+impl Site {
+    // A stable run of one layout within a polymorphic site needs one probe.
+    fn lookup(&mut self, shape: usize, key: Option<&str>) -> Option<usize> {
+        let matches = |e: &OwnSlot| e.shape == shape && e.computed_key.as_deref() == key;
+        if let Some(hit) = self.shapes.get(self.recent).filter(|e| matches(e)) {
+            return Some(hit.slot);
+        }
+        self.recent = self.shapes.iter().position(matches)?;
+        Some(self.shapes[self.recent].slot)
+    }
 }
 
 const MAX_SHAPES: usize = 4;
@@ -127,12 +140,8 @@ impl PropertyCache {
         let site = self.sites.entry(pc).or_default();
         let named = matches!(ins.op, GetNamedProp | SetNamedProp | SetNamedPropStrict);
         let computed_key = (!named).then(|| name.as_str());
-        let cached = site
-            .shapes
-            .iter()
-            .find(|e| e.shape == shape && e.computed_key.as_deref() == computed_key);
-        let slot = match cached {
-            Some(e) => e.slot,
+        let slot = match site.lookup(shape, computed_key) {
+            Some(slot) => slot,
             None => {
                 // Saturated sites keep the previous guards. Other layouts
                 // always take the generic path without growing the table.
@@ -140,6 +149,7 @@ impl PropertyCache {
                     && !computed_key.is_some_and(|s| s.len() > MAX_KEY_BYTES)
                 {
                     let slot = object.properties.shape_key_slot(name.as_str())?;
+                    site.recent = site.shapes.len();
                     site.shapes.push(OwnSlot {
                         shape,
                         slot,
@@ -200,19 +210,13 @@ impl PropertyCache {
             return None;
         }
         let shape = object.shape_addr()?;
-        let slot = self
-            .sites
-            .get(&pc)?
-            .shapes
-            .iter()
-            .find(|entry| entry.shape == shape)?
-            .slot;
+        let slot = self.sites.get_mut(&pc)?.lookup(shape, None)?;
         // Both site keys are fixed by the bytecode or matched against the
         // current computed string. Equal slots on the same immutable shape
         // prove this is the same own data property.
-        self.sites.get(&(pc + 3))?.shapes.iter().find(|entry| {
-            entry.shape == shape && entry.slot == slot && entry.computed_key.as_deref() == key
-        })?;
+        if self.sites.get_mut(&(pc + 3))?.lookup(shape, key)? != slot {
+            return None;
+        }
         let PropertyDescriptor::Data { value, attr } = object.properties.shape_slot(slot)? else {
             return None;
         };
@@ -249,9 +253,7 @@ impl PropertyCache {
 
 impl PropertyCache {
     pub fn element_add(&mut self, frame: &mut CallFrame, pc: u32) -> Option<()> {
-        if !self.sites.get(&pc)?.dense {
-            return None;
-        }
+        let site = self.sites.get_mut(&pc)?;
         let module = frame.stored_module()?;
         let code = &func_ref(module, frame.func_index).code[pc as usize..];
         debug_assert!(js_bytecode::fusion::element_add(code));
@@ -260,23 +262,37 @@ impl PropertyCache {
         let ValueData::Integer(lhs) = regs[add.b as usize].data() else {
             return None;
         };
-        let ValueData::Integer(index) = regs[get.c as usize].data() else {
-            return None;
-        };
         let ValueData::Object(handle) = regs[get.b as usize].data() else {
             return None;
         };
         let object = handle.borrow();
-        if !object.is_exotic_array() || object.cold.is_some() || object.non_extensible() {
-            return None;
-        }
-        // Only a present i32 element can pass. Holes must check prototypes.
-        let ValueData::Integer(value) = object
-            .elements
-            .as_ref()?
-            .get(usize::try_from(*index).ok()?)?
-            .data()
-        else {
+        let dense = get.op == Opcode::GetProp;
+        let value = if dense {
+            if !site.dense
+                || !object.is_exotic_array()
+                || object.cold.is_some()
+                || object.non_extensible()
+            {
+                return None;
+            }
+            let ValueData::Integer(index) = regs[get.c as usize].data() else {
+                return None;
+            };
+            object
+                .elements
+                .as_ref()?
+                .get(usize::try_from(*index).ok()?)?
+        } else {
+            if !object.plain_for_ic() {
+                return None;
+            }
+            let slot = site.lookup(object.shape_addr()?, None)?;
+            let PropertyDescriptor::Data { value, .. } = object.properties.shape_slot(slot)? else {
+                return None;
+            };
+            value
+        };
+        let ValueData::Integer(value) = value.data() else {
             return None;
         };
         let result = lhs.checked_add(*value)?;
@@ -287,7 +303,7 @@ impl PropertyCache {
         }
         frame.registers[get.a as usize] = Value::integer(value);
         frame.registers[add.a as usize] = Value::integer(result);
-        self.stats.dense_hits += 1;
+        self.stats.dense_hits += u64::from(dense);
         self.stats.load_hits += 1;
         Some(())
     }

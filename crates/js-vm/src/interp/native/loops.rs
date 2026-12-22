@@ -7,11 +7,11 @@ use js_codegen::abi::LoopInputs;
 pub(super) fn prepare(frame: &CallFrame, pc: usize) -> Option<LoopInputs> {
     let module = frame.stored_module()?;
     let code = &func_ref(module, frame.func_index).code;
-    let head = pc.checked_add(1)?.checked_sub(REDUCTION_LEN)?;
-    if !reduction(code, head) {
+    let head = code.get(pc)?.a as usize;
+    let body = code.get(head..=pc)?;
+    if !reduction(body, head) {
         return None;
     }
-    let body = &code[head..];
     let read = |offset: usize| {
         let ins = body[offset];
         if ins.op == Opcode::LdaConst {
@@ -37,11 +37,26 @@ pub(super) fn prepare(frame: &CallFrame, pc: usize) -> Option<LoopInputs> {
     if !is_number(&acc) || !is_number(&rhs) {
         return None;
     }
+    let mut operand = num_f64(&rhs);
+    if body.len() != REDUCTION_LEN {
+        let second = read(6)?;
+        if !is_number(&second) {
+            return None;
+        }
+        let other = num_f64(&second);
+        operand = match body[7].op {
+            Opcode::Add => operand + other,
+            Opcode::Sub => operand - other,
+            Opcode::Mul => operand * other,
+            Opcode::Div => operand / other,
+            _ => unreachable!(),
+        };
+    }
     Some(LoopInputs {
         start: *start,
         stop,
         accumulator: num_f64(&acc),
-        operand: num_f64(&rhs),
+        operand,
     })
 }
 
@@ -50,7 +65,7 @@ pub(super) fn finish(frame: &CallFrame, pc: usize, stop: i32, value: f64) -> boo
         return false;
     };
     let code = &func_ref(module, frame.func_index).code;
-    let body = &code[pc + 1 - REDUCTION_LEN..];
+    let body = &code[code[pc].a as usize..=pc];
     // Same bitwise i32 round trip as the native register store, including -0.
     let value = Value::number(value);
     let result = as_int(&value).map_or(value, Value::integer);

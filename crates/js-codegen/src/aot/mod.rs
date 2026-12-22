@@ -14,13 +14,21 @@ use js_bytecode::BytecodeModule;
 use target_lexicon::{Architecture, BinaryFormat, PointerWidth};
 
 pub const ENTRY_SYMBOL: &str = "justscript_entry";
-pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v6";
+pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v7";
 
 /// Resolution uses the original loader's canonical module keys even when
 /// the linked host has no filesystem or uses a different working directory.
 pub struct BundleEntry<T> {
     pub bytecode: T,
     pub resolutions: std::collections::BTreeMap<String, String>,
+}
+
+/// Link-time hint. The actual callee must still match at each execution.
+pub struct ImportedFunction {
+    pub caller: usize,
+    pub local: usize,
+    pub target: usize,
+    pub index: u32,
 }
 
 pub struct ObjectArtifact {
@@ -66,6 +74,14 @@ impl AotCompiler {
     pub fn compile_bundle(
         &self,
         modules: &[BundleEntry<&BytecodeModule>],
+    ) -> Result<ObjectArtifact, AotError> {
+        self.compile_linked(modules, &[])
+    }
+
+    pub fn compile_linked(
+        &self,
+        modules: &[BundleEntry<&BytecodeModule>],
+        imports: &[ImportedFunction],
     ) -> Result<ObjectArtifact, AotError> {
         if modules.is_empty() || modules.iter().skip(1).any(|m| !m.bytecode.is_module) {
             return Err(AotError::Unsupported(
@@ -114,18 +130,41 @@ impl AotCompiler {
             table.write_function_addr((slot * stride) as u32, entry);
             Ok(())
         };
+        // Verify every dependency before examining a cross-module body.
+        let mut bases = Vec::with_capacity(modules.len());
         let mut slot = 0;
         for entry in modules {
-            let module = entry.bytecode;
-            let body = lower_function(module, 0, isa.as_ref())
-                .map_err(|e| AotError::Lowering(Box::new(e)))?;
-            define(slot, body)?;
-            for index in 1..=module.functions.len() {
-                let func = crate::lower::lower_verified(module, index, isa.as_ref())
-                    .map_err(|e| AotError::Lowering(Box::new(e)))?;
-                define(slot + index, func)?;
+            crate::lower::verify(entry.bytecode).map_err(|e| AotError::Lowering(Box::new(e)))?;
+            bases.push(slot);
+            slot += 1 + entry.bytecode.functions.len();
+        }
+        let mut targets = vec![Vec::new(); modules.len()];
+        for hint in imports {
+            let (Some(caller), Some(target)) =
+                (targets.get_mut(hint.caller), modules.get(hint.target))
+            else {
+                continue;
+            };
+            if hint.index == 0 || hint.index as usize > target.bytecode.functions.len() {
+                continue;
             }
-            slot += 1 + module.functions.len();
+            let Ok(slot) = u32::try_from(bases[hint.target] + hint.index as usize) else {
+                continue;
+            };
+            caller.push(crate::lower::Imported {
+                local: hint.local,
+                module: target.bytecode,
+                index: hint.index,
+                slot,
+            });
+        }
+        for (i, entry) in modules.iter().enumerate() {
+            for index in 0..=entry.bytecode.functions.len() {
+                let func =
+                    crate::lower::lower_verified(entry.bytecode, index, isa.as_ref(), &targets[i])
+                        .map_err(|e| AotError::Lowering(Box::new(e)))?;
+                define(bases[i] + index, func)?;
+            }
         }
         let table_id = object.declare_data("justscript_entries", Linkage::Local, false, false)?;
         object.define_data(table_id, &table)?;
@@ -137,7 +176,7 @@ impl AotCompiler {
         desc.define(data.into_boxed_slice());
         object.define_data(image_id, &desc)?;
 
-        // uint32_t justscript_runtime_v6(host, data, size_t len, entries, size_t count)
+        // uint32_t justscript_runtime_v7(host, data, size_t len, entries, size_t count)
         let mut runtime_sig = object.make_signature();
         runtime_sig.params.extend([AbiParam::new(ptr); 5]);
         runtime_sig.returns.push(AbiParam::new(I32));

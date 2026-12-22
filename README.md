@@ -96,15 +96,18 @@ interpreter. Repeated calls between compiled functions in the same module
 can use a [call-site cache](docs/cranelift.md#ordinary-calls-and-recursion).
 
 JIT and linked AOT share [native register access](docs/cranelift.md#native-register-access).
-Numeric operations can read and write VM registers directly. A failed guard
-hands just the current operation to the VM, preserving the original bytecode
-location and step budget.
+Numeric operations can read and write VM registers directly. The VM handles a failed numeric guard at its original bytecode location.
+Repeated failures at one site can return the current JIT frame to the
+interpreter with its remaining step budget.
 
 With `--mode jit`, `run`, `eval` and `repl` try to compile each script entry
-immediately. Ordinary and async functions compile on call 16 by default.
+immediately. The default call threshold is 16. Eligible long loops can
+switch from the interpreter to native code during the first call.
 A generator counts once when its body starts on the first `.next()`.
-Use `--jit-threshold 1` to compile on the first call. Repeated calls share
-code and counters within one engine, including across REPL submissions.
+Use `--jit-threshold 1` to compile on the first call. Repeated calls to
+the same function share code and counters across REPL submissions. Repeated
+scripts with identical names and text can share compiled code while keeping
+their own counters and template identities.
 Rust hosts can set `EngineConfig::jit_threshold` and read `Engine::jit_stats()`.
 The [JIT guide](docs/cranelift.md#jit-execution) explains fallback reasons,
 code lifetime and the instruction budget.
@@ -129,15 +132,15 @@ hosts expose the same optimization counters through `--stats`.
 ### Inspect a counted loop
 
 ```bash
-target/debug/justscript --mode jit --jit-threshold 1 --jit-stats eval \
+target/debug/justscript --mode jit --jit-stats eval \
   'function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}sum(400000)'
 ```
 
-This returns `Number(79999800000.0)`. After the first iteration the JIT
-checks the live local variables and the remaining step budget. It runs the
-remaining `loop_iterations=399999` with the index and sum in native registers.
-The [optimization guide](docs/loop-optimizations.md) covers eligibility,
-fallbacks and measurements.
+This returns `Number(79999800000.0)`. At the default threshold, `sum` enters native
+code once during the loop (`osr_entries=1`). After checking the live locals
+and remaining budget, the JIT runs `loop_iterations=397951` with the index
+and sum in registers. See [adaptive execution](docs/adaptive-execution.md)
+for eligibility, fallbacks and measurements.
 
 ### Inspect property caching
 
@@ -227,7 +230,7 @@ the matching JustScript runtime. Objects can contain a script or a JavaScript mo
 All 171 [register opcodes](docs/cranelift.md#opcode-coverage) have lowering
 rules. Runtime helpers implement operations such as RegExp literals, tagged
 templates, direct eval and resource disposal. Rebuild older objects for
-the `justscript_runtime_v6` ABI, including the host executable.
+the `justscript_runtime_v7` ABI, including the host executable.
 
 To package the module files from the quick start, run
 
@@ -356,7 +359,8 @@ scripts/bench-repl.py --counts 1000 8000
 The [benchmark](scripts/bench-backends.py) checks each result and measures
 end-to-end CLI latency in interpreter and first-call JIT modes. Pass
 `--baseline /path/to/previous/justscript` to interleave two builds.
-See [M19 loops and inlining](docs/loop-optimizations.md),
+See [M20–M28 adaptive execution and release measurements](docs/adaptive-execution.md),
+[M19 loops and inlining](docs/loop-optimizations.md),
 [M18 function calls](docs/native-calls.md), [M17 native register access](docs/native-registers.md) and
 [M16 memory measurements](docs/memory.md#measurements) for the workloads and limitations.
 

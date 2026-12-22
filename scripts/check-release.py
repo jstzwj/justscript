@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-BASE = "cc88e8c438883a271b9321532278690823df1908"
+BASE = "566d19d17e3af29fc83855c244c2197a603c665e"
 REVISION = Path("test262-revision.txt").read_text().strip()
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
 CLI = TARGET / "debug/justscript"
@@ -86,6 +86,14 @@ def local_checks(folder, quick):
         stdout, stderr = cli("repl", stdin="let n = 40\nn + 2\nthrow 1\nn + 3\n")
         require(stdout == "undefined\n42\n43\n" and "<repl:3>:1:1" in stderr, "REPL failed")
         if "jit" in features:
+            stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
+                                 "function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}sum(400000)")
+            require(stdout.strip() == "Number(79999800000.0)" and "osr_entries=1" in stderr
+                    and re.search(r"loop_iterations=39[0-9]{4}", stderr), f"OSR missing in {stderr}")
+            stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
+                                 "function f(n){let s=0n;for(let i=0;i<n;i++)s+=1n;return s}f(7000)===7000n")
+            require(stdout.strip() == "Boolean(true)" and "deoptimizations=1" in stderr,
+                    f"Numeric bailout missing in {stderr}")
             stdout, stderr = cli("--mode", "jit", "--jit-threshold", "1", "--jit-stats",
                                  "eval", 'function add(a,b){return a+b} add("4",2); add(40,2)')
             require(stdout == "Integer(42)\n" and "native=2 interpreted=0 numeric_slow_paths=1" in stderr
@@ -132,10 +140,10 @@ def summarize(path, backend, total):
         require(all("jit" in row for row in rows if row["outcome"]["status"] in ("pass", "fail")),
                 f"Missing JIT data in {path}")
         stats["jit"] = {k: sum(r[k] for r in counters) for k in
-                        ("native_entries", "interpreted_calls", "numeric_slow_paths", "compilation_attempts",
+                        ("native_entries", "osr_entries", "deoptimizations", "interpreted_calls", "numeric_slow_paths", "compilation_attempts",
                          "ic_load_hits", "ic_store_hits", "ic_dense_hits", "ic_misses", "ic_fills",
                          "call_ic_hits", "call_ic_misses", "call_ic_fills", "leaf_calls",
-                         "inlined_calls", "loop_iterations", "integer_branches", "field_updates", "element_adds")}
+                         "inlined_calls", "loop_iterations", "integer_branches", "field_updates", "element_adds", "field_adds", "elided_allocations")}
         stats["jit"]["variants_with_native_entry"] = sum(r["native_entries"] > 0 for r in counters)
         stats["jit"]["variants_with_ic_hit"] = sum(
             r["ic_load_hits"] + r["ic_store_hits"] > 0 for r in counters)

@@ -118,3 +118,27 @@ pub(super) fn local_group(
     frame.pc += extra as usize;
     extra
 }
+
+/// Preserve the register writes, including temporary keys. No allocation
+/// or fallible operation after the first write.
+pub(super) fn project(frame: &mut CallFrame, module: &BytecodeModule, pc: usize) -> Option<usize> {
+    let code = &func_ref(module, frame.func_index).code[pc..];
+    let len = fusion::projection(module, code)?;
+    let dst = code[0].a as usize;
+    if len == 3 {
+        if frame.registers[dst].is_array_hole() {
+            return None;
+        }
+    } else {
+        let load = code[2];
+        let value = if load.op == Opcode::LdaLocal {
+            frame.locals[load.b as usize].get_inline()?
+        } else {
+            module.constants.get(load.b).clone()
+        };
+        frame.registers[load.a as usize] = value.clone();
+        frame.registers[dst] = value;
+    }
+    frame.registers[code[1].a as usize] = module.constants.get(code[1].b).clone();
+    Some(len)
+}

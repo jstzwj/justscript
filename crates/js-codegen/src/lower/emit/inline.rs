@@ -105,6 +105,61 @@ pub(super) fn candidates(
     result
 }
 
+pub(super) fn imports<'a>(
+    module: &BytecodeModule,
+    body: &BytecodeFunction,
+    hints: &'a [super::super::Imported<'a>],
+    loops: &[bool],
+    limit: usize,
+) -> Vec<(usize, &'a super::super::Imported<'a>, u8)> {
+    let mut sites = Vec::new();
+    if hints.is_empty() || limit == 0 {
+        return sites;
+    }
+    for (pc, call) in body.code.iter().enumerate() {
+        if !loops[pc] || call.op != Opcode::Call || call.c > 4 {
+            continue;
+        }
+        let Some(load) = body.code[..pc]
+            .iter()
+            .rev()
+            .take(16)
+            .find(|i| i.a == call.b)
+        else {
+            continue;
+        };
+        let local = match load.op {
+            Opcode::LdaLocal if std::ptr::eq(body, &module.main) => load.b,
+            Opcode::LdaUpvalue => {
+                let Some(slot) = body
+                    .upvalue_names
+                    .get(load.b as usize)
+                    .and_then(|n| module.main.locals.get(n))
+                else {
+                    continue;
+                };
+                slot
+            }
+            _ => continue,
+        };
+        let Some(hint) = hints.iter().find(|h| h.local == local as usize) else {
+            continue;
+        };
+        let target = &hint.module.functions[hint.index as usize - 1];
+        if target.param_count != call.c {
+            continue;
+        }
+        let steps = numeric_leaf(hint.module, target);
+        if steps != 0 {
+            sites.push((pc, hint, steps));
+            if sites.len() == limit {
+                break;
+            }
+        }
+    }
+    sites
+}
+
 impl Emitter<'_> {
     pub(super) fn inline_call(
         &mut self,
@@ -112,6 +167,7 @@ impl Emitter<'_> {
         pc: usize,
         index: u32,
         steps: u8,
+        imported: Option<u32>,
     ) {
         use Opcode::*;
         let call = self.code[pc];
@@ -123,7 +179,11 @@ impl Emitter<'_> {
             args.push(self.read_number(base, call.b + 1 + offset, miss));
         }
         let cost = self.constant(u32::from(steps));
-        let status = self.call_packed(Request::InlineCall, index, cost);
+        let status = if let Some(slot) = imported {
+            self.call_packed(Request::InlineImport, slot, cost)
+        } else {
+            self.call_packed(Request::InlineCall, index, cost)
+        };
         let accepted = self.b.create_block();
         let refused = self
             .b
@@ -138,6 +198,10 @@ impl Emitter<'_> {
         // Only scalar SSA values cross the guard. numeric_leaf verifies
         // every read, including aliases. The helper may move the caller.
         let mut regs = [None; LEAF_REGISTERS];
+        // Local value numbering inside a proven pure SSA region. Preserve
+        // operand order and literal bits, especially signed zero.
+        let mut literals = Vec::<(u64, Value)>::new();
+        let mut expressions = Vec::<((Opcode, Value, Value), Value)>::new();
         for i in &body.code[..usize::from(steps)] {
             let dst = i.a as usize;
             let src = i.b as usize;
@@ -145,7 +209,13 @@ impl Emitter<'_> {
                 LdaLocal => args[src],
                 LdaConst => {
                     let n = number(module.constants.get(i.b)).unwrap();
-                    self.b.ins().f64const(Ieee64::with_bits(n.to_bits()))
+                    if let Some((_, v)) = literals.iter().find(|(bits, _)| *bits == n.to_bits()) {
+                        *v
+                    } else {
+                        let v = self.b.ins().f64const(Ieee64::with_bits(n.to_bits()));
+                        literals.push((n.to_bits(), v));
+                        v
+                    }
                 }
                 Mov | Pos | ToNumeric => regs[src].unwrap(),
                 Inc | Dec | Neg => {
@@ -153,7 +223,14 @@ impl Emitter<'_> {
                     self.arithmetic(i.op, regs[src].unwrap(), one)
                 }
                 Add | Sub | Mul | Div => {
-                    self.arithmetic(i.op, regs[src].unwrap(), regs[i.c as usize].unwrap())
+                    let key = (i.op, regs[src].unwrap(), regs[i.c as usize].unwrap());
+                    if let Some((_, v)) = expressions.iter().find(|(k, _)| *k == key) {
+                        *v
+                    } else {
+                        let v = self.arithmetic(key.0, key.1, key.2);
+                        expressions.push((key, v));
+                        v
+                    }
                 }
                 Return => {
                     let base = self.registers();

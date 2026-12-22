@@ -790,8 +790,8 @@ impl GcHeap {
         let mut stats = MarkStats { objects: 0, bytes: 0 };
         visit_precise_roots_stats(&mut queue, true, Some(&mut stats));
         REMEMBERED.with(|r| {
-            let remembered: Vec<NonNull<GcHeader>> = r.borrow().clone();
-            for hdr in remembered {
+            // Enqueue only. Tracing starts after releasing the list borrow.
+            for &hdr in r.borrow().iter() {
                 let mut v = MarkingVisitor {
                     queue: &mut queue,
                     mark_value: 1,
@@ -853,16 +853,19 @@ impl GcHeap {
         // 子引用由各自对象的同款检查覆盖)。无 young 子引用的才复位
         // dirty 并移出 —— 稳态下边随目标晋升自然消亡。
         REMEMBERED.with(|r| {
-            let mut keep: Vec<NonNull<GcHeader>> =
-                Vec::with_capacity(r.borrow().len());
-            for hdr in std::mem::take(&mut *r.borrow_mut()) {
-                let h = unsafe { hdr.as_ref() };
+            // Compact in place without holding a RefCell borrow across
+            // tracing. Preserve writes registered by a reentrant visitor.
+            let mut keep=std::mem::take(&mut *r.borrow_mut());
+            keep.retain(|hdr| {
+                let h=unsafe{hdr.as_ref()};
                 h.mark_white();
-                if has_young_child(h) {
-                    keep.push(hdr); // 保持 dirty,下轮继续扫。
-                } else {
-                    h.clear_dirty();
-                }
+                if has_young_child(h) {return true;}
+                h.clear_dirty();
+                false
+            });
+            keep.append(&mut *r.borrow_mut());
+            if keep.capacity() > 4096 && keep.len() < keep.capacity()/8 {
+                keep.shrink_to(4096.max(keep.len()*2));
             }
             *r.borrow_mut() = keep;
         });

@@ -64,6 +64,12 @@ fn finish(builder: isa::Builder, pic: bool) -> Result<Target, TargetError> {
     let mut flags = settings::builder();
     if pic {
         flags
+            .set("opt_level", "speed")
+            .map_err(|e| TargetError::Configuration {
+                triple: builder.triple().to_string(),
+                reason: e.to_string(),
+            })?;
+        flags
             .enable("is_pic")
             .map_err(|e| TargetError::Configuration {
                 triple: builder.triple().to_string(),

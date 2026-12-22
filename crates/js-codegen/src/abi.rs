@@ -34,6 +34,8 @@ pub struct Scratch {
     pub integer_branches: u64,
     pub field_updates: u64,
     pub element_adds: u64,
+    pub field_adds: u64,
+    pub elided_allocations: u64,
 }
 
 pub const UNDEFINED: u32 = u32::MAX;
@@ -56,6 +58,8 @@ pub enum Status {
     Control = 7,
     /// Leave machine code before the VM moves or detaches the charged frame.
     Suspend = 8,
+    /// A speculative numeric operation has not executed yet.
+    Deopt = 9,
 }
 
 #[repr(u32)]
@@ -77,6 +81,9 @@ pub(crate) enum Request {
     BeginLoop,
     EndLoop,
     InlineCall,
+    InlineImport,
+    FieldAdd,
+    Projection,
 }
 
 pub type Helper = unsafe extern "C" fn(*mut c_void, *mut Scratch, u32, u32, u32) -> u32;
@@ -85,6 +92,10 @@ pub type Entry = unsafe extern "C" fn(*mut c_void, *mut Scratch, Helper) -> u32;
 /// An active VM frame. Implementations keep thrown values and fault details
 /// rooted on the host until the entry returns.
 pub trait Host {
+    fn numeric_miss(&mut self, _pc: u32) -> bool {
+        false
+    }
+
     /// Return the entire initialized register file, exclusively accessible
     /// until the next host callback. Callbacks may move the backing storage.
     fn registers(&mut self) -> &mut [Value];
@@ -123,6 +134,10 @@ pub trait Host {
 
     /// Guard the live callable against the body inlined by the compiler.
     /// The generated code has already checked numeric inputs and arity.
+    fn try_import(&mut self, _pc: u32, _slot: u32) -> bool {
+        false
+    }
+
     fn try_inline(&mut self, _pc: u32, _index: u32, _steps: u32) -> bool {
         false
     }
@@ -134,6 +149,10 @@ pub trait Host {
 
     /// Attempt a guarded four-op property update without effects on refusal.
     fn try_update_field(&mut self, _pc: u32) -> bool {
+        false
+    }
+
+    fn project(&mut self, _pc: u32) -> bool {
         false
     }
 
@@ -178,6 +197,7 @@ pub unsafe fn invoke<H: Host>(entry: Entry, host: &mut H, scratch: &mut Scratch)
         6 => Status::Poll,
         7 => Status::Control,
         8 => Status::Suspend,
+        9 => Status::Deopt,
         _ => Status::Fault,
     }
 }
@@ -218,19 +238,37 @@ unsafe extern "C" fn helper<H: Host>(
 
 fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32) -> Status {
     if request == Request::NumericSlow as u32 {
+        if host.numeric_miss(s.pc) {
+            // Generated code charged this PC. Replay it once in the interpreter.
+            s.remaining += 1;
+            return Status::Deopt;
+        }
         s.numeric_slow_paths = s.numeric_slow_paths.saturating_add(1);
         return host.execute(s.pc, &mut s.remaining);
     }
     if request == Request::Execute as u32 {
         return host.execute(s.pc, &mut s.remaining);
     }
-    if request == Request::ElementAdd as u32 {
+    if request == Request::Projection as u32 {
+        if s.remaining < u64::from(a - 1) || !host.project(s.pc) {
+            return Status::NonNumeric;
+        }
+        s.remaining -= u64::from(a - 1);
+        s.pc += a - 1;
+        s.elided_allocations += 1;
+        return Status::Ok;
+    }
+    if request == Request::ElementAdd as u32 || request == Request::FieldAdd as u32 {
         if s.remaining < 2 || !host.try_element_add(s.pc) {
             return Status::NonNumeric;
         }
         s.remaining -= 2;
         s.pc += 2;
-        s.element_adds += 1;
+        if request == Request::ElementAdd as u32 {
+            s.element_adds += 1;
+        } else {
+            s.field_adds += 1;
+        }
         return Status::Ok;
     }
     if request == Request::FieldUpdate as u32 {
@@ -256,18 +294,26 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
         return Status::Ok;
     }
     if request == Request::BeginLoop as u32 {
-        let Some(input) = host.loop_inputs(s.pc) else {
+        let Some(mut input) = host.loop_inputs(s.pc) else {
             return Status::NonNumeric;
         };
-        let trips = u64::from(input.start.abs_diff(input.stop));
-        let cost = trips * js_bytecode::fusion::REDUCTION_LEN as u64;
+        let mut trips = u64::from(input.start.abs_diff(input.stop));
+        let cost = trips * u64::from(b);
         // Always rerun the final four-instruction condition so its register
         // writes and fallthrough PC are exactly those of ordinary execution.
         if trips == 0 || (input.start < input.stop) != (a != 0) || cost + 4 > s.remaining {
             return Status::NonNumeric;
         }
+        // Leave the final extended trip to write the third temporary.
+        if b as usize != js_bytecode::fusion::REDUCTION_LEN {
+            if trips <= 1 {
+                return Status::NonNumeric;
+            }
+            input.stop += if a != 0 { -1 } else { 1 };
+            trips -= 1;
+        }
         s.inputs = input;
-        s.remaining -= cost;
+        s.remaining -= trips * u64::from(b);
         s.loop_iterations += trips;
         return Status::Ok;
     }
@@ -278,8 +324,16 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
             Status::Fault
         };
     }
-    if request == Request::InlineCall as u32 {
-        if s.remaining < u64::from(b) || !host.try_inline(s.pc, a, b) {
+    if request == Request::InlineCall as u32 || request == Request::InlineImport as u32 {
+        if s.remaining < u64::from(b) {
+            return Status::NonNumeric;
+        }
+        let accept = if request == Request::InlineImport as u32 {
+            host.try_import(s.pc, a)
+        } else {
+            host.try_inline(s.pc, a, b)
+        };
+        if !accept {
             return Status::NonNumeric;
         }
         s.remaining -= u64::from(b);

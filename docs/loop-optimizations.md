@@ -41,8 +41,8 @@ workloads in the default interpreter build took up to 2.1% longer.
   and recursive bodies retain ordinary call handling.
 
 The [lowering and guards](cranelift.md#loop-optimizations) apply to both
-native backends. Rebuild AOT objects and hosts against
-[`justscript_runtime_v6`](aot.md#runtime-contract). The serialized bytecode
+native backends. M19 used `justscript_runtime_v6`. Rebuild objects and hosts
+for [runtime v7](aot.md#runtime-contract) when moving to M28. The serialized bytecode
 version remains 20.
 
 ## Measurements

@@ -48,8 +48,9 @@ variants. Only architectures built into Cranelift are available.
 With `js-engine/jit` and `ExecutionMode::Jit`, the general entry path prepares
 the same frame and bindings as the interpreter. The [call path](../crates/js-vm/src/interp/call.rs)
 marks a fresh frame for selection. The [dispatcher](../crates/js-vm/src/interp/dispatch.rs)
-consumes that request before fetching the first opcode. A loop targeting PC zero
-cannot select the frame a second time.
+consumes that request before fetching the first opcode. A loop targeting PC zero preserves the
+original invocation count. A separate back-edge countdown can request
+[on-stack replacement](adaptive-execution.md#tier-transitions) for a running frame.
 
 [The cache](../crates/js-vm/src/jit.rs) belongs to the engine's persistent
 bytecode store. The key is `(CodeId, function_index)`. A new script has a
@@ -60,11 +61,13 @@ no JS values. Shape identity tokens are compared as integers.
 - Script and module entries at index 0 are eager. The default `jit_threshold` is 16
   activations. Values 0 and 1 both select the first activation. An ordinary
   or async call counts immediately. Generator bodies count on first execution.
-  A cold invocation stays interpreted through all its resumptions.
+  Suspendable bodies retain their selected tier across resumptions.
+  An eligible ordinary function can enter native code at a taken back edge.
   Ordinary calls and construction share the same entry for a given body.
   Constructors and module functions use the same threshold. A closure
   that escapes module evaluation keeps its defining bytecode identity.
-- The first hot invocation compiles the selected body independently. A
+- The first hot invocation compiles the selected body or reuses a live
+  artifact for the same immutable bytecode and function index. A
   rejected opcode caches its reason and PC and the whole body runs in the VM
   from the first instruction. Even an interpreted caller can invoke a native
   callee. Invalid bytecode, ISA and code generation errors remain faults.
@@ -96,7 +99,10 @@ operations.
 | `compilation_attempts` | Attempts, including a cached rejection |
 | `native_entries` | Invocations that enter machine code, including calls that throw. Resuming a caller adds no entry. |
 | `interpreted_calls`, `fallbacks` | Entire invocations handled by the interpreter and counts by reason |
-| `numeric_slow_paths` | Non-number probes handled by a single VM operation inside native code |
+| `osr_entries` | Subset of native entries that began in the interpreter |
+| `deoptimizations` | Numeric exits back to the interpreter for this invocation |
+| `shared_code_hits` | Installs of live machine code from another script identity |
+| `numeric_slow_paths` | Non-number probes on the numeric slow path |
 | `property_ic` | Property loads, stores and cache misses by function, described below |
 | `call_ic` | Probes, installations and numeric leaf calls originating in this function. See [call-site counters](#call-site-counters). |
 | `optimizations` | Inlined activations of this body and successful loop optimizations within it. See [loop optimizations](#loop-optimizations). |
@@ -365,10 +371,12 @@ semantics for signed zero.
 At the back edge of a [counted reduction](../crates/js-codegen/src/lower/emit/optimize.rs),
 the first iteration has already run. The [VM](../crates/js-vm/src/interp/native/loops.rs)
 checks live bindings, direction, the exclusive i32 stop and enough steps for
-every remaining iteration plus the exit test. Each iteration costs 13 original
-instructions. The generated loop carries an i32 index and f64 accumulator
+every remaining iteration plus the exit test. The basic reduction costs
+13 instructions per trip. The 15-instruction form can compute an invariant
+numeric operand once and leave the last trip to ordinary code to restore
+its temporary register. The generated loop carries an i32 index and f64 accumulator
 in SSA and performs the original operations in order. It commits both
-locals once and reruns the four-instruction test to restore the exit registers.
+locals once and continues at the four-instruction test.
 
 The [inliner](../crates/js-codegen/src/lower/emit/inline.rs) looks back up to
 16 instructions for a function load or a declared global at a fixed `Call`.
@@ -387,12 +395,14 @@ call dispatch available at the same PC without repeating argument effects.
 | Field | Counted event |
 | --- | --- |
 | `inlined_calls` | Callee activation completed inside the caller |
-| `loop_iterations` | Trip through the scalar reduction after the initial iteration |
+| `loop_iterations` | Trip through the scalar reduction |
 | `integer_branches` | Fused local reads, integer comparison and conditional branch |
 | `field_updates` | Checked integer update with warmed load and store caches for the same writable own slot |
 | `element_adds` | Warm dense integer load followed by checked addition and local store |
+| `field_adds` | Warm own data field followed by checked addition and local store |
+| `elided_allocations` | Immediate literal projections completed without allocating a container |
 
-The last four counters belong to the function containing the sequence.
+The last six counters belong to the function containing the sequence.
 Property cache totals still include the individual fused accesses.
 
 ## Classes and construction
@@ -516,11 +526,11 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
 - `host` owns access to the VM and module graph. The generated code
   receives a helper pointer and [temporary register access](#native-register-access)
   through `Scratch`. Cells and heap objects remain opaque.
-- Runtime v6 uses a C-layout `Scratch` containing `remaining: u64`,
+- Runtime v7 uses a C-layout `Scratch` containing `remaining: u64`,
   `numeric_slow_paths: u64`, `pc: u32`, `predicate: u32`, `result: u32`,
   `register_count: u32`, `registers: *mut Value`, `inputs: LoopInputs`,
-  then four u64 counters in order `loop_iterations`, `integer_branches`,
-  `field_updates` and `element_adds`. The C-layout `LoopInputs` contains
+  then six u64 counters in order `loop_iterations`, `integer_branches`,
+  `field_updates`, `element_adds`, `field_adds` and `elided_allocations`. The C-layout `LoopInputs` contains
   `start: i32`, `stop: i32`, `accumulator: f64` and `operand: f64`. The
   result stays in register `result`. `UINT32_MAX` selects the implicit
   `undefined` result.
@@ -530,6 +540,8 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   dispatcher for a GC poll after a completed literal group. Status `7`
   asks the VM to route a charged `FinallyEnd` or `AbruptJump`. Status `8`
   requests a potentially suspending instruction in the VM dispatcher.
+  Status `9` returns a JIT frame to the interpreter at the current PC
+  before the numeric operation has had any effects.
   Rust helper panics are caught at the C boundary in unwind
   builds. The host retains the original exception and uses `pc + 1` for the
   interpreter's stack convention. The caller routes the outcome before

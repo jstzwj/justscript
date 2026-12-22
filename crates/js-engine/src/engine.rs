@@ -96,6 +96,10 @@ pub type ExecOutcome = ExecutionOutcome;
 
 /// The top-level engine handle.
 pub struct Engine {
+    // Weak to let retirement reclaim the bytecode and source. The runtime
+    // still registers a distinct Script Record on every execution.
+    #[cfg(feature = "jit")]
+    recent_script: std::rc::Weak<js_bytecode::BytecodeModule>,
     config: EngineConfig,
     ctx: RealmContext,
     // Each compiled module and diagnostic owns its source snapshot. Retaining
@@ -122,6 +126,8 @@ impl Engine {
         persistent.borrow_mut().register_realm(ctx.clone());
         js_vm::persistent::track_engine(&persistent);
         Engine {
+            #[cfg(feature = "jit")]
+            recent_script: std::rc::Weak::new(),
             config,
             ctx,
             next_source: std::cell::Cell::new(0),
@@ -215,9 +221,21 @@ impl Engine {
         src: &str,
         kind: ProgramKind,
     ) -> Result<RunResult, EngineError> {
+        let name = name.into();
+        #[cfg(feature="jit")]
+        let cacheable=self.config.mode==ExecutionMode::Jit && kind==ProgramKind::Script && src.len()<=65536;
+        #[cfg(feature="jit")]
+        if cacheable {
+            if let Some(module)=self.recent_script.upgrade().filter(|m|m.source.as_ref().is_some_and(|s|s.name==name && s.src.as_ref()==src)) {
+                let value=self.new_interpreter().run_module_report(module).map_err(EngineError::from)?;
+                return Ok(RunResult{value,mode:self.config.mode});
+            }
+        }
         let compiled = self
             .compile_named(name, src, kind)
             .map_err(EngineError::Compile)?;
+        #[cfg(feature="jit")]
+        if cacheable {self.recent_script=Rc::downgrade(&compiled.bytecode);}
         let value = match self.config.mode {
             #[cfg(not(feature = "jit"))]
             ExecutionMode::Jit => return Err(self.backend_fault(
@@ -1033,8 +1051,27 @@ impl Engine {
                 }
             })
             .collect();
+        // Resolve direct named imports only. A live export can change
+        // during execution, so this supplies hints for guarded codegen.
+        let mut hints = Vec::new();
+        for (caller,m) in graph.modules.iter().enumerate() {
+            for import in &m.metadata.imports {
+                let ImportedName::Name(name)=&import.imported else {continue};
+                let Some(&target)=m.dependencies.get(&import.request) else {continue};
+                let dep=&graph.modules[target];
+                let Some(slot)=dep.metadata.exports.iter().find_map(|e|match e{
+                    ExportEntry::Local{exported,local_slot} if exported==name=>Some(*local_slot),
+                    _=>None,
+                }) else {continue};
+                if let Some((_,id))=dep.compiled.bytecode.module_function_initializers.iter().find(|(local,_)|*local as usize==slot){
+                    hints.push(js_codegen::aot::ImportedFunction{
+                        caller,local:import.local_slot,target,index:*id,
+                    });
+                }
+            }
+        }
         js_codegen::AotCompiler::new(self.aot_target())
-            .compile_bundle(&modules)
+            .compile_linked(&modules,&hints)
             .and_then(js_codegen::ObjectArtifact::finish)
             .map_err(|err| self.compilation_fault(&graph.modules[root].compiled, err))
     }

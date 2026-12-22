@@ -271,6 +271,11 @@ fn linked_script_matches_both_vm_modes() {
                 assert_eq!(total(|o| o.loop_iterations), 9, "{case}: {opt:?}");
                 assert_eq!(total(|o| o.integer_branches), 2);
             }
+            "tier-product" => assert_eq!(total(|o| o.loop_iterations), 5),
+            "tier-ssa" => assert!(total(|o| o.inlined_calls) > 0),
+            "tier-fields" => assert_eq!(total(|o| o.field_adds), 10),
+            "tier-projection" => assert_eq!(total(|o| o.elided_allocations), 2),
+            "tier-escape" => assert_eq!(total(|o| o.elided_allocations), 0),
             "opt-elements" => assert_eq!(total(|o| o.element_adds), 3),
             "opt-hole" => assert_eq!(total(|o| o.element_adds), 2),
             "opt-fields" => assert_eq!(total(|o| o.field_updates), 9),

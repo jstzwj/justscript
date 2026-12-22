@@ -30,6 +30,9 @@ pub struct JitStats {
     pub heat: u64,
     pub compilation_attempts: u64,
     pub native_entries: u64,
+    pub shared_code_hits: u64,
+    pub osr_entries: u64,
+    pub deoptimizations: u64,
     pub interpreted_calls: u64,
     pub fallbacks: Vec<(JitFallback, u64)>,
     /// Non-number operations executed by the VM within native invocations.
@@ -63,6 +66,13 @@ pub(crate) struct JitCache {
     compiler: Option<JitCompiler>,
     indices: FxHashMap<(CodeId, usize), usize>,
     functions: Vec<Function>,
+    // Exact immutable module identity. Neither the bytecode nor executable
+    // is kept alive by the lookup table, including across slot compaction.
+    recent: Vec<(
+        std::rc::Weak<BytecodeModule>,
+        usize,
+        std::rc::Weak<JitModule>,
+    )>,
 }
 
 impl PersistentVmState {
@@ -103,10 +113,11 @@ impl JitCache {
 
     pub(crate) fn select(
         &mut self,
-        module: &BytecodeModule,
+        module: &Rc<BytecodeModule>,
         code: CodeId,
         index: usize,
         threshold: u64,
+        osr: bool,
     ) -> Result<Option<(usize, Rc<JitModule>)>, InterpError> {
         debug_assert!(!code.is_null());
         let slot = *self.indices.entry((code, index)).or_insert_with(|| {
@@ -126,6 +137,9 @@ impl JitCache {
                     heat: 0,
                     compilation_attempts: 0,
                     native_entries: 0,
+                    shared_code_hits: 0,
+                    osr_entries: 0,
+                    deoptimizations: 0,
                     interpreted_calls: 0,
                     fallbacks: Vec::new(),
                     numeric_slow_paths: 0,
@@ -140,19 +154,42 @@ impl JitCache {
             slot
         });
         let f = &mut self.functions[slot];
-        f.stats.calls += 1;
-        // Calls and construction share the body. new.target and this
-        // are properties of the invocation, never of the cached code.
-        f.stats.heat += 1;
-        if index != 0 && f.stats.heat < threshold && f.compiled.is_none() {
-            f.fallback(JitFallback::Cold);
-            return Ok(None);
+        if !osr {
+            f.stats.calls += 1;
+            f.stats.heat += 1;
+            if index != 0 && f.stats.heat < threshold && f.compiled.is_none() {
+                f.fallback(JitFallback::Cold);
+                return Ok(None);
+            }
+        }
+        if f.compiled.is_none() {
+            let cached = self.recent.iter().rev().find_map(|(weak, id, body)| {
+                (*id == index && std::ptr::eq(weak.as_ptr(), Rc::as_ptr(module)))
+                    .then(|| body.upgrade())
+                    .flatten()
+            });
+            if let Some(body) = cached {
+                f.stats.shared_code_hits += 1;
+                f.compiled = Some(Ok(body));
+            }
         }
         if f.compiled.is_none() {
             let compiler = self.compiler.get_or_insert_with(JitCompiler::for_host);
             f.stats.compilation_attempts += 1;
             f.compiled = Some(match compiler.compile_function(module, index) {
-                Ok(executable) => Ok(Rc::new(executable)),
+                Ok(executable) => {
+                    let entry = Rc::new(executable);
+                    if self.recent.len() == 32 {
+                        self.recent
+                            .retain(|(m, _, e)| m.strong_count() > 0 && e.strong_count() > 0);
+                        if self.recent.len() == 32 {
+                            self.recent.remove(0);
+                        }
+                    }
+                    self.recent
+                        .push((Rc::downgrade(module), index, Rc::downgrade(&entry)));
+                    Ok(entry)
+                }
                 Err(JitError::Lowering(err)) => match *err {
                     LowerError::Unsupported { site, opcode } => Err(JitFallback::Unsupported {
                         opcode,
@@ -165,11 +202,24 @@ impl JitCache {
         }
         match f.compiled.as_ref().unwrap() {
             Ok(executable) => {
+                if osr {
+                    // Reclassify this activation. Its prefix ran in the interpreter.
+                    f.stats.interpreted_calls -= 1;
+                    f.stats.osr_entries += 1;
+                    f.stats.fallbacks.retain_mut(|(reason, count)| {
+                        if *reason == JitFallback::Cold {
+                            *count -= 1;
+                        }
+                        *count != 0
+                    });
+                }
                 f.stats.native_entries += 1;
                 Ok(Some((slot, Rc::clone(executable))))
             }
             Err(reason) => {
-                f.fallback(*reason);
+                if !osr {
+                    f.fallback(*reason);
+                }
                 Ok(None)
             }
         }
@@ -200,6 +250,10 @@ impl JitCache {
         stats.heat += 1;
         stats.optimizations.inlined_calls += 1;
         true
+    }
+
+    pub(crate) fn record_deopt(&mut self, slot: usize) {
+        self.functions[slot].stats.deoptimizations += 1;
     }
 
     pub(crate) fn record_leaf(&mut self, slot: usize) {

@@ -85,21 +85,41 @@ pub fn numeric_leaf(module: &BytecodeModule, body: &BytecodeFunction) -> u8 {
     0
 }
 
-/// A counted reduction. The two temporary registers are both overwritten
-/// by the exit test. No other register may be written in the loop.
+/// A simple reduction uses two temporaries. The extended form also
+/// computes an invariant operand and leaves its last iteration to the VM.
 pub const REDUCTION_LEN: usize = 13;
 
-pub fn reduction(code: &[Instruction], head: usize) -> bool {
+pub fn reduction(body: &[Instruction], head: usize) -> bool {
     use Opcode::*;
-    let Some(body) = code.get(head..).and_then(|tail| tail.get(..REDUCTION_LEN)) else {
+    let [i, bound, cmp, branch, acc, operand, tail @ ..] = body else {
         return false;
     };
-    let [i, bound, cmp, branch, acc, operand, op, store, update, _, _, _, back] = body else {
+    let tail = match tail {
+        [rhs, combine, rest @ ..] if body.len() == REDUCTION_LEN + 2 => {
+            // Both parts must be invariant. Exclude writes to the
+            // accumulator register and aliases with the counter.
+            if !matches!(rhs.op, LdaLocal | LdaConst)
+                || (rhs.op == LdaLocal && (rhs.b == i.b || rhs.b == acc.b))
+                || (operand.op == LdaLocal && operand.b == i.b)
+                || rhs.a == acc.a
+                || rhs.a == operand.a
+                || !matches!(combine.op, Add | Sub | Mul | Div)
+                || combine.a != operand.a
+                || combine.b != operand.a
+                || combine.c != rhs.a
+            {
+                return false;
+            }
+            rest
+        }
+        _ => tail,
+    };
+    let [op, store, update, _, _, _, back] = tail else {
         return false;
     };
     if !local_branch(body)
         || branch.op != JumpIfFalse
-        || branch.a as usize != head + REDUCTION_LEN
+        || branch.a as usize != head + body.len()
         || back.op != Jump
         || back.a as usize != head
         || cmp.a != i.a
@@ -123,7 +143,7 @@ pub fn reduction(code: &[Instruction], head: usize) -> bool {
         return false;
     }
     matches!(
-        (local_update(&body[8..]), cmp.op),
+        (local_update(&tail[2..]), cmp.op),
         (Some(true), Lt | Le) | (Some(false), Gt | Ge)
     )
 }
@@ -160,10 +180,52 @@ pub fn element_add(code: &[Instruction]) -> bool {
     let [get, add, store, ..] = code else {
         return false;
     };
-    get.op == GetProp
+    matches!(get.op, GetProp | GetNamedProp)
         && add.op == Add
         && add.c == get.a
         && add.b != get.a
         && store.op == StaLocal
         && store.b == add.a
+}
+
+/// A fresh single-property container is immediately projected back into
+/// its own register. Strict register constraints rule out every escape.
+pub fn projection(module: &BytecodeModule, code: &[Instruction]) -> Option<usize> {
+    use Opcode::*;
+    match code {
+        [new, key, get, ..]
+            if new.op == NewArray
+                && new.c == 1
+                && new.a == new.b
+                && key.op == LdaConst
+                && key.a != new.a
+                && get.op == GetProp
+                && get.a == new.a
+                && get.b == new.a
+                && get.c == key.a
+                && matches!(module.constants.get(key.b).data(), ValueData::Integer(0)) =>
+        {
+            Some(3)
+        }
+        [new, key, load, set, get, ..]
+            if new.op == NewObject
+                && key.op == LdaConst
+                && key.a != new.a
+                && matches!(load.op, LdaLocal | LdaConst)
+                && load.a != new.a
+                && load.a != key.a
+                && set.op == DefineDataProperty
+                && set.a == new.a
+                && set.b == key.a
+                && set.c == load.a
+                && get.op == GetNamedProp
+                && get.a == new.a
+                && get.b == new.a
+                && get.c == key.b
+                && matches!(module.constants.get(key.b).data(),ValueData::String(s) if s.as_str()!="__proto__") =>
+        {
+            Some(5)
+        }
+        _ => None,
+    }
 }
