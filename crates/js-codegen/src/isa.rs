@@ -34,11 +34,20 @@ pub fn host_triple() -> String {
 }
 
 pub fn host_target() -> Result<Target, TargetError> {
+    host_with_speed(false)
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn optimized_host() -> Result<Target, TargetError> {
+    host_with_speed(true)
+}
+
+fn host_with_speed(speed: bool) -> Result<Target, TargetError> {
     let builder = cranelift_native::builder().map_err(|reason| TargetError::Unavailable {
         triple: host_triple(),
         reason: reason.into(),
     })?;
-    finish(builder, false)
+    finish(builder, false, speed)
 }
 
 pub fn named_target(name: &str) -> Result<Target, TargetError> {
@@ -57,18 +66,20 @@ pub fn named_target(name: &str) -> Result<Target, TargetError> {
         reason: e.to_string(),
     })?;
     // AOT references the runtime and read-only data through relocations.
-    finish(builder, true)
+    finish(builder, true, true)
 }
 
-fn finish(builder: isa::Builder, pic: bool) -> Result<Target, TargetError> {
+fn finish(builder: isa::Builder, pic: bool, speed: bool) -> Result<Target, TargetError> {
     let mut flags = settings::builder();
-    if pic {
+    if speed {
         flags
             .set("opt_level", "speed")
             .map_err(|e| TargetError::Configuration {
                 triple: builder.triple().to_string(),
                 reason: e.to_string(),
             })?;
+    }
+    if pic {
         flags
             .enable("is_pic")
             .map_err(|e| TargetError::Configuration {

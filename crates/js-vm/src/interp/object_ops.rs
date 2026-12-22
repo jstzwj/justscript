@@ -2146,6 +2146,13 @@ impl Interpreter {
         match self.prepare_construct(modules, target, args, new_target)? {
             Construction::Complete(value) => self.top().registers[dst as usize] = value,
             Construction::Invoke { target, args, this, new_target } => {
+                #[cfg(feature = "jit")]
+                if !is_super {
+                    if let Some(value) = self.optimized_constructor(&target, &this, &args) {
+                        self.top().registers[dst as usize] = value;
+                        return Ok(());
+                    }
+                }
                 let depth = self.frames.len();
                 self.invoke(modules, target, args, this, true, Some(new_target), dst)?;
                 if self.frames.len() > depth {

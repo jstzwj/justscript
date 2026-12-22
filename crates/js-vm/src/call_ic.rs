@@ -71,6 +71,24 @@ impl CallCache {
         Some(target.slot)
     }
 
+    #[cfg(feature = "jit")]
+    pub fn monomorphic(&self, pc: u32, code: CodeId) -> Option<usize> {
+        let [only] = self.sites.get(&pc)?.as_slice() else {
+            return None;
+        };
+        (only.code == code).then_some(only.index)
+    }
+
+    /// A region checks the live target once per group of inlined calls.
+    #[cfg(feature = "jit")]
+    pub fn installed(&self, pc: u32, code: CodeId, index: usize) -> Option<usize> {
+        self.sites
+            .get(&pc)?
+            .iter()
+            .find(|t| t.code == code && t.index == index)
+            .map(|t| t.slot)
+    }
+
     pub fn probe(&mut self, pc: u32, code: CodeId, index: usize) -> Option<Target> {
         if let Some(t) = self
             .sites

@@ -1,10 +1,13 @@
-# M29 release checks
+# M32 release checks
 
-The [M29 report](reports/m29.json) covers x86-64 Linux. It records the source
+The [M32 report](reports/m32.json) covers x86-64 Linux. It records the source
 digest, Git HEAD, compiler versions, build settings and per-profile results.
-The reference is the [M28 interpreter](reports/m28.json) at
-`68948eb52d7e689918dc2436bbdc81995bfa78da`. The candidate working tree is
-identified by `source_sha256`. M28 used [M19](reports/m19.json).
+The reference is the [M29 interpreter](reports/m29.json) at
+`05d235545170848ba935f2b2f31bc8767b5f7a8f`. The candidate working tree is
+identified by `source_sha256`. The [M30](reports/m30.json) and [M31](reports/m31.json) snapshots
+share the same Git base. Their separate source digests and recorded
+status checksums permit a direct comparison with M32. M29 used [M28](reports/m28.json), which
+used [M19](reports/m19.json).
 The M19 and [M18](reports/m18.json)
 checks used M17 as their reference. Earlier [M17](reports/m17.json),
 [M16](reports/m16.json) and [M15](reports/m15.json) checks used
@@ -25,7 +28,7 @@ running Test262, invoke `scripts/test-modes.py --fib30` separately.
 scripts/check-release.py --quick
 ```
 
-The full check also needs the M28 commit in the local Git history and a complete
+The full check also needs the M29 commit in the local Git history and a complete
 Test262 checkout. To set up an empty checkout location and run it, use
 
 ```bash
@@ -56,9 +59,9 @@ packages.
 | Check | Result |
 | --- | --- |
 | Default workspace | 1,434 passed, 0 failed, 1 ignored |
-| All features | 1,549 passed, 0 failed, 1 ignored |
+| All features | 1,577 passed, 0 failed, 1 ignored |
 | CLI | Default, JIT, AOT and combined builds passed. Verified backend info, file evaluation, inline evaluation, REPL recovery and both IR examples. |
-| JIT | The README example compiled `add` once and entered it twice. String addition used one VM slow path. The calling script entered native code once. Separate default-threshold checks exercised OSR and numeric deoptimization. Classic scripts report stage timings on stderr. |
+| JIT | The README example compiled `add` once and entered it twice. String addition used one VM slow path. The calling script entered native code once. Default-threshold checks exercised OSR, a [guarded array loop](jit-regions.md), a [second-tier branching loop](jit-traces.md), [optimized method calls](jit-functions.md) with shape hits and frame elision, and numeric deoptimization. Classic scripts report stage timings on stderr. |
 | Linked AOT | The Rust host ran after the source file was removed. It returned 42 and preserved exception and budget diagnostics. |
 | Three modes | 202 linked cases matched their expected completion or exception and the final global state in all three modes. |
 
@@ -162,7 +165,7 @@ cases. The three modes agree on the following observations.
 | Calls | Spread arguments preserved iterator order and method receivers. Bound, Proxy and Array subclass constructors produced the expected results. |
 | Lifetime | Generator and async methods retained private state. A method on an escaped instance still reached a captured cell after the linked invocation ended and a later script forced GC. |
 | Abrupt completion | A throwing field initializer skipped the constructor body. An uncaught constructor error preserved its `case.js:2:1` location in all modes. |
-| Property cache | Three field reads at a single site produced one miss, one fill and two hits. Other sites in the same script added five misses. |
+| Property cache | Three field reads at a single site produced one miss, one fill and two hits. The constructor reused the shape transition for `this.x` created during interpreter execution. Other sites added four misses. JIT and AOT each recorded two load hits, one store hit, five misses and one fill. |
 
 The [engine tests](../crates/js-engine/tests/modes.rs) exercise 600 levels
 of inheritance and 400 recursive field initializers. The [JIT suite](../crates/js-engine/tests/jit.rs)
@@ -507,7 +510,7 @@ produces a fault. Use the [object API](aot.md#rust-api) for compilation.
 ## Test262 regression results
 
 The [fixed revision](../test262-revision.txt) is
-`64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`. The table shows M29 results.
+`64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`. The table shows M32 results.
 The interpreter and JIT agreed on every runtime status. The two front-end
 profiles use the parser and early error checker.
 
@@ -522,7 +525,7 @@ profiles use the parser and early error checker.
 
 [The comparison](../scripts/diff-profile.py) keys each row by normalized
 path and variant. Both runtime backends agreed on all 99,565 variants.
-Compared with M28, all statuses across the four runtime profiles
+Compared with M29, M30 and M31, all statuses across the four runtime profiles
 and the two frontend groups were unchanged. Compared with M19,
 42 Symbol variants and both variants of
 `built-ins/String/symbol-string-coercion.js` moved from fail to pass.
@@ -546,10 +549,10 @@ Temporal (764), DateTimeFormat (454) and NumberFormat (408).
 | Runtime profile | Executed variants | Variants entering native code | Native entries | Interpreted calls | Numeric slow paths | OSR entries | Deoptimizations |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Language | 36,122 | 36,086 | 838,186 | 153,285 | 4,231,722 | 0 | 35 |
-| Built-ins | 46,235 | 46,235 | 7,071,534 | 543,140 | 30,504,491 | 14 | 68 |
+| Built-ins | 46,235 | 46,235 | 7,071,534 | 543,140 | 30,140,765 | 14 | 68 |
 | Annex B | 1,277 | 1,277 | 32,428 | 2,948 | 73,524 | 0 | 0 |
 | Intl402 | 6,332 | 6,332 | 109,556 | 48,930 | 1,325,276 | 0 | 0 |
-| Total | 89,966 | 89,930 | 8,051,704 | 748,303 | 36,135,013 | 14 | 103 |
+| Total | 89,966 | 89,930 | 8,051,704 | 748,303 | 35,771,287 | 14 | 103 |
 
 With the default threshold of 16, 89,930 of the 89,966 executed
 variants entered native code at least once, including harness scripts.
@@ -561,13 +564,13 @@ module graph measure AOT coverage separately.
 
 | Runtime profile | Variants with a hit | Load hits | Store hits | Dense hits | Misses | Fills |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Language | 171 | 527,145 | 14 | 526,819 | 3,048,459 | 9,549 |
-| Built-ins | 1,126 | 6,139,457 | 55,190 | 5,229,581 | 39,167,498 | 16,240 |
+| Language | 232 | 533,683 | 229 | 533,357 | 2,919,230 | 9,631 |
+| Built-ins | 1,282 | 6,645,805 | 61,026 | 5,737,173 | 38,614,180 | 17,410 |
 | Annex B | 6 | 190 | 0 | 0 | 202,852 | 176 |
 | Intl402 | 756 | 113,864 | 0 | 4,902 | 2,015,174 | 2,120 |
-| Total | 2,059 | 6,780,656 | 55,204 | 5,761,302 | 44,433,983 | 28,085 |
+| Total | 2,276 | 7,293,542 | 61,255 | 6,275,432 | 43,751,436 | 29,337 |
 
-The combined hit count was 6,835,860 (13.3% of probes).
+The combined hit count was 7,354,797 (14.4% of probes).
 Dense hits are included in load and store totals. Cold sites, accessors
 and inherited properties can all contribute misses.
 
@@ -575,13 +578,13 @@ and inherited properties can all contribute misses.
 
 | Runtime profile | Variants with a hit | Hits | Misses | Fills | Compact numeric calls |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Language | 12 | 1,296 | 11,355 | 50 | 0 |
-| Built-ins | 1,484 | 614,575 | 13,171 | 5,210 | 0 |
+| Language | 12 | 1,290 | 11,356 | 50 | 0 |
+| Built-ins | 1,484 | 616,551 | 14,709 | 5,210 | 0 |
 | Annex B | 2 | 29,862 | 527 | 6 | 0 |
 | Intl402 | 640 | 46,126 | 1,456 | 1,264 | 0 |
-| Total | 2,138 | 691,859 | 26,509 | 6,530 | 0 |
+| Total | 2,138 | 693,829 | 28,048 | 6,530 | 0 |
 
-The JIT used cached targets 698,389 times, including the first invocation
+The JIT used cached targets 700,359 times, including the first invocation
 of each newly installed target. Fills are a subset of misses. Calls excluded
 before probing are absent from this table. [Call-site counters](cranelift.md#call-site-counters)
 describe how inlined calls contribute to these totals.
@@ -596,7 +599,8 @@ describe how inlined calls contribute to these totals.
 | Intl402 | 0 | 0 | 4,436 | 0 | 0 | 0 | 0 |
 | Total | 0 | 0 | 256,759 | 0 | 0 | 0 | 1 |
 
-The default JIT threshold of 16 produced 698,389 direct transfers
+The default JIT threshold of 16 produced 700,359 direct transfers
 and 0 inlined calls through the cache. See the [loop and call
 measurements](loop-optimizations.md) for longer loops that repeatedly
 exercise the guarded paths. Counts include harness code.
+The Test262 worker does not collect the separate [loop](jit-traces.md) or [function](jit-functions.md) tier counters.

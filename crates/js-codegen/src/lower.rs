@@ -305,7 +305,7 @@ pub fn lower_function(
     isa: &dyn TargetIsa,
 ) -> Result<LoweredFunction, LowerError> {
     verify(module)?;
-    lower_verified(module, index, isa, &[])
+    lower_verified(module, index, isa, &[], None)
 }
 
 #[derive(Clone, Copy)]
@@ -330,6 +330,7 @@ pub(crate) fn lower_verified(
     index: usize,
     isa: &dyn TargetIsa,
     imports: &[Imported<'_>],
+    regions: Option<&mut Vec<crate::region::Region>>,
 ) -> Result<LoweredFunction, LowerError> {
     let func = function(module, index).ok_or(LowerError::MissingFunction(index))?;
     for (pc, ins) in func.code.iter().enumerate() {
@@ -340,7 +341,7 @@ pub(crate) fn lower_verified(
             });
         }
     }
-    let ir = emit::translate(module, func, index, isa, imports);
+    let ir = emit::translate(module, func, index, isa, imports, regions);
     verify_function(&ir, isa).map_err(|errors| LowerError::InvalidIr {
         site: site(module, index, None),
         message: errors.to_string(),

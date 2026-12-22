@@ -313,3 +313,149 @@ fn timed_scripts_keep_cache_and_identity() {
     assert_eq!(hits.len(), 2);
     assert!(hits.iter().all(|f| f.compilation_time.is_zero()));
 }
+
+#[test]
+fn jit_regions_preserve_numeric_order_bounds_and_widening() {
+    let stats = run(r#"
+        function weighted(n,a,b){let s=0,i=0;for(;i<n;i++)s+=i*a+b;return [i,s]}
+        function reverse(n,a){let s=0;for(let i=n;i>=1;i--)s+=i*a;return s}
+        function twice(n){let s=1;for(let i=0;i<n;i++)s=s+s;return s}
+        function alias(n){let s=0;for(let i=0;i<n;i++)n=n-1;return n}
+        function shared(n){let s=1;let read=()=>s;for(let i=0;i<n;i++)s=s+s;return read()}
+        let t=weighted(100,0.1,0.3),expected=0;
+        for(let i=0;i<100;i++)expected+=i*0.1+0.3;
+        t[0]===100 && t[1]===expected && weighted(0,2,3)[1]===0 &&
+        reverse(100,2)===10100 && twice(40)===1099511627776 &&
+        alias(100)===50 && shared(20)===1048576
+    "#);
+    for (name, n) in [
+        ("weighted", 99),
+        ("reverse", 99),
+        ("twice", 39),
+        ("alias", 0),
+        ("shared", 0),
+    ] {
+        assert_eq!(named(&stats, name).region_iterations, n, "{name}");
+    }
+}
+
+#[test]
+fn jit_regions_snapshot_dense_numbers_but_reject_holes_and_coercion() {
+    let stats = run(r#"
+        function sum(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}
+        let a=[0,1,2,3], hits=0;
+        let ok=sum(a,100)===150;
+        a[1]=0.5;
+        ok=ok&&sum(a,100)===137.5;
+        let proto=Object.create(Array.prototype);
+        Object.defineProperty(proto,1,{get(){hits++;return 1}});
+        let hole=[0,,2,3];Object.setPrototypeOf(hole,proto);
+        a[0]={valueOf(){hits++;a[1]=1;return 0}};
+        ok&&sum(hole,100)===150&&sum(a,100)===150&&hits===50&&
+        Number.isNaN(sum([0,1],100))
+    "#);
+    let sum = named(&stats, "sum");
+    assert_eq!((sum.region_entries, sum.region_iterations), (2, 198));
+}
+
+#[test]
+fn jit_regions_revalidate_method_identity_and_receiver_each_time() {
+    let stats = run(r#"
+        class C{x=2;get(){return this.x}}
+        function read(o,n){let s=0;for(let i=0;i<n;i++)s+=o.get();return s}
+        let o=new C(), p=new C(), hits=0, saved=C.prototype.get;
+        let ok=read(o,200)===400;
+        o.x=3;
+        ok=ok&&read(o,200)===600;
+        o.get=saved.bind(p);
+        ok=ok&&read(o,40)===80;
+        delete o.get;
+        C.prototype.get=new Proxy(saved,{apply(){hits++;return 4}});
+        ok=ok&&read(o,40)===160 && hits===40;
+        C.prototype.get=saved;
+        Object.defineProperty(o,"x",{get(){hits++;return 5}});
+        ok=ok&&read(o,40)===200&&hits===80;
+        Object.defineProperty(p,"get",{get(){hits++;return saved}});
+        ok && read(p,40)===80 && hits===120
+    "#);
+    let read = named(&stats, "read");
+    assert!(
+        read.region_entries > 2 && read.region_iterations > 320 && read.region_iterations < 400,
+        "{read:?}"
+    );
+    let get = named(&stats, "get");
+    assert_eq!(get.calls, 520);
+    assert_eq!(get.optimizations.inlined_calls, read.region_iterations);
+    assert_eq!(
+        get.calls,
+        get.native_entries + get.optimizations.inlined_calls
+    );
+}
+
+#[test]
+fn jit_regions_guard_global_leaf_calls_and_replay_effects_once() {
+    let stats = run(r#"
+        function add(a,b){return a+b}
+        function fold(n){let s=0;for(let i=0;i<n;i++)s=add(s,i);return s}
+        let ok=fold(200)===19900,hits=0,saved=add;
+        add=function(a,b){hits++;if(b===17)add=saved;return a-b};
+        ok=ok&&fold(40)===474&&hits===18;
+        add=saved.bind(null,1);
+        ok=ok&&fold(40)===40;
+        add=new Proxy(saved,{apply(f,t,args){hits++;return args[0]+2}});
+        ok&&fold(40)===80&&hits===58
+    "#);
+    let fold = named(&stats, "fold");
+    assert!(
+        fold.region_entries > 1 && fold.region_iterations > 160,
+        "{fold:?}"
+    );
+}
+
+#[test]
+fn jit_regions_only_commit_writable_own_fields() {
+    let stats = run(r#"
+        function bump(o,n){for(let i=0;i<n;i++)o.x=o.x+1;return o.x}
+        function read(o,n){let sum=0;for(let i=0;i<n;i++)sum+=o.x;return sum}
+        let o={x:2147483640}, a={x:0.5}, hits=0, writes=0;
+        let b={get x(){hits++;return 3},set x(v){writes+=v}};
+        let p=new Proxy(a,{get(t,k){hits++;return t[k]}});
+        bump(o,80)===2147483720 && o.x===2147483720 && read(a,100)===50 &&
+        bump(b,40)===3 && hits===41 && writes===160 &&
+        bump(Object.freeze({x:7}),60)===7 && read(p,40)===20 && hits===81
+    "#);
+    assert_eq!(named(&stats, "read").region_iterations, 99);
+    assert_eq!(named(&stats, "bump").region_iterations, 79);
+}
+
+#[test]
+fn jit_region_inputs_have_disjoint_snapshot_slots() {
+    let stats = run(r#"
+        function scaled(a,x,n){let s=0;for(let i=0;i<n;i++)s+=x*a[i&3];return s}
+        function pair(a,b,n){let s=0;for(let i=0;i<n;i++)s+=a[i&3]+b[i&1];return s}
+        function full(a,b,n){let s=0;for(let i=0;i<n;i++)s+=a[i&7]+b[i&7];return s}
+        function large(a,b,n){let s=0;for(let i=0;i<n;i++)s+=a[i&15]+b[i&1];return s}
+        let a=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16], b=[8,7,6,5,4,3,2,1];
+        scaled(a,2,100)===500 && pair(a,b,100)===1000 &&
+        full(a,b,80)===720 && large(a,b,80)===1280
+    "#);
+    for name in ["scaled", "pair", "full"] {
+        assert_eq!(named(&stats, name).region_entries, 1, "{name}");
+    }
+    assert_eq!(named(&stats, "large").region_iterations, 0);
+}
+
+#[test]
+fn native_named_reads_preserve_reentry_and_lexical_errors() {
+    let stats = run(r#"
+        function read(o){return o.x}
+        function capture(o){return ()=>o.x}
+        function early(){try{return obj.x}catch(e){return e instanceof ReferenceError}let obj}
+        function constant(){'use strict';const a=1;try{a=2}catch(e){return e instanceof TypeError}}
+        let hits=0, obj={get x(){if(++hits===2)throw 17;return read({x:hits})}};
+        let f=capture(obj), ok=read(obj)===1;
+        try{f();ok=false}catch(e){ok=ok&&e===17}
+        ok&&f()===3&&hits===3&&early()&&constant()
+    "#);
+    assert_eq!(named(&stats, "read").native_entries, 3);
+}

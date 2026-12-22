@@ -327,8 +327,29 @@ impl Properties {
     pub fn shape_transition_child(&self, key: &str) -> Option<Gc<ShapeRef>> {
         match &self.inner {
             PropInner::Shape { shape, .. } => transition_child(shape, key),
+            PropInner::Small(list) if list.is_empty() => transition_child(&root_shape(), key),
             _ => None,
         }
+    }
+
+    /// Install a sequence of default fields on an empty receiver. Validate
+    /// the entire existing shape path before exposing any part of the write.
+    /// Callers must check extensibility and inherited descriptors first.
+    pub fn install_initial_fields(&mut self, fields: &[(&str, &Value)]) -> bool {
+        if fields.is_empty() || !matches!(&self.inner, PropInner::Small(list) if list.is_empty()) {
+            return false;
+        }
+        let mut shape = root_shape();
+        for &(key, _) in fields {
+            let Some(next) = transition_child(&shape, key) else { return false };
+            shape = next;
+        }
+        if shape.borrow().entries.len() != fields.len() {
+            return false;
+        }
+        let slots = fields.iter().map(|(_, v)| PropertyDescriptor::data((*v).clone())).collect();
+        self.inner = PropInner::Shape { shape, slots };
+        true
     }
 
     /// StoreIC transition 命中（二）：换 shape + 追加槽位。槽位数与
@@ -349,6 +370,13 @@ impl Properties {
                     value,
                     attr: Attribute::writable(),
                 });
+                true
+            }
+            PropInner::Small(list) if list.is_empty() && child.borrow().entries.len() == 1 => {
+                self.inner = PropInner::Shape {
+                    shape: child,
+                    slots: vec![PropertyDescriptor::data(value)],
+                };
                 true
             }
             _ => false,

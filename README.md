@@ -100,6 +100,18 @@ Numeric operations can read and write VM registers directly. The VM handles a fa
 Repeated failures at one site can return the current JIT frame to the
 interpreter with its remaining step budget.
 
+A [second JIT tier](docs/jit-traces.md) specializes numeric loops with
+branches and indexed array accesses. It uses observed input types, carries
+values across basic blocks and can resume the interpreter at the first
+uncommitted iteration. Inspect `trace_iterations`, `trace_deopts` and
+`trace_widenings` with `--jit-stats`.
+
+The [optimizing function compiler](docs/jit-functions.md) also handles
+hot functions with branches, object fields and calls. It can inline
+a method when a call site repeatedly selects the same code and skip
+allocating a VM frame. Inspect `function_entries`, `function_inlines`,
+`frame_elisions` and `shape_hits` with `--jit-stats`.
+
 With `--mode jit`, `run`, `eval` and `repl` try to compile each script entry
 immediately. The default call threshold is 16. Eligible long loops can
 switch from the interpreter to native code during the first call.
@@ -370,7 +382,17 @@ scripts/bench-repl.py --counts 1000 8000
 The [benchmark](scripts/bench-backends.py) checks each result and measures
 end-to-end CLI latency in interpreter and first-call JIT modes. Pass
 `--baseline /path/to/previous/justscript` to interleave two builds.
-See [M29 regression checks and profiles](docs/performance-regressions.md),
+For warmed JIT throughput, compare two release builds with
+`scripts/bench-regions.py --baseline /path/to/m29/justscript --node node`.
+The optional Node.js run uses the same scripts and correctness checks.
+For the ten V8 v7 workloads, run
+`scripts/bench-traces.py --cli target/release/justscript --require-traces`
+and `scripts/bench-traces.py --node node`. Add `--group loops` to measure
+branching, indexed reads and stores separately.
+See [M32 function and method measurements](docs/jit-functions.md),
+[M31 adaptive JIT measurements](docs/jit-traces.md),
+[M30 guarded JIT loops](docs/jit-regions.md),
+[M29 regression checks and profiles](docs/performance-regressions.md),
 [M20–M28 adaptive execution and release measurements](docs/adaptive-execution.md),
 [M19 loops and inlining](docs/loop-optimizations.md),
 [M18 function calls](docs/native-calls.md), [M17 native register access](docs/native-registers.md) and

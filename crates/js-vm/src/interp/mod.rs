@@ -470,6 +470,8 @@ const MAX_FRAMES: usize = 2000;
 
 #[cfg(feature = "native")]
 mod native;
+#[cfg(feature = "jit")]
+pub(crate) use native::ordinary_target;
 mod operators;
 mod dispatch;
 mod fusion;

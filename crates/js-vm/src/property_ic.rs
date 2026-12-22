@@ -14,7 +14,7 @@ pub struct PropertyIcStats {
     pub store_hits: u64,
     /// Subset of load_hits and store_hits served by dense elements.
     pub dense_hits: u64,
-    /// Probes delegated to the VM, including the first access at each site.
+    /// Uncached probes, including direct length reads and VM fallbacks.
     pub misses: u64,
     /// Cacheable layouts installed, including the dense array guard.
     pub fills: u64,
@@ -69,8 +69,8 @@ const MAX_KEY_BYTES: usize = 128;
 enum Hit {
     Load(u16, Value),
     Store,
-    // An uncached prototype lookup can still avoid VM reentry.
-    Inherited(u16, Value),
+    // An uncached descriptor lookup can still avoid VM reentry.
+    Uncached(u16, Value),
 }
 
 impl PropertyCache {
@@ -81,7 +81,7 @@ impl PropertyCache {
                 self.stats.load_hits += 1;
             }
             Some(Hit::Store) => self.stats.store_hits += 1,
-            Some(Hit::Inherited(dst, value)) => {
+            Some(Hit::Uncached(dst, value)) => {
                 frame.registers[dst as usize] = value;
                 self.stats.misses += 1;
             }
@@ -113,8 +113,15 @@ impl PropertyCache {
         };
         let object = handle.borrow();
         if object.is_exotic_array() {
-            if object.cold.is_some() || object.non_extensible() {
+            if !object.dense_for_ic() {
                 return None;
+            }
+            if !store && matches!(key.data(), ValueData::String(s) if s.as_str()=="length") {
+                let PropertyDescriptor::Data { value, .. } = object.properties.get("length")?
+                else {
+                    return None;
+                };
+                return Some(Hit::Uncached(ins.a, value.clone()));
             }
             let index = key_as_array_index(key)?;
             let element = object.elements.as_ref()?.get(index)?;
@@ -139,10 +146,15 @@ impl PropertyCache {
         if !object.plain_for_ic() {
             return None;
         }
-        let shape = object.shape_addr()?;
         let ValueData::String(name) = key.data() else {
             return None;
         };
+        let shape = object.shape_addr();
+        if store && shape.is_none() && object.properties.is_empty() {
+            drop(object);
+            return transition(handle, name.as_str(), &regs[ins.c as usize]);
+        }
+        let shape = shape?;
         let site = self.sites.entry(pc).or_default();
         let named = matches!(ins.op, GetNamedProp | SetNamedProp | SetNamedPropStrict);
         let computed_key = (!named).then(|| name.as_str());
@@ -155,6 +167,10 @@ impl PropertyCache {
                     && !computed_key.is_some_and(|s| s.len() > MAX_KEY_BYTES)
                 {
                     let Some(slot) = object.properties.shape_key_slot(name.as_str()) else {
+                        if store {
+                            drop(object);
+                            return transition(handle, name.as_str(), &regs[ins.c as usize]);
+                        }
                         // Check both objects on every read. The receiver's
                         // shape only proves absence on the receiver.
                         if ins.op != GetNamedProp {
@@ -172,7 +188,7 @@ impl PropertyCache {
                         else {
                             return None;
                         };
-                        return Some(Hit::Inherited(ins.a, value.clone()));
+                        return Some(Hit::Uncached(ins.a, value.clone()));
                     };
                     site.recent = site.shapes.len();
                     site.shapes.push(OwnSlot {
@@ -298,11 +314,7 @@ impl PropertyCache {
         let dense = get.op == Opcode::GetProp;
         let mut key_writes = None;
         let value = if dense {
-            if !site.dense
-                || !object.is_exotic_array()
-                || object.cold.is_some()
-                || object.non_extensible()
-            {
+            if !site.dense || !object.dense_for_ic() {
                 return None;
             }
             let index = if indexed {
@@ -362,4 +374,40 @@ impl PropertyCache {
         self.stats.load_hits += 1;
         Some(())
     }
+}
+
+// Reuse only an existing, exact shape transition. A shape proves absence
+// on the receiver, never on its prototypes. Recheck a bounded live chain
+// before adding a new own data slot. A proxy, setter or frozen property
+// delegates to OrdinarySet before any modification.
+fn transition(handle: &js_runtime::object::JsObject, key: &str, value: &Value) -> Option<Hit> {
+    let object = handle.borrow();
+    let child = object.properties.shape_transition_child(key)?;
+    allow_new_field(&object, key)?;
+    drop(object);
+    handle
+        .borrow_mut()
+        .properties
+        .shape_transition_store(child, value.clone())
+        .then_some(Hit::Store)
+}
+
+pub(crate) fn allow_new_field(object: &js_runtime::object::ObjectData, key: &str) -> Option<()> {
+    let mut next = object.proto.clone();
+    for _ in 0..4 {
+        let Some(proto) = next.take() else { break };
+        let ValueData::Object(parent) = proto.data() else {
+            return None;
+        };
+        let parent = parent.borrow();
+        if !parent.plain_for_ic() {
+            return None;
+        }
+        match parent.properties.get(key) {
+            None => next = parent.proto.clone(),
+            Some(PropertyDescriptor::Data { attr, .. }) if attr.writable => break,
+            _ => return None,
+        }
+    }
+    next.is_none().then_some(())
 }

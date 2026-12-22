@@ -72,7 +72,11 @@ fn verified_clif_for_real_compiler_output() {
         assert_eq!(result.index, index);
         verify_function(&result.ir, target.as_ref()).unwrap();
         // The printer omits the type suffix for locally defined operands.
-        let ir = result.ir.display().to_string().replace("fcmp.f64 ", "fcmp ");
+        let ir = result
+            .ir
+            .display()
+            .to_string()
+            .replace("fcmp.f64 ", "fcmp ");
         for pattern in patterns {
             assert!(ir.contains(pattern), "missing {pattern} in {text}");
         }
@@ -213,4 +217,37 @@ fn direct_constant_operands_need_no_numeric_probe() {
     let ir = lowered.ir.display().to_string();
     assert!(ir.contains("fadd"), "{ir}");
     assert!(!ir.contains("call_indirect"), "{ir}");
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_region_has_a_call_free_back_edge_and_preserves_the_slow_path() {
+    use cranelift_codegen::ir::Opcode as Ir;
+    let compiler = js_codegen::JitCompiler::for_host();
+    for (source,index) in [
+        ("function f(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i&7];return s}",1),
+        ("function add(a,b){return a+b}function f(n){let s=0;for(let i=0;i<n;i++)s=add(s,i);return s}",2),
+        ("function f(o,n){let s=0;for(let i=0;i<n;i++)s+=o.get();return s}",1),
+        ("function f(o,n){for(let i=0;i<n;i++)o.x=o.x+1;return o.x}",1),
+    ]{
+        let m=compile(source);
+        let f=compiler.lower(&m,index).unwrap().ir;
+        let mut loops=0;
+        let mut slow=false;
+        for block in f.layout.blocks(){
+            let end=f.layout.last_inst(block).unwrap();
+            let back=f.dfg.insts[end].branch_destination(&f.dfg.jump_tables).iter()
+                .any(|dest|dest.block(&f.dfg.value_lists)==block);
+            let ops=f.layout.block_insts(block).map(|i|f.dfg.insts[i].opcode()).collect::<Vec<_>>();
+            if back {
+                loops+=1;
+                assert!(ops.contains(&Ir::Fadd),"{source}");
+                assert!(!ops.iter().any(|op|op.is_call()),"{source}");
+            } else {
+                slow|=ops.contains(&Ir::CallIndirect);
+            }
+        }
+        assert_eq!(loops,1,"{source}");
+        assert!(slow);
+    }
 }

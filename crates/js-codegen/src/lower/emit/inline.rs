@@ -39,7 +39,7 @@ fn producers(code: &[Instruction], pc: usize) -> Option<[Option<Instruction>; 2]
     Some([Some(load), other])
 }
 
-fn target_index(module: &BytecodeModule, load: Instruction) -> Option<u32> {
+pub(super) fn target_index(module: &BytecodeModule, load: Instruction) -> Option<u32> {
     match load.op {
         Opcode::LdaFunction => Some(u32::from(load.b)),
         Opcode::GetGlobal | Opcode::GetGlobalObject => {
@@ -169,9 +169,7 @@ impl Emitter<'_> {
         steps: u8,
         imported: Option<u32>,
     ) {
-        use Opcode::*;
         let call = self.code[pc];
-        let body = &module.functions[index as usize - 1];
         let miss = self.b.create_block();
         let base = self.registers();
         let mut args = Vec::with_capacity(usize::from(call.c));
@@ -197,6 +195,22 @@ impl Emitter<'_> {
 
         // Only scalar SSA values cross the guard. numeric_leaf verifies
         // every read, including aliases. The helper may move the caller.
+        let value = self.numeric_leaf(module, index, steps, &args);
+        let base = self.registers();
+        let next = self.block(pc + 1);
+        self.write_number(base, call.a, value, next);
+        self.b.switch_to_block(miss);
+    }
+
+    pub(super) fn numeric_leaf(
+        &mut self,
+        module: &BytecodeModule,
+        index: u32,
+        steps: u8,
+        args: &[Value],
+    ) -> Value {
+        use Opcode::*;
+        let body = &module.functions[index as usize - 1];
         let mut regs = [None; LEAF_REGISTERS];
         // Local value numbering inside a proven pure SSA region. Preserve
         // operand order and literal bits, especially signed zero.
@@ -232,13 +246,7 @@ impl Emitter<'_> {
                         v
                     }
                 }
-                Return => {
-                    let base = self.registers();
-                    let next = self.block(pc + 1);
-                    self.write_number(base, call.a, regs[dst].unwrap(), next);
-                    self.b.switch_to_block(miss);
-                    return;
-                }
+                Return => return regs[dst].unwrap(),
                 _ => unreachable!("unverified inline opcode"),
             };
             regs[dst] = Some(value);

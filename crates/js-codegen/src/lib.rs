@@ -11,6 +11,10 @@ pub mod isa;
 pub mod jit;
 #[cfg(feature = "ir")]
 pub mod lower;
+#[cfg(feature = "ir")]
+pub mod region;
+#[cfg(feature = "ir")]
+pub mod trace;
 
 #[cfg(feature = "aot")]
 pub use aot::{AotCompiler, AotError, ObjectArtifact};

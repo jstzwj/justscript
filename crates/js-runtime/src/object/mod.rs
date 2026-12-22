@@ -512,6 +512,18 @@ impl ObjectData {
             && !self.non_extensible()
     }
 
+    /// A constructed Array may also carry constructor identities. These
+    /// do not intercept element reads or writes. Only use an existing,
+    /// non-hole dense slot, whose descriptor has default data attributes.
+    pub fn dense_for_ic(&self) -> bool {
+        self.is_exotic_array() && !self.non_extensible()
+            && self.cold.as_ref().is_none_or(|extra| {
+                extra.proxy.is_none() && extra.arguments.is_none()
+                    && extra.typed_array.is_none() && extra.module_namespace.is_none()
+                    && extra.deferred_module.is_none()
+            })
+    }
+
     pub fn weak_ref_brand(&self) -> bool {
         self.flags.0 & ObjectFlags::WEAK_REF_BRAND != 0
     }

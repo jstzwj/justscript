@@ -160,9 +160,14 @@ impl AotCompiler {
         }
         for (i, entry) in modules.iter().enumerate() {
             for index in 0..=entry.bytecode.functions.len() {
-                let func =
-                    crate::lower::lower_verified(entry.bytecode, index, isa.as_ref(), &targets[i])
-                        .map_err(|e| AotError::Lowering(Box::new(e)))?;
+                let func = crate::lower::lower_verified(
+                    entry.bytecode,
+                    index,
+                    isa.as_ref(),
+                    &targets[i],
+                    None,
+                )
+                .map_err(|e| AotError::Lowering(Box::new(e)))?;
                 define(bases[i] + index, func)?;
             }
         }

@@ -79,6 +79,16 @@ no JS values. Shape identity tokens are compared as integers.
   entry. A callback can compile or invoke more functions in the same cache.
   Executable pages are released when the last owner drops. There is no
   eviction policy yet.
+- A [second tier](jit-traces.md) samples eligible loop headers and may
+  compile a separate optimized control-flow graph. Its feedback, code
+  and bailout counters belong to the individual function in the engine.
+  The baseline remains available on every entry. Each optimized loop
+  runs synchronously with no calls or GC points in its machine code.
+- The [function compiler](jit-functions.md) uses the live call cache to
+  embed short callees and uses shape guards for property access. It can
+  also compile indexed arguments inside larger loops. During each such
+  invocation, the cache stays borrowed and helpers cannot reenter JS.
+  A failed guard discards staged writes and resumes ordinary lowering.
 - Ordinary returns deliver a value to the caller's destination. The
   `complete_return` path also handles callback slots, construction, async
   completion and top-level job draining. Errors propagate through the normal
@@ -96,12 +106,21 @@ operations.
 | Rust field | Meaning |
 | --- | --- |
 | `calls`, `heat` | Observed activations and those eligible for compilation |
-| `compilation_attempts` | Attempts, including a cached rejection |
-| `compilation_time` | Wall time spent creating the compiler and compiling this body, excluding reuse |
+| `compilation_attempts` | First-tier attempts, including a cached rejection |
+| `compilation_time` | Wall time spent creating the compiler and compiling both tiers, excluding reuse |
 | `native_entries` | Invocations that enter machine code, including calls that throw. Resuming a caller adds no entry. |
 | `interpreted_calls`, `fallbacks` | Entire invocations handled by the interpreter and counts by reason |
 | `osr_entries` | Subset of native entries that began in the interpreter |
-| `deoptimizations` | Numeric exits back to the interpreter for this invocation |
+| `deoptimizations` | Exits back to the interpreter after a failed speculation in either JIT tier |
+| `type_samples` | Eligible numeric observations at loop headers |
+| `trace_compilations`, `trace_compile_failures` | Successful and failed numeric loop compilations |
+| `trace_entries`, `trace_iterations` | Calls to specialized code and full trips committed there |
+| `trace_deopts`, `trace_widenings` | Subset of deoptimizations from the second tier and those invalidating an integer specialization |
+| `function_compilations`, `function_compile_failures` | Installed whole functions and compiler errors for functions or argument expressions |
+| `function_entries`, `function_bailouts` | Completed optimized calls and unsuccessful attempts that leave the ordinary entry intact |
+| `function_inlines`, `frame_elisions` | Nested calls folded into this body and entries that avoid creating this function’s VM frame |
+| `shape_hits` | Own data reads from a learned slot on a successful optimized execution |
+| `argument_compilations`, `argument_entries`, `argument_bailouts` | Installed loop argument expressions, successful runs and guard failures |
 | `shared_code_hits` | Installs of live machine code from another script identity |
 | `numeric_slow_paths` | Non-number probes on the numeric slow path |
 | `property_ic` | Property loads, stores and cache misses by function, described below |
@@ -110,12 +129,12 @@ operations.
 
 ## Property inline caches
 
-Both backends emit a property helper request at each eligible bytecode PC.
+First-tier JIT and AOT emit a property helper request at each eligible bytecode PC.
 The [helper](../crates/js-codegen/src/abi.rs) probes the
 [inline cache](../crates/js-vm/src/property_ic.rs) before invoking the
 ordinary VM opcode. A successful probe reads the current slot or writes
-through the GC barrier. A miss uses the uncached prototype check below
-or executes the original VM opcode. Each path charges the same step.
+through the GC barrier. A miss uses an uncached prototype or array length
+check or executes the original VM opcode. Each path charges the same step.
 The interpreter keeps its existing property paths.
 
 JIT feedback belongs to a single engine, script `CodeId`, function index
@@ -131,11 +150,19 @@ invocation. An object file contains no cache state or process addresses.
   rooted and non-moving. Entries retain only its integer identity, the slot
   and any computed name. The probe checks the receiver, shape and descriptor
   again on every access. Stores require a writable data descriptor.
+- **New fields.** An existing shape transition for the exact key can
+  create a default data slot, including the first slot of an empty object.
+  Before writing, the helper checks absence on the receiver and inspects
+  up to four live prototypes. A setter, non-writable inherited descriptor,
+  unsupported prototype or longer unresolved walk requires VM dispatch.
+  A successful transition contributes one store hit.
 - **Dense arrays.** Each site can also cache the dense element path. Every
   use checks the current array, canonical index, bounds and hole marker.
   Indices can vary between hits. Array length changes, holes, sparse storage
   and accesses such as `a["01"]` use VM semantics. The cache never saves
-  an element pointer.
+  an element pointer. Constructor history on a real array is compatible
+  with these checks. A direct read of its own length data descriptor
+  counts as an uncached lookup. Length writes still use the VM.
 - **Inherited data.** On a static named read, a receiver shape can prove
   the key is absent. The helper can then read a data descriptor directly
   on the immediate prototype. It checks both objects and reads the current
@@ -149,9 +176,9 @@ invocation. An object file contains no cache state or process addresses.
 
 | CLI or linked host counter | Meaning |
 | --- | --- |
-| `ic_load_hits`, `ic_store_hits` | Loads and stores completed without running the generic opcode |
+| `ic_load_hits`, `ic_store_hits` | Cached slot, dense element and shape transition hits |
 | `ic_dense_hits` | Subset of those hits served by dense array elements |
-| `ic_misses` | Uncached probes, including the first access, inherited data and failing operations |
+| `ic_misses` | Uncached probes, including cold slot probes, inherited data, array length and failing operations |
 | `ic_fills` | New shape and key entries or a newly installed dense guard |
 
 ## Opcode coverage
@@ -357,8 +384,10 @@ The callee counts physical entries and inlined activations separately.
 | `fills` | `call_ic_fills` | A miss installed a compiled target and ran it immediately |
 | `leaf_calls` | `leaf_calls` | A direct transfer completed with a compact numeric frame |
 
-Hits plus fills count all successful cache uses. Subtract inlined calls
-across the same execution to count physical transfers. The miss count includes fills.
+Hits plus fills count successful probes. A [JIT loop region](jit-regions.md)
+can cover many inlined activations with one probe. Use the callee's
+`native_entries` for physical entries and `inlined_calls` for logical calls
+served by inlining. The miss count includes fills.
 Calls excluded before probing, including calls at a polling boundary,
 contribute no probe. See the [regression tests](../crates/js-engine/tests/call_sites.rs)
 and [measurements](loop-optimizations.md).
@@ -369,6 +398,20 @@ The [shared matchers](../crates/js-bytecode/src/fusion.rs) describe short
 instruction sequences. The interpreter can combine adjacent local reads,
 comparisons, updates and additions while retaining each original entry PC.
 It checks the budget and polling distance before combining instructions.
+Both native backends can complete common frame operations through the
+host's binding API without reentering the dispatcher. JIT code can combine
+a load of a local, captured value or `this` with a named property read
+using `LoadNamed`. The helper charges both PCs separately and records the
+property PC before any getter can run.
+
+The JIT also recognizes [guarded loops](jit-regions.md) with a straight-line
+numeric body. `JitStats.region_entries` counts successful admissions and
+`region_iterations` counts the trips completed inside them. The CLI reports
+both with `--jit-stats`. Each region checks its inputs at the header, executes
+a Cranelift loop without host calls, commits its two destinations and resumes
+at the header. Property cache counters cover only actual probes. The linked
+AOT backend continues to lower the same bytecode with the runtime v8 helpers.
+
 Native lowering also identifies ranges covered by backward branches.
 Within those ranges, checked i32 addition and subtraction can use the
 original Number path on overflow. Multiplication retains floating-point
@@ -411,7 +454,7 @@ call dispatch available at the same PC without repeating argument effects.
 | `inlined_calls` | Callee activation completed inside the caller |
 | `loop_iterations` | Trip through the scalar reduction |
 | `integer_branches` | Fused local reads, integer comparison and conditional branch |
-| `field_updates` | Checked integer update with warmed load and store caches for the same writable own slot |
+| `field_updates` | Checked writable own field update, including trips committed together by the JIT |
 | `element_adds` | Warm dense integer load followed by checked addition and local store |
 | `field_adds` | Warm own data field followed by checked addition and local store |
 | `elided_allocations` | Immediate literal projections completed without allocating a container |
@@ -546,6 +589,9 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   then six u64 counters in order `loop_iterations`, `integer_branches`,
   `field_updates`, `element_adds`, `field_adds` and `elided_allocations`. The C-layout `LoopInputs` contains
   `start: i32`, `stop: i32`, `accumulator: f64` and `operand: f64`. The
+  JIT host appends space for 16 scalar inputs. A successful `BeginRegion`
+  initializes that space before any generated load. Linked v8 objects use
+  only the original prefix and emit neither JIT region request. The
   result stays in register `result`. `UINT32_MAX` selects the implicit
   `undefined` result.
 - Status `0` succeeds, `1` propagates a rooted JS throw, `2` reports a fault

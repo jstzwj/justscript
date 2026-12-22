@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-BASE = "68948eb52d7e689918dc2436bbdc81995bfa78da"
+BASE = "05d235545170848ba935f2b2f31bc8767b5f7a8f"
 REVISION = Path("test262-revision.txt").read_text().strip()
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
 CLI = TARGET / "debug/justscript"
@@ -95,6 +95,25 @@ def local_checks(folder, quick):
                     "JIT timings missing")
             require(stdout.strip() == "Number(79999800000.0)" and "osr_entries=1" in stderr
                     and re.search(r"loop_iterations=39[0-9]{4}", stderr), f"OSR missing in {stderr}")
+            stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
+                                 "function f(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}"
+                                 "f([0,1,2,3],300000)")
+            require(stdout.strip() == "Integer(450000)" and re.search(
+                    r"region_entries=1 region_iterations=29[0-9]{4}", stderr),
+                    f"Guarded JIT loop missing in {stderr}")
+            stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
+                                 "function f(n){let s=0,t=0;for(let i=0;i<n;i++){"
+                                 "if(i&1)s+=2;else s-=1;t+=s}return s+t}f(60000)")
+            require(stdout.strip() == "Integer(900000000)" and re.search(
+                    r"trace_compilations=1 trace_compile_failures=0 trace_entries=1 trace_iterations=5[0-9]{4}", stderr),
+                    f"Missing speculative branch loop in {stderr}")
+            stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
+                                 "function route(o,x){return o.add(x)*2}let o={n:2,add(x){return this.n+x}};"
+                                 "let s=0;for(let i=0;i<500;i++)s+=route(o,i);s")
+            require(stdout.strip() == "Integer(251500)" and all(
+                re.search(rf"\b{key}=[1-9]", stderr)
+                for key in ("function_entries", "function_inlines", "frame_elisions", "shape_hits")),
+                f"Missing optimized method calls in {stderr}")
             stdout, stderr = cli("--mode", "jit", "--jit-stats", "eval",
                                  "function f(n){let s=0n;for(let i=0;i<n;i++)s+=1n;return s}f(7000)===7000n")
             require(stdout.strip() == "Boolean(true)" and "deoptimizations=1" in stderr,

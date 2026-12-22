@@ -1,5 +1,6 @@
 mod inline;
 mod optimize;
+mod region;
 mod register;
 
 use super::{support, Support};
@@ -139,6 +140,7 @@ pub(super) fn translate(
     index: usize,
     isa: &dyn TargetIsa,
     imports: &[super::Imported<'_>],
+    regions: Option<&mut Vec<crate::region::Region>>,
 ) -> Function {
     let ptr = isa.pointer_type();
     let signature = |params: &[cranelift_codegen::ir::Type]| {
@@ -203,6 +205,8 @@ pub(super) fn translate(
         }
         loops[pc] = pc >= first_header;
     }
+    let jit = regions.is_some();
+    let plans = region::plans(module, func, regions);
     let inline_sites = inline::candidates(module, &func.code, &loops);
     let linked = inline::imports(module, func, imports, &loops, 8 - inline_sites.len());
     // A call continuation and an unwind target can be the same PC.
@@ -272,10 +276,41 @@ pub(super) fn translate(
         emitter.b.ins().store(MemFlags::new(), pos, scratch, PC);
         if let Some(ins) = func.code.get(pc) {
             emitter.charge();
+            if jit
+                && loops[pc]
+                && matches!(
+                    ins.op,
+                    Opcode::LdaLocal | Opcode::LdaUpvalue | Opcode::LdaConst
+                )
+            {
+                if let Some(len) = crate::trace::call_inputs(&func.code[pc..]) {
+                    let zero = emitter.constant(0);
+                    let status = emitter.call(Request::PrepareCall, len as u16, zero);
+                    let slow = emitter.guard(status);
+                    let next = emitter.block(pc + len);
+                    emitter.b.ins().jump(next, &[]);
+                    emitter.b.switch_to_block(slow);
+                }
+            }
+            // Larger or branching numeric loops get an adaptive second tier.
+            // Preserve both established reduction paths and all original PCs.
+            if jit
+                && loops[pc]
+                && ins.op == Opcode::LdaLocal
+                && !plans.iter().any(|p| p.head == pc)
+                && crate::trace::candidate(&func.code, pc)
+            {
+                let next = emitter.b.create_block();
+                emitter.execute(Request::Trace, next);
+                emitter.b.switch_to_block(next);
+            }
             match ins.op {
                 Opcode::LdaLocal
                     if loops[pc] && js_bytecode::fusion::local_branch(&func.code[pc..]) =>
                 {
+                    if let Some(plan) = plans.iter().find(|p| p.head == pc) {
+                        emitter.emit_region(module, plan);
+                    }
                     emitter.local_branch(pc);
                 }
                 Opcode::LdaLocal
@@ -341,6 +376,26 @@ pub(super) fn translate(
                 emitter.b.ins().jump(next, &[]);
                 emitter.b.switch_to_block(slow);
                 emitter.emit(module, pc, *ins);
+            } else if jit
+                && matches!(
+                    ins.op,
+                    Opcode::LdaLocal | Opcode::LdaThis | Opcode::LdaUpvalue
+                )
+                && func
+                    .code
+                    .get(pc + 1)
+                    .is_some_and(|get| get.op == Opcode::GetNamedProp && get.b == ins.a)
+                && !(loops[pc + 1]
+                    && (js_bytecode::fusion::field_update(&func.code[pc + 1..])
+                        || js_bytecode::fusion::element_add(&func.code[pc + 1..])))
+            {
+                // Keep the property PC available for independent entries and
+                // for exceptions raised by the lookup itself.
+                let local = emitter.constant(u32::from(ins.op == Opcode::LdaLocal));
+                let pair = u32::from(ins.a) | (u32::from(ins.b) << 16);
+                let status = emitter.call_packed(Request::LoadNamed, pair, local);
+                let next = emitter.block(pc + 2);
+                emitter.check(status, next);
             } else if ins.op == Opcode::LdaLocal
                 && func
                     .code

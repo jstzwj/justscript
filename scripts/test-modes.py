@@ -562,7 +562,9 @@ CALL_SITES = {
 }
 
 IC = {
-    "class-ic": [2, 0, 0, 6, 1],
+    # The interpreted run primes the root -> x transition. Both native
+    # modes reuse it for this.x even though the constructor runs only once.
+    "class-ic": [2, 1, 0, 5, 1],
     "yield-ic": [2, 0, 0, 1, 1],
     "await-ic": [2, 0, 0, 1, 1],
     "resume-ic": [4, 4, 0, 5, 5],

@@ -118,6 +118,9 @@ pub struct CallFrame {
     /// Zero disables sampling. One signals a pending transfer at a loop header.
     #[cfg(feature = "jit")]
     pub(crate) osr_budget: u32,
+    /// A cold call site or a pending GC poll deferred this JIT loop header.
+    #[cfg(feature = "jit")]
+    pub(crate) retry_header: u32,
     pub locals: Vec<Cell>,
     /// Original arguments supplied to this invocation.
     pub arguments: Vec<Value>,
@@ -267,6 +270,8 @@ impl CallFrame {
             native_action: None,
             #[cfg(feature = "jit")]
             osr_budget: 0,
+            #[cfg(feature = "jit")]
+            retry_header: u32::MAX,
             locals: Vec::new(),
             arguments: Vec::new(),
             upvalues,

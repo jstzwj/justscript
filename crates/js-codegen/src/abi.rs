@@ -15,6 +15,24 @@ pub struct LoopInputs {
     pub operand: f64,
 }
 
+/// Avoid clearing the JIT-only scalar snapshot on ordinary calls. Each
+/// successful BeginRegion initializes the entire array before any CLIF load.
+#[repr(transparent)]
+#[derive(Debug)]
+pub(crate) struct RegionValues(std::mem::MaybeUninit<[f64; crate::region::MAX_INPUTS]>);
+
+impl Default for RegionValues {
+    fn default() -> Self {
+        Self(std::mem::MaybeUninit::uninit())
+    }
+}
+
+#[derive(Default)]
+pub struct RegionInputs {
+    pub bounds: LoopInputs,
+    pub values: [f64; crate::region::MAX_INPUTS],
+}
+
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct Scratch {
@@ -36,6 +54,8 @@ pub struct Scratch {
     pub element_adds: u64,
     pub field_adds: u64,
     pub elided_allocations: u64,
+    // JIT-only extension. No linked object references this tail.
+    pub(crate) region_values: RegionValues,
 }
 
 pub const UNDEFINED: u32 = u32::MAX;
@@ -86,6 +106,11 @@ pub(crate) enum Request {
     Projection,
     LoopStep,
     IndexedAdd,
+    BeginRegion,
+    EndRegion,
+    LoadNamed,
+    Trace,
+    PrepareCall,
 }
 
 pub type Helper = unsafe extern "C" fn(*mut c_void, *mut Scratch, u32, u32, u32) -> u32;
@@ -94,6 +119,15 @@ pub type Entry = unsafe extern "C" fn(*mut c_void, *mut Scratch, Helper) -> u32;
 /// An active VM frame. Implementations keep thrown values and fault details
 /// rooted on the host until the entry returns.
 pub trait Host {
+    fn prepare_call(&mut self, _pc: u32, _len: u32) -> bool {
+        false
+    }
+
+    /// Run zero or more complete trips, leaving the header PC charged.
+    fn trace(&mut self, _pc: u32, _remaining: &mut u64) -> Status {
+        Status::Ok
+    }
+
     fn numeric_miss(&mut self, _pc: u32) -> bool {
         false
     }
@@ -137,6 +171,16 @@ pub trait Host {
 
     /// Install results into the previously guarded, mutable, unshared locals.
     fn finish_loop(&mut self, _pc: u32, _stop: i32, _value: f64) -> bool {
+        false
+    }
+
+    /// Reserve a side-effect-free run, charging the complete trips including
+    /// any inlined calls. Declining must leave both budget and VM untouched.
+    fn begin_region(&mut self, _id: u32, _pc: u32, _remaining: &mut u64) -> Option<RegionInputs> {
+        None
+    }
+
+    fn end_region(&mut self, _id: u32, _stop: i32, _value: f64) -> bool {
         false
     }
 
@@ -330,6 +374,38 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
         s.integer_branches += 1;
         return Status::Ok;
     }
+    if request == Request::PrepareCall as u32 {
+        // The first input load has already been charged.
+        let extra = u64::from(a.saturating_sub(1));
+        if s.remaining < extra || !host.prepare_call(s.pc, a) {
+            return Status::NonNumeric;
+        }
+        s.remaining -= extra;
+        return Status::Ok;
+    }
+    if request == Request::Trace as u32 {
+        let status = host.trace(s.pc, &mut s.remaining);
+        if status == Status::Deopt {
+            // The interpreter will charge the unexecuted header again.
+            s.remaining += 1;
+        }
+        return status;
+    }
+    if request == Request::BeginRegion as u32 {
+        let Some(inputs) = host.begin_region(a, s.pc, &mut s.remaining) else {
+            return Status::NonNumeric;
+        };
+        s.inputs = inputs.bounds;
+        s.region_values.0.write(inputs.values);
+        return Status::Ok;
+    }
+    if request == Request::EndRegion as u32 {
+        return if host.end_region(a, s.inputs.stop, s.inputs.accumulator) {
+            Status::Ok
+        } else {
+            Status::Fault
+        };
+    }
     if request == Request::BeginLoop as u32 {
         let Some(mut input) = host.loop_inputs(s.pc) else {
             return Status::NonNumeric;
@@ -387,6 +463,24 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
         s.remaining -= 3;
         s.pc += 3;
         return Status::Ok;
+    }
+    if request == Request::LoadNamed as u32 {
+        if b == 0 || !host.try_load_local((a & 0xffff) as usize, (a >> 16) as usize) {
+            let status = host.execute(s.pc, &mut s.remaining);
+            if status != Status::Ok {
+                return status;
+            }
+        }
+        s.pc += 1;
+        if s.remaining == 0 {
+            return Status::Budget;
+        }
+        s.remaining -= 1;
+        return if host.try_property(s.pc) {
+            Status::Ok
+        } else {
+            host.execute(s.pc, &mut s.remaining)
+        };
     }
     if request == Request::LoadPair as u32 {
         // One callback, two separately charged bytecode operations.

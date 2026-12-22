@@ -8,6 +8,8 @@ use crate::frame::NativeAction;
 use js_codegen::abi::{self, Entry, Host, Scratch, Status};
 
 mod loops;
+#[cfg(feature = "jit")]
+mod region;
 
 enum Exit {
     Deopt,
@@ -34,6 +36,33 @@ struct FrameHost<'a> {
 }
 
 impl Host for FrameHost<'_> {
+    #[cfg(feature = "jit")]
+    fn prepare_call(&mut self, pc: u32, len: u32) -> bool {
+        let Some(NativeAction::ResumeJit(slot, _)) = self.action else {
+            return false;
+        };
+        let frame = self.vm.frames.last_mut().expect("active native frame");
+        self.vm
+            .persistent
+            .borrow_mut()
+            .jit
+            .prepare_call(*slot, frame, pc, len)
+            .is_some()
+    }
+
+    #[cfg(feature = "jit")]
+    fn trace(&mut self, pc: u32, remaining: &mut u64) -> Status {
+        let Some(NativeAction::ResumeJit(slot, _)) = self.action else {
+            return Status::Ok;
+        };
+        let frame = self.vm.frames.last_mut().expect("active native frame");
+        self.vm
+            .persistent
+            .borrow_mut()
+            .jit
+            .trace(*slot, frame, pc, remaining)
+    }
+
     #[cfg(feature = "jit")]
     fn numeric_miss(&mut self, pc: u32) -> bool {
         let Some(NativeAction::ResumeJit(slot, _)) = self.action else {
@@ -98,7 +127,32 @@ impl Host for FrameHost<'_> {
     }
 
     fn try_loop_step(&mut self, pc: u32, head: u32) -> Option<bool> {
-        loops::step(self.vm.top(), pc as usize, head as usize)
+        let frame = self.vm.top();
+        // The fused update normally jumps directly to the loop body. Only
+        // transient misses need another trip through the guarded header.
+        #[cfg(feature = "jit")]
+        if frame.retry_header == head {
+            frame.retry_header = u32::MAX;
+            return None;
+        }
+        loops::step(frame, pc as usize, head as usize)
+    }
+
+    #[cfg(feature = "jit")]
+    fn begin_region(&mut self, id: u32, pc: u32, remaining: &mut u64) -> Option<abi::RegionInputs> {
+        let NativeAction::ResumeJit(slot, code) = self.action? else {
+            return None;
+        };
+        region::prepare(self.vm, *slot, code.region(id)?, pc, remaining)
+    }
+
+    #[cfg(feature = "jit")]
+    fn end_region(&mut self, id: u32, stop: i32, value: f64) -> bool {
+        let Some(NativeAction::ResumeJit(_, code)) = self.action else {
+            return false;
+        };
+        code.region(id)
+            .is_some_and(|plan| region::finish(self.vm.top(), plan, stop, value).is_some())
     }
 
     fn loop_inputs(&mut self, pc: u32) -> Option<abi::LoopInputs> {
@@ -159,25 +213,8 @@ impl Host for FrameHost<'_> {
 
     fn execute(&mut self, pc: u32, remaining: &mut u64) -> Status {
         let depth = self.vm.frames.len();
-        // Only side-effect-free reads can skip dispatcher reentry. Do not
-        // cache global values, which can change on every recursive call.
-        let frame = self.vm.frames.last().expect("active native frame");
-        if let Some(module) = frame.stored_module() {
-            let ins = func_ref(module, frame.func_index).code[pc as usize];
-            if ins.op == Opcode::LdaThis {
-                let binding = frame.captured_this.as_ref().unwrap_or(&frame.this_binding);
-                if let Some(value) = binding.get_inline() {
-                    self.vm.top().registers[ins.a as usize] = value;
-                    return Status::Ok;
-                }
-            } else if ins.op == Opcode::GetGlobal {
-                if let ValueData::String(key) = module.constants.get(ins.b).data() {
-                    if let Some(value) = self.vm.global_data(key.as_str()) {
-                        self.vm.top().registers[ins.a as usize] = value;
-                        return Status::Ok;
-                    }
-                }
-            }
+        if self.vm.frame_operation(pc as usize).is_some() {
+            return Status::Ok;
         }
         self.ran_vm = true;
         self.vm.top().pc = pc as usize;
@@ -216,9 +253,76 @@ impl Host for FrameHost<'_> {
 }
 
 impl Interpreter {
+    // Complete common frame operations without calling step() or refreshing
+    // the interpreter's dispatch cache. A rejected binding operation must
+    // leave the cell untouched so the VM can raise the original JS error.
+    fn frame_operation(&mut self, pc: usize) -> Option<()> {
+        use Opcode::*;
+        let frame = self.frames.last()?;
+        let module = frame.stored_module()?;
+        let body = func_ref(module, frame.func_index);
+        let ins = body.code[pc];
+        let a = ins.a as usize;
+        let b = ins.b as usize;
+        let value = match ins.op {
+            LdaThis => frame
+                .captured_this
+                .as_ref()
+                .unwrap_or(&frame.this_binding)
+                .get()
+                .ok()?,
+            GetGlobal => {
+                let ValueData::String(key) = module.constants.get(ins.b).data() else {
+                    return None;
+                };
+                self.global_data(key.as_str())?
+            }
+            LdaConst => module.constants.get(ins.b).clone(),
+            LdaLocal => frame.locals[b].get().ok()?,
+            LdaUpvalue => frame.upvalues[b].get().ok()?,
+            LdaNewTarget => frame.new_target.clone().unwrap_or_else(Value::undefined),
+            InitLocal => return frame.locals[a].initialize(frame.registers[b].clone()).ok(),
+            StaLocal | StaUpvalue => {
+                let cell = if ins.op == StaLocal {
+                    &frame.locals[a]
+                } else {
+                    &frame.upvalues[a]
+                };
+                return cell
+                    .set_mutable_with_strict(
+                        frame.registers[b].clone(),
+                        body.is_strict || module.is_module,
+                    )
+                    .ok();
+            }
+            StrictEq => Value::boolean(eq_strict(
+                frame.registers[b].clone(),
+                frame.registers[ins.c as usize].clone(),
+            )),
+            Not => Value::boolean(is_falsy(&frame.registers[b])),
+            Void => Value::undefined(),
+            LoadCompletionValue => frame
+                .statement_completion
+                .clone()
+                .unwrap_or_else(Value::undefined),
+            SetCompletionValue | SetCompletionUndefined => {
+                let value = if ins.op == SetCompletionValue {
+                    frame.registers[a].clone()
+                } else {
+                    Value::undefined()
+                };
+                self.top().statement_completion = Some(value);
+                return Some(());
+            }
+            _ => return None,
+        };
+        self.top().registers[a] = value;
+        Some(())
+    }
+
     // A dynamic or lexical declaration hides even a non-configurable
     // global property. Accessors and inherited values need the full VM.
-    fn global_data(&self, name: &str) -> Option<Value> {
+    pub(crate) fn global_data(&self, name: &str) -> Option<Value> {
         if self.dynamic_binding_cell(name).is_some() {
             return None;
         }
@@ -434,6 +538,116 @@ impl Interpreter {
         self.jit_threshold = Some(threshold.max(1));
     }
 
+    /// Called after ordinary allocation and newTarget.prototype lookup.
+    /// A failed guard leaves that exact receiver available to the VM.
+    pub(super) fn optimized_constructor(
+        &mut self,
+        callee: &Value,
+        this: &Value,
+        args: &[Value],
+    ) -> Option<Value> {
+        let frame = self.frames.last()?;
+        if !matches!(frame.native_action, Some(NativeAction::ResumeJit(..)))
+            || self.frames.len() >= MAX_FRAMES
+            || (self.dispatch_depth == 1 && self.poll_countdown <= 2)
+        {
+            return None;
+        }
+        let f = callee.as_function()?;
+        if !ordinary_target(frame, &f, self.realm_id)
+            || !f.is_constructor
+            || f.superclass.is_some()
+            || f.this_cell.is_some()
+            || !f.with_environments.is_empty()
+            || f.dynamic_environments
+                .iter()
+                .any(|env| !env.borrow().is_empty())
+        {
+            return None;
+        }
+        let module = frame.stored_module()?;
+        let input = crate::jit::function::Inputs {
+            vm: self,
+            frame,
+            module,
+            realm: self.realm_id,
+            this,
+            args,
+            upvalues: &f.upvalues,
+            direct: true,
+            allow_inline: false,
+            remaining: self.max_steps.saturating_sub(self.steps),
+        };
+        let result =
+            self.persistent
+                .borrow_mut()
+                .jit
+                .prepared_constructor(f.code, f.id as usize, input)?;
+        self.steps += result.steps;
+        if self.dispatch_depth == 1 {
+            self.poll_countdown -= 1
+        }
+        Some(if result.result.is_object() {
+            result.result
+        } else {
+            this.clone()
+        })
+    }
+
+    /// Constructors and VM-initiated calls already have a fully initialized
+    /// frame. Keep that frame for the normal return/constructor protocol.
+    fn optimized_entry(&mut self, slot: usize) -> Option<Value> {
+        let frame = self.frames.last()?;
+        if frame.pc != 0
+            || frame.func_index == 0
+            || !frame.try_stack.is_empty()
+            || frame.captured_this.is_some()
+            || frame.dynamic_environment.is_some()
+            || frame
+                .outer_dynamic_environments
+                .iter()
+                .any(|env| !env.borrow().is_empty())
+            || !frame.with_environments.is_empty()
+        {
+            return None;
+        }
+        let mut state = self.persistent.borrow_mut();
+        if !state.jit.hot(slot) {
+            return None;
+        }
+        let module = frame.stored_module()?;
+        let body = func_ref(module, frame.func_index);
+        if body.param_count > 6 || frame.realm_id != Some(self.realm_id) {
+            return None;
+        }
+        let this = frame.this_binding.get().ok()?;
+        let mut args: [Value; 6] = std::array::from_fn(|_| Value::undefined());
+        for (i, arg) in args.iter_mut().enumerate().take(body.param_count as usize) {
+            *arg = frame.locals.get(i)?.get_inline()?;
+        }
+        let input = crate::jit::function::Inputs {
+            vm: self,
+            frame,
+            module,
+            realm: self.realm_id,
+            this: &this,
+            args: &args,
+            upvalues: &frame.upvalues,
+            direct: false,
+            allow_inline: self.frames.len() < MAX_FRAMES
+                && (self.dispatch_depth != 1 || self.poll_countdown > 6),
+            remaining: self.max_steps.saturating_sub(self.steps),
+        };
+        let (done, ticks) = state.jit.optimized_call(slot, input)?;
+        drop(state);
+        self.steps += done.steps;
+        if self.dispatch_depth == 1 {
+            self.poll_countdown -= ticks
+        }
+        self.top().pc = done.pc + 1;
+        Some(done.result)
+    }
+
     /// Called exactly once before fetching the first bytecode of a fresh frame.
     /// None means the interpreter may execute that frame from its current PC.
     fn select_jit_frame(&mut self) -> Result<Option<NativeAction>, InterpError> {
@@ -533,7 +747,14 @@ impl Interpreter {
         #[cfg(feature = "jit")]
         let action = match action {
             NativeAction::SelectJit => match self.select_jit_frame()? {
-                Some(action) => action,
+                Some(action) => {
+                    if let NativeAction::ResumeJit(slot, _) = &action {
+                        if let Some(value) = self.optimized_entry(*slot) {
+                            return self.complete_return(modules, value).map(Some);
+                        }
+                    }
+                    action
+                }
                 None => return Ok(None),
             },
             resume => resume,
@@ -676,6 +897,8 @@ impl Interpreter {
 
 #[cfg(any(feature = "jit", feature = "aot"))]
 mod direct;
+#[cfg(feature = "jit")]
+pub(crate) use direct::ordinary_target;
 
 #[cfg(feature = "aot")]
 pub(super) struct LinkedCode {

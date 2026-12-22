@@ -1,6 +1,9 @@
 //! Execution-spanning state for tier selection. A CodeId is meaningful only
 //! inside its owning PersistentVmState. No JS values are cached here.
 
+pub(crate) mod function;
+mod trace;
+
 use crate::call_ic::{CallCache, CallIcStats};
 use crate::{
     persistent::PersistentVmState, property_ic::PropertyCache, InterpError, PropertyIcStats,
@@ -39,6 +42,28 @@ pub struct JitStats {
     pub fallbacks: Vec<(JitFallback, u64)>,
     /// Non-number operations executed by the VM within native invocations.
     pub numeric_slow_paths: u64,
+    /// Successful guarded runs and the number of complete trips in them.
+    pub region_entries: u64,
+    pub region_iterations: u64,
+    /// Adaptive numeric control flow, including exits before the first complete trip.
+    pub type_samples: u64,
+    pub trace_compilations: u64,
+    pub trace_compile_failures: u64,
+    pub trace_entries: u64,
+    pub trace_iterations: u64,
+    pub trace_deopts: u64,
+    pub trace_widenings: u64,
+    /// Whole-function tier. Inlines count nested calls folded into the body.
+    pub function_compilations: u64,
+    pub function_compile_failures: u64,
+    pub function_entries: u64,
+    pub function_bailouts: u64,
+    pub function_inlines: u64,
+    pub frame_elisions: u64,
+    pub shape_hits: u64,
+    pub argument_compilations: u64,
+    pub argument_entries: u64,
+    pub argument_bailouts: u64,
     pub property_ic: PropertyIcStats,
     pub call_ic: CallIcStats,
     pub optimizations: crate::OptimizationStats,
@@ -46,6 +71,9 @@ pub struct JitStats {
 
 struct Function {
     stats: JitStats,
+    tier: function::Tier,
+    arguments: Vec<function::Arguments>,
+    traces: Vec<(u32, trace::Site)>,
     properties: PropertyCache,
     sites: CallCache,
     compiled: Option<Result<Rc<JitModule>, JitFallback>>,
@@ -146,10 +174,33 @@ impl JitCache {
                     interpreted_calls: 0,
                     fallbacks: Vec::new(),
                     numeric_slow_paths: 0,
+                    region_entries: 0,
+                    region_iterations: 0,
+                    type_samples: 0,
+                    trace_compilations: 0,
+                    trace_compile_failures: 0,
+                    trace_entries: 0,
+                    trace_iterations: 0,
+                    trace_deopts: 0,
+                    trace_widenings: 0,
+                    function_compilations: 0,
+                    function_compile_failures: 0,
+                    function_entries: 0,
+                    function_bailouts: 0,
+                    function_inlines: 0,
+                    frame_elisions: 0,
+                    shape_hits: 0,
+                    argument_compilations: 0,
+                    argument_entries: 0,
+                    argument_bailouts: 0,
+
                     property_ic: PropertyIcStats::default(),
                     call_ic: CallIcStats::default(),
                     optimizations: Default::default(),
                 },
+                tier: function::Tier::Cold,
+                arguments: vec![],
+                traces: vec![],
                 properties: PropertyCache::default(),
                 sites: CallCache::default(),
                 compiled: None,
@@ -237,6 +288,33 @@ impl JitCache {
         Some((slot, Rc::clone(entry)))
     }
 
+    pub(crate) fn enter_region(
+        &mut self,
+        caller: usize,
+        target: Option<(u32, usize)>,
+        trips: u64,
+        field_update: bool,
+    ) -> Option<()> {
+        if let Some((pc, index)) = target {
+            let function = &mut self.functions[caller];
+            let slot = function
+                .sites
+                .installed(pc, function.stats.code_id, index)?;
+            function.sites.stats.hits += 1;
+            let stats = &mut self.functions[slot].stats;
+            stats.calls += trips;
+            stats.heat += trips;
+            stats.optimizations.inlined_calls += trips;
+        }
+        let stats = &mut self.functions[caller].stats;
+        if field_update {
+            stats.optimizations.field_updates += trips;
+        }
+        stats.region_entries += 1;
+        stats.region_iterations += trips;
+        Some(())
+    }
+
     pub(crate) fn try_inline(
         &mut self,
         caller: usize,
@@ -273,7 +351,7 @@ impl JitCache {
         code: CodeId,
         index: usize,
         module: &BytecodeModule,
-    ) -> Option<(crate::frame::NativeAction, crate::call_ic::Target)> {
+    ) -> Option<(crate::frame::NativeAction, crate::call_ic::Target, bool)> {
         let sites = &mut self.functions[caller].sites;
         let target = match sites.probe(pc, code, index) {
             Some(target) => target,
@@ -299,6 +377,7 @@ impl JitCache {
         Some((
             crate::frame::NativeAction::ResumeJit(target.slot, executable),
             target,
+            target.leaf_steps == 0 && function.hot(),
         ))
     }
 

@@ -74,15 +74,48 @@ impl Interpreter {
         let (mut action, target) = match caller.native_action.as_ref().unwrap() {
             #[cfg(feature = "jit")]
             NativeAction::ResumeJit(slot, _) => {
-                let Some(target) = self
-                    .persistent
-                    .borrow_mut()
-                    .jit
-                    .call_target(*slot, pc, f.code, index, &module)
+                let mut state = self.persistent.borrow_mut();
+                let Some((action, target, hot)) =
+                    state.jit.call_target(*slot, pc, f.code, index, &module)
                 else {
                     return Ok(None);
                 };
-                target
+                // Successful ordinary transfers need neither a callee frame
+                // nor an entry/return round trip through the dispatcher.
+                if hot
+                    && (self.dispatch_depth != 1 || self.poll_countdown > 2)
+                    && (f.this_cell.is_none() || func.is_arrow)
+                    && f.dynamic_environments
+                        .iter()
+                        .all(|env| env.borrow().is_empty())
+                    && f.with_environments.is_empty()
+                {
+                    let start = callee_reg + 1;
+                    let input = crate::jit::function::Inputs {
+                        vm: self,
+                        frame: caller,
+                        module: &module,
+                        realm: self.realm_id,
+                        this: &this,
+                        args: &caller.registers[start..start + ins.c as usize],
+                        upvalues: &f.upvalues,
+                        direct: true,
+                        allow_inline: self.frames.len() + 1 < MAX_FRAMES
+                            && (self.dispatch_depth != 1 || self.poll_countdown > 8),
+                        remaining: self.max_steps.saturating_sub(self.steps),
+                    };
+                    if let Some((done, ticks)) = state.jit.optimized_call(target.slot, input) {
+                        drop(state);
+                        self.steps += done.steps;
+                        if self.dispatch_depth == 1 {
+                            self.poll_countdown -= 1 + ticks
+                        }
+                        let caller = self.top();
+                        caller.registers[ins.a as usize] = done.result;
+                        return Ok(caller.native_action.take());
+                    }
+                }
+                (action, target)
             }
             #[cfg(feature = "jit")]
             NativeAction::SelectJit => unreachable!(),
@@ -201,7 +234,11 @@ impl Interpreter {
 }
 
 // Bound functions and proxies may share their target's code identity.
-fn ordinary_target(caller: &CallFrame, f: &JsFunction, realm: js_runtime::code::RealmId) -> bool {
+pub(crate) fn ordinary_target(
+    caller: &CallFrame,
+    f: &JsFunction,
+    realm: js_runtime::code::RealmId,
+) -> bool {
     f.code == caller.code_id() && f.module_instance == caller.module_instance && unwrapped(f, realm)
 }
 

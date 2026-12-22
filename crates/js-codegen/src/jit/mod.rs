@@ -2,7 +2,7 @@
 //! allocation independently so an active entry survives cache changes.
 
 pub use crate::CompileError as JitError;
-use crate::{abi::Entry, isa, lower_function, LoweredFunction};
+use crate::{abi::Entry, isa, lower, region::Region, LoweredFunction};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, Linkage, Module};
 use js_bytecode::BytecodeModule;
@@ -11,6 +11,7 @@ pub struct JitModule {
     pub name: String,
     index: usize,
     entry: Entry,
+    regions: Box<[Region]>,
     _memory: ExecutableMemory,
 }
 
@@ -50,7 +51,18 @@ impl JitCompiler {
         module: &BytecodeModule,
         index: usize,
     ) -> Result<LoweredFunction, JitError> {
-        lower_function(module, index, self.target()?.as_ref())
+        self.lower_with_regions(module, index, &mut Vec::new())
+    }
+
+    fn lower_with_regions(
+        &self,
+        module: &BytecodeModule,
+        index: usize,
+        regions: &mut Vec<Region>,
+    ) -> Result<LoweredFunction, JitError> {
+        let isa = self.target()?.as_ref();
+        lower::verify(module)
+            .and_then(|_| lower::lower_verified(module, index, isa, &[], Some(regions)))
             .map_err(|e| JitError::Lowering(Box::new(e)))
     }
 
@@ -64,7 +76,8 @@ impl JitCompiler {
         module: &BytecodeModule,
         index: usize,
     ) -> Result<JitModule, JitError> {
-        let lowered = self.lower(module, index)?;
+        let mut regions = Vec::new();
+        let lowered = self.lower_with_regions(module, index, &mut regions)?;
         let builder = JITBuilder::with_isa(self.target()?.clone(), default_libcall_names());
         let mut memory = ExecutableMemory(Some(JITModule::new(builder)));
         let jit = memory.0.as_mut().unwrap();
@@ -86,12 +99,17 @@ impl JitCompiler {
             name: lowered.name,
             index,
             entry,
+            regions: regions.into_boxed_slice(),
             _memory: memory,
         })
     }
 }
 
 impl JitModule {
+    pub fn region(&self, id: u32) -> Option<&Region> {
+        self.regions.get(id as usize)
+    }
+
     /// The entry can only be called while this module is alive, with its
     /// original verified bytecode, initialized frame and host ABI.
     pub fn entry(&self, func_index: usize) -> Result<Entry, JitError> {
@@ -103,3 +121,6 @@ impl JitModule {
         Ok(self.entry)
     }
 }
+
+pub mod function;
+pub mod trace;
