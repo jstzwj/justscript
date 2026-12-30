@@ -27,7 +27,10 @@ variants. Only architectures built into Cranelift are available.
 
 1. [lower_function](../crates/js-codegen/src/lower.rs) verifies **every**
    function with `verify_module` before indexing operands. A verification
-   failure preserves the full list of bytecode errors.
+   failure preserves the full list of bytecode errors. When compiling
+   multiple functions, the JIT can reuse this check for the last immutable
+   module via a weak `Rc` identity. A replacement allocation must pass
+   verification again.
 2. It checks all instructions of the selected function before emission.
    An unsupported opcode rejects that function, including when the opcode
    is unreachable. A diagnostic identifies the function index, name, PC,
@@ -38,7 +41,9 @@ variants. Only architectures built into Cranelift are available.
    CLIF source locations store bytecode PCs, which index the source map.
 4. `cranelift_codegen::verify_function` checks the result against the selected
    ISA. Both drivers expose the resulting `ir::Function` through `lower`.
-   The JIT defines executable code from that IR. The [AOT compiler](aot.md)
+   The JIT uses Cranelift's single-pass allocator for first-tier script
+   entries with at least 512 instructions. Other entries use the default
+   allocator. The [AOT compiler](aot.md)
    verifies the module once and defines one position-independent body per
    function, including the script. Its public wrapper passes a relocated
    entry table and read-only metadata to the linked runtime.
@@ -89,6 +94,8 @@ no JS values. Shape identity tokens are compared as integers.
   also compile indexed arguments inside larger loops. During each such
   invocation, the cache stays borrowed and helpers cannot reenter JS.
   A failed guard discards staged writes and resumes ordinary lowering.
+  [Optimized calls](jit-values.md) exchange 64-bit words. The public VM
+  representation and linked entry contract remain unchanged.
 - Ordinary returns deliver a value to the caller's destination. The
   `complete_return` path also handles callback slots, construction, async
   completion and top-level job draining. Errors propagate through the normal
@@ -115,11 +122,17 @@ operations.
 | `type_samples` | Eligible numeric observations at loop headers |
 | `trace_compilations`, `trace_compile_failures` | Successful and failed numeric loop compilations |
 | `trace_entries`, `trace_iterations` | Calls to specialized code and full trips committed there |
+| `trace_stores` | Dense array writes committed by [numeric loops](jit-arrays.md). Discarded writes and ordinary property cache probes are excluded. |
 | `trace_deopts`, `trace_widenings` | Subset of deoptimizations from the second tier and those invalidating an integer specialization |
 | `function_compilations`, `function_compile_failures` | Installed whole functions and compiler errors for functions or argument expressions |
 | `function_entries`, `function_bailouts` | Completed optimized calls and unsuccessful attempts that leave the ordinary entry intact |
 | `function_inlines`, `frame_elisions` | Nested calls folded into this body and entries that avoid creating this function’s VM frame |
-| `shape_hits` | Own data reads from a learned slot on a successful optimized execution |
+| `resident_calls` | Subset of `frame_elisions` completed while the native caller remained active, recorded on the callee |
+| `forwarded_calls` | Successful `this.method.apply(this, arguments)` transfers counted on the wrapper. A subset of `frame_elisions` that can overlap with `resident_calls` |
+| `shape_hits` | Own or inherited data reads using a learned layout on a successful optimized execution |
+| `prototype_hits` | First-tier named reads that reused a guarded prototype path, included in `ic_load_hits` |
+| `method_calls` | Combined lookup and call operations that completed inside native code, counted on the caller |
+| `polymorphic_inlines` | Subset of `function_inlines` selected by a two-target guard in the optimizing tier |
 | `argument_compilations`, `argument_entries`, `argument_bailouts` | Installed loop argument expressions, successful runs and guard failures |
 | `shared_code_hits` | Installs of live machine code from another script identity |
 | `numeric_slow_paths` | Non-number probes on the numeric slow path |
@@ -163,10 +176,13 @@ invocation. An object file contains no cache state or process addresses.
   an element pointer. Constructor history on a real array is compatible
   with these checks. A direct read of its own length data descriptor
   counts as an uncached lookup. Length writes still use the VM.
-- **Inherited data.** On a static named read, a receiver shape can prove
-  the key is absent. The helper can then read a data descriptor directly
-  on the immediate prototype. It checks both objects and reads the current
-  descriptor each time. This uncached lookup still counts as a miss.
+- **Inherited data.** A named site can learn four [prototype paths](jit-object-access.md)
+  independently of its own slots. The receiver and any intermediate
+  prototype must match a shape that lacks this key or have an empty
+  property table. A hit follows the current links up to two levels, checks
+  every object and reads the current descriptor. The holder can use a
+  guarded slot or a fresh dictionary lookup. The first read counts as a
+  miss and a fill. Later hits contribute to `ic_load_hits`.
 - **Observable operations.** The probe never converts an object key or
   invokes a getter. Accessors, deeper prototype chains, proxies, symbols
   and other unsupported receivers go through the VM.
@@ -176,17 +192,17 @@ invocation. An object file contains no cache state or process addresses.
 
 | CLI or linked host counter | Meaning |
 | --- | --- |
-| `ic_load_hits`, `ic_store_hits` | Cached slot, dense element and shape transition hits |
+| `ic_load_hits`, `ic_store_hits` | Cached slot, prototype path, dense element and shape transition hits |
 | `ic_dense_hits` | Subset of those hits served by dense array elements |
-| `ic_misses` | Uncached probes, including cold slot probes, inherited data, array length and failing operations |
-| `ic_fills` | New shape and key entries or a newly installed dense guard |
+| `ic_misses` | Uncached probes, including cold or uncached reads, array length and failing operations |
+| `ic_fills` | New shape and key entries, prototype paths or dense guards |
 
 ## Opcode coverage
 
 [The admission policy](../crates/js-codegen/src/lower.rs) classifies each
-[register opcode](../crates/js-bytecode/src/reg.rs). The match is exhaustive. All 171
+[register opcode](../crates/js-bytecode/src/reg.rs). The match is exhaustive. All 172
 instructions have a lowering rule. There are 54 native control-flow or
-fast-path instructions, 7 cached property operations and 110 runtime
+fast-path instructions, 7 cached property operations and 111 runtime
 operations. A native fast path can still call a helper on a guard miss.
 
 | Handling | Opcodes | Behavior |
@@ -198,7 +214,7 @@ operations. A native fast path can still call a helper on a guard miss.
 | Native | `Add`, `Sub`, `Mul`, `Div`, `Neg`, `Pos`, `ToNumeric`, `Inc`, `Dec` | Guarded IEEE-754 binary64 operations |
 | Native | `Eq`, `StrictEq`, `Lt`, `Le`, `Gt`, `Ge` | Ordered Number comparisons, including NaN behavior |
 | Cached | `GetNamedProp`, `SetNamedProp`, `SetNamedPropStrict`, `GetProp`, `SetProp`, `SetPropStrict`, `GetMemberRef` | Guarded property loads and stores with VM fallback |
-| Runtime | `NewObject`, `NewArray`, `ArrayPush`, `ArrayExtend`, `CopyDataProperties` | Allocation, array construction and object spread |
+| Runtime | `NewObject`, `NewArray`, `AppendArrayLiteral`, `ArrayPush`, `ArrayExtend`, `CopyDataProperties` | Allocation, array construction and object spread |
 | Runtime | `DefineDataProperty`, `DefineObjectPropertyNamed`, `DefineObjectPropertyComputed`, `DefineObjectMethod`, `DefineObjectGetter`, `DefineObjectSetter`, `SetObjectPrototype` | Define properties, methods, accessors and the prototype |
 | Runtime | `LdaThis`, `PrepareMemberRef`, `LdaRefKey`, `In`, `DeleteProp`, `DeletePropStrict`, `DeleteNamedProp`, `DeleteNamedPropStrict` | Receivers, key conversion, membership and deletion |
 | Native | `LdaUndefined`, `LdaNull`, `LdaTrue`, `LdaFalse` | Write the primitive tag and any Boolean payload outside literal runs |
@@ -314,8 +330,11 @@ group and dispatch resumes at the next instruction after the poll.
 For resumable bodies, the entry switch accepts PC zero, the instruction after
 a call or an allocating group, [suspension targets](#suspension-and-resumption)
 and [unwind targets](#exception-handling). Other entry PCs fault. The VM uses the original receiver for `CallMethod`, including inherited methods.
-Generated code charges the call once. Unless the call completes inline,
-it returns status `5` with the call site in `Scratch.pc`.
+Generated code charges the call once. For an eligible hot `Call`,
+`CallMethod` or `New`, a JIT helper can complete an optimized callee while
+the caller remains on the native stack. The caller continues at the next
+PC or polls after publishing the result. Calls that need dispatch return
+status `5` with the call site in `Scratch.pc`.
 The [adapter](../crates/js-vm/src/interp/native.rs) saves the next PC and
 selected code on the caller frame. The native scope ends before resolving
 the callee. A single iterative loop can then run the callee's native entry
@@ -340,13 +359,17 @@ threshold and the first native entry have their usual meaning.
   immediate execution. Between-run compaction clears slot mappings and keeps
   counters for surviving code. AOT slots live in the current linked table.
 - For simple parameters the VM can copy the values from the caller's
-  registers straight into locals. Rest, forwarded arguments and an
-  `arguments` object keep the full argument vector. An initialized inline
+  registers straight into locals. An optimized [forwarding wrapper](jit-hot-paths.md)
+  can pass a borrowed slice to an already compiled method. Other uses of
+  rest, forwarded arguments and an `arguments` object keep the full
+  argument vector. An initialized inline
   `this` binding can satisfy the existing `LdaThis` request directly.
-- Bound functions, proxies, builtins, constructors, generators, async
+- Bound functions, proxies, builtins, generators, async
   functions, spread and direct eval use general dispatch. The same applies
   across modules or realms, to sloppy receiver boxing and to methods on
-  function objects, which may need static initializer setup.
+  function objects, which may need static initializer setup. The
+  [constructor path](jit-values.md#native-calls) checks the current
+  prototype separately and falls back to VM construction on a miss.
 
 Ordinary calls retain full VM frames for roots, stack traces and unwinding.
 A recursive call does not nest a machine stack frame. Return writes the
@@ -355,7 +378,32 @@ usual dispatch polling tick. The loop stops at a GC boundary, a suspension,
 an exception, or the frame that entered this step. A reentrant host callback
 can therefore drive its own JS work without resuming an outer caller.
 
+### Native method calls
+
+In JIT mode a receiver load can be followed by one field read and a
+method lookup. The emitter combines these operations with a zero-argument
+call or one local argument. The helper reads the argument after the method
+lookup and charges every bytecode separately. A cold call or a failed
+target check hands the populated registers and call PC to dispatch.
+[The function compiler](jit-object-access.md) can also branch between
+two inlined targets and merge their returns. A third target takes the
+original entry.
+
 ### Compact numeric frames
+
+At a conditional call with two eligible numeric bodies, the JIT loads
+the arguments once and uses one `InlinePair` request. Each arm packs the
+function index in 24 bits and the bytecode cost in eight bits. The VM
+checks the actual target after argument evaluation. The reply selects the
+arm and indicates whether a collection poll is due. Publish the result and
+resume PC before polling. Unsupported targets or arguments use the original
+call. This optimization leaves the four-entry call cache unchanged.
+
+The JIT can also combine a local binding write with two reads when the
+first read reloads the binding. A bitwise AND, OR or XOR followed by a
+branch preserves its integer result. Only ordered comparisons qualify as
+counted loop bounds. Fresh per-iteration bindings retain their own cells
+when captured.
 
 On installation the cache checks for a straight-line prefix ending in
 `Return` within eight instructions. The limit is four parameters and
@@ -409,8 +457,9 @@ numeric body. `JitStats.region_entries` counts successful admissions and
 `region_iterations` counts the trips completed inside them. The CLI reports
 both with `--jit-stats`. Each region checks its inputs at the header, executes
 a Cranelift loop without host calls, commits its two destinations and resumes
-at the header. Property cache counters cover only actual probes. The linked
-AOT backend continues to lower the same bytecode with the runtime v8 helpers.
+at the header. Property cache counters cover only actual probes. Linked
+objects can also carry precompiled [numeric loop bodies](aot.md#runtime-contract).
+For current measurements across all three modes, see [M37](execution-performance.md).
 
 Native lowering also identifies ranges covered by backward branches.
 Within those ranges, checked i32 addition and subtraction can use the
@@ -582,7 +631,7 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   The host manages handlers, constructor frames and active capture cells.
 - `host` owns access to the VM and module graph. The generated code
   receives a helper pointer and [temporary register access](#native-register-access)
-  through `Scratch`. Cells and heap objects remain opaque.
+  through `Scratch`. Shared cells and heap objects remain opaque.
 - Runtime v8 retains the v7 layout and uses a C-layout `Scratch` containing `remaining: u64`,
   `numeric_slow_paths: u64`, `pc: u32`, `predicate: u32`, `result: u32`,
   `register_count: u32`, `registers: *mut Value`, `inputs: LoopInputs`,
@@ -594,6 +643,13 @@ typedef uint32_t (*Entry)(void *host, Scratch *s, Helper helper);
   only the original prefix and emit neither JIT region request. The
   result stays in register `result`. `UINT32_MAX` selects the implicit
   `undefined` result.
+- Linked v9 and v10 also share the scalar snapshot. The v10 host appends
+  a local slot pointer and count after the call-site hint and method-call
+  counter. Generated code guards the slot index, representation and binding
+  state before copying a value. A compact activation may expose no locals.
+  The host refreshes both register and local views on helper return and
+  clears them when the entry exits. See [the ABI](../crates/js-codegen/src/abi.rs)
+  and [the object format](aot.md#runtime-contract).
 - Status `0` succeeds, `1` propagates a rooted JS throw, `2` reports a fault
   and `3` stops on budget exhaustion. Status `4` declines a guarded
   optimization before effects. Status `5` requests a call. Status `6` returns to the outer

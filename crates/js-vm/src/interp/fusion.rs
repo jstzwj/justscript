@@ -3,6 +3,19 @@
 use super::*;
 use js_bytecode::{fusion, Instruction};
 
+/// Start a binding with fresh identity. Closures may still own the old cell.
+#[inline]
+pub(super) fn fresh_binding(kind: js_bytecode::local::BindingKind) -> js_runtime::value::Cell {
+    use js_bytecode::local::BindingKind::*;
+    use js_runtime::value::Cell;
+    match kind {
+        Let => Cell::inline_uninitialized(true),
+        Const => Cell::inline_uninitialized(false),
+        FunctionName => Cell::inline_uninitialized_immutable(false),
+        Var | Parameter => Cell::inline_mutable(Value::undefined()),
+    }
+}
+
 #[inline]
 pub(super) fn update_local(
     frame: &mut CallFrame,
@@ -25,7 +38,7 @@ pub(super) fn integer_branch(
     module: &BytecodeModule,
     code: &[Instruction],
 ) -> Option<bool> {
-    debug_assert!(fusion::local_branch(code));
+    debug_assert!(fusion::local_test(code, true));
     let (left, right) = (code[0], code[1]);
     let a = locals[left.b as usize].get_inline()?;
     let b = if right.op == Opcode::LdaConst {
@@ -36,7 +49,16 @@ pub(super) fn integer_branch(
     let (ValueData::Integer(x), ValueData::Integer(y)) = (a.data(), b.data()) else {
         return None;
     };
-    Some(commit_branch(regs, code, *x, *y))
+    let bits = match code[2].op {
+        Opcode::BitAnd => x & y,
+        Opcode::BitOr => x | y,
+        Opcode::BitXor => x ^ y,
+        _ => return Some(commit_branch(regs, code, *x, *y)),
+    };
+    regs[left.a as usize] = a;
+    regs[right.a as usize] = b;
+    regs[code[2].a as usize] = Value::integer(bits);
+    Some((bits != 0) == (code[3].op == Opcode::JumpIfTrue))
 }
 
 #[inline]

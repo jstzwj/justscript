@@ -26,7 +26,9 @@ use js_syntax::ast::stmt::{Decl, ExportSpec, ForInit, ForTarget, ImportSpec, Stm
 use js_syntax::ast::{AssignOp, FunctionDecl, Program};
 use js_syntax::SourceFile;
 use std::sync::Arc;
+mod array;
 mod class;
+mod hoist;
 mod pattern;
 pub use pattern::*;
 mod expr;
@@ -148,7 +150,8 @@ pub fn compile_program(program: &Program) -> DiagResult<BytecodeModule> {
         true,
         false,
         false,
-        false,
+        0,
+        &Default::default(),
     )
 }
 
@@ -167,7 +170,8 @@ pub fn compile_program_with_source(
         true,
         false,
         false,
-        false,
+        0,
+        &Default::default(),
     )
 }
 
@@ -185,6 +189,29 @@ pub fn compile_eval_program_with_source(
     var_target_is_outer: bool,
     outer_has_with: bool,
 ) -> DiagResult<BytecodeModule> {
+    compile_eval_program_with_scope(
+        program, source, private_names,
+        outer_bindings.into_iter().map(|name| (name, 0)).collect(),
+        direct_eval, caller_is_global, caller_strict, var_target_is_outer,
+        u16::from(outer_has_with),
+        &Default::default(),
+    )
+}
+
+/// Each caller binding supplies the number of object environments outside
+/// its declaration. Only closer environments can participate in lookup.
+pub fn compile_eval_program_with_scope(
+    program: &Program,
+    source: Arc<SourceFile>,
+    private_names: std::collections::HashMap<String, u32>,
+    outer_bindings: Vec<(String, u16)>,
+    direct_eval: bool,
+    caller_is_global: bool,
+    caller_strict: bool,
+    var_target_is_outer: bool,
+    outer_with_depth: u16,
+    var_conflicts: &std::collections::HashSet<String>,
+) -> DiagResult<BytecodeModule> {
     let private_scopes = if private_names.is_empty() {
         Vec::new()
     } else {
@@ -200,7 +227,8 @@ pub fn compile_eval_program_with_source(
         caller_is_global,
         caller_strict,
         var_target_is_outer,
-        outer_has_with,
+        outer_with_depth,
+        var_conflicts,
     )
 }
 
@@ -208,13 +236,14 @@ fn compile_program_inner(
     program: &Program,
     source: Option<Arc<SourceFile>>,
     private_scopes: Vec<std::collections::HashMap<String, u32>>,
-    outer_bindings: Vec<String>,
+    outer_bindings: Vec<(String, u16)>,
     direct_eval: bool,
     is_eval: bool,
     caller_is_global: bool,
     caller_strict: bool,
     var_target_is_outer: bool,
-    outer_has_with: bool,
+    outer_with_depth: u16,
+    var_conflicts: &std::collections::HashSet<String>,
 ) -> DiagResult<BytecodeModule> {
     let is_module = program.kind == js_syntax::ast::ProgramKind::Module;
     // `<main>` strictness: module code; a `"use strict"` directive in the body;
@@ -238,7 +267,7 @@ fn compile_program_inner(
         errors: Vec::new(),
         loops: Vec::new(),
         labels: Vec::new(),
-        with_depth: usize::from(outer_has_with),
+        with_depth: usize::from(outer_with_depth),
         function_with_bases: vec![0],
         scopes: Vec::new(),
         private_scopes,
@@ -293,15 +322,18 @@ fn compile_program_inner(
     // Strict eval declarations still bind into the eval `<main>` frame. Sloppy
     // direct eval declarations targeting the caller are omitted from this
     // static map and resolve through its runtime Environment Record.
-    if !outer_bindings.is_empty() {
-        let mut outer = Scope::function();
-        for (index, name) in outer_bindings.into_iter().enumerate() {
-            outer.locals.insert(name, index as u16);
+    if !outer_bindings.is_empty() || outer_with_depth > 0 {
+        ctx.scopes.push(Scope::function());
+        for _ in 0..outer_with_depth {
+            ctx.scopes.push(Scope::with_marker());
+            ctx.scopes.push(Scope::default());
         }
-        ctx.scopes.push(outer);
-    }
-    if outer_has_with {
-        ctx.scopes.push(Scope::with_marker());
+        for (index, (name, outside)) in outer_bindings.into_iter().enumerate() {
+            let Some(scope) = ctx.scopes.get_mut(2 * usize::from(outside)) else {
+                return Err(vec![Diagnostic::error(program.span, "invalid eval scope depth")]);
+            };
+            scope.locals.insert(name, index as u16);
+        }
     }
     ctx.scopes.push(Scope::function());
     ctx.scopes.last_mut().unwrap().is_main = true;
@@ -323,17 +355,11 @@ fn compile_program_inner(
     // direct top-level lexical bindings. Both run BEFORE the body compiles so
     // nested functions can capture textually-later bindings.
     {
-        let mut hoisted = Vec::new();
-        for item in &program.body {
-            match item {
-                js_syntax::ast::ProgramItem::Stmt(s) => {
-                    collect_stmt_hoisted(s, &mut hoisted, main_is_strict, true)
-                }
-                js_syntax::ast::ProgramItem::Decl(d) => collect_decl_hoisted(d, &mut hoisted),
-            }
-        }
         let mut lexical = Vec::new();
         collect_scope_lexical(&program.body, &mut lexical, false, main_is_strict);
+        let plan = hoist::Hoisted::program(program, main_is_strict, &lexical, var_conflicts);
+        ctx.scopes.last_mut().unwrap().legacy_copies = plan.copies;
+        let hoisted = plan.names;
         // var/function target the global Object Record for a Script OR an
         // indirect eval (both run in the global scope); a direct eval or a
         // module/func body keeps the slot model.
@@ -410,7 +436,15 @@ fn compile_program_inner(
 /// but not nested functions. The VM uses this before compilation to perform
 /// EvalDeclarationInstantiation in the caller's VariableEnvironment.
 pub fn eval_var_declared_names(program: &Program) -> Vec<String> {
-    let mut names = Vec::new();
+    eval_var_names_in_scope(program, &Default::default())
+}
+
+/// Use the same caller exclusions during instantiation and compilation.
+/// They only suppress the optional legacy copies of block functions.
+pub fn eval_var_names_in_scope(
+    program: &Program,
+    var_conflicts: &std::collections::HashSet<String>,
+) -> Vec<String> {
     let strict = program.kind == js_syntax::ast::ProgramKind::Module
         || program
             .body
@@ -420,16 +454,9 @@ pub fn eval_var_declared_names(program: &Program) -> Vec<String> {
                 js_syntax::ast::ProgramItem::Decl(_) => None,
             })
             .any(|(value, escaped)| value == "use strict" && !escaped);
-    for item in &program.body {
-        match item {
-            js_syntax::ast::ProgramItem::Stmt(statement) => {
-                collect_stmt_hoisted(statement, &mut names, strict, true)
-            }
-            js_syntax::ast::ProgramItem::Decl(declaration) => {
-                collect_decl_hoisted(declaration, &mut names)
-            }
-        }
-    }
+    let mut lexical = Vec::new();
+    collect_scope_lexical(&program.body, &mut lexical, false, strict);
+    let mut names = hoist::Hoisted::program(program, strict, &lexical, var_conflicts).names;
     names.sort();
     names.dedup();
     names
@@ -670,6 +697,15 @@ fn compile_function_value(
     id
 }
 
+// LabelledItem may be a FunctionDeclaration in sloppy scripts. Its
+// binding has the same instantiation point as an unlabelled declaration.
+fn unlabelled(mut statement: &Stmt) -> &Stmt {
+    while let Stmt::Labeled { body, .. } = statement {
+        statement = body;
+    }
+    statement
+}
+
 fn compile_direct_function_initializers(
     body: &[Stmt],
     function: &mut FuncEmitter,
@@ -681,7 +717,7 @@ fn compile_direct_function_initializers(
     let mut seen = std::collections::HashSet::new();
     let mut declarations = Vec::new();
     for statement in body.iter().rev() {
-        let Stmt::Decl(declaration) = statement else {
+        let Stmt::Decl(declaration) = unlabelled(statement) else {
             continue;
         };
         let Decl::Function(declaration) = declaration.as_ref() else {
@@ -795,8 +831,10 @@ fn preallocate_function_body_bindings(
     ctx: &mut CompilerCtx,
     separate_from_parameters: bool,
 ) {
-    let mut hoisted = Vec::new();
-    collect_hoisted(body, &mut hoisted, ctx.current_strict());
+    let scope = ctx.current_function_scope_idx();
+    let plan = hoist::Hoisted::function(body, ctx.current_strict(), &ctx.scopes[scope].parameter_names);
+    ctx.scopes[scope].legacy_copies = plan.copies;
+    let hoisted = plan.names;
     let mut seen = std::collections::HashSet::new();
     for name in hoisted {
         if !seen.insert(name.clone()) {
@@ -864,18 +902,11 @@ fn preallocate_function_body_bindings(
 
 /// How a variable reference resolves within the current function.
 ///
-/// `Local` carries the scope-chain index (`scope_idx`) where the binding was
-/// found, in addition to its frame slot. This distinguishes a binding that
-/// lives in the current FUNCTION frame (a `var`/parameter/hoisted name, which
-/// `with`-scope may shadow — dynamic lookup) from one that lives in a BLOCK
-/// frame (a `let`/`const`/`using`/catch-param, lexically bound and immune to
-/// `with`). `uses_dynamic_name` consults `scope_idx` for that decision.
+/// A local or captured binding records how many outer `with` environments
+/// are hidden by its declaration. The same information follows direct eval.
 enum VarRef {
-    Local {
-        slot: u16,
-        scope_idx: usize,
-    },
-    Upvalue(u16),
+    Local { slot: u16, outside: u16 },
+    Upvalue(u16, u16),
     /// A top-level `let`/`const`/`class` of THIS Script: lives in the realm's
     /// `global_lexical` (GlobalEnvironmentRecord's Declarative sub-record), not
     /// the global object. Cross-Script lexical bindings (established by an
@@ -883,6 +914,24 @@ enum VarRef {
     /// `GetGlobal` consults `global_lexical` at runtime so they still resolve.
     GlobalLexical,
     Global,
+}
+
+impl VarRef {
+    fn outside(&self) -> u16 {
+        match self {
+            Self::Local { outside, .. } | Self::Upvalue(_, outside) => *outside,
+            _ => 0,
+        }
+    }
+    // Block-local names disappear from the function's final name table on
+    // leaving the block. Keep the actual fallback for a failed with lookup
+    // at the use site. Zero preserves the ordinary dynamic lookup.
+    fn fallback_local(&self) -> u16 {
+        match self {
+            Self::Local { slot, .. } => slot + 1,
+            _ => 0,
+        }
+    }
 }
 
 fn collect_pattern_binding_names(pattern: &Pat, names: &mut std::collections::HashSet<String>) {
@@ -1046,24 +1095,8 @@ fn static_prop_key_name(key: &js_syntax::ast::pat::PropKey) -> Option<String> {
     use js_syntax::ast::pat::PropKey;
     match key {
         PropKey::Ident(s) | PropKey::String(s) => Some(s.clone()),
-        PropKey::Number(n) => Some(number_to_property_key_string(*n)),
+        PropKey::Number(n) => Some(js_runtime::value::number_to_string(*n)),
         PropKey::Private(_) | PropKey::Computed(_) => None,
-    }
-}
-
-/// Format a numeric property key the way Number::toString would for an
-/// integer index (matching the compiler's existing numeric-key handling in
-/// `compile_prop_key_push`, which interns integral values as Int constants).
-fn number_to_property_key_string(n: f64) -> String {
-    if n.fract() == 0.0 && n.is_finite() && n.abs() < 1e21 {
-        // Whole numbers print without a decimal point.
-        if n >= 0.0 {
-            format!("{}", n as i64)
-        } else {
-            format!("{}", n as i64)
-        }
-    } else {
-        format!("{}", n)
     }
 }
 
@@ -1135,92 +1168,6 @@ enum PreparedAssignmentTarget {
 fn fresh_temp(func: &mut BytecodeFunction, purpose: &str) -> u16 {
     let next = func.locals.slot_count();
     func.locals.intern(format!("<{purpose}-{next}>"))
-}
-
-/// Pre-pass for function entry: collect the names that HOIST to the function
-/// scope — `var` declarations and function declarations — recursing through
-/// nested blocks/loops/try/switch/labeled/with bodies (NOT into nested
-/// functions, which own their own scopes; a function declaration pushes its own
-/// name but does not recurse into its body). Lexical (`let`/`const`/`using`/
-/// `await using`/`class`) declarations are skipped here — they are gathered
-/// per-scope by [`collect_scope_lexical`] instead. Catch parameters are
-/// block-scoped and also skipped here.
-fn collect_hoisted(body: &[Stmt], out: &mut Vec<String>, strict: bool) {
-    for s in body {
-        collect_stmt_hoisted(s, out, strict, true);
-    }
-}
-
-fn collect_stmt_hoisted(stmt: &Stmt, out: &mut Vec<String>, strict: bool, direct: bool) {
-    match stmt {
-        Stmt::Block { body, .. } => {
-            for statement in body {
-                collect_stmt_hoisted(statement, out, strict, false);
-            }
-        }
-        Stmt::Decl(d) => match d.as_ref() {
-            Decl::Function(function) if direct || !is_lexical_block_function(function, strict) => {
-                collect_decl_hoisted(d, out)
-            }
-            Decl::Function(_) => {}
-            _ => collect_decl_hoisted(d, out),
-        },
-        Stmt::If { cons, alt, .. } => {
-            collect_stmt_hoisted(cons, out, strict, false);
-            if let Some(a) = alt {
-                collect_stmt_hoisted(a, out, strict, false);
-            }
-        }
-        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-            collect_stmt_hoisted(body, out, strict, false)
-        }
-        Stmt::For { init, body, .. } => {
-            if let Some(ForInit::Var(d)) = init {
-                collect_decl_hoisted(d, out);
-            }
-            collect_stmt_hoisted(body, out, strict, false);
-        }
-        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
-            if let ForTarget::Var(d) = left {
-                collect_decl_hoisted(d, out);
-            }
-            collect_stmt_hoisted(body, out, strict, false);
-        }
-        Stmt::Switch { cases, .. } => {
-            for c in cases {
-                for statement in &c.body {
-                    collect_stmt_hoisted(statement, out, strict, false);
-                }
-            }
-        }
-        Stmt::Try {
-            block,
-            handler,
-            finalizer,
-            ..
-        } => {
-            for statement in &block.body {
-                collect_stmt_hoisted(statement, out, strict, false);
-            }
-            if let Some(h) = handler {
-                // Catch param is block-scoped — not hoisted.
-                for statement in &h.body {
-                    collect_stmt_hoisted(statement, out, strict, false);
-                }
-            }
-            if let Some(f) = finalizer {
-                for statement in f {
-                    collect_stmt_hoisted(statement, out, strict, false);
-                }
-            }
-        }
-        Stmt::Labeled { body, .. } | Stmt::With { body, .. } => {
-            collect_stmt_hoisted(body, out, strict, false)
-        }
-        // Expression statements, return, throw, break, continue, etc. introduce
-        // no hoisted bindings; nested functions are separate scopes.
-        _ => {}
-    }
 }
 
 fn collect_decl_hoisted(decl: &Decl, out: &mut Vec<String>) {
@@ -1306,7 +1253,7 @@ fn collect_stmt_scope_lexical(
     // Only a bare declaration statement contributes lexical bindings at this
     // level. Block/loop/try bodies are NOT recursed (their own scopes own those
     // bindings).
-    if let Stmt::Decl(d) = stmt {
+    if let Stmt::Decl(d) = unlabelled(stmt) {
         collect_decl_scope_lexical(d, out, include_block_functions, strict);
     }
 }
@@ -1404,9 +1351,7 @@ fn collect_decl_scope_lexical(
             },
             ExportSpec::Named { .. } | ExportSpec::All { .. } | ExportSpec::ReExport { .. } => {}
         },
-        Decl::Function(function)
-            if include_block_functions && is_lexical_block_function(function, strict) =>
-        {
+        Decl::Function(function) if include_block_functions => {
             if let Some(name) = &function.name {
                 out.push((name.clone(), crate::local::BindingKind::Let));
             }
@@ -1520,7 +1465,7 @@ fn load_ident(name: &str, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     let reference = ctx.resolve_var(name);
     if ctx.uses_dynamic_name(&reference) {
         let idx = ctx.constants.intern_str(name);
-        func.e2(Opcode::GetName, w, idx);
+        func.e4(Opcode::GetName, w, idx, reference.fallback_local(), reference.outside());
         func.produced(w);
         return;
     }
@@ -1529,7 +1474,7 @@ fn load_ident(name: &str, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
             func.e2(Opcode::LdaLocal, w, slot);
             func.produced(w);
         }
-        VarRef::Upvalue(idx) => {
+        VarRef::Upvalue(idx, _) => {
             func.e2(Opcode::LdaUpvalue, w, idx);
             func.produced(w);
         }
@@ -1741,7 +1686,7 @@ fn assign_target_contains_direct_eval(target: &AssignTarget) -> bool {
 fn expr_contains_direct_eval(expr: &Expr) -> bool {
     match expr {
         Expr::Call(call) => {
-            matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
+            expr::is_direct_eval(call)
                 || expr_contains_direct_eval(&call.callee)
                 || call.args.iter().any(|arg| match arg {
                     CallArg::Expr(expr) | CallArg::Spread(expr) => expr_contains_direct_eval(expr),
@@ -1965,7 +1910,7 @@ pub(crate) fn expr_may_capture(expr: &Expr) -> bool {
         // A direct eval can compile closures from strings that capture any
         // lexically visible binding — conservative: any `eval(...)` call counts.
         Expr::Call(call) => {
-            matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
+            expr::is_direct_eval(call)
                 || expr_may_capture(&call.callee)
                 || call.args.iter().any(|arg| match arg {
                     CallArg::Expr(expr) | CallArg::Spread(expr) => expr_may_capture(expr),
@@ -2036,7 +1981,7 @@ fn store_ident(name: &str, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
     let reference = ctx.resolve_var(name);
     if ctx.uses_dynamic_name(&reference) {
         let idx = ctx.constants.intern_str(name);
-        func.e2(
+        func.e4(
             if ctx.current_strict() {
                 Opcode::SetNameStrict
             } else {
@@ -2044,12 +1989,14 @@ fn store_ident(name: &str, func: &mut FuncEmitter, ctx: &mut CompilerCtx) {
             },
             idx,
             src,
+            reference.fallback_local(),
+            reference.outside(),
         );
         return;
     }
     match reference {
         VarRef::Local { slot, .. } => func.e2(Opcode::StaLocal, slot, src),
-        VarRef::Upvalue(idx) => func.e2(Opcode::StaUpvalue, idx, src),
+        VarRef::Upvalue(idx, _) => func.e2(Opcode::StaUpvalue, idx, src),
         VarRef::GlobalLexical => {
             let idx = ctx.constants.intern_str(name);
             func.e2(Opcode::SetGlobalLexical, idx, src);
@@ -2119,7 +2066,7 @@ fn store_binding_ident(name: &str, func: &mut FuncEmitter, ctx: &mut CompilerCtx
                 }
             }
         }
-        VarRef::Upvalue(idx) => {
+        VarRef::Upvalue(idx, _) => {
             if ctx.var_target_is_eval_outer() && ctx.eval_outer_var_names.contains(name) {
                 func.e2(Opcode::StaUpvalue, idx, src);
             } else {
@@ -2298,6 +2245,10 @@ struct CompilerCtx {
 /// captured (only read for function frames).
 #[derive(Default)]
 struct Scope {
+    /// Sloppy block declarations that also update the variable environment.
+    legacy_copies: std::collections::HashSet<js_syntax::Span>,
+    /// A simple catch parameter does not conflict with sloppy eval var declarations.
+    simple_catch: bool,
     /// True for function-entry frames (function body, `<main>`, module top,
     /// class method/ctor/static-initializer bodies). False for block/loop/
     /// for-head/catch/`with`-marker frames.
@@ -2455,7 +2406,7 @@ fn record_direct_eval_environment(func: &mut BytecodeFunction, ctx: &mut Compile
                     .difference(&scope.parameter_names)
                     .cloned(),
             );
-        } else {
+        } else if !scope.simple_catch {
             var_conflicts.extend(scope.locals.keys().cloned());
         }
     }
@@ -2469,8 +2420,10 @@ fn record_direct_eval_environment(func: &mut BytecodeFunction, ctx: &mut Compile
         .into_iter()
         .filter_map(|name| {
             let source = match ctx.resolve_var(&name) {
-                VarRef::Local { slot, .. } => EvalBindingSource::Local(slot),
-                VarRef::Upvalue(slot) => EvalBindingSource::Upvalue(slot),
+                VarRef::Local { slot, outside: 0 } => EvalBindingSource::Local(slot),
+                VarRef::Local { slot, outside } => EvalBindingSource::LocalAfterWith(slot, outside),
+                VarRef::Upvalue(slot, 0) => EvalBindingSource::Upvalue(slot),
+                VarRef::Upvalue(slot, outside) => EvalBindingSource::UpvalueAfterWith(slot, outside),
                 VarRef::GlobalLexical | VarRef::Global => return None,
             };
             Some(EvalBinding { name, source })
@@ -2770,14 +2723,16 @@ impl CompilerCtx {
         let cur = self.current_function_scope_idx();
         for idx in (0..self.scopes.len()).rev() {
             if let Some(&slot) = self.scopes[idx].locals.get(name) {
+                let outside = if self.with_depth == 0 {
+                    0
+                } else {
+                    self.scopes[..idx].iter().filter(|scope| scope.is_with).count() as u16
+                };
                 return if idx >= cur {
-                    VarRef::Local {
-                        slot,
-                        scope_idx: idx,
-                    }
+                    VarRef::Local { slot, outside }
                 } else {
                     self.resolve_upvalue(name)
-                        .map_or_else(|| self.global_fallback(name), VarRef::Upvalue)
+                        .map_or_else(|| self.global_fallback(name), |slot| VarRef::Upvalue(slot, outside))
                 };
             }
         }
@@ -2810,11 +2765,8 @@ impl CompilerCtx {
             .scopes
             .get(self.current_function_scope_idx())
             .is_some_and(|scope| scope.has_direct_eval);
-        if self.with_depth == 0 {
-            return current_has_direct_eval
-                && matches!(reference, VarRef::Upvalue(_) | VarRef::Global);
-        }
         self.uses_object_environment_name(reference)
+            || (current_has_direct_eval && matches!(reference, VarRef::Upvalue(..) | VarRef::Global))
     }
 
     /// Whether an active Object Environment Record can shadow this static
@@ -2824,37 +2776,7 @@ impl CompilerCtx {
     /// object record across RHS evaluation should use this predicate so direct
     /// eval alone does not pessimize every global access in the function.
     fn uses_object_environment_name(&self, reference: &VarRef) -> bool {
-        if self.with_depth == 0 {
-            return false;
-        }
-        // ECMA-262: a `with` object environment sits on the scope chain at the
-        // `with`'s position. A reference is resolved THROUGH the object env
-        // (dynamic lookup) IFF a `with` marker is STRICTLY BETWEEN the current
-        // scope and the binding's scope — i.e. some `scopes[i].is_with` with
-        // `binding_scope_idx < i < current_top`. This correctly shadows block-
-        // frame lexical bindings too: `{ let x = 1; with ({x:2}) { x } }`
-        // resolves `x` through the object (2), not the block's `let` (1).
-        if let VarRef::Local { scope_idx, .. } = reference {
-            let top = self.scopes.len();
-            for i in (*scope_idx + 1)..top {
-                if self.scopes[i].is_with {
-                    return true;
-                }
-            }
-            // No intervening `with` between the binding and the reference: a
-            // local binding is never shadowed by a `with`.
-            return false;
-        }
-        // Upvalues and globals resolve through the ENTIRE scope chain, which
-        // includes every active `with` object env from the reference's position
-        // outward to the global env. A nested function defined inside a `with`
-        // carries that `with`'s object env on its scope chain (the function's
-        // outer environment is the env active at definition time), so an
-        // upvalue/global reference is shadowed whenever ANY `with` is active —
-        // not just `with`s the function body itself introduces. (A `with` of an
-        // ENCLOSING function is on the chain via the captured outer env; a
-        // `with` of THIS function is on the chain directly.)
-        true
+        self.with_depth > usize::from(reference.outside())
     }
 
     /// Whether the function currently being compiled is strict. This is the

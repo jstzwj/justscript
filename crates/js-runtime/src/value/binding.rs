@@ -8,6 +8,7 @@ use super::*;
 /// An indirect cell is a read-only view of another binding. This models module
 /// import bindings without making the exporting binding itself immutable.
 ///
+#[repr(transparent)]
 #[derive(Clone)]
 pub struct Cell(CellInner);
 
@@ -25,10 +26,63 @@ pub struct Cell(CellInner);
 /// 绑定、import 间接视图，以及一切被提升过的帧局部。闭包环
 /// （cell 值引用的函数又捕获同一 cell）只可能经由 Shared 形成，所以
 /// 只有 Shared 需要 GC 堆驻留。
+#[repr(u8)]
 #[derive(Clone)]
 enum CellInner {
-    Inline(RefCell<BindingState>),
+    Inline(InlineFlags, LocalValue) = local_abi::INLINE,
     Shared(Gc<BindingCell>),
+}
+
+// Frame-private locals never lend out references. Use a Cell so that we
+// can read and replace them without a dynamic borrow or a GC write barrier.
+// Shared bindings keep their independent, barriered representation.
+#[repr(C)]
+#[derive(Clone)]
+struct InlineFlags {
+    initialized: std::cell::Cell<bool>,
+    mutable: bool,
+    strict: bool,
+}
+
+#[repr(transparent)]
+struct LocalValue(std::cell::Cell<Value>);
+
+impl LocalValue {
+    #[inline]
+    fn get(&self) -> Value {
+        // SAFETY: this private, single-threaded cell never lends out the
+        // stored value. Cloning a Value copies its tag and handles without
+        // callbacks, allocation or a safepoint. No borrow escapes the copy.
+        unsafe { (*self.0.as_ptr()).clone() }
+    }
+}
+
+impl Clone for LocalValue {
+    fn clone(&self) -> Self {
+        Self(std::cell::Cell::new(self.get()))
+    }
+}
+
+/// Native code may access these offsets only on an active frame and after
+/// checking the tag. The variant layout follows Rust's repr(u8) contract.
+#[doc(hidden)]
+pub mod local_abi {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[repr(C)]
+    struct Inline(u8, InlineFlags, LocalValue);
+
+    pub const INLINE: u8 = 0;
+    pub const STRIDE: usize = size_of::<Cell>();
+    pub const INITIALIZED: usize = offset_of!(Inline, 1) + offset_of!(InlineFlags, initialized);
+    pub const MUTABLE: usize = offset_of!(Inline, 1) + offset_of!(InlineFlags, mutable);
+    pub const VALUE: usize = offset_of!(Inline, 2);
+
+    const _: () = {
+        assert!(STRIDE == size_of::<Inline>());
+        assert!(size_of::<LocalValue>() == size_of::<Value>());
+    };
 }
 
 /// A declarative Environment Record whose bindings may be introduced at
@@ -69,6 +123,114 @@ pub enum BindingReference {
         name: String,
         strict: bool,
     },
+}
+
+/// Identifier references survive arbitrary code on the RHS, including
+/// suspension. Keep the common single global reference inline. The name
+/// is the original bytecode string, never a cached property descriptor.
+#[derive(Clone, Debug, Default)]
+pub struct PreparedBindings(References);
+
+#[derive(Clone, Debug, Default)]
+enum References {
+    #[default]
+    Empty,
+    Global(u16, JsObject, JsString, bool),
+    Map(Box<rustc_hash::FxHashMap<u16, BindingReference>>),
+}
+
+impl PreparedBindings {
+    #[inline]
+    pub fn prepare_global(&mut self, slot: u16, object: JsObject, name: JsString, strict: bool) {
+        match &self.0 {
+            References::Empty => {}
+            References::Global(id, ..) if *id == slot => {}
+            _ => {
+                self.insert(slot, Self::object_reference(&object, &name, strict));
+                return;
+            }
+        }
+        self.0 = References::Global(slot, object, name, strict);
+    }
+
+    #[inline]
+    pub fn global(&self, slot: u16) -> Option<(&JsObject, &str)> {
+        match &self.0 {
+            References::Global(id, object, name, _) if *id == slot => Some((object, name.as_str())),
+            References::Map(map) => {
+                let BindingReference::Object { base, name, .. } = map.get(&slot)? else {
+                    return None;
+                };
+                let ValueData::Object(object) = base.data() else { return None };
+                Some((object, name))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn finish_global(&mut self, slot: u16) {
+        match &mut self.0 {
+            References::Global(id, ..) if *id == slot => self.0 = References::Empty,
+            References::Map(map) => { map.remove(&slot); }
+            _ => unreachable!("no matching prepared global"),
+        }
+    }
+
+    fn object_reference(object: &JsObject, name: &JsString, strict: bool) -> BindingReference {
+        BindingReference::Object {
+            base: Value::object(object.clone()),
+            name: name.as_str().to_owned(),
+            strict,
+        }
+    }
+
+    pub fn insert(&mut self, slot: u16, reference: BindingReference) {
+        if let References::Map(map) = &mut self.0 {
+            map.insert(slot, reference);
+            return;
+        }
+        let mut map = Box::<rustc_hash::FxHashMap<_, _>>::default();
+        if let References::Global(id, object, name, strict) = &self.0 {
+            map.insert(*id, Self::object_reference(object, name, *strict));
+        }
+        map.insert(slot, reference);
+        self.0 = References::Map(map);
+    }
+
+    pub fn get_cloned(&self, slot: u16) -> Option<BindingReference> {
+        match &self.0 {
+            References::Global(id, object, name, strict) if *id == slot =>
+                Some(Self::object_reference(object, name, *strict)),
+            References::Map(map) => map.get(&slot).cloned(),
+            _ => None,
+        }
+    }
+
+    pub fn remove(&mut self, slot: u16) -> Option<BindingReference> {
+        if let References::Map(map) = &mut self.0 {
+            return map.remove(&slot);
+        }
+        let reference = self.get_cloned(slot)?;
+        self.0 = References::Empty;
+        Some(reference)
+    }
+}
+
+impl crate::gc::Trace for PreparedBindings {
+    fn trace(&self, v: &mut dyn crate::gc::Visitor) {
+        match &self.0 {
+            References::Empty => {}
+            References::Global(_, object, name, _) => {
+                v.visit_object(object);
+                v.visit_js_string(name);
+            }
+            References::Map(map) => {
+                for reference in map.values() {
+                    reference.trace(v);
+                }
+            }
+        }
+    }
 }
 
 enum BindingCell {
@@ -169,33 +331,32 @@ impl Cell {
 
     // ---- Inline（未捕获帧局部）构造器：语义与 Shared 版本逐字段一致 ----
 
+    fn inline(value: Option<Value>, mutable: bool, strict: bool) -> Self {
+        Self(CellInner::Inline(
+            InlineFlags {
+                initialized: std::cell::Cell::new(value.is_some()),
+                mutable,
+                strict,
+            },
+            LocalValue(std::cell::Cell::new(value.unwrap_or_default())),
+        ))
+    }
+
     /// Initialized mutable inline binding (`Var`/`Parameter`/scratch slots).
     pub fn inline_mutable(value: Value) -> Self {
-        Self(CellInner::Inline(RefCell::new(BindingState {
-            value: Some(value),
-            mutable: true,
-            strict: false,
-        })))
+        Self::inline(Some(value), true, false)
     }
 
     /// TDZ-uninitialized inline binding. `mutable` follows the declaration
     /// flavor (`let` → true, `const` → false); `strict = !mutable`.
     pub fn inline_uninitialized(mutable: bool) -> Self {
-        Self(CellInner::Inline(RefCell::new(BindingState {
-            value: None,
-            mutable,
-            strict: !mutable,
-        })))
+        Self::inline(None, mutable, !mutable)
     }
 
     /// TDZ-uninitialized immutable inline binding with an explicit [[Strict]]
     /// bit (named function-expression name slots use `strict = false`).
     pub fn inline_uninitialized_immutable(strict: bool) -> Self {
-        Self(CellInner::Inline(RefCell::new(BindingState {
-            value: None,
-            mutable: false,
-            strict,
-        })))
+        Self::inline(None, false, strict)
     }
 
     /// 就地把 `Inline` 提升为 `Shared` 并返回共享克隆；已是 `Shared`
@@ -203,8 +364,12 @@ impl Cell {
     /// BindingReference / direct eval）在把 cell 克隆带出帧的 locals 向量
     /// 之前必须调用本方法，之后所有持有者共享同一 GC 单元。
     pub fn ensure_shared(&mut self) -> Cell {
-        if let CellInner::Inline(state) = &self.0 {
-            let snapshot = state.borrow().clone();
+        if let CellInner::Inline(flags, slot) = &self.0 {
+            let snapshot = BindingState {
+                value: flags.initialized.get().then(|| slot.get()),
+                mutable: flags.mutable,
+                strict: flags.strict,
+            };
             self.0 = CellInner::Shared(Gc::new(BindingCell::Direct(RefCell::new(
                 snapshot,
             ))));
@@ -216,9 +381,9 @@ impl Cell {
     /// 全量扫描时经由 `visit_cell` 到达）；`Shared` 标记 GC header。
     pub(crate) fn visit_with<V: crate::gc::Visitor + ?Sized>(&self, visitor: &mut V) {
         match &self.0 {
-            CellInner::Inline(state) => {
-                if let Some(value) = &state.borrow().value {
-                    visitor.visit_value(value);
+            CellInner::Inline(flags, slot) => {
+                if flags.initialized.get() {
+                    visitor.visit_value(&slot.get());
                 }
             }
             CellInner::Shared(g) => visitor.visit_gc(g.header_ptr()),
@@ -231,16 +396,14 @@ impl Cell {
     pub(crate) fn header_ptr(&self) -> std::ptr::NonNull<crate::gc::GcHeader> {
         match &self.0 {
             CellInner::Shared(g) => g.header_ptr(),
-            CellInner::Inline(_) => unreachable!("inline cell has no GC header"),
+            CellInner::Inline(..) => unreachable!("inline cell has no GC header"),
         }
     }
 
     pub fn get(&self) -> Result<Value, BindingError> {
         match &self.0 {
-            CellInner::Inline(state) => state
-                .borrow()
-                .value
-                .clone()
+            CellInner::Inline(flags, slot) => flags.initialized.get()
+                .then(|| slot.get())
                 .ok_or(BindingError::Uninitialized),
             CellInner::Shared(g) => {
                 let guard = g.borrow();
@@ -263,7 +426,7 @@ impl Cell {
     #[inline]
     pub fn get_inline(&self) -> Option<Value> {
         match &self.0 {
-            CellInner::Inline(state) => state.borrow().value.clone(),
+            CellInner::Inline(flags, slot) => flags.initialized.get().then(|| slot.get()),
             CellInner::Shared(_) => None,
         }
     }
@@ -272,14 +435,14 @@ impl Cell {
     /// Failed checks, including overflow, leave the old value intact.
     #[inline]
     pub fn update_inline_integer(&self, delta: i32) -> Option<i32> {
-        let CellInner::Inline(state) = &self.0 else { return None };
-        let mut state = state.borrow_mut();
-        if !state.mutable {
+        let CellInner::Inline(flags, slot) = &self.0 else { return None };
+        if !flags.mutable || !flags.initialized.get() {
             return None;
         }
-        let ValueData::Integer(n) = state.value.as_ref()?.data() else { return None };
+        let current = slot.get();
+        let ValueData::Integer(n) = current.data() else { return None };
         let next = n.checked_add(delta)?;
-        state.value = Some(Value::integer(next));
+        slot.0.set(Value::integer(next));
         Some(next)
     }
 
@@ -287,7 +450,17 @@ impl Cell {
     /// refusal, including for captured or uninitialized bindings.
     #[inline]
     pub fn get_inline_mutable(&self) -> Option<Value> {
-        let CellInner::Inline(state) = &self.0 else { return None };
+        let CellInner::Inline(flags, slot) = &self.0 else { return None };
+        (flags.mutable && flags.initialized.get()).then(|| slot.get())
+    }
+
+    /// Snapshot an initialized, directly writable capture. An import can
+    /// alias a writable export but assigning through the import must throw.
+    /// Use `set_mutable` to publish a result with the usual write barrier.
+    pub fn get_shared_mutable(&self) -> Option<Value> {
+        let CellInner::Shared(g) = &self.0 else { return None };
+        let guard = g.borrow();
+        let BindingCell::Direct(state) = &*guard else { return None };
         let state = state.borrow();
         if state.mutable { state.value.clone() } else { None }
     }
@@ -298,10 +471,9 @@ impl Cell {
     #[inline]
     pub fn set_inline_mutable(&self, value: Value) -> bool {
         match &self.0 {
-            CellInner::Inline(state) => {
-                let mut state = state.borrow_mut();
-                if state.mutable && state.value.is_some() {
-                    state.value = Some(value);
+            CellInner::Inline(flags, slot) => {
+                if flags.mutable && flags.initialized.get() {
+                    slot.0.set(value);
                     true
                 } else {
                     false
@@ -329,12 +501,12 @@ impl Cell {
         match &self.0 {
             // Inline：不驻 GC 堆，无屏障 —— 所在帧每轮 GC 作为根全量扫描
             //（被挂起生成器的帧在 checkout 期间无人写入）。
-            CellInner::Inline(state) => {
-                let mut state = state.borrow_mut();
-                if state.value.is_some() {
+            CellInner::Inline(flags, slot) => {
+                if flags.initialized.get() {
                     return Err(BindingError::Immutable);
                 }
-                state.value = Some(value);
+                slot.0.set(value);
+                flags.initialized.set(true);
                 Ok(())
             }
             CellInner::Shared(g) => {
@@ -378,9 +550,8 @@ impl Cell {
     ) -> Result<(), BindingError> {
         match &self.0 {
             // Inline：见 initialize —— 帧根全量扫描，无需屏障。
-            CellInner::Inline(state) => {
-                let mut state = state.borrow_mut();
-                if state.value.is_none() {
+            CellInner::Inline(state, slot) => {
+                if !state.initialized.get() {
                     return Err(BindingError::Uninitialized);
                 }
                 if !state.mutable {
@@ -390,7 +561,7 @@ impl Cell {
                         Ok(())
                     };
                 }
-                state.value = Some(value);
+                slot.0.set(value);
                 Ok(())
             }
             CellInner::Shared(g) => {
@@ -432,7 +603,7 @@ impl Cell {
 
     pub fn is_initialized(&self) -> bool {
         match &self.0 {
-            CellInner::Inline(state) => state.borrow().value.is_some(),
+            CellInner::Inline(flags, _) => flags.initialized.get(),
             CellInner::Shared(g) => {
                 let guard = g.borrow();
                 match &*guard {

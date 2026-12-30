@@ -13,6 +13,7 @@ pub fn typed_array_kind_from_native(native: u16) -> Option<TypedArrayKind> {
         UINT16_ARRAY_CTOR => TypedArrayKind::Uint16,
         INT32_ARRAY_CTOR => TypedArrayKind::Int32,
         UINT32_ARRAY_CTOR => TypedArrayKind::Uint32,
+        FLOAT16_ARRAY_CTOR => TypedArrayKind::Float16,
         FLOAT32_ARRAY_CTOR => TypedArrayKind::Float32,
         FLOAT64_ARRAY_CTOR => TypedArrayKind::Float64,
         BIGINT64_ARRAY_CTOR => TypedArrayKind::BigInt64,
@@ -646,13 +647,12 @@ pub fn typed_array_to_locale_string(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     this: &Value,
+    args: &[Value],
 ) -> Result<NativeResult, InterpError> {
     let (view, length) = validate_typed_array(this)?;
-    locale_string_from_values(
-        interp,
-        module,
-        (0..length).map(|index| view.get(index).unwrap_or_else(Value::undefined)),
-    )
+    locale_string_from_values(interp, module, args, length, |_, index| {
+        Ok(view.get(index).unwrap_or_else(Value::undefined))
+    })
 }
 
 pub fn typed_array_iterator(
@@ -923,23 +923,20 @@ pub fn typed_array_set(
             "cannot write to an immutable ArrayBuffer",
         )));
     }
-    let initial_target_length = target
-        .current_length()
-        .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
     let offset_number = to_integer_or_infinity(
         interp,
         module,
         args.get(1).cloned().unwrap_or_else(Value::undefined),
     )?;
-    if offset_number < 0.0 || !offset_number.is_finite() || offset_number > usize::MAX as f64 {
+    if offset_number < 0.0 {
         return Err(InterpError::Throw(range_error_value(
             "TypedArray set offset is outside the valid range",
         )));
     }
     let offset = offset_number as usize;
-    // Re-validate after ToInteger(offset): an offset valueOf can detach the
-    // target buffer, which must surface as a TypeError before any write.
-    target
+    // Offset coercion may detach, shrink or grow a resizable buffer. The
+    // bounds check uses the witness taken after those side effects.
+    let initial_target_length = target
         .current_length()
         .ok_or_else(|| InterpError::Throw(type_error_value("TypedArray is out of bounds")))?;
     let source = args.first().cloned().unwrap_or_else(Value::undefined);
@@ -1295,14 +1292,19 @@ pub fn typed_array_from_buffer(
             "TypedArray byteOffset is not aligned",
         )));
     }
+    // InitializeTypedArrayFromArrayBuffer converts both arguments before it
+    // reads the buffer state. Either conversion can resize or detach it.
+    let explicit_length = args
+        .get(2)
+        .filter(|value| !value.is_undefined())
+        .map(|value| interp.to_index_value(module, value.clone()))
+        .transpose()?;
     if storage.borrow().detached {
         return Err(InterpError::Throw(type_error_value(
             "cannot create a TypedArray over a detached ArrayBuffer",
         )));
     }
-    let explicit_length = args.get(2).filter(|value| !value.is_undefined()).cloned();
     let fixed_length = if let Some(length) = explicit_length {
-        let length = interp.to_index_value(module, length)?;
         let required = length
             .checked_mul(bpe)
             .and_then(|bytes| byte_offset.checked_add(bytes))
@@ -1454,6 +1456,41 @@ pub fn finish_typed_array_object(
         for (index, value) in initial_values.into_iter().enumerate() {
             store_typed_array_element(interp, module, &view, index, value)?;
         }
+    }
+    Ok(Value::object(object))
+}
+
+/// CreateBytesModule takes ownership of the original file bytes. Neither
+/// constructor lookup nor element-by-element numeric conversion is observable.
+pub fn immutable_bytes_view(
+    realm: &js_runtime::Realm,
+    bytes: Vec<u8>,
+) -> Result<Value, String> {
+    if bytes.len() > MAX_ARRAY_BUFFER_BYTES {
+        return Err("bytes module exceeds the ArrayBuffer host limit".into());
+    }
+    let proto = realm.array_buffer_proto.clone().map(Value::object);
+    let (buffer, storage) = array_buffer_object(0, None, proto, false, false)
+        .map_err(|_| "cannot allocate a bytes module buffer".to_string())?;
+    let len = bytes.len();
+    {
+        let mut data = storage.borrow_mut();
+        data.bytes = bytes;
+        data.immutable = true;
+    }
+    let kind = TypedArrayKind::Uint8;
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.class = kind.class_name();
+        data.proto = realm.typed_array_protos.get(kind.class_name()).cloned().map(Value::object);
+        data.set_typed_array(Some(TypedArrayData {
+            viewed_buffer: crate::interp::obj_as_object(&buffer).unwrap().clone(),
+            storage,
+            byte_offset: 0,
+            fixed_length: Some(len),
+            kind,
+        }));
     }
     Ok(Value::object(object))
 }

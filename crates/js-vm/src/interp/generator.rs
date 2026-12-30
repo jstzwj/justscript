@@ -296,13 +296,13 @@ impl Interpreter {
                     // survives module suspension intact, so `dispose_continuation`
                     // is preserved until the replayed entry consumes it.
                     self.top().pc = self.top().pc.saturating_sub(1);
-                    self.top().dispose_continuation = Some(DisposeContinuation {
+                    self.top().dispose_continuation = Some(Box::new(DisposeContinuation {
                         remaining: std::mem::take(&mut resources),
                         accumulated,
                         pending: self.top().pending_control.take(),
                         fallthrough: pending_fallthrough,
                         awaiting: true,
-                    });
+                    }));
                     return Ok(Step::Suspend(AwaitSuspend {
                         awaited,
                         push_result: false,
@@ -1470,7 +1470,6 @@ impl Interpreter {
         // the TDZ so a generator body reading them before the declarator runs
         // raises ReferenceError, and parameter slots receive their argument.
         let mut locals = build_locals(func, &args);
-        crate::interp::promote_eval_site_locals(func, &mut locals);
         initialize_function_name_binding(func, &callee, &locals)?;
         let _ = slot_count;
         // Non-arrow generators get an Arguments exotic object too (arrow
@@ -1499,7 +1498,7 @@ impl Interpreter {
             dynamic_environment: None,
             outer_dynamic_environments: f.dynamic_environments.clone(),
             with_environments: f.with_environments.clone(),
-            binding_references: HashMap::new(),
+            binding_references: Default::default(),
             member_keys: Vec::new(),
             statement_completion: None,
             private_brands: f.private_brands.clone(),

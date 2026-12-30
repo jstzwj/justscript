@@ -1075,13 +1075,30 @@ fn wrapper_instanceof_resolves_via_proto() {
 fn abstract_module_source_prototype_chain() {
     // The host constructor exposes a real `prototype` object.
     assert_str("typeof $262.AbstractModuleSource.prototype", "object");
-    // A ModuleSource minted by the host constructor links to that prototype, so
-    // `instanceof` matches through the prototype chain (R4 regression: the
-    // legacy constructor_chain identity table was the only path).
     assert_int(
-        "new $262.AbstractModuleSource() instanceof $262.AbstractModuleSource ? 1 : 0",
-        1,
+        r#"
+let thrown = 0;
+try { $262.AbstractModuleSource(); } catch (e) { if (e instanceof TypeError) thrown++; }
+try { new $262.AbstractModuleSource(); } catch (e) { if (e instanceof TypeError) thrown++; }
+thrown;
+"#,
+        2,
     );
+    // Only a host-created source object can carry the internal brand.
+    let mut loader = js_engine::MemoryModuleLoader::new();
+    loader.insert("target.js", "export const answer = 42;");
+    loader.insert(
+        "main.js",
+        r#"
+import source s from './target.js';
+const C = $262.AbstractModuleSource;
+s instanceof C && Object.getPrototypeOf(s) === C.prototype &&
+    s.constructor === C && s[Symbol.toStringTag] === "ModuleSource" &&
+    Object.create(C.prototype)[Symbol.toStringTag] === undefined;
+"#,
+    );
+    let result = Engine::default_interpreter().run_module("main.js", &loader).unwrap();
+    assert!(matches!(result.value.data(), ValueData::Boolean(true)));
 }
 
 // == Round 7B.2 Task A.1: scope-entry cell renew + CaseBlock + with ==========

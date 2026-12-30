@@ -477,6 +477,51 @@ impl Interpreter {
         Ok(())
     }
 
+    /// OrdinaryHasInstance without invoking user code. The realm installs
+    /// @@hasInstance on its Function.prototype as non-writable and
+    /// non-configurable. Only this exact prototype and an unshadowed lookup
+    /// can skip GetMethod. No result survives a single instruction.
+    pub(super) fn ordinary_instanceof(&self, object: &Value, constructor: &Value) -> Option<bool> {
+        let function = constructor.as_function()?;
+        if !counted::unwrapped(&function, self.realm_id) {
+            return None;
+        }
+        let data = function.object.borrow();
+        if !Gc::ptr_eq(
+            obj_as_object(data.proto.as_ref()?)?,
+            obj_as_object(&self.function_prototype()?)?,
+        ) || (!data.symbol_properties.is_empty()
+            && data.symbol_properties.contains_key(&js_runtime::value::JsSymbol::has_instance().id))
+        {
+            return None;
+        }
+        if !is_object_value(object) {
+            return Some(false);
+        }
+        let PropertyDescriptor::Data { value, .. } = data.properties.get("prototype")? else {
+            return None;
+        };
+        let target = obj_as_object(value)?;
+        let mut current = object.clone();
+        for _ in 0..8 {
+            let next = {
+                let node = obj_as_object(&current)?.borrow();
+                if node.proxy().is_some() {
+                    return None;
+                }
+                let Some(parent) = node.proto.as_ref().filter(|p| !p.is_null()) else {
+                    return Some(false);
+                };
+                if Gc::ptr_eq(obj_as_object(parent)?, target) {
+                    return Some(true);
+                }
+                parent.clone()
+            };
+            current = next;
+        }
+        None
+    }
+
     /// InstanceofOperator, including the observable @@hasInstance hook and
     /// OrdinaryHasInstance fallback.
     pub(crate) fn instanceof_operator(
@@ -485,6 +530,9 @@ impl Interpreter {
         object: &Value,
         constructor: &Value,
     ) -> Result<bool, InterpError> {
+        if let Some(result) = self.ordinary_instanceof(object, constructor) {
+            return Ok(result);
+        }
         if !is_object_value(constructor) {
             return Err(InterpError::Throw(type_error(
                 "right-hand side of 'instanceof' is not an object",
@@ -597,6 +645,9 @@ impl Interpreter {
         let (ta, tb) = (type_tag(a.data()), type_tag(b.data()));
         if ta == tb {
             return Ok(eq_strict(a, b));
+        }
+        if (a.is_nullish() && b.is_html_dda()) || (b.is_nullish() && a.is_html_dda()) {
+            return Ok(true);
         }
         if matches!(
             (ta, tb),
@@ -944,23 +995,21 @@ pub(crate) fn ushr(a: Value, b: Value) -> Value {
     }
 }
 
+#[inline]
 pub(crate) fn to_int32(v: &Value) -> i32 {
-    let value = to_uint32(v);
-    if value >= 0x8000_0000 {
-        (value as i64 - 0x1_0000_0000) as i32
-    } else {
-        value as i32
+    to_uint32(v) as i32
+}
+
+#[inline]
+pub(crate) fn to_uint32(v: &Value) -> u32 {
+    match v.data() {
+        ValueData::Integer(n) => *n as u32,
+        ValueData::Number(n) => number_word(*n),
+        _ => number_word(num_f64(v)),
     }
 }
 
-pub(crate) fn to_uint32(v: &Value) -> u32 {
-    let number = num_f64(v);
-    if !number.is_finite() || number == 0.0 {
-        return 0;
-    }
-    // ECMA-262 ToUint32 truncates toward zero, then reduces modulo 2^32.
-    number.trunc().rem_euclid(4_294_967_296.0) as u32
-}
+pub(crate) use js_runtime::numeric::number_word;
 
 pub(crate) fn neg(a: Value) -> Value {
     match a.data() {
@@ -991,6 +1040,7 @@ pub(crate) fn typeof_(a: Value) -> Value {
         ValueData::Boolean(_) => "boolean",
         ValueData::Number(_) | ValueData::Integer(_) => "number",
         ValueData::String(_) => "string",
+        ValueData::Function(..) if a.is_html_dda() => "undefined",
         ValueData::Function(..) => "function",
         ValueData::Symbol(_) => "symbol",
         ValueData::BigInt(_) => "bigint",
@@ -1001,6 +1051,11 @@ pub(crate) fn typeof_(a: Value) -> Value {
 }
 
 pub(crate) fn eq_strict(a: Value, b: Value) -> bool {
+    eq_strict_ref(&a, &b)
+}
+
+#[inline]
+pub(crate) fn eq_strict_ref(a: &Value, b: &Value) -> bool {
     use ValueData::*;
     match (a.data(), b.data()) {
         (Integer(x), Integer(y)) => x == y,
@@ -1438,36 +1493,7 @@ pub(crate) fn to_string(v: &Value) -> String {
     }
 }
 
-pub(crate) fn format_number(n: f64) -> String {
-    if n.is_nan() {
-        "NaN".to_string()
-    } else if n == f64::INFINITY {
-        "Infinity".to_string()
-    } else if n == f64::NEG_INFINITY {
-        "-Infinity".to_string()
-    } else if n != 0.0 && (n.abs() < 1e-6 || n.abs() >= 1e21) {
-        let scientific = format!("{n:e}");
-        if let Some((mantissa, exponent)) = scientific.split_once('e') {
-            let exponent = exponent.parse::<i32>().unwrap_or(0);
-            format!("{mantissa}e{exponent:+}")
-        } else {
-            scientific
-        }
-    } else if n.fract() == 0.0 && n.abs() < 1e21 {
-        // Whole numbers below 1e21: the full decimal expansion. Casting to
-        // `i64` saturates for `i64::MAX < n < 1e21` (so `String(1e20)` wrongly
-        // became `9223372036854775807`); Rust's f64 `Display` prints the
-        // shortest round-trip decimal for this range instead. `ToString(-0)`
-        // is `"0"`, not `"-0"`.
-        if n == 0.0 {
-            "0".to_string()
-        } else {
-            format!("{}", n)
-        }
-    } else {
-        format!("{}", n)
-    }
-}
+pub(crate) use js_runtime::value::number_to_string as format_number;
 
 impl ToPrimitiveHint {
     fn as_str(self) -> &'static str {
@@ -1514,6 +1540,33 @@ impl UnaryOp {
             Neg => neg,
             Pos => pos,
             BitNot => bitnot,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bitwise_conversion_matches_truncation_modulo_two_to_32() {
+    // Cover both signs of every exponent with boundary and mixed mantissas.
+    let mut seed = 0x34d2ca9621340567u64;
+    for exponent in 0..2048u64 {
+        for sign in [0, 1u64 << 63] {
+            for i in 0..32 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let mantissa = match i {
+                    0 => 0,
+                    1 => 1,
+                    2 => (1u64 << 52) - 1,
+                    _ => seed >> 12,
+                };
+                let n = f64::from_bits(sign | (exponent << 52) | mantissa);
+                let expected = if n.is_finite() {
+                    n.trunc().rem_euclid(4_294_967_296.) as u32
+                } else {
+                    0
+                };
+                assert_eq!(number_word(n), expected, "input {n:?}");
+            }
         }
     }
 }

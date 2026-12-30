@@ -1,27 +1,17 @@
 //! Per-CodeId feedback, kept separate from shared first-tier machine code.
 //! No JS value, frame address or heap borrow survives this function.
 use super::*;
+use crate::trace::{execute, snapshot};
 use crate::CallFrame;
 use js_codegen::abi::Status;
-use js_codegen::jit::trace::{Kernel, Plan, Source, State, ARRAY, BOOLEAN, NUMBER, WIDEN};
-use js_runtime::object::JsObject;
-use js_runtime::value::{Value, ValueData};
+use js_codegen::trace::{Kernel, Plan, WIDEN};
 
 pub(super) struct Site {
     plan: Option<Plan>,
     kernel: Option<Kernel>,
-    mask: Option<u16>,
+    mask: Option<u32>,
     misses: u8,
     attempts: u8,
-}
-
-fn boxed(x: f64) -> Value {
-    let i = x as i32;
-    if (i as f64).to_bits() == x.to_bits() {
-        Value::integer(i)
-    } else {
-        Value::number(x)
-    }
 }
 
 impl JitCache {
@@ -70,24 +60,7 @@ impl JitCache {
             }
             return Status::Ok;
         };
-        let code = if frame.func_index == 0 {
-            &module.main.code
-        } else {
-            &module.functions[frame.func_index - 1].code
-        };
-        let bound = code[pc as usize + 1];
-        let limit = if bound.op == Opcode::LdaConst {
-            match module.constants.get(bound.b).data() {
-                ValueData::Integer(i) => *i as f64,
-                ValueData::Number(n) => *n,
-                _ => return Status::Ok,
-            }
-        } else {
-            state.locals[1]
-        };
-        let delta = limit - state.locals[0];
-        let forward = matches!(code[pc as usize + 2].op, Opcode::Lt | Opcode::Le);
-        if !delta.is_finite() || (if forward { delta } else { -delta }) < 12. {
+        if !plan.long_enough(&state, if site.kernel.is_some() { 3. } else { 12. }) {
             return Status::Ok;
         }
         f.stats.type_samples += 1;
@@ -128,39 +101,13 @@ impl JitCache {
         }
         let kernel = site.kernel.as_ref().unwrap();
         state.remaining = *remaining;
-        // One exclusive borrow per distinct backing store. Never hold a
-        // borrow across GC, ordinary lowering, or interpreter reentry.
-        let result = {
-            let mut guards: Vec<_> = arrays.iter().map(|o| o.borrow_mut()).collect();
-            let mut slices: Vec<_> = guards
-                .iter_mut()
-                .map(|o| o.elements.as_deref_mut().unwrap())
-                .collect();
-            kernel.run(&mut state, &mut slices)
+        let Ok(result) = execute(plan, kernel, frame, &mut state, &arrays) else {
+            return Status::Fault;
         };
         *remaining = state.remaining;
         f.stats.trace_entries += 1;
         f.stats.trace_iterations += state.trips;
-        if state.trips > 0 {
-            for (i, b) in plan.bindings().iter().enumerate() {
-                if b.written {
-                    let Source::Local(slot) = b.source else {
-                        unreachable!()
-                    };
-                    if !frame.locals[slot as usize].set_inline_mutable(boxed(state.locals[i])) {
-                        return Status::Fault;
-                    }
-                }
-            }
-            for (i, &r) in plan.temps().iter().enumerate() {
-                frame.registers[r as usize] = match state.kinds[i] {
-                    0 => continue,
-                    NUMBER => boxed(state.values[i]),
-                    BOOLEAN => Value::boolean(state.values[i] != 0.),
-                    k => Value::object(arrays[(k - ARRAY) as usize].clone()),
-                }
-            }
-        }
+        f.stats.trace_stores += state.trips * u64::from(plan.stores_per_trip());
         match result {
             0 => Status::Ok,
             WIDEN => {
@@ -181,41 +128,4 @@ fn bailout(stats: &mut JitStats) -> Status {
     stats.deoptimizations += 1;
     stats.trace_deopts += 1;
     Status::Deopt
-}
-
-fn snapshot(plan: &Plan, frame: &CallFrame) -> Option<(State, Vec<JsObject>, u16)> {
-    let mut state = State::default();
-    let mut mask = 0u16;
-    let mut objects: Vec<(usize, JsObject)> = vec![];
-    for (i, b) in plan.bindings().iter().enumerate() {
-        let v = match b.source {
-            Source::Local(s) if b.written => frame.locals[s as usize].get_inline_mutable()?,
-            Source::Local(s) => frame.locals[s as usize].get().ok()?,
-            Source::Upvalue(s) => frame.upvalues[s as usize].get().ok()?,
-        };
-        if let Some(slot) = b.array {
-            let ValueData::Object(handle) = v.data() else {
-                return None;
-            };
-            let data = handle.borrow();
-            if !data.dense_for_ic()
-                || data.elements.is_none()
-                || objects.iter().any(|(_, o)| JsObject::ptr_eq(handle, o))
-            {
-                return None;
-            }
-            objects.push((slot, handle.clone()));
-        } else {
-            state.locals[i] = match v.data() {
-                ValueData::Integer(n) => {
-                    mask |= 1 << i;
-                    f64::from(*n)
-                }
-                ValueData::Number(n) => *n,
-                _ => return None,
-            };
-        }
-    }
-    objects.sort_unstable_by_key(|(slot, _)| *slot);
-    Some((state, objects.into_iter().map(|(_, o)| o).collect(), mask))
 }

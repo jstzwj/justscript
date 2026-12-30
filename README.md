@@ -103,14 +103,22 @@ interpreter with its remaining step budget.
 A [second JIT tier](docs/jit-traces.md) specializes numeric loops with
 branches and indexed array accesses. It uses observed input types, carries
 values across basic blocks and can resume the interpreter at the first
-uncommitted iteration. Inspect `trace_iterations`, `trace_deopts` and
-`trace_widenings` with `--jit-stats`.
+uncommitted iteration. [Dense numeric loops](docs/jit-arrays.md) can update
+a counter in the condition, reuse a compound assignment key and commit
+up to two array writes together. Inspect `trace_iterations`, `trace_stores`,
+`trace_deopts` and `trace_widenings` with `--jit-stats`.
 
 The [optimizing function compiler](docs/jit-functions.md) also handles
-hot functions with branches, object fields and calls. It can inline
-a method when a call site repeatedly selects the same code and skip
-allocating a VM frame. Inspect `function_entries`, `function_inlines`,
-`frame_elisions` and `shape_hits` with `--jit-stats`.
+hot functions with branches, object fields and calls. A site with one
+or two stable targets can [inline method bodies](docs/jit-object-access.md)
+and skip allocating a VM frame. The [optimized calling convention](docs/jit-values.md)
+keeps numbers in 64-bit registers. Eligible calls can return to the same
+native caller without a trip through the dispatcher. A call site can
+[share a guard between two numeric targets](docs/jit-hot-paths.md).
+Eligible wrappers such as `return this.f.apply(this, arguments)` can
+pass the caller's arguments directly to an optimized method. Inspect
+`function_entries`, `function_inlines`, `frame_elisions`, `resident_calls`,
+`forwarded_calls` and `shape_hits` with `--jit-stats`.
 
 With `--mode jit`, `run`, `eval` and `repl` try to compile each script entry
 immediately. The default call threshold is 16. Eligible long loops can
@@ -178,9 +186,11 @@ has its own site, so the totals are `ic_load_hits=1`, `ic_store_hits=1`,
 `ic_misses=3` and `ic_fills=3`.
 
 JIT and linked AOT use the same [inline caches](docs/cranelift.md#property-inline-caches)
-for ordinary own data properties and dense array elements. A miss runs
-the VM operation and keeps the rest of the function in generated code.
-Pass `--stats` to a linked host to see its counts.
+for own data properties, named reads through up to two ordinary prototypes
+and dense array elements. A hit still reads the current value. Accessors
+and proxies use the VM. Pass `--stats` to a linked host for aggregate counts.
+In JIT mode, inspect `prototype_hits`, `method_calls` and
+`polymorphic_inlines` with `--jit-stats`.
 
 ### Run an escaping closure and an exception handler
 
@@ -250,10 +260,10 @@ The compiler reports the target triple and output path on stderr. Only the
 linked [host](crates/js-engine/examples/aot_host.rs) runs the script and prints
 `Integer(42)`. The object contains the source text for diagnostics and requires
 the matching JustScript runtime. Objects can contain a script or a JavaScript module graph.
-All 171 [register opcodes](docs/cranelift.md#opcode-coverage) have lowering
+All 172 [register opcodes](docs/cranelift.md#opcode-coverage) have lowering
 rules. Runtime helpers implement operations such as RegExp literals, tagged
 templates, direct eval and resource disposal. New objects require a host with
-`justscript_runtime_v8`. The current host also accepts M28 v7 objects.
+`justscript_runtime_v10`. The current host also accepts v7, v8 and v9 objects.
 
 To package the module files from the quick start, run
 
@@ -350,18 +360,21 @@ Run `scripts/check-release.py --quick` for the workspace tests, CLI build
 matrix, README examples, JIT counters and linked three-mode comparisons.
 The checks use Python 3, Bash, Git and the host Rust linker.
 
-For full release checks, place a complete checkout at `test262/test262` using
-the revision in [test262-revision.txt](test262-revision.txt).
+For the M37 checks, use a clean checkout of the
+[upstream fixes revision](scripts/test262-fixes-revision.txt) at
+`test262/test262`. The [original pin](test262-revision.txt) is still
+accepted for historical comparisons.
 
 ```bash
 scripts/test262-matrix.sh language-front-end
-scripts/check-release.py
+scripts/check-release.py --aot-test262
 ```
 
-The [five Test262 profiles](docs/test262-conformance.md) separate front-end
-results from runtime execution. The full command compares the interpreter and
-JIT with a pinned interpreter baseline. AOT coverage comes from explicitly
-linked scripts in the [release report](docs/release-checks.md).
+The [Test262 matrix](docs/test262-conformance.md) checks parsing and runtime
+separately across language, built-ins, Annex B and ECMA-402. On Linux with
+`ld.lld`, the command above also links each AOT test. Omit `--aot-test262`
+to run the interpreter and JIT matrices and the smaller set of standalone
+linked programs. See the [release report](docs/release-checks.md) for scope.
 
 ## Long-running engines
 
@@ -388,8 +401,23 @@ The optional Node.js run uses the same scripts and correctness checks.
 For the ten V8 v7 workloads, run
 `scripts/bench-traces.py --cli target/release/justscript --require-traces`
 and `scripts/bench-traces.py --node node`. Add `--group loops` to measure
-branching, indexed reads and stores separately.
-See [M32 function and method measurements](docs/jit-functions.md),
+branching, indexed reads and stores separately. Use
+`--group arrays --require-traces` to verify optimized writes in countdown,
+paired output and compound assignment loops.
+Use `--group functions --require-resident` with the CLI to check that
+each function workload completes calls inside native code after setup.
+Use `--group objects --require-functions` to check inherited reads,
+chained method calls and two-target inlining separately.
+To compare the interpreter, JIT and linked AOT with Node.js on the same
+inputs, see [M37 measurements and profiles](docs/execution-performance.md).
+The report separates microbenchmarks from the much larger remaining gap on
+the v7 suite and includes commands for sampling native symbols.
+
+See [M36 numeric arrays and allocator measurements](docs/jit-arrays.md),
+[M35 object access and dynamic calls](docs/jit-object-access.md),
+[M34 polymorphic calls, RayTrace and RegExp](docs/jit-hot-paths.md),
+[M33 calling convention and performance](docs/jit-values.md),
+[M32 function and method measurements](docs/jit-functions.md),
 [M31 adaptive JIT measurements](docs/jit-traces.md),
 [M30 guarded JIT loops](docs/jit-regions.md),
 [M29 regression checks and profiles](docs/performance-regressions.md),

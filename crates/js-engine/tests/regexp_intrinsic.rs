@@ -284,3 +284,146 @@ fn lookbehind_matches_in_reverse_direction_and_preserves_capture_coordinates() {
          assert.sameValue(greedy.groups.a, 'a');"
     ));
 }
+
+#[test]
+fn changing_legacy_input_keeps_matched_subject_and_captures_alive() {
+    for mode in [js_engine::ExecutionMode::Interpret, js_engine::ExecutionMode::Jit] {
+        if mode == js_engine::ExecutionMode::Jit && !cfg!(feature = "jit") {
+            continue;
+        }
+        let mut engine = Engine::new(js_engine::EngineConfig {
+            mode,
+            jit_threshold: 1,
+            ..Default::default()
+        });
+        engine.install_test262_harness();
+        engine.run(r#"
+            function match(s) { return /(A)(B)?/.test(s) }
+            for(let i=0;i<32;i++) match("AB");
+            assert.sameValue(match(["left", "\uD800", "A", "right"].join("")), true);
+            RegExp.input = "x";
+        "#).unwrap();
+        engine.collect_garbage();
+        engine.run(r#"
+            assert.sameValue(RegExp.input, "x");
+            assert.sameValue(RegExp.leftContext, "left\uD800");
+            assert.sameValue(RegExp.rightContext, "right");
+            assert.sameValue(RegExp.lastMatch, "A");
+            assert.sameValue(RegExp.lastParen, "");
+            assert.sameValue(RegExp.$1, "A");
+            assert.sameValue(RegExp.$2, "");
+        "#).unwrap();
+    }
+}
+
+#[test]
+fn regexp_last_index_coercion_and_abrupt_updates_preserve_match_record() {
+    assert!(pass(r#"
+        var r = /b/g, calls=0;
+        r.lastIndex = {valueOf(){ calls++; return 1 }};
+        assert.sameValue(r.exec("bbc").index, 1);
+        assert.sameValue(r.lastIndex, 2);
+        assert.sameValue(calls, 1);
+        var other = /(z)/g;
+        Object.freeze(other);
+        assert.throws(TypeError, () => other.test("z"));
+        assert.throws(TypeError, () => other.exec("x"));
+        assert.sameValue(RegExp.lastMatch, "b");
+        assert.sameValue(RegExp.input, "bbc");
+        var single = /b/;
+        single.lastIndex = {valueOf(){ throw 42 }};
+        var caught = false;
+        try { single.test("b") } catch(e) { caught = e === 42 }
+        assert.sameValue(caught, true);
+    "#));
+}
+
+#[test]
+fn split_preserves_captures_limit_and_exposed_species_last_index() {
+    assert!(pass(r#"
+        let retained;
+        function split(re, s, n){
+            re.constructor = { [Symbol.species]: function(r, f) {
+                return retained = new RegExp(r, f)
+            }};
+            return s.split(re, n)
+        }
+        let a=split(/(,)|(\|)/,"a,b|cd");
+        assert.sameValue(a.join(':'), 'a:,::b::|:cd');
+        assert.sameValue(a[2], undefined);
+        assert.sameValue(a[4], undefined);
+        assert.sameValue(retained.lastIndex, 0);
+        assert.sameValue(split(/(,)|(\|)/,"a,b|cd",2).join(':'), 'a:,');
+        assert.sameValue(retained.lastIndex, 2);
+        assert.sameValue(split(/(?:)/u,"A😀B").join(':'), 'A:😀:B');
+        assert.sameValue(retained.lastIndex, 3);
+        assert.sameValue(split(/$/,"x").length, 1);
+        assert.sameValue(retained.lastIndex, 0);
+        assert.sameValue(split(/x/,"x").join(':'), ':');
+        assert.sameValue(retained.lastIndex, 1);
+    "#));
+}
+
+#[test]
+fn split_invokes_species_exec_on_every_observable_attempt() {
+    assert!(pass(r#"
+        let accesses=0, calls=0, re=/,/;
+        re.constructor={[Symbol.species]:function(r,flags){
+            let made = new RegExp(r,flags);
+            Object.defineProperty(made,'exec',{get(){
+                accesses++;
+                return function(s){calls++; return RegExp.prototype.exec.call(this,s)}
+            }});
+            return made;
+        }};
+        assert.sameValue("a,b".split(re).join(':'), 'a:b');
+        assert.sameValue(accesses, 3);
+        assert.sameValue(calls, 3);
+        re.constructor={[Symbol.species]:function(r,flags){
+            return Object.freeze(new RegExp(r,flags))
+        }};
+        assert.throws(TypeError, () => "abc".split(re));
+    "#));
+}
+
+#[test]
+fn string_replacement_keeps_utf16_substitutions_and_final_match() {
+    assert!(pass(r#"
+        let re=/(?<first>a)(b)?/g;
+        let value="a ab".replace(re, "[$$:$&:$1:$2:$<first>]");
+        assert.sameValue(value,"[$:a:a::a] [$:ab:a:b:a]");
+        assert.sameValue(re.lastIndex,0);
+        assert.sameValue(RegExp.lastMatch, "ab");
+        assert.sameValue(RegExp.$2,"b");
+        assert.sameValue("😀".replace(/(?:)/gu, "-"), "-😀-");
+        assert.sameValue("\udc00x".replace(/x/,"\ud800"), "\udc00\ud800");
+        assert.sameValue("abc".replace(/b/,"$`$&$'"), "aabcc");
+        let sticky=/x/y;
+        sticky.lastIndex=1;
+        assert.sameValue("xx".replace(sticky,"y"),"xy");
+        assert.sameValue(sticky.lastIndex,2);
+    "#));
+}
+
+#[test]
+fn regexp_flags_and_exec_are_checked_after_replace_setup() {
+    assert!(pass(r#"
+        let order="", re=/a/g;
+        Object.defineProperty(re, "global", { get(){
+            order+="g";
+            Object.defineProperty(this,"exec",{get(){order+="e";return RegExp.prototype.exec}});
+            return true;
+        }});
+        assert.sameValue("a.a".replace(re,{toString(){order+="s";return "x"}}), "x.x");
+        assert.sameValue(order, "sgeee");
+        let log="";
+        Object.defineProperty(RegExp.prototype, "ignoreCase", {
+            get(){log+="i"; return true}, configurable:true
+        });
+        assert.sameValue(/x/g.flags, "gi");
+        assert.sameValue(log,"i");
+        let r=/a/g, seen="";
+        assert.sameValue("aa".replace(r, function(x,i){ seen+=r.lastIndex; return i }), "01");
+        assert.sameValue(seen,"00");
+    "#));
+}

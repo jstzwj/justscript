@@ -41,6 +41,10 @@ pub struct Instruction {
 }
 
 impl Instruction {
+    pub const fn array_segment(&self) -> usize {
+        self.b as usize | ((self.c as usize) << 16)
+    }
+
     pub const fn new(op: Opcode) -> Instruction {
         Instruction { op, a: 0, b: 0, c: 0, d: 0 }
     }
@@ -258,7 +262,8 @@ pub enum Opcode {
     ArrayPush,
     /// 把 `r[b]`（可迭代）的每个元素追加到 `r[a]`。
     ArrayExtend,
-    /// `a ←` `r[b]` 的可枚举自有 key 数组（for-in）。
+    /// For-in pins the boxed receiver in b for later live property checks
+    /// and writes the key snapshot to a. Nullish inputs have no keys.
     ObjectKeys,
     /// `a ← CopyDataProperties(target=r[a], source=r[b], excluded=r[c])`：
     /// 拷贝 target 上不在 excluded（已选 PropertyKey 数组）中的可枚举自有
@@ -466,6 +471,8 @@ pub enum Opcode {
     /// 挂起）；pending completion 保留后重抛；错误聚合
     /// %SuppressedError%。
     DisposeResources,
+    /// Append one literal segment to array r[a]. Its index is b | c << 16.
+    AppendArrayLiteral,
 }
 
 /// 每个操作数槽的静态角色（[`signature`] 的元素）。决定 verify 的索引
@@ -484,6 +491,8 @@ pub enum OpRole {
     Const,
     /// 局部槽索引。
     Local,
+    /// Local slot plus one for a lexical fallback after a with lookup, or zero.
+    FallbackLocal,
     /// upvalue 索引。
     Upvalue,
     /// 函数表索引（1-based）。
@@ -584,6 +593,7 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             PrivateIn => (R::Reg, R::Reg, R::Const, R::None),
             // 对象/数组
             NewArray => (R::Reg, R::RegBase, R::Count, R::None),
+            AppendArrayLiteral => (R::Reg, R::Count, R::Count, R::None),
             ArrayPush | ArrayExtend | ObjectKeys => (R::Reg, R::Reg, R::None, R::None),
             CopyDataProperties => (R::Reg, R::Reg, R::Reg, R::Reg),
             NewRegex => (R::Reg, R::Const, R::None, R::None),
@@ -618,15 +628,17 @@ pub fn signature(op: Opcode) -> [OpRole; 4] {
             LoadClassFieldKey => (R::Reg, R::ClassField, R::None, R::None),
             ActivateClassPrivateEnvironment => (R::Reg, R::None, R::None, R::None),
             // 全局/名字
-            GetGlobal | GetGlobalObject | TypeofGlobal | GetGlobalLexical | GetName
+            GetGlobal | GetGlobalObject | TypeofGlobal | GetGlobalLexical | DeleteGlobal
                 => (R::Reg, R::Const, R::None, R::None),
             SetGlobal | SetGlobalObject | SetGlobalLexical | InitGlobalLexical
-            | SetName | SetNameStrict => (R::Const, R::Reg, R::None, R::None),
-            PrepareNameRef | PrepareNameRefStrict => (R::Ref, R::Const, R::None, R::None),
+                => (R::Const, R::Reg, R::None, R::None),
+            // d counts outer object environments hidden by a declarative binding.
+            SetName | SetNameStrict => (R::Const, R::Reg, R::FallbackLocal, R::Count),
+            PrepareNameRef | PrepareNameRefStrict => (R::Ref, R::Const, R::FallbackLocal, R::Count),
             GetNameRef => (R::Reg, R::Ref, R::None, R::None),
             PutNameRef => (R::Ref, R::Reg, R::None, R::None),
-            TypeofName | DeleteName | DeleteGlobal => (R::Reg, R::Const, R::None, R::None),
-            GetNameForCall => (R::Reg2, R::Const, R::None, R::None),
+            GetName | TypeofName | DeleteName => (R::Reg, R::Const, R::FallbackLocal, R::Count),
+            GetNameForCall => (R::Reg2, R::Const, R::FallbackLocal, R::Count),
             // 记账
             AddDisposableResource => (R::Reg, R::DisposeKind, R::None, R::None),
         }
@@ -664,9 +676,6 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         | Opcode::FinallyEnd
         | Opcode::Jump
         | Opcode::AbruptJump
-        | Opcode::JumpIfFalse
-        | Opcode::JumpIfTrue
-        | Opcode::JumpIfNullish
         | Opcode::LeaveWith
         | Opcode::DeactivateClassPrivateEnvironment
         | Opcode::EnterDisposableScope
@@ -705,6 +714,9 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         | Opcode::LdaRefKey => e.writes[0] = Some(0),
         // 纯读 b（src 存入非寄存器目标：局部/upvalue/全局/ref/completion）。
         Opcode::StaLocal
+        | Opcode::JumpIfFalse
+        | Opcode::JumpIfTrue
+        | Opcode::JumpIfNullish
         | Opcode::StaUpvalue
         | Opcode::InitLocal
         | Opcode::InitUpvalue
@@ -748,15 +760,11 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         | Opcode::BitNot
         | Opcode::Typeof
         | Opcode::Void
-        | Opcode::GetProp
         | Opcode::GetNamedProp
-        | Opcode::DeleteProp
-        | Opcode::DeletePropStrict
         | Opcode::DeleteNamedProp
         | Opcode::DeleteNamedPropStrict
         | Opcode::GetPrivate
         | Opcode::PrivateIn
-        | Opcode::ObjectKeys
         | Opcode::GetIterator
         | Opcode::GetAsyncIterator
         | Opcode::IterNext
@@ -783,6 +791,9 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
         }
         // 读 b+c 写 a（二元/比较；GetMemberRef 的 c 是 ref-id 非寄存器）。
         Opcode::Add
+        | Opcode::GetProp
+        | Opcode::DeleteProp
+        | Opcode::DeletePropStrict
         | Opcode::Sub
         | Opcode::Mul
         | Opcode::Div
@@ -806,6 +817,10 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
             e.reads[0] = Some(1);
             e.reads[1] = Some(2);
             e.writes[0] = Some(0);
+        }
+        Opcode::ObjectKeys => {
+            e.reads[0] = Some(1);
+            e.writes = [Some(0), Some(1)];
         }
         Opcode::GetMemberRef => {
             e.reads[0] = Some(1);
@@ -838,8 +853,10 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
             e.reads[1] = Some(1);
             e.reads[2] = Some(2);
         }
-        // 私有定义/写：a=obj, c=value（b 是私有名常量）。
-        Opcode::SetPrivate
+        // 命名成员和私有成员的 b 是常量，不是寄存器。
+        Opcode::SetNamedProp
+        | Opcode::SetNamedPropStrict
+        | Opcode::SetPrivate
         | Opcode::DefinePrivate
         | Opcode::DefinePrivateMethod
         | Opcode::DefinePrivateGetter
@@ -847,18 +864,15 @@ pub fn reg_effects(op: Opcode) -> RegEffects {
             e.reads[0] = Some(0);
             e.reads[1] = Some(2);
         }
-        // 成员写：a=obj, b=key(或常量槽), c=value——读全部三个，value
-        // 保持存活（赋值表达式值）。
-        Opcode::SetProp | Opcode::SetPropStrict | Opcode::SetNamedProp
-        | Opcode::SetNamedPropStrict => {
+        Opcode::SetProp | Opcode::SetPropStrict | Opcode::CopyDataProperties => {
             e.reads[0] = Some(0);
             e.reads[1] = Some(1);
             e.reads[2] = Some(2);
         }
-        Opcode::ArrayPush | Opcode::ArrayExtend | Opcode::CopyDataProperties => {
+        Opcode::AppendArrayLiteral => e.reads[0] = Some(0),
+        Opcode::ArrayPush | Opcode::ArrayExtend => {
             e.reads[0] = Some(0);
             e.reads[1] = Some(1);
-            e.reads[2] = Some(2);
         }
         Opcode::SetFunctionName => {
             e.reads[0] = Some(0);
@@ -1044,6 +1058,94 @@ impl BitSet {
     }
 }
 
+fn slot(ins: &Instruction, i: usize) -> u16 {
+    match i {
+        0 => ins.a,
+        1 => ins.b,
+        2 => ins.c,
+        _ => ins.d,
+    }
+}
+
+// Even a forwarding super() reads both new.target and the superclass.
+// A spread list supplies its arguments in a separate register.
+fn staging_range(
+    ins: &Instruction,
+    (base_slot, prefix, count_slot): (u8, u8, u8),
+) -> std::ops::Range<usize> {
+    let base = slot(ins, base_slot as usize) as usize;
+    let argc = if count_slot == u8::MAX || (ins.op == Opcode::CallSuper && ins.c == u16::MAX) {
+        0
+    } else {
+        slot(ins, count_slot as usize) as usize
+    };
+    base..base + prefix as usize + argc
+}
+
+/// Bit i means a path from `start` may read the old value of registers[i].
+/// Use only in functions without exception handlers. At a join we must
+/// propagate the union of the values that may still reach it, even on a backedge.
+pub(crate) fn live_at(code: &[Instruction], start: usize, registers: &[u16]) -> u32 {
+    assert!(registers.len() < 32);
+    let all = (1u32 << registers.len()) - 1;
+    if code.len() > 4096 {
+        return all;
+    }
+    let bit = |r| registers.iter().position(|&x| x == r).map_or(0, |i| 1 << i);
+    let mut seen = vec![0u32; code.len()];
+    let mut work = vec![(start, all)];
+    let mut live = 0;
+    while let Some((pc, incoming)) = work.pop() {
+        let Some(ins) = code.get(pc) else { continue };
+        let mut through = incoming & !(live | seen[pc]);
+        if through == 0 {
+            continue;
+        }
+        seen[pc] |= through;
+        use Opcode::*;
+        if matches!(
+            ins.op,
+            AbruptJump | TryBegin | TryEnd | FinallyBegin | FinallyEnd
+                | Await | Yield | YieldStar | AsyncGeneratorAwaitReturn
+        ) {
+            live |= through;
+            continue;
+        }
+        let e = reg_effects(ins.op);
+        let reg = |i: u8| slot(ins, i as usize);
+        for &i in e.reads.iter().flatten() {
+            live |= through & bit(reg(i));
+        }
+        if let Some(args) = e.staging {
+            let area = staging_range(ins, args);
+            for (i, &r) in registers.iter().enumerate() {
+                if area.contains(&(r as usize)) {
+                    live |= through & (1 << i);
+                }
+            }
+        }
+        for &i in e.writes.iter().flatten() {
+            through &= !bit(reg(i));
+        }
+        if let Some(pair) = e.write_pair {
+            through &= !(bit(reg(pair)) | bit(reg(pair).saturating_add(1)));
+        }
+        through &= !live;
+        if through == 0 {
+            continue;
+        }
+        match ins.op {
+            Return | Throw => {}
+            Jump => work.push((ins.a as usize, through)),
+            JumpIfTrue | JumpIfFalse | JumpIfNullish => {
+                work.push((ins.a as usize, through));
+                work.push((pc + 1, through));
+            }
+            _ => work.push((pc + 1, through)),
+        }
+    }
+    live
+}
 /// 校验一个寄存器机函数体。返回错误列表（空 = 通过）。
 ///
 /// 两层：
@@ -1056,27 +1158,6 @@ pub fn verify_reg(spec: &RegVerifySpec) -> Vec<RegVerifyError> {
     let mut errors: Vec<RegVerifyError> = Vec::new();
     let code = spec.code;
     let rc = spec.register_count as usize;
-    let slot = |ins: &Instruction, i: usize| -> u16 {
-        match i {
-            0 => ins.a,
-            1 => ins.b,
-            2 => ins.c,
-            _ => ins.d,
-        }
-    };
-
-    // Even a forwarding super() reads both new.target and the superclass.
-    // A spread list supplies its arguments in a separate register.
-    let staging_range = |ins: &Instruction, (base_slot, prefix, count_slot): (u8, u8, u8)| {
-        let base = slot(ins, base_slot as usize) as usize;
-        let argc = if count_slot == u8::MAX || (ins.op == Opcode::CallSuper && ins.c == u16::MAX) {
-            0
-        } else {
-            slot(ins, count_slot as usize) as usize
-        };
-        base..base + prefix as usize + argc
-    };
-
     // ---- 第一遍：静态角色/上界 ----
     for (pc, ins) in code.iter().enumerate() {
         let sig = signature(ins.op);
@@ -1115,6 +1196,14 @@ pub fn verify_reg(spec: &RegVerifySpec) -> Vec<RegVerifyError> {
                         errors.push(RegVerifyError {
                             pc,
                             message: format!("{:?}: constant index {v} out of range", ins.op),
+                        });
+                    }
+                }
+                OpRole::FallbackLocal => {
+                    if v > spec.locals_len {
+                        errors.push(RegVerifyError {
+                            pc,
+                            message: format!("{:?}: fallback slot {} out of range", ins.op, v - 1),
                         });
                     }
                 }
@@ -1357,6 +1446,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn live_on_resume_tracks_branch_reads_and_staged_args() {
+        use Instruction as I;
+        use Opcode::*;
+        let code = [
+            I::a(LdaTrue, 0),
+            I::ab(JumpIfFalse, 4, 3),
+            I::abc(GetProp, 1, 0, 2),
+            I::a(Jump, 5),
+            I::ab(Mov, 2, 0),
+            I::abc(CallMethod, 1, 0, 1),
+            I::a(Return, 1),
+        ];
+        assert_eq!(live_at(&code, 0, &[0, 1, 2, 3, 4]), 0b1110);
+        assert_eq!(live_at(&code, 4, &[0, 1, 2, 3, 4]), 0b0011);
+        assert_eq!(live_at(&code, 6, &[4, 1]), 0b10);
+    }
+
+    #[test]
+    fn live_on_resume_merges_backedges_without_resurrecting_killed_values() {
+        use Instruction as I;
+        use Opcode::*;
+        let code = [
+            I::a(LdaFalse, 2),
+            I::ab(JumpIfTrue, 4, 2),
+            I::abc(SetNamedProp, 1, 0, 2),
+            I::a(Jump, 0),
+            I::a(Return, 3),
+        ];
+        assert_eq!(live_at(&code, 0, &[0, 1, 2, 3]), 0b1010);
+        assert_eq!(live_at(&code, 3, &[0, 1, 2, 3]), 0b1010);
+    }
     #[test]
     fn accepts_straight_line_code() {
         // r0 = 1; r1 = 2; r0 = r0 + r1; return r0

@@ -24,7 +24,7 @@ pub fn install_async_iterator_prototype(realm: &mut js_runtime::Realm) {
         p.symbol_properties.insert(
             js_runtime::value::JsSymbol::async_iterator().id,
             PropertyDescriptor::Data {
-                value: native_fn("[Symbol.asyncIterator]", id::ASYNC_ITERATOR_IDENTITY),
+                value: native_method(realm, "[Symbol.asyncIterator]", id::ASYNC_ITERATOR_IDENTITY, 0),
                 attr: Attribute {
                     writable: true,
                     enumerable: false,
@@ -36,7 +36,8 @@ pub fn install_async_iterator_prototype(realm: &mut js_runtime::Realm) {
         p.symbol_properties.insert(
             js_runtime::value::JsSymbol::async_dispose().id,
             PropertyDescriptor::Data {
-                value: native_fn_with_length(
+                value: native_method(
+                    realm,
                     "[Symbol.asyncDispose]",
                     id::ASYNC_ITERATOR_ASYNC_DISPOSE,
                     0,
@@ -216,7 +217,7 @@ pub fn install_async_from_sync_prototype(realm: &mut js_runtime::Realm) {
             .as_ref()
             .map(|h| Value::object(h.clone()));
         let method = |id: u16| PropertyDescriptor::Data {
-            value: native_fn("", id),
+            value: native_method(realm, "", id, 1),
             attr: Attribute {
                 writable: true,
                 enumerable: false,
@@ -583,17 +584,20 @@ pub fn index_iterator_next(
 
     let next = match source {
         IteratorSource::Indexed(source) => {
-            if crate::interp::obj_as_object(&source)
-                .and_then(|object| object.borrow().typed_array().cloned())
-                .is_some_and(|view| view.current_length().is_none())
-            {
-                return Err(InterpError::Throw(type_error_value(
-                    "TypedArray iterator source is out of bounds",
-                )));
-            }
-            let length =
-                interp.get_property_value(module, &source, &Value::string("length"), &source)?;
-            let length = interp.to_length_value(module, length)?;
+            // Typed array iterators use the live internal view length, including
+            // length-tracking views. An own "length" accessor must not run.
+            let view_length = crate::interp::obj_as_object(&source)
+                .and_then(|object| object.borrow().typed_array().map(|view| view.current_length()));
+            let length = match view_length {
+                Some(length) => length.ok_or_else(|| {
+                    InterpError::Throw(type_error_value("TypedArray iterator source is out of bounds"))
+                })?,
+                None => {
+                    let length =
+                        interp.get_property_value(module, &source, &Value::string("length"), &source)?;
+                    interp.to_length_value(module, length)?
+                }
+            };
             if index >= length {
                 None
             } else {
@@ -1150,7 +1154,7 @@ pub fn iterator_from(
     let iterator_proto = interp
         .iterator_prototype_handle()
         .ok_or_else(|| InterpError::Internal("Iterator prototype is not initialized".into()))?;
-    if object_inherits_from(&iterator, &iterator_proto) {
+    if object_proto_is_prototype_of(interp, modules, &Value::object(iterator_proto), Some(&iterator))? {
         return Ok(NativeResult::Value(iterator));
     }
     let proto = interp.iterator_wrapper_prototype().ok_or_else(|| {
@@ -1573,13 +1577,10 @@ pub fn iterator_wrapper_next(
             "iterator.next is not callable",
         )));
     }
-    let result = interp.call_value(modules, wrapped.next_method, Vec::new(), wrapped.iterator)?;
-    if !result.is_object() {
-        return Err(InterpError::Throw(type_error_value(
-            "iterator result is not an object",
-        )));
-    }
-    Ok(NativeResult::Value(result))
+    // WrapForValidIterator forwards the result verbatim. A consumer
+    // applying IteratorNext is responsible for validating the result object.
+    interp.call_value(modules, wrapped.next_method, Vec::new(), wrapped.iterator)
+        .map(NativeResult::Value)
 }
 
 pub fn iterator_wrapper_return(
@@ -1605,13 +1606,10 @@ pub fn iterator_wrapper_return(
             "iterator return method is not callable",
         )));
     }
-    let result = interp.call_value(modules, method, Vec::new(), wrapped.iterator)?;
-    if !result.is_object() {
-        return Err(InterpError::Throw(type_error_value(
-            "iterator return result is not an object",
-        )));
-    }
-    Ok(NativeResult::Value(result))
+    // WrapForValidIterator forwards the result verbatim. A consumer
+    // applying IteratorNext is responsible for validating the result object.
+    interp.call_value(modules, method, Vec::new(), wrapped.iterator)
+        .map(NativeResult::Value)
 }
 
 pub fn iterator_prototype_limit(
@@ -2116,6 +2114,10 @@ pub fn iterator_helper_next(
         (iterated.iterator.clone(), iterated.next_method.clone())
     };
 
+    // IteratorStepValue marks the outer record done on abrupt completion.
+    // Only failures while consuming a yielded value or an inner iterator
+    // require closing the outer source. Never retry a failing return().
+    let mut close_outer = false;
     let outcome = (|| -> Result<NativeResult, InterpError> {
         if !interp.is_callable_value(&next_method)? {
             return Err(InterpError::Throw(type_error_value(
@@ -2131,6 +2133,7 @@ pub fn iterator_helper_next(
                 }
             };
             if let Some(mut inner) = inner {
+                close_outer = true;
                 match iterator_record_step_value(interp, modules, &mut inner)? {
                     Some(value) => {
                         let mut data = object.borrow_mut();
@@ -2153,6 +2156,7 @@ pub fn iterator_helper_next(
                     }
                 }
             }
+            close_outer = false;
             let should_close_take = {
                 let data = object.borrow();
                 matches!(
@@ -2205,6 +2209,7 @@ pub fn iterator_helper_next(
             }
             let value =
                 interp.get_property_value(modules, &result, &Value::string("value"), &result)?;
+            close_outer = true;
             let action = {
                 let data = object.borrow();
                 data.iterator_helper().unwrap().kind.clone()
@@ -2325,7 +2330,9 @@ pub fn iterator_helper_next(
 
     if outcome.is_err() {
         finish_iterator_helper(&object);
-        close_iterator_preserving_throw(interp, modules, iterator);
+        if close_outer {
+            close_iterator_preserving_throw(interp, modules, iterator);
+        }
     }
     outcome
 }
@@ -3072,6 +3079,7 @@ pub fn install_iterator_builtins(
         ("Uint16Array", id::UINT16_ARRAY_CTOR),
         ("Int32Array", id::INT32_ARRAY_CTOR),
         ("Uint32Array", id::UINT32_ARRAY_CTOR),
+        ("Float16Array", id::FLOAT16_ARRAY_CTOR),
         ("Float32Array", id::FLOAT32_ARRAY_CTOR),
         ("Float64Array", id::FLOAT64_ARRAY_CTOR),
         ("BigInt64Array", id::BIGINT64_ARRAY_CTOR),

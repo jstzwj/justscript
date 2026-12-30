@@ -12,6 +12,7 @@ pub mod builtins;
 pub mod code;
 pub mod context;
 pub mod gc;
+pub mod numeric;
 pub mod object;
 pub mod realm;
 pub mod value;

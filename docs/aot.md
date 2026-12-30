@@ -122,13 +122,14 @@ sources. See [adaptive execution](adaptive-execution.md).
 
 ## Runtime contract
 
-**Use a current host for new objects.** Version 8 adds two helper requests
-for a loop update with its next test and for an indexed addition. The
-[`Scratch` layout](cranelift.md#entry-and-callback-contract), bytecode
-version 20 and exported `justscript_entry` signature are unchanged.
-M28 objects can still link to the compatibility export `justscript_runtime_v7`.
-M19 and older objects require recompilation. New objects reference v8 so
-linking them with an older runtime fails before execution.
+**Use a current host for new objects.** Version 10 appends temporary access
+to frame-local slots to [`Scratch`](cranelift.md#entry-and-callback-contract).
+Version 9 introduced a table of precompiled loop bodies. Version 8 added
+requests for a loop update with its next test and for an indexed addition.
+The exported `justscript_entry` signature is unchanged. The host retains
+runtime imports v7 through v9 and accepts bytecode images 20 through 22.
+New objects reference v10 and use image version 22. A host without v10
+will reject the import at link time. Recompile M19 and older objects.
 
 On ELF, inspect the architecture, symbol bindings and relocations with
 `readelf -h -sW -rW target/answer.o`.
@@ -136,7 +137,9 @@ On ELF, inspect the architecture, symbol bindings and relocations with
 | Symbol | Linkage | Purpose |
 | --- | --- | --- |
 | `justscript_entry` | Export | Accepts an opaque invocation pointer from `Engine::run_linked`. Returns 0 on success and 1 on error. |
-| `justscript_runtime_v8` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table pointer and entry count. |
+| `justscript_runtime_v10` | Import | Resolved by [js-engine](../crates/js-engine/src/aot.rs). Receives the invocation, metadata pointer, byte length, entry table and count, then loop table and count. |
+| `justscript_loops` | Local | Links a function slot and bytecode header to each precompiled loop entry. |
+| `justscript_loop_S_H` | Local | Native loop body for slot S and header H, when a guarded plan is available. |
 | `justscript_body` | Local | The entry body using the [shared VM ABI](cranelift.md#entry-and-callback-contract). |
 | `justscript_body_N` | Local | Native code for table slot N, starting at 1. |
 | `justscript_entries` | Local | Aligned array of linker-resolved body addresses in bytecode order. |

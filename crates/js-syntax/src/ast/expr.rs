@@ -36,7 +36,7 @@ pub enum Expr {
     /// A template literal with interpolation.
     TemplateLit {
         span: Span,
-        quasis: Vec<(Option<String>, String)>,
+        quasis: Vec<(Option<Utf16String>, Utf16String)>,
         expressions: Vec<Expr>,
     },
     /// An array literal `[a, b, ...c]`.

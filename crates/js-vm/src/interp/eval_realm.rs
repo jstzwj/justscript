@@ -73,42 +73,36 @@ impl Interpreter {
         self.ctx
             .realm
             .borrow()
-            .globals
-            .get("eval")
+            .intrinsic_eval
+            .as_ref()
             .is_some_and(|intrinsic| same_value_runtime(candidate, intrinsic))
     }
 
     /// GetPrototypeFromConstructor's intrinsic fallback uses the realm of the
     /// `newTarget` function, not the currently executing constructor/caller.
-    /// GetFunctionRealm: a bound function's realm is its [[BoundTarget]]'s;
-    /// a Proxy's realm is its target's (the engine materializes callable
-    /// proxies as functions wrapping the target, so the ordinary lookup
-    /// already lands there). Unwraps bound chains, then reads [[Realm]].
+    /// GetFunctionRealm follows both bound functions and callable proxies.
+    /// A revoked proxy throws at any depth, including behind a bound target.
     pub(crate) fn constructor_realm_id(
         &self,
         constructor: &Value,
     ) -> Result<js_runtime::code::RealmId, InterpError> {
-        // GetFunctionRealm step 2: a revoked Proxy has no [[ProxyHandler]] —
-        // a TypeError before the target's realm is consulted.
-        self.active_proxy(constructor)?;
         let mut current = constructor.clone();
         loop {
-            // `(realm, bound)` — exactly one is set; the borrow of the
-            // function object ends before `current` is reassigned.
-            let next_or_realm = current.as_function().and_then(|function| {
-                if let Some(next) = function.bound_target.as_deref() {
-                    return Some((None, Some(next.clone())));
-                }
-                let realm = function.object.borrow().function_realm().copied();
-                realm.map(|realm| (Some(realm), None))
-            });
-            match next_or_realm {
-                Some((Some(realm), _)) => return Ok(realm),
-                Some((_, Some(next))) => current = next,
-                _ => break,
+            if let Some(proxy) = self.active_proxy(&current)? {
+                current = proxy.target;
+                continue;
             }
+            let Some(function) = current.as_function() else {
+                return Ok(self.realm_id);
+            };
+            if let Some(next) = function.bound_target.as_deref().cloned() {
+                drop(function);
+                current = next;
+                continue;
+            }
+            let realm = function.object.borrow().function_realm().copied();
+            return Ok(realm.unwrap_or(self.realm_id));
         }
-        Ok(self.realm_id)
     }
 
     pub(crate) fn function_realm_object_prototype(&self, constructor: &Value) -> Result<Value, InterpError> {
@@ -175,6 +169,10 @@ impl Interpreter {
         };
         let kind = crate::builtins::typed_array_kind_from_native(native);
         match native {
+            builtin_id::INTL_LOCALE_CTOR..=builtin_id::INTL_LAST_CTOR => {
+                let name = crate::builtins::intl::constructor_name(native).unwrap();
+                proto(&|r| r.intl_prototypes.get(name).cloned())
+            }
             builtin_id::NUMBER_FN => proto(&|r| r.number_proto.clone()),
             builtin_id::BOOLEAN_FN => proto(&|r| r.boolean_proto.clone()),
             builtin_id::STRING_FN => proto(&|r| r.string_proto.clone()),
@@ -548,11 +546,12 @@ impl Interpreter {
             code_id,
             bytecode,
             global,
-            HashMap::new(),
+            Default::default(),
             None,
             None,
             None,
             Vec::new(),
+            false,
             false,
         )
         .map_err(|error| (error, false))
@@ -658,13 +657,32 @@ impl Interpreter {
         direct: bool,
         direct_site_pc: Option<u32>,
     ) -> Result<Value, InterpError> {
-        let source_text = match input.data() {
-            ValueData::String(value) => value.clone(),
-            _ => return Ok(input),
+        let ValueData::String(text) = input.data() else {
+            return Ok(input);
         };
+        self.eval_source(modules, text.code_units().to_vec(), direct, direct_site_pc, None)
+    }
+
+    pub(crate) fn eval_dynamic_function(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        source: Vec<u16>,
+        params_close: usize,
+    ) -> Result<Value, InterpError> {
+        self.eval_source(modules, source, false, None, Some(params_close))
+    }
+
+    fn eval_source(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        source_text: Vec<u16>,
+        direct: bool,
+        direct_site_pc: Option<u32>,
+        params_close: Option<usize>,
+    ) -> Result<Value, InterpError> {
 
         let mut private_names = HashMap::new();
-        let mut inherited_brands = HashMap::new();
+        let mut inherited_brands = rustc_hash::FxHashMap::default();
         // Indirect eval (the `EVAL` native path, `direct == false`) runs in the
         // global scope, so its `this` binding is the realm's global object
         // regardless of any `"use strict"` directive in the eval text. A direct
@@ -673,11 +691,12 @@ impl Interpreter {
         let mut superclass = None;
         let mut home_object = None;
         let mut eval_new_target = None;
-        let mut allow_eval_new_target = false;
-        let mut outer_has_with = false;
+        let mut allow_super_call = false;
+        let mut outer_with_depth = 0;
         let mut function_name = "<main>".to_string();
-        let mut outer_bindings: HashMap<String, js_runtime::value::Cell> = HashMap::new();
+        let mut outer_bindings = HashMap::new();
         let mut site_local_names = std::collections::HashSet::new();
+        let mut catch_bindings = std::collections::HashSet::new();
         // Direct eval inherits the caller's strictness for early-error
         // classification: a `"use strict"` directive in the calling function
         // makes the eval'ed code strict too (ECMA-262 18.2.1.3 PerformEval /
@@ -690,14 +709,18 @@ impl Interpreter {
                 InterpError::Internal("direct eval has no active execution context".into())
             })?;
             inherited_brands = frame.private_brands.clone();
-            this_value = self.current_this()?;
+            // The caller's binding can still be uninitialized. Reading it
+            // here would throw even for eval("1") or eval("super()").
+            this_value = Value::undefined();
             superclass = frame.superclass.clone();
             home_object = frame.home_object.clone();
-            eval_new_target = frame.new_target.clone();
-            outer_has_with = !frame.with_environments.is_empty();
+            eval_new_target = frame.lexical_new_target();
+            allow_super_call = frame.constructor.is_some() && frame.superclass.is_some();
+            outer_with_depth = u16::try_from(frame.with_environments.len()).map_err(|_| {
+                InterpError::Internal("too many nested object environments".into())
+            })?;
             if let Some(module) = Self::frame_module_ref(modules, frame) {
                 let function = func_ref(module, frame.func_index);
-                allow_eval_new_target = frame.func_index != 0 && !function.is_arrow;
                 caller_strict = function.is_strict;
                 function_name = function.name.clone();
                 let site_pc = direct_site_pc.ok_or_else(|| {
@@ -714,24 +737,6 @@ impl Interpreter {
                     })?;
                 site_reject_var_arguments = site.reject_var_arguments;
                 site_var_conflicts.extend(site.var_conflicts.iter().cloned());
-                for binding in &site.bindings {
-                    let cell = match binding.source {
-                        js_bytecode::module::EvalBindingSource::Local(slot) => {
-                            site_local_names.insert(binding.name.clone());
-                            frame.locals.get(slot as usize)
-                        }
-                        js_bytecode::module::EvalBindingSource::Upvalue(slot) => {
-                            frame.upvalues.get(slot as usize)
-                        }
-                    }
-                    .ok_or_else(|| {
-                        InterpError::Internal(format!(
-                            "direct eval binding `{}` refers to a missing cell",
-                            binding.name
-                        ))
-                    })?;
-                    outer_bindings.insert(binding.name.clone(), cell.clone());
-                }
                 for constant in module.constants.items() {
                     let ValueData::String(encoded) = constant.data() else {
                         continue;
@@ -745,6 +750,48 @@ impl Interpreter {
                     if inherited_brands.contains_key(&class_id) {
                         private_names.insert(description.to_string(), class_id);
                     }
+                }
+                // Simple catch parameters are lexical slots excluded from
+                // var_conflicts. A var of the same name must be created in
+                // the caller unless there already is a function-scoped slot.
+                for binding in &site.bindings {
+                    use js_bytecode::module::EvalBindingSource::*;
+                    if let Local(slot) | LocalAfterWith(slot, _) = binding.source {
+                        if function.locals.kinds().get(slot as usize)
+                            == Some(&js_bytecode::local::BindingKind::Let)
+                            && !site_var_conflicts.contains(&binding.name)
+                            && function.locals.get(&binding.name).is_none()
+                        {
+                            catch_bindings.insert(binding.name.clone());
+                        }
+                    }
+                }
+                // A block or loop can replace a slot after frame creation.
+                // Share the live cell at the eval site, including scripts.
+                let bindings = site.bindings.clone();
+                let frame = self.frames.last_mut().expect("checked above");
+                for binding in bindings {
+                    use js_bytecode::module::EvalBindingSource::*;
+                    let outside = match binding.source {
+                        LocalAfterWith(_, depth) | UpvalueAfterWith(_, depth) => depth,
+                        _ => 0,
+                    };
+                    let cell = match binding.source {
+                        Local(slot) | LocalAfterWith(slot, _) => {
+                            site_local_names.insert(binding.name.clone());
+                            frame.locals.get_mut(slot as usize).map(js_runtime::value::Cell::ensure_shared)
+                        }
+                        Upvalue(slot) | UpvalueAfterWith(slot, _) => {
+                            frame.upvalues.get(slot as usize).cloned()
+                        }
+                    }
+                    .ok_or_else(|| {
+                        InterpError::Internal(format!(
+                            "direct eval binding `{}` refers to a missing cell",
+                            binding.name
+                        ))
+                    })?;
+                    outer_bindings.insert(binding.name, (cell, outside));
                 }
             }
         }
@@ -760,7 +807,8 @@ impl Interpreter {
             let mut inherited: Vec<_> = private_names.into_iter().collect();
             inherited.sort_by(|left, right| left.0.cmp(&right.0));
             let mut remapped_names = HashMap::with_capacity(inherited.len());
-            let mut remapped_brands = HashMap::with_capacity(inherited.len());
+            let mut remapped_brands = rustc_hash::FxHashMap::default();
+            remapped_brands.reserve(inherited.len());
             for (index, (description, original_id)) in inherited.into_iter().enumerate() {
                 let alias = u32::MAX.checked_sub(index as u32).ok_or_else(|| {
                     InterpError::Internal("direct eval private environment is too large".into())
@@ -791,8 +839,8 @@ impl Interpreter {
             strict: caller_strict || (direct && !private_names.is_empty()),
             private_names: private_names.keys().cloned().collect(),
             allow_super_property: direct && (home_object.is_some() || superclass.is_some()),
-            allow_super_call: false,
-            allow_new_target: direct && allow_eval_new_target,
+            allow_super_call,
+            allow_new_target: eval_new_target.is_some(),
             reject_arguments: direct
                 && (inside_initializer
                     || self
@@ -804,11 +852,15 @@ impl Interpreter {
         };
         let source = std::sync::Arc::new(js_syntax::SourceFile::from_utf16(
             "<eval>",
-            &js_syntax::Utf16String::from_code_units(source_text.code_units().to_vec()),
+            &js_syntax::Utf16String::from_code_units(source_text),
         ));
         let sess = js_parser::ParseSess::from_shared(source.clone());
-        let program = js_parser::Parser::new(&sess)
-            .parse_syntax(js_syntax::ProgramKind::Script)
+        let parser = js_parser::Parser::new(&sess);
+        let syntax = match params_close {
+            Some(end) => parser.parse_dynamic_function(end, source.src.len()),
+            None => parser.parse_syntax(js_syntax::ProgramKind::Script),
+        };
+        let program = syntax
             .and_then(|program| {
                 let mut errors = js_parser::early_errors::check_eval(&program, &parse_context);
                 for diagnostic in &mut errors {
@@ -865,8 +917,11 @@ impl Interpreter {
             // OUT of `outer_bindings`: compiling them as static upvalues would
             // let a closure retain a deleted cell. They resolve dynamically
             // through the captured Environment Record instead.
-            for name in js_bytecode::eval_var_declared_names(&program) {
-                if site_local_names.contains(&name) {
+            for name in js_bytecode::compiler::eval_var_names_in_scope(
+                &program,
+                &parse_context.var_declared_name_conflicts,
+            ) {
+                if site_local_names.contains(&name) && !catch_bindings.contains(&name) {
                     continue;
                 }
                 // A like-named UPVALUE is not a binding in the caller's own
@@ -875,7 +930,11 @@ impl Interpreter {
                 // outer upvalue as its static target. The pre-eval Reference
                 // held by a compound assignment still points at that upvalue;
                 // subsequent name resolution sees this fresh dynamic cell.
-                outer_bindings.remove(&name);
+                // The initializer still resolves the catch parameter. A bare
+                // var creates the outer binding without assigning to it.
+                if !catch_bindings.contains(&name) {
+                    outer_bindings.remove(&name);
+                }
                 frame
                     .dynamic_environment
                     .get_or_insert_with(js_runtime::value::new_dynamic_environment)
@@ -887,20 +946,22 @@ impl Interpreter {
                     });
             }
         }
-        let bytecode = js_bytecode::compile_eval_program_with_source(
+        let mut ordered_bindings: Vec<_> = outer_bindings.into_iter().collect();
+        ordered_bindings.sort_by(|left, right| left.0.cmp(&right.0));
+        let (names, outer_cells) = ordered_bindings.into_iter()
+            .map(|(name, (cell, outside))| ((name, outside), cell))
+            .unzip();
+        let mut bytecode = js_bytecode::compile_eval_program_with_scope(
             &program,
             source,
             private_names,
-            {
-                let mut names: Vec<_> = outer_bindings.keys().cloned().collect();
-                names.sort();
-                names
-            },
+            names,
             direct,
             caller_is_global,
             caller_strict,
             var_target_is_outer,
-            outer_has_with,
+            outer_with_depth,
+            &parse_context.var_declared_name_conflicts,
         )
         .map_err(|errors| {
             let message = errors
@@ -910,6 +971,12 @@ impl Interpreter {
                 .join("; ");
             InterpError::Throw(type_error_named("SyntaxError", &message))
         })?;
+        if params_close.is_some() {
+            let function = bytecode.functions.first_mut().ok_or_else(|| {
+                InterpError::Internal("missing dynamic function body".into())
+            })?;
+            function.name = "anonymous".into();
+        }
 
         // GlobalDeclarationInstantiation for an eval body that runs in the
         // global scope (an indirect eval, or a direct eval whose caller IS the
@@ -925,11 +992,6 @@ impl Interpreter {
             .borrow_mut()
             .register_code(eval_bytecode.clone())
             .map_err(|_| InterpError::Internal("code store id space exhausted".into()))?;
-        self.global_declaration_instantiation(&eval_bytecode, eval_code_id, true)?;
-
-        let mut ordered_bindings: Vec<_> = outer_bindings.into_iter().collect();
-        ordered_bindings.sort_by(|left, right| left.0.cmp(&right.0));
-        let outer_cells = ordered_bindings.into_iter().map(|(_, cell)| cell).collect();
         self.run_eval_bytecode(
             modules,
             eval_code_id,
@@ -941,6 +1003,7 @@ impl Interpreter {
             eval_new_target,
             outer_cells,
             direct,
+            true,
         )
     }
 
@@ -950,12 +1013,13 @@ impl Interpreter {
         eval_code_id: js_runtime::code::CodeId,
         eval_bytecode: Rc<BytecodeModule>,
         this_value: Value,
-        private_brands: HashMap<u32, u64>,
+        private_brands: rustc_hash::FxHashMap<u32, u64>,
         superclass: Option<Value>,
         home_object: Option<Value>,
         new_target: Option<Value>,
         outer_cells: Vec<js_runtime::value::Cell>,
         capture_caller_environment: bool,
+        is_eval: bool,
     ) -> Result<Value, InterpError> {
         js_bytecode::verify_module(&eval_bytecode).map_err(|errors| {
             InterpError::Internal(format!("invalid eval bytecode: {}", errors[0]))
@@ -985,9 +1049,16 @@ impl Interpreter {
         frame.home_object = home_object;
         frame.new_target = new_target;
         if capture_caller_environment {
-            let caller = self.frames.last().ok_or_else(|| {
+            let caller = self.frames.last_mut().ok_or_else(|| {
                 InterpError::Internal("direct eval lost its caller environment".into())
             })?;
+            // Direct eval, nested eval and arrows share a single
+            // GetThisBinding/BindThisValue environment. Preserve the active
+            // constructor so super() initializes the correct instance fields.
+            frame.captured_this = Some(caller.captured_this.clone()
+                .unwrap_or_else(|| caller.this_binding.ensure_shared()));
+            frame.constructor = caller.constructor.clone();
+            frame.reject_eval_arguments = caller.reject_eval_arguments;
             frame.outer_dynamic_environments = caller
                 .dynamic_environment
                 .clone()
@@ -1024,6 +1095,14 @@ impl Interpreter {
             frame.native_action = self.native_action(&frame);
         }
         self.push_frame(frame);
+        if is_eval {
+            if let Err(error) = self.instantiate_global_bindings(
+                &eval_bytecode, eval_code_id, true, true,
+            ) {
+                self.discard_frame();
+                return Err(error);
+            }
+        }
         // EvalDeclarationInstantiation hoists function declarations into the
         // caller's VariableEnvironment. Instantiate them only after the eval
         // frame is active so `function_value` captures the eval lexical cells
@@ -1038,7 +1117,7 @@ impl Interpreter {
         initializers.reverse();
         for (name, function_id) in initializers {
             let function = self.function_value(&eval_bytecode, None, function_id)?;
-            self.set_static_name(&eval_bytecode, &name, Value::function(function), false)?;
+            self.set_static_name(&eval_bytecode, &name, Value::function(function), false, None)?;
         }
         // eval 帧的驱动结果经 scratch 栈传递（见 call_value_mode 的分层说
         // 明——eval 体内嵌套 call_value 不能抽空本层）。

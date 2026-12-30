@@ -45,14 +45,15 @@ fn main() {
         eprintln!("aot native entries: {:?}", counts.entries);
         for (i, opt) in counts.optimizations.iter().enumerate() {
             if *opt != Default::default() {
-                eprintln!("aot function {i} inlined_calls={} loop_iterations={} integer_branches={} field_updates={} element_adds={} field_adds={} elided_allocations={}",
-                    opt.inlined_calls, opt.loop_iterations, opt.integer_branches, opt.field_updates, opt.element_adds, opt.field_adds, opt.elided_allocations);
+                eprintln!("aot function {i} inlined_calls={} initializer_inlines={} loop_iterations={} integer_branches={} field_updates={} element_adds={} field_adds={} elided_allocations={} trace_entries={} trace_iterations={} trace_stores={} trace_exits={} fold_iterations={}",
+                    opt.inlined_calls, opt.initializer_inlines, opt.loop_iterations, opt.integer_branches, opt.field_updates, opt.element_adds, opt.field_adds, opt.elided_allocations,
+                    opt.trace_entries, opt.trace_iterations, opt.trace_stores, opt.trace_exits, opt.fold_iterations);
             }
         }
         for (i, ic) in counts.call_ic.iter().enumerate() {
             if *ic != Default::default() {
-                eprintln!("aot function {i} call_ic_hits={} call_ic_misses={} call_ic_fills={} leaf_calls={}",
-                    ic.hits, ic.misses, ic.fills, ic.leaf_calls);
+                eprintln!("aot function {i} call_ic_hits={} call_ic_misses={} call_ic_fills={} leaf_calls={} compact_methods={}",
+                    ic.hits, ic.misses, ic.fills, ic.leaf_calls, ic.compact_methods);
             }
         }
         for (i, ic) in counts.property_ic.iter().enumerate() {

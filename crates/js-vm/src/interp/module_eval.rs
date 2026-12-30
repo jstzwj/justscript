@@ -35,8 +35,8 @@ impl Interpreter {
     /// Instantiate a top-level function declaration against an already-created
     /// module environment. This is used during module linking, before any body
     /// evaluation, as required by ModuleDeclarationInstantiation.
-    pub fn instantiate_module_function(
-        &self,
+    pub fn instantiate_module_function_in_realm(
+        &mut self,
         module: &BytecodeModule,
         module_index: usize,
         function_id: u32,
@@ -44,7 +44,41 @@ impl Interpreter {
         code_id: js_runtime::code::CodeId,
         module_instance: Option<js_runtime::code::ModuleInstanceId>,
     ) -> Result<Value, String> {
-        let _ = module_index; // addressing-only; identity is `module_instance`
+        if module_instance.is_some() {
+            return self.with_module_realm(module_index, |vm| {
+                vm.instantiate_module_function(module, module_index, function_id, locals, code_id, module_instance)
+                    .map_err(InterpError::Internal)
+            }).map_err(|error| format!("{error:?}"));
+        }
+        self.instantiate_module_function(module, module_index, function_id, locals, code_id, module_instance)
+    }
+
+    /// Entry, resumption after await and hoisted declarations must all
+    /// use the module's intrinsics. Restore the caller even on a JS throw.
+    fn with_module_realm<T>(
+        &mut self,
+        module_index: usize,
+        run: impl FnOnce(&mut Self) -> Result<T, InterpError>,
+    ) -> Result<T, InterpError> {
+        let Some(target) = self.module_realms.get(module_index).copied().flatten() else {
+            return run(self);
+        };
+        let prior = self.realm_id;
+        self.activate_realm(target)?;
+        let result = run(self);
+        self.activate_realm(prior)?;
+        result
+    }
+
+    pub fn instantiate_module_function(
+        &self,
+        module: &BytecodeModule,
+        _module_index: usize,
+        function_id: u32,
+        locals: &mut [js_runtime::value::Cell],
+        code_id: js_runtime::code::CodeId,
+        module_instance: Option<js_runtime::code::ModuleInstanceId>,
+    ) -> Result<Value, String> {
         let function = func_ref(module, function_id as usize);
         let mut upvalues = Vec::with_capacity(function.upvalues.len());
         for spec in &function.upvalues {
@@ -178,6 +212,16 @@ impl Interpreter {
         code_id: js_runtime::code::CodeId,
         deletable: bool,
     ) -> Result<(), InterpError> {
+        self.instantiate_global_bindings(module, code_id, deletable, false)
+    }
+
+    pub(super) fn instantiate_global_bindings(
+        &mut self,
+        module: &BytecodeModule,
+        code_id: js_runtime::code::CodeId,
+        deletable: bool,
+        active_frame: bool,
+    ) -> Result<(), InterpError> {
         let decls = &module.global_declarations;
         if decls.var_names.is_empty() && decls.functions.is_empty() && decls.lexical.is_empty() {
             return Ok(());
@@ -298,17 +342,22 @@ impl Interpreter {
         // 5. Pre-instantiate top-level functions and define them on the global
         //    object (CreateGlobalFunctionBinding: configurable+writable+
         //    enumerable; overwrites any var placeholder from step 5/earlier).
-        let mut locals = build_locals(&module.main, &[]);
+        let mut locals = if active_frame { Vec::new() } else { build_locals(&module.main, &[]) };
         for (name, fid) in &decls.functions {
-            let value = self
-                .instantiate_module_function(module, 0, *fid, &mut locals, code_id, None)
-                .map_err(|message| {
-                    InterpError::Throw(crate::builtins::error_ctor(
-                        &Value::undefined(),
-                        &[Value::string(message)],
-                        "Error",
-                    ))
-                })?;
+            let value = if active_frame {
+                // A direct eval can capture an enclosing catch parameter,
+                // block lexical or an eval-local cell. Use the live frame.
+                Value::function(self.function_value(module, None, *fid)?)
+            } else {
+                self.instantiate_module_function(module, 0, *fid, &mut locals, code_id, None)
+                    .map_err(|message| {
+                        InterpError::Throw(crate::builtins::error_ctor(
+                            &Value::undefined(),
+                            &[Value::string(message)],
+                            "Error",
+                        ))
+                    })?
+            };
             // CreateGlobalFunctionBinding (ECMA-262 9.1.1.2): if the existing
             // own property is absent OR configurable, define with the full
             // descriptor whose `configurable` is `D` (= `deletable`). Otherwise
@@ -533,8 +582,10 @@ impl Interpreter {
         locals: Vec<js_runtime::value::Cell>,
         code_id: js_runtime::code::CodeId,
     ) -> Result<ModuleExecution, InterpError> {
-        self.prepare_module_frame(modules, module_index, locals, code_id)?;
-        self.dispatch_module(modules, module_index)
+        self.with_module_realm(module_index, |vm| {
+            vm.prepare_module_frame(modules, module_index, locals, code_id)?;
+            vm.dispatch_module(modules, module_index)
+        })
     }
 
     pub(super) fn prepare_module_frame(
@@ -693,7 +744,9 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         module_index: usize,
     ) -> Result<ModuleExecution, RuntimeError> {
-        self.resume_module_in_graph(modules, module_index)
+        self.with_module_realm(module_index, |vm| {
+            vm.resume_module_in_graph(modules, module_index)
+        })
             .map_err(|error| self.runtime_error(modules, module_index, error))
     }
 
@@ -860,7 +913,12 @@ impl Interpreter {
     }
 
     pub(crate) fn drain_jobs(&mut self, modules: &BytecodeGraph<'_>) -> Result<(), InterpError> {
-        self.drain_promise_jobs_up_to(modules, usize::MAX)
+        loop {
+            self.drain_promise_jobs_up_to(modules, usize::MAX)?;
+            if !self.wait_for_agent_job() {
+                return Ok(());
+            }
+        }
     }
 
     pub(crate) fn drain_promise_jobs_up_to(
@@ -870,6 +928,9 @@ impl Interpreter {
     ) -> Result<(), InterpError> {
         let mut remaining = limit;
         while remaining > 0 {
+            if !self.persistent.borrow().atomics_waiters.is_empty() {
+                self.poll_atomic_waiters();
+            }
             let Some(job) = self.jobs.pop_front() else {
                 break;
             };
@@ -1294,7 +1355,9 @@ impl Interpreter {
             }
         }
         self.set_module_status(module_index, ModuleStatus::Evaluating)?;
-        let outcome = self.run_deferred_module_body(modules, module_index);
+        let outcome = self.with_module_realm(module_index, |vm| {
+            vm.run_deferred_module_body(modules, module_index)
+        });
         match outcome {
             Ok(()) => {
                 self.set_module_status(module_index, ModuleStatus::Evaluated)?;
@@ -1334,6 +1397,12 @@ impl Interpreter {
             let graph = self.deferred_modules.as_ref().ok_or_else(|| {
                 InterpError::Internal("deferred namespace has no registered module graph".into())
             })?;
+            // A JSON Module Record already contains the parsed value in
+            // its immutable default binding. Executing the placeholder
+            // declaration would attempt to initialize that binding twice.
+            if graph.preinitialized.contains(&module_index) {
+                return Ok(());
+            }
             (
                 graph
                     .evaluation_deps

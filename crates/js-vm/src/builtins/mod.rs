@@ -6,7 +6,7 @@
 //! (`map`/`filter`/`forEach`) are deferred — they need native→JS sub-dispatch.
 
 use crate::interp::{
-    array_get, array_len, make_array, make_array_with_length, obj_as_object, to_string,
+    make_array, make_array_with_length, obj_as_object, to_string,
     BytecodeGraph, InterpError, Interpreter, NativeFn, NativeResult,
 };
 use js_runtime::gc::Gc;
@@ -23,6 +23,9 @@ use std::rc::Rc;
 
 mod dispatch;
 mod helpers;
+mod agent;
+use agent::agent_method;
+pub use agent::install_agent;
 mod atomics;
 mod error;
 mod proxy;
@@ -45,6 +48,7 @@ mod array_buffer;
 mod u8_codec;
 mod iterator;
 mod promise;
+pub(crate) mod intl;
 mod temporal;
 pub use dispatch::*;
 pub use atomics::*;
@@ -121,8 +125,10 @@ pub fn builtin_method_value(id: u16, name: &str) -> Value {
     function.native = Some(id);
     let value = Value::function(function);
     // Register the table as a GC root exactly once, before first insert.
-    static ROOT_REGISTERED: std::sync::Once = std::sync::Once::new();
-    ROOT_REGISTERED.call_once(|| {
+    thread_local! {
+        static ROOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !ROOTED.replace(true) {
         js_runtime::gc::heap::add_extra_root_tracer(|visitor| {
             // Shared borrows only here: construction's exclusive borrow
             // never overlaps a GC safepoint (automatic GC needs
@@ -134,7 +140,7 @@ pub fn builtin_method_value(id: u16, name: &str) -> Value {
                 }
             });
         });
-    });
+    }
     NATIVE_METHOD_SINGLETONS.with(|table| {
         let mut table = table.borrow_mut();
         if table.len() <= id as usize {
@@ -736,6 +742,11 @@ pub(crate) fn construct_builtin(
             Some(value) => interp.to_index_value(modules, value.clone())?,
             None => 0,
         };
+        if storage.borrow().detached {
+            return Err(InterpError::Throw(type_error_value(
+                "cannot create a DataView over a detached ArrayBuffer",
+            )));
+        }
         let buffer_length = storage.borrow().bytes.len();
         if byte_offset > buffer_length {
             return Err(InterpError::Throw(range_error_value(
@@ -1057,10 +1068,6 @@ pub(crate) fn construct_builtin(
             Some(Value::boolean(args.first().map(is_truthy).unwrap_or(false))),
         ),
         ARRAY_CTOR => return array_constructor(args, array_proto).map(Some),
-        REGEXP_CTOR => {
-            return regexp_constructor(interp, modules, args, interp.regexp_prototype(), None)
-                .map(Some)
-        }
         MAP_CTOR => return Ok(Some(collection_object("Map"))),
         SET_CTOR => return Ok(Some(collection_object("Set"))),
         WEAK_MAP_CTOR => return Ok(Some(collection_object("WeakMap"))),
@@ -1280,7 +1287,7 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
     globals.insert("undefined".to_string(), Value::undefined());
     globals.insert("NaN".to_string(), Value::number(f64::NAN));
     globals.insert("Infinity".to_string(), Value::number(f64::INFINITY));
-    globals.insert("eval".to_string(), native_fn("eval", EVAL));
+    globals.insert("eval".to_string(), native_fn_with_length("eval", EVAL, 1));
     globals.insert(
         "Function".to_string(),
         native_fn_with_length("Function", FUNCTION_CTOR, 1),
@@ -1660,22 +1667,22 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
                 ),
                 (
                     "defineProperty",
-                    native_fn("defineProperty", REFLECT_DEFINE_PROP),
+                    native_fn_with_length("defineProperty", REFLECT_DEFINE_PROP, 3),
                 ),
                 (
                     "deleteProperty",
-                    native_fn("deleteProperty", REFLECT_DELETE_PROP),
+                    native_fn_with_length("deleteProperty", REFLECT_DELETE_PROP, 2),
                 ),
-                ("get", native_fn("get", REFLECT_GET)),
+                ("get", native_fn_with_length("get", REFLECT_GET, 2)),
                 (
                     "getOwnPropertyDescriptor",
-                    native_fn("getOwnPropertyDescriptor", REFLECT_GET_OWN_DESC),
+                    native_fn_with_length("getOwnPropertyDescriptor", REFLECT_GET_OWN_DESC, 2),
                 ),
                 (
                     "getPrototypeOf",
                     native_fn_with_length("getPrototypeOf", REFLECT_GET_PROTO, 1),
                 ),
-                ("has", native_fn("has", REFLECT_HAS)),
+                ("has", native_fn_with_length("has", REFLECT_HAS, 2)),
                 (
                     "isExtensible",
                     native_fn_with_length("isExtensible", REFLECT_IS_EXTENSIBLE, 1),
@@ -1684,12 +1691,12 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
                     "preventExtensions",
                     native_fn_with_length("preventExtensions", REFLECT_PREVENT_EXTENSIONS, 1),
                 ),
-                ("set", native_fn("set", REFLECT_SET)),
+                ("set", native_fn_with_length("set", REFLECT_SET, 3)),
                 (
                     "setPrototypeOf",
                     native_fn_with_length("setPrototypeOf", REFLECT_SET_PROTO, 2),
                 ),
-                ("ownKeys", native_fn("ownKeys", REFLECT_OWN_KEYS)),
+                ("ownKeys", native_fn_with_length("ownKeys", REFLECT_OWN_KEYS, 1)),
             ],
         ),
     );
@@ -1710,7 +1717,7 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
         ),
     );
 
-    let array_ctor = native_fn("Array", ARRAY_CTOR);
+    let array_ctor = native_fn_with_length("Array", ARRAY_CTOR, 1);
     install_native_static_methods(
         &array_ctor,
         &[
@@ -1771,12 +1778,13 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
         ("Uint16Array", UINT16_ARRAY_CTOR),
         ("Int32Array", INT32_ARRAY_CTOR),
         ("Uint32Array", UINT32_ARRAY_CTOR),
+        ("Float16Array", FLOAT16_ARRAY_CTOR),
         ("Float32Array", FLOAT32_ARRAY_CTOR),
         ("Float64Array", FLOAT64_ARRAY_CTOR),
         ("BigInt64Array", BIGINT64_ARRAY_CTOR),
         ("BigUint64Array", BIGUINT64_ARRAY_CTOR),
     ] {
-        globals.insert(name.to_string(), native_fn(name, native));
+        globals.insert(name.to_string(), native_fn_with_length(name, native, 3));
     }
     globals.insert(
         "BigInt".to_string(),
@@ -1884,7 +1892,7 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
         },
     );
     globals.insert("Number".to_string(), number_ctor);
-    let string_ctor = native_fn("String", STRING_FN);
+    let string_ctor = native_fn_with_length("String", STRING_FN, 1);
     install_native_static_methods(
         &string_ctor,
         &[
@@ -1894,7 +1902,7 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
         ],
     );
     globals.insert("String".to_string(), string_ctor);
-    globals.insert("Boolean".to_string(), native_fn("Boolean", BOOLEAN_FN));
+    globals.insert("Boolean".to_string(), native_fn_with_length("Boolean", BOOLEAN_FN, 1));
     let promise_ctor = native_fn_with_length("Promise", PROMISE_CTOR, 1);
     install_native_static_methods(
         &promise_ctor,
@@ -1911,7 +1919,7 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
         ],
     );
     globals.insert("Promise".to_string(), promise_ctor);
-    let proxy_ctor = native_fn("Proxy", PROXY_CTOR);
+    let proxy_ctor = native_fn_with_length("Proxy", PROXY_CTOR, 2);
     if let Some(function) = proxy_ctor.as_function() {
         function.object.borrow_mut().insert_string_property(
             "revocable".into(),
@@ -2142,6 +2150,13 @@ pub fn install_globals(globals: &mut rustc_hash::FxHashMap<String, Value>) {
                 let proto = crate::interp::get_property(ctor, &Value::string("prototype"));
                 cache.insert(name.to_string(), proto);
             }
+        }
+        // Explicitly installed Test262 hosts may provide their own assertion
+        // library. Retain a native harness constructor installed before the
+        // first script when rebuilding the per-realm prototype table.
+        if let Some(ctor) = globals.get("Test262Error") {
+            let proto = crate::interp::get_property(ctor, &Value::string("prototype"));
+            cache.insert("Test262Error".into(), proto);
         }
         ERROR_PROTOTYPES.with(|cell| {
             *cell.borrow_mut() = cache;
@@ -2579,4 +2594,11 @@ mod to_object_tests {
         let c0 = b.properties.get("0").cloned();
         assert!(matches!(c0, Some(PropertyDescriptor::Data { .. })));
     }
+}
+
+/// Release the active view of realm intrinsics before the worker's final GC.
+pub(crate) fn clear_agent_caches() {
+    NATIVE_METHOD_SINGLETONS.with(|table| table.borrow_mut().clear());
+    ERROR_PROTOTYPES.with(|table| table.borrow_mut().clear());
+    ACTIVE_ERROR_REALM.with(|slot| *slot.borrow_mut() = None);
 }

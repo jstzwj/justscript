@@ -27,8 +27,8 @@ pub enum Lit {
     /// A template literal with no interpolation: `` `cooked` ``.
     TemplateString {
         span: Span,
-        cooked: Option<String>,
-        raw: String,
+        cooked: Option<Utf16String>,
+        raw: Utf16String,
     },
 }
 

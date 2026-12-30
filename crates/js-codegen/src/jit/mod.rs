@@ -12,12 +12,13 @@ pub struct JitModule {
     index: usize,
     entry: Entry,
     regions: Box<[Region]>,
+    hot_calls: std::cell::Cell<u32>,
     _memory: ExecutableMemory,
 }
 
 // Cranelift intentionally leaks executable pages on ordinary JITModule drop.
 // Own them from creation, including when definition or finalization fails.
-struct ExecutableMemory(Option<JITModule>);
+pub(crate) struct ExecutableMemory(pub(crate) Option<JITModule>);
 
 impl Drop for ExecutableMemory {
     fn drop(&mut self) {
@@ -28,6 +29,11 @@ impl Drop for ExecutableMemory {
         }
     }
 }
+
+/// A weak identity ensures a verified allocation cannot be reused or
+/// mutated in place. Rc::make_mut disassociates an outstanding Weak.
+#[derive(Default)]
+pub struct Verification(std::rc::Weak<BytecodeModule>);
 
 pub struct JitCompiler {
     target: Result<isa::Target, isa::TargetError>,
@@ -62,7 +68,9 @@ impl JitCompiler {
     ) -> Result<LoweredFunction, JitError> {
         let isa = self.target()?.as_ref();
         lower::verify(module)
-            .and_then(|_| lower::lower_verified(module, index, isa, &[], Some(regions)))
+            .and_then(|_| {
+                lower::lower_verified(module, index, isa, &[], lower::Backend::Jit(regions))
+            })
             .map_err(|e| JitError::Lowering(Box::new(e)))
     }
 
@@ -76,9 +84,43 @@ impl JitCompiler {
         module: &BytecodeModule,
         index: usize,
     ) -> Result<JitModule, JitError> {
+        lower::verify(module).map_err(|e| JitError::Lowering(Box::new(e)))?;
+        self.compile_verified(module, index)
+    }
+
+    pub fn compile_shared(
+        &self,
+        module: &std::rc::Rc<BytecodeModule>,
+        index: usize,
+        last: &mut Verification,
+    ) -> Result<JitModule, JitError> {
+        if !std::ptr::eq(last.0.as_ptr(), std::rc::Rc::as_ptr(module)) {
+            lower::verify(module).map_err(|e| JitError::Lowering(Box::new(e)))?;
+            last.0 = std::rc::Rc::downgrade(module);
+        }
+        self.compile_verified(module, index)
+    }
+
+    fn compile_verified(
+        &self,
+        module: &BytecodeModule,
+        index: usize,
+    ) -> Result<JitModule, JitError> {
         let mut regions = Vec::new();
-        let lowered = self.lower_with_regions(module, index, &mut regions)?;
-        let builder = JITBuilder::with_isa(self.target()?.clone(), default_libcall_names());
+        let target = if index == 0 && module.main.code.len() >= 512 {
+            isa::large_script_target().map_err(JitError::Target)?
+        } else {
+            self.target()?.clone()
+        };
+        let lowered = lower::lower_verified(
+            module,
+            index,
+            target.as_ref(),
+            &[],
+            lower::Backend::Jit(&mut regions),
+        )
+        .map_err(|e| JitError::Lowering(Box::new(e)))?;
+        let builder = JITBuilder::with_isa(target, default_libcall_names());
         let mut memory = ExecutableMemory(Some(JITModule::new(builder)));
         let jit = memory.0.as_mut().unwrap();
         let error = |e: cranelift_module::ModuleError| {
@@ -100,12 +142,23 @@ impl JitCompiler {
             index,
             entry,
             regions: regions.into_boxed_slice(),
+            hot_calls: Default::default(),
             _memory: memory,
         })
     }
 }
 
 impl JitModule {
+    /// Sharing an entry never shares a callable. A stale or colliding bit
+    /// just causes one extra probe in the caller's own call-site cache.
+    pub fn hint_call(&self, pc: u32) {
+        self.hot_calls
+            .set(self.hot_calls.get() | 1u32.rotate_left(pc));
+    }
+    pub fn hot_calls(&self) -> u32 {
+        self.hot_calls.get()
+    }
+
     pub fn region(&self, id: u32) -> Option<&Region> {
         self.regions.get(id as usize)
     }
@@ -123,4 +176,4 @@ impl JitModule {
 }
 
 pub mod function;
-pub mod trace;
+pub use crate::trace;

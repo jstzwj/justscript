@@ -1,7 +1,10 @@
 //! Transfer between compiled bodies without another dispatch or native stack
 //! frame. The caller has already paid for this call and saved its continuation.
 use super::*;
+use crate::interp::counted::unwrapped;
 use js_bytecode::fusion::{is_number, LEAF_REGISTERS};
+
+mod method;
 
 struct NumericFrame<'a> {
     args: &'a [Value],
@@ -26,10 +29,76 @@ impl Host for NumericFrame<'_> {
 }
 
 impl Interpreter {
+    fn native_initializer(
+        &mut self,
+        ins: js_bytecode::Instruction,
+        remaining: u64,
+        linked_base: Option<usize>,
+    ) -> Option<crate::interp::new_call::Done> {
+        // Let both native backends enter the actual functions before
+        // inlining. Attribute successful inlines to the actual targets.
+        #[cfg(feature = "aot")]
+        if let Some(base) = linked_base {
+            let linked = self.linked.as_ref()?;
+            let warm = |i| linked.counts.get(base + i).is_some_and(|&n| n >= 8);
+            let done = self.inline_new(ins, remaining, true, |_, index, nested| {
+                warm(index) && nested.is_none_or(warm)
+            })?;
+            let (_, index, nested) = done.targets;
+            let linked = self.linked.as_mut()?;
+            linked.optimizations[base + index].inlined_calls += 1;
+            linked.optimizations[base + index].initializer_inlines += 1;
+            if let Some(i) = nested {
+                linked.optimizations[base + i].inlined_calls += 1;
+                linked.optimizations[base + i].initializer_inlines += 1;
+            }
+            return Some(done);
+        }
+        let _ = linked_base;
+        #[cfg(feature = "jit")]
+        {
+            let mut state = self.persistent.borrow_mut();
+            let jit = &mut state.jit;
+            let done = self.inline_new(ins, remaining, true, |code, index, nested| {
+                jit.warmed_constructor(code, index)
+                    && nested.is_none_or(|i| jit.warmed_constructor(code, i))
+            })?;
+            let (code, index, nested) = done.targets;
+            jit.inline_constructor(code, index);
+            if let Some(i) = nested {
+                jit.inline_constructor(code, i);
+            }
+            Some(done)
+        }
+        #[cfg(not(feature = "jit"))]
+        None
+    }
+
     pub(super) fn direct_call(
         &mut self,
         ins: js_bytecode::Instruction,
     ) -> Result<Option<NativeAction>, InterpError> {
+        if ins.op == Opcode::New && self.can_chain() {
+            let caller = self.frames.last().expect("native caller");
+            let linked_base = match caller.native_action {
+                #[cfg(feature = "aot")]
+                Some(NativeAction::Linked { slot, .. }) => Some(slot - caller.func_index),
+                #[cfg(feature = "jit")]
+                Some(NativeAction::ResumeJit(..)) => None,
+                _ => return Ok(None),
+            };
+            let remaining = self.max_steps.saturating_sub(self.steps);
+            if let Some(done) = self.native_initializer(ins, remaining, linked_base) {
+                self.steps += done.steps;
+                if self.dispatch_depth == 1 {
+                    self.poll_countdown -= done.cost - 1;
+                }
+                let caller = self.top();
+                caller.registers[ins.a as usize] = done.result;
+                return Ok(caller.native_action.take());
+            }
+            return Ok(None);
+        }
         let method = match ins.op {
             Opcode::Call => false,
             Opcode::CallMethod => true,
@@ -39,6 +108,9 @@ impl Interpreter {
             return Ok(None);
         }
         let caller = self.frames.last().expect("native caller");
+        if caller.deferred_arguments.is_some() {
+            return Ok(None);
+        }
         let pc = (caller.pc - 1) as u32;
         let base = ins.b as usize;
         let callee_reg = base + usize::from(method);
@@ -53,6 +125,34 @@ impl Interpreter {
             return Ok(None);
         }
         let index = f.id as usize;
+        if !method && ins.c == 1 && index == caller.func_index {
+            if let Some(done) = self.recursive_call(ins) {
+                let action = self
+                    .top()
+                    .native_action
+                    .take()
+                    .expect("active native caller");
+                let calls = done.commit(self, ins.a);
+                match &action {
+                    #[cfg(feature = "jit")]
+                    NativeAction::ResumeJit(slot, _) => {
+                        self.persistent
+                            .borrow_mut()
+                            .jit
+                            .inline_recursion(*slot, calls);
+                    }
+                    #[cfg(feature = "aot")]
+                    NativeAction::Linked { slot, .. } => {
+                        let stats = &mut self.linked.as_mut().unwrap().optimizations[*slot];
+                        stats.inlined_calls += calls;
+                        stats.integer_branches += calls;
+                    }
+                    #[cfg(feature = "jit")]
+                    NativeAction::SelectJit => unreachable!(),
+                }
+                return Ok(Some(action));
+            }
+        }
         let Some(module) = caller.share_code(f.code) else {
             return Ok(None);
         };
@@ -73,15 +173,23 @@ impl Interpreter {
 
         let (mut action, target) = match caller.native_action.as_ref().unwrap() {
             #[cfg(feature = "jit")]
-            NativeAction::ResumeJit(slot, _) => {
+            NativeAction::ResumeJit(slot, code) => {
                 let mut state = self.persistent.borrow_mut();
-                let Some((action, target, hot)) =
-                    state.jit.call_target(*slot, pc, f.code, index, &module)
-                else {
+                let Some((action, target, hot)) = state.jit.call_target(
+                    *slot,
+                    pc,
+                    f.code,
+                    index,
+                    &module,
+                    code.hot_calls() & 1u32.rotate_left(pc) != 0,
+                ) else {
                     return Ok(None);
                 };
-                // Successful ordinary transfers need neither a callee frame
-                // nor an entry/return round trip through the dispatcher.
+                // A fresh target at a new PC can be hot already. A failed
+                // probe on an installed target must not be attempted twice.
+                if hot {
+                    code.hint_call(pc);
+                }
                 if hot
                     && (self.dispatch_depth != 1 || self.poll_countdown > 2)
                     && (f.this_cell.is_none() || func.is_arrow)
@@ -128,9 +236,10 @@ impl Interpreter {
                     let callee_slot = *slot - caller.func_index + index;
                     sites.fill(pc, f.code, index, callee_slot, &module)
                 });
-                let Some(target) = target else {
+                let Some(mut target) = target else {
                     return Ok(None);
                 };
+                target.compact_method &= linked.counts[target.slot] >= 64;
                 (
                     NativeAction::Linked {
                         slot: target.slot,
@@ -164,29 +273,63 @@ impl Interpreter {
                 return Ok(Some(resume));
             }
         }
-        let caller = self.frames.last().unwrap();
-        // Read the actual closure, lexical cells and receiver on every hit.
-        let module_index = f.module_instance.and_then(|id| self.slot_for(id));
-        let mut frame =
-            CallFrame::with_upvalues(module_index, index, func.span, f.upvalues.clone());
-        frame.module_instance = f.module_instance;
-        frame.realm_id = Some(self.realm_id);
-        frame.set_stored_code(f.code, module.clone());
-        frame.ret_dst = ins.a;
-        let staged = if target.borrow_args {
-            Some(args)
-        } else {
-            frame.arguments = std::mem::take(&mut self.spare_arguments);
-            frame.arguments.extend_from_slice(&caller.registers[args]);
-            None
-        };
-        let receiver = if !func.is_strict && !func.is_arrow {
-            self.ordinary_call_bind_this(this)?
-        } else {
-            this
-        };
-        self.initialize_call_frame(&mut frame, func, &callee, &f, receiver, staged)?;
-        self.push_frame(frame);
+        if method
+            && target.compact_method
+            && this.is_object()
+            && f.this_cell.is_none()
+            && f.with_environments.is_empty()
+            && f.dynamic_environments.iter().all(|e| e.borrow().is_empty())
+            && (self.dispatch_depth != 1 || self.poll_countdown > 2)
+        {
+            let entry = self.native_entry(index, &mut action)?;
+            let mut remaining = self.max_steps.saturating_sub(self.steps);
+            let input = &self.frames.last().unwrap().registers[args.clone()];
+            if let Some((result, nested)) =
+                method::execute(self, &module, &f, &this, input, entry, Some(&action), &mut remaining)
+            {
+                self.steps = self.max_steps - remaining;
+                if self.dispatch_depth == 1 {
+                    self.poll_countdown -= if nested.is_some() { 3 } else { 1 };
+                }
+                if let Some(callee) = nested {
+                    match &action {
+                        #[cfg(feature = "jit")]
+                        NativeAction::ResumeJit(slot, _) => self.persistent.borrow_mut().jit
+                            .record_nested_method(*slot, callee),
+                        #[cfg(feature = "aot")]
+                        NativeAction::Linked { slot, .. } => {
+                            let linked = self.linked.as_mut().unwrap();
+                            linked.sites[*slot].stats.hits += 1;
+                            linked.sites[*slot].stats.compact_methods += 1;
+                            linked.counts[callee] += 1;
+                        }
+                        #[cfg(feature = "jit")]
+                        NativeAction::SelectJit => unreachable!(),
+                    }
+                }
+                let caller = self.top();
+                caller.registers[ins.a as usize] = result;
+                let resume = caller.native_action.take().unwrap();
+                match &resume {
+                    #[cfg(feature = "jit")]
+                    NativeAction::ResumeJit(slot, _) => self
+                        .persistent
+                        .borrow_mut()
+                        .jit
+                        .record_compact_method(*slot),
+                    #[cfg(feature = "jit")]
+                    NativeAction::SelectJit => unreachable!(),
+                    #[cfg(feature = "aot")]
+                    NativeAction::Linked { slot, .. } => {
+                        self.linked.as_mut().unwrap().sites[*slot]
+                            .stats
+                            .compact_methods += 1
+                    }
+                }
+                return Ok(Some(resume));
+            }
+        }
+        self.push_ordinary_frame(&callee, &f, &module, this, args, target.borrow_args, ins.a)?;
         Ok(Some(action))
     }
 
@@ -233,43 +376,24 @@ impl Interpreter {
     }
 }
 
-// Bound functions and proxies may share their target's code identity.
-pub(crate) fn ordinary_target(
-    caller: &CallFrame,
-    f: &JsFunction,
-    realm: js_runtime::code::RealmId,
-) -> bool {
-    f.code == caller.code_id() && f.module_instance == caller.module_instance && unwrapped(f, realm)
-}
-
-fn unwrapped(f: &JsFunction, realm: js_runtime::code::RealmId) -> bool {
-    if f.native.is_some()
-        || f.bound_target.is_some()
-        || f.bound_this.is_some()
-        || !f.bound_args.is_empty()
-    {
-        return false;
-    }
-    let obj = f.object.borrow();
-    obj.proxy().is_none() && obj.function_realm().is_none_or(|id| *id == realm)
-}
-
 impl FrameHost<'_> {
-    pub(super) fn guard_inline(&mut self, pc: u32, index: u32, steps: u32) -> bool {
+    pub(super) fn guard_inline(&mut self, pc: u32, arms: &[(u32, u32)]) -> Option<usize> {
         let vm = &mut self.vm;
         if vm.frames.len() >= MAX_FRAMES || (vm.dispatch_depth == 1 && vm.poll_countdown <= 2) {
-            return false;
+            return None;
         }
         let caller = vm.frames.last().unwrap();
         let Some(module) = caller.stored_module() else {
-            return false;
+            return None;
         };
         let ins = func_ref(module, caller.func_index).code[pc as usize];
         let Some(f) = caller.registers[ins.b as usize].as_function() else {
-            return false;
+            return None;
         };
-        if f.id != index || !ordinary_target(caller, &f, vm.realm_id) {
-            return false;
+        let arm = arms.iter().position(|&(id, _)| id == f.id)?;
+        let (index, steps) = arms[arm];
+        if !ordinary_target(caller, &f, vm.realm_id) {
+            return None;
         }
         let code = f.code;
         let index = index as usize;
@@ -284,7 +408,7 @@ impl FrameHost<'_> {
             Some(NativeAction::Linked { slot, .. }) => {
                 let linked = vm.linked.as_mut().unwrap();
                 let Some(target) = linked.sites[*slot].inline_slot(pc, code, index, steps) else {
-                    return false;
+                    return None;
                 };
                 linked.optimizations[target].inlined_calls += 1;
                 true
@@ -294,7 +418,7 @@ impl FrameHost<'_> {
         if accepted && vm.dispatch_depth == 1 {
             vm.poll_countdown -= 2; // original call and return
         }
-        accepted
+        accepted.then_some(arm)
     }
 }
 
@@ -337,5 +461,122 @@ impl FrameHost<'_> {
             vm.poll_countdown -= 2;
         }
         true
+    }
+}
+
+#[cfg(feature = "jit")]
+impl FrameHost<'_> {
+    pub(super) fn hot_call(&mut self, pc: u32, remaining: &mut u64) -> Option<()> {
+        let NativeAction::ResumeJit(slot, _) = self.action? else {
+            return None;
+        };
+        let vm = &mut self.vm;
+        if vm.frames.len() >= MAX_FRAMES || (vm.dispatch_depth == 1 && vm.poll_countdown <= 2) {
+            return None;
+        }
+        let caller = vm.frames.last()?;
+        if caller.deferred_arguments.is_some() {
+            return None;
+        }
+        let module = caller.stored_module()?;
+        let ins = func_ref(module, caller.func_index).code[pc as usize];
+        if ins.op == Opcode::New {
+            if let Some(done) = vm.native_initializer(ins, *remaining, None) {
+                *remaining -= done.steps;
+                if vm.dispatch_depth == 1 {
+                    vm.poll_countdown -= done.cost;
+                }
+                vm.top().registers[ins.a as usize] = done.result;
+                return Some(());
+            }
+        }
+        let caller = vm.frames.last()?;
+        let module = caller.stored_module()?;
+        let base = ins.b as usize;
+        let method = ins.op == Opcode::CallMethod;
+        let target = base + usize::from(method);
+        let f = caller.registers[target].as_function()?;
+        if !ordinary_target(caller, &f, vm.realm_id)
+            || !f.with_environments.is_empty()
+            || f.dynamic_environments
+                .iter()
+                .any(|env| !env.borrow().is_empty())
+        {
+            return None;
+        }
+        let index = f.id as usize;
+        let body = func_ref(module, index);
+        let construct = ins.op == Opcode::New;
+        let receiver;
+        let this = if construct {
+            // An ordinary own data property cannot run JS. Check it on
+            // every call, including after replacement of C.prototype.
+            if !f.is_constructor
+                || f.superclass.is_some()
+                || f.this_cell.is_some()
+                || body.is_class_constructor
+                || body.is_generator
+                || body.is_async
+            {
+                return None;
+            }
+            let prototype = {
+                let object = f.object.borrow();
+                let PropertyDescriptor::Data { value, .. } = object.properties.get("prototype")?
+                else {
+                    return None;
+                };
+                if !value.is_object() {
+                    return None;
+                }
+                value.clone()
+            };
+            let object = js_runtime::object::ObjectData::new_handle();
+            object.borrow_mut().proto = Some(prototype);
+            receiver = Value::object(object);
+            &receiver
+        } else if method {
+            &caller.registers[base]
+        } else {
+            receiver = Value::undefined();
+            &receiver
+        };
+        if this.is_function()
+            || (f.this_cell.is_some() && !body.is_arrow)
+            || (!body.is_strict && !body.is_arrow && !this.is_nullish() && !this.is_object())
+        {
+            return None;
+        }
+        let start = target + 1;
+        let input = crate::jit::function::Inputs {
+            vm,
+            frame: caller,
+            module,
+            realm: vm.realm_id,
+            this,
+            args: &caller.registers[start..start + ins.c as usize],
+            upvalues: &f.upvalues,
+            direct: true,
+            allow_inline: vm.frames.len() + 1 < MAX_FRAMES
+                && (vm.dispatch_depth != 1 || vm.poll_countdown > 8),
+            remaining: *remaining,
+        };
+        let (done, ticks) = vm
+            .persistent
+            .borrow_mut()
+            .jit
+            .resident_call(*slot, pc, index, input, construct)?;
+        let result = if construct && !done.result.is_object() {
+            this.clone()
+        } else {
+            done.result
+        };
+        drop(f);
+        *remaining -= done.steps;
+        if vm.dispatch_depth == 1 {
+            vm.poll_countdown -= 2 + ticks;
+        }
+        vm.top().registers[ins.a as usize] = result;
+        Some(())
     }
 }

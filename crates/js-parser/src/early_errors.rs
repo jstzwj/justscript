@@ -675,8 +675,10 @@ impl Checker {
                 if self.labels.iter().any(|(active, _)| active == label) {
                     self.err(*span, format!("duplicate label `{label}`"));
                 }
-                if label == "yield" && (self.strict || *self.yield_ctx.last().unwrap()) {
-                    self.err(*span, "`yield` may not be used as a label in this context");
+                if (self.strict && is_strict_future_reserved_word(label))
+                    || (label == "yield" && *self.yield_ctx.last().unwrap())
+                {
+                    self.err(*span, format!("`{label}` may not be used as a label in this context"));
                 }
                 if label == "await"
                     && (*self.await_ctx.last().unwrap() || self.static_block_depth > 0)
@@ -1406,7 +1408,7 @@ impl Checker {
             Expr::Unary { op, arg, .. } => {
                 if *op == UnaryOp::Delete {
                     if self.strict {
-                        if let Some(span) = parenthesized_identifier_reference(arg) {
+                        if let Some((_, span)) = parenthesized_identifier_reference(arg) {
                             self.err(span, "`delete` of an unqualified identifier is not allowed in strict mode");
                         }
                     }
@@ -1428,10 +1430,10 @@ impl Checker {
                     );
                 }
                 if self.strict {
-                    if let Expr::Ident { name, span } = arg.as_ref() {
+                    if let Some((name, span)) = parenthesized_identifier_reference(arg) {
                         if name == "eval" || name == "arguments" {
                             self.err(
-                                *span,
+                                span,
                                 format!("`{}` cannot be updated in strict mode", name),
                             );
                         }
@@ -1808,10 +1810,10 @@ fn private_member_reference(expr: &Expr) -> bool {
 }
 
 /// Parenthesization does not change the IdentifierReference targeted by the
-/// strict-mode `delete` early error.
-fn parenthesized_identifier_reference(expr: &Expr) -> Option<Span> {
+/// strict-mode delete and update early errors.
+fn parenthesized_identifier_reference(expr: &Expr) -> Option<(&str, Span)> {
     match expr {
-        Expr::Ident { span, .. } => Some(*span),
+        Expr::Ident { name, span } => Some((name, *span)),
         Expr::Paren { expr, .. } => parenthesized_identifier_reference(expr),
         _ => None,
     }

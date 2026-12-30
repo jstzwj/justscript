@@ -266,3 +266,39 @@ fn exception_continuations_share_the_exact_instruction_budget() {
         assert_eq!(out.scratch.remaining, 0);
     }
 }
+
+#[test]
+fn native_locals_copy_tagged_values_and_keep_tdz_and_const_guards() {
+    let text = "function f(a, b){let temp=a; a=b; b=temp; return b}";
+    for input in [
+        Value::undefined(),
+        Value::null(),
+        Value::boolean(true),
+        Value::integer(-12),
+        Value::number(-0.0),
+        Value::string("retained"),
+    ] {
+        let args = [input.clone(), Value::integer(42)];
+        let out = run_ir(text, 1, &args, 100);
+        let value = out.result.as_ref().unwrap();
+        assert_eq!(to_string(value), to_string(&input));
+        if let ValueData::Number(n) = input.data() {
+            assert!(matches!(value.data(),ValueData::Number(v) if v.to_bits() == n.to_bits()));
+        }
+        assert!(!out.executed.iter().any(|op| matches!(
+            op,
+            Opcode::LdaLocal | Opcode::StaLocal | Opcode::InitLocal | Opcode::Mov
+        )));
+    }
+    for src in [
+        "function f(){return n; let n=1}",
+        "function f(){n=1; let n}",
+        "function f(){const n=1; n=2; return n}",
+    ] {
+        let out = run_ir(src, 1, &[], 100);
+        assert!(
+            matches!(out.result, Err(InterpError::Throw(_))),
+            "{src} {out:?}"
+        );
+    }
+}

@@ -5,10 +5,9 @@ use super::*;
 
 /// Build a fresh Test262Error object carrying `message`.
 pub fn test262_error(msg: &str) -> Value {
-    let obj = Value::object(js_runtime::object::ObjectData::new_handle());
-    crate::interp::set_property(&obj, &Value::string("name"), Value::string("Test262Error"));
-    crate::interp::set_property(&obj, &Value::string("message"), Value::string(msg));
-    obj
+    let error = error_ctor(&Value::undefined(), &[Value::string(msg)], "Test262Error");
+    crate::interp::set_property(&error, &Value::string("name"), Value::string("Test262Error"));
+    error
 }
 
 /// `assert.sameValue` / `assert.notSameValue`. `negate` selects the latter.
@@ -89,13 +88,17 @@ pub fn assert_throws(
         Err(InterpError::Throw(v)) => v,
         Err(other) => return Err(other),
     };
-    // Type check: prefer the native instanceof table; fall back to name match
-    // (covers Test262Error / EvalError / URIError / user-defined throws).
-    let type_ok = instanceof_check(&thrown, &ctor)
-        || match (thrown_name(&thrown), &expected_name) {
-            (Some(got), Some(want)) => got == *want,
-            _ => false,
-        };
+    // Test262 compares the thrown object's constructor by identity. A
+    // same-named error from a different realm must not satisfy the check.
+    let type_ok = thrown.is_object() && !thrown.is_function() && {
+        let actual = interp.get_property_value(
+            module,
+            &thrown,
+            &Value::string("constructor"),
+            &thrown,
+        )?;
+        crate::interp::eq_strict(actual, ctor.clone())
+    };
     if !type_ok {
         let want = expected_name.as_deref().unwrap_or("Error");
         let got = thrown_name(&thrown).unwrap_or_else(|| to_string(&thrown));
@@ -289,15 +292,78 @@ pub fn assert_compare_array(
     Err(InterpError::Throw(test262_error(&msg)))
 }
 
-/// Install the test262 harness globals (`assert`, `Test262Error`, `$DONE`,
-/// `$262.AbstractModuleSource`) into a realm's global map. Not installed in a
-/// plain realm — the runtime conformance runner opts in.
-///
-/// `$262` is the host-defined object described by `test262/INTERPRETING.md`.
-/// Only the `AbstractModuleSource` property is populated today (the only
-/// property the source-phase-import tests exercise); other `$262` facets remain
-/// to be added.
+/// Install the Test262 host objects without replacing any of the
+/// JavaScript support files under test. Only async tests receive $DONE.
+pub fn install_test262_host(realm: &mut js_runtime::realm::Realm, async_test: bool) {
+    use id::*;
+    // `%AbstractModuleSource%`: host-only constructor surfaced as
+    // `$262.AbstractModuleSource` per INTERPRETING.md. It is intentionally NOT
+    // installed on the global object.
+    // Reinstalling the harness must preserve the realm's intrinsic identity.
+    let abstract_module_source = realm
+        .abstract_module_source
+        .get_or_insert_with(|| native_fn("AbstractModuleSource", ABSTRACT_MODULE_SOURCE_CTOR))
+        .clone();
+    let dollar_262 = js_runtime::object::ObjectData::new_handle();
+    let mut html_dda = JsFunction::new("", 0, 0);
+    html_dda.native = Some(TEST262_HTML_DDA);
+    html_dda.is_html_dda = true;
+    html_dda.object.borrow_mut().remove_string_property("prototype");
+    dollar_262.borrow_mut().insert_string_property(
+        "IsHTMLDDA".into(),
+        PropertyDescriptor::data(Value::function(html_dda)),
+    );
+    dollar_262.borrow_mut().properties.insert(
+        "AbstractModuleSource".into(),
+        js_runtime::object::PropertyDescriptor::data(abstract_module_source),
+    );
+    dollar_262.borrow_mut().properties.insert(
+        "evalScript".into(),
+        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
+            "evalScript",
+            TEST262_EVAL_SCRIPT,
+            1,
+        )),
+    );
+    dollar_262.borrow_mut().properties.insert(
+        "createRealm".into(),
+        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
+            "createRealm",
+            TEST262_CREATE_REALM,
+            0,
+        )),
+    );
+    dollar_262.borrow_mut().properties.insert(
+        "detachArrayBuffer".into(),
+        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
+            "detachArrayBuffer",
+            TEST262_DETACH_ARRAY_BUFFER,
+            1,
+        )),
+    );
+    dollar_262.borrow_mut().properties.insert(
+        "gc".into(),
+        js_runtime::object::PropertyDescriptor::data(native_fn_with_length("gc", TEST262_GC, 0)),
+    );
+    let dollar_262_value = Value::object(dollar_262);
+
+    let mut install = |name: &str, value: Value| {
+        realm.globals.insert(name.to_owned(), value.clone());
+        realm.global_object.borrow_mut().insert_string_property(
+            name.into(), PropertyDescriptor::data(value),
+        );
+    };
+    install("$262", dollar_262_value);
+    install("print", native_fn("print", CONSOLE_LOG));
+    if async_test {
+        install("$DONE", native_fn("$DONE", DONE));
+    }
+}
+
+/// Install the host plus the native assertion library for embedding and
+/// conformance runs that do not exercise the harness implementation.
 pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
+    install_test262_host(realm, true);
     use id::*;
     let globals = &mut realm.globals;
     let mut assert = JsFunction::new("assert", 0, 1);
@@ -373,7 +439,6 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
         let proto = crate::interp::get_property(&test262_error_value, &Value::string("prototype"));
         cell.borrow_mut().insert("Test262Error".to_string(), proto);
     });
-    let done_value = native_fn("$DONE", DONE);
     // Global `compareArray` (the boolean-valued helper); `assert.compareArray`
     // wraps it to throw on mismatch.
     let compare_array_value = native_fn("compareArray", COMPARE_ARRAY);
@@ -381,56 +446,13 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
     let format_simple_value =
         native_fn_with_length("formatSimpleValue", TEST262_FORMAT_SIMPLE_VALUE, 1);
     let is_negative_zero = native_fn_with_length("isNegativeZero", TEST262_IS_NEGATIVE_ZERO, 1);
-    let print_value = native_fn("print", CONSOLE_LOG);
-
-    // `%AbstractModuleSource%`: host-only constructor surfaced as
-    // `$262.AbstractModuleSource` per INTERPRETING.md. It is intentionally NOT
-    // installed on the global object.
-    let abstract_module_source = native_fn("AbstractModuleSource", ABSTRACT_MODULE_SOURCE_CTOR);
-    let dollar_262 = js_runtime::object::ObjectData::new_handle();
-    dollar_262.borrow_mut().properties.insert(
-        "AbstractModuleSource".into(),
-        js_runtime::object::PropertyDescriptor::data(abstract_module_source),
-    );
-    dollar_262.borrow_mut().properties.insert(
-        "evalScript".into(),
-        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
-            "evalScript",
-            TEST262_EVAL_SCRIPT,
-            1,
-        )),
-    );
-    dollar_262.borrow_mut().properties.insert(
-        "createRealm".into(),
-        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
-            "createRealm",
-            TEST262_CREATE_REALM,
-            0,
-        )),
-    );
-    dollar_262.borrow_mut().properties.insert(
-        "detachArrayBuffer".into(),
-        js_runtime::object::PropertyDescriptor::data(native_fn_with_length(
-            "detachArrayBuffer",
-            TEST262_DETACH_ARRAY_BUFFER,
-            1,
-        )),
-    );
-    dollar_262.borrow_mut().properties.insert(
-        "gc".into(),
-        js_runtime::object::PropertyDescriptor::data(native_fn_with_length("gc", TEST262_GC, 0)),
-    );
-    let dollar_262_value = Value::object(dollar_262);
 
     globals.insert("assert".to_string(), assert_value.clone());
     globals.insert("Test262Error".to_string(), test262_error_value.clone());
-    globals.insert("$DONE".to_string(), done_value.clone());
-    globals.insert("$262".to_string(), dollar_262_value.clone());
     globals.insert("compareArray".to_string(), compare_array_value.clone());
     globals.insert("isPrimitive".to_string(), is_primitive_value.clone());
     globals.insert("formatSimpleValue".to_string(), format_simple_value.clone());
     globals.insert("isNegativeZero".to_string(), is_negative_zero.clone());
-    globals.insert("print".to_string(), print_value.clone());
 
     // Mirror the harness bindings onto the real global object so
     // `globalThis.assert` / `globalThis.$DONE` (used by `asyncHelpers.js`'s
@@ -448,14 +470,6 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
             js_runtime::object::PropertyDescriptor::data(test262_error_value),
         );
         obj.properties.insert(
-            "$DONE".into(),
-            js_runtime::object::PropertyDescriptor::data(done_value),
-        );
-        obj.properties.insert(
-            "$262".into(),
-            js_runtime::object::PropertyDescriptor::data(dollar_262_value),
-        );
-        obj.properties.insert(
             "isPrimitive".into(),
             js_runtime::object::PropertyDescriptor::data(is_primitive_value),
         );
@@ -466,10 +480,6 @@ pub fn install_test262_harness(realm: &mut js_runtime::realm::Realm) {
         obj.properties.insert(
             "formatSimpleValue".into(),
             js_runtime::object::PropertyDescriptor::data(format_simple_value),
-        );
-        obj.properties.insert(
-            "print".into(),
-            js_runtime::object::PropertyDescriptor::data(print_value),
         );
         obj.properties.insert(
             "isNegativeZero".into(),
@@ -508,17 +518,49 @@ pub fn module_source_identity() -> js_runtime::object::ConstructorIdentity {
     }
 }
 
-/// Create a fresh ModuleSource object tagged with the `%AbstractModuleSource%`
-/// constructor identity. Used by the module host to populate each runtime
-/// module's `module_source_cell`, which source-phase imports bind to.
+/// Expose the intrinsic prototype without allowing user code to manufacture
+/// an object with a [[ModuleSourceClassName]] internal slot.
+pub(crate) fn wire_module_source_prototype(
+    proto: &JsObject,
+    ctor: &Value,
+    function_proto: Option<Value>,
+) {
+    let getter = native_fn_with_length("get [Symbol.toStringTag]", id::MODULE_SOURCE_TAG, 0);
+    getter.as_function().unwrap().object.borrow_mut().proto = function_proto;
+    let mut object = proto.borrow_mut();
+    object.insert_string_property(
+        "constructor".into(),
+        PropertyDescriptor::Data {
+            value: ctor.clone(),
+            attr: Attribute {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+    object.insert_symbol_property(
+        js_runtime::value::JsSymbol::to_string_tag().id,
+        PropertyDescriptor::Accessor {
+            get: Some(getter),
+            set: None,
+            attr: Attribute {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        },
+    );
+}
+
+/// Only the module host creates these objects, one per Module Record.
 pub fn new_module_source(proto: Option<Value>) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
-    // A real prototype chain (not the legacy `constructor_chain` identity
-    // table): the interpreter intrinsics block links this prototype to
-    // `$262.AbstractModuleSource.prototype`, so
-    // `moduleSource instanceof $262.AbstractModuleSource` resolves through
-    // OrdinaryHasInstance's prototype walk.
-    object.borrow_mut().proto = proto;
+    {
+        let mut data = object.borrow_mut();
+        data.proto = proto;
+        data.class = "ModuleSource";
+    }
     Value::object(object)
 }
 

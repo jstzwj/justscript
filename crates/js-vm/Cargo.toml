@@ -14,6 +14,7 @@ aot = ["native"]
 native-tests = ["jit"]
 
 [dependencies]
+smallvec.workspace = true
 js-codegen = { workspace = true, optional = true, features = ["ir"] }
 js-syntax.workspace = true
 js-runtime.workspace = true
@@ -24,6 +25,13 @@ js-parser.workspace = true
 js-lexer.workspace = true
 temporal_rs.workspace = true
 unicode-properties.workspace = true
-regex-syntax.workspace = true
 icu_properties.workspace = true
 unicode-normalization.workspace = true
+icu_locale.workspace = true
+icu_segmenter.workspace = true
+icu_list.workspace = true
+icu_collator.workspace = true
+icu_casemap.workspace = true
+writeable.workspace = true
+fixed_decimal.workspace = true
+miniz_oxide.workspace = true

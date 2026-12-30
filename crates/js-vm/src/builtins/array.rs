@@ -1,50 +1,47 @@
 //! Array 原型方法/静态/fromAsync 入口/species（阶段 2 从原 builtins.rs 机械搬出）。
 
 use super::*;
+mod dense;
 
 
 pub fn array_to_locale_string(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     this: &Value,
+    args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    if this.is_nullish() {
-        return Err(InterpError::Throw(type_error_value(
-            "Array.prototype.toLocaleString receiver is null or undefined",
-        )));
-    }
-    let length = array_len(this);
-    locale_string_from_values(
-        interp,
-        module,
-        (0..length).map(|index| array_get(this, index)),
-    )
+    let (array, length) = array_like_object_and_length(interp, module, this)?;
+    locale_string_from_values(interp, module, args, length, |vm, i| {
+        vm.get_property_value(module, &array, &array_index_value(i), &array)
+    })
 }
 
 pub fn locale_string_from_values(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
-    values: impl Iterator<Item = Value>,
+    args: &[Value],
+    length: usize,
+    mut read: impl FnMut(&mut Interpreter, usize) -> Result<Value, InterpError>,
 ) -> Result<NativeResult, InterpError> {
-    let mut parts = Vec::new();
-    for value in values {
+    // ECMA-402 passes exactly two arguments, including absent values.
+    // Get each element only after converting the preceding element.
+    let locales = args.first().cloned().unwrap_or_else(Value::undefined);
+    let options = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    let mut units = Vec::new();
+    let key = Value::string("toLocaleString");
+    for index in 0..length {
+        if index > 0 {
+            units.push(b',' as u16);
+        }
+        let value = read(interp, index)?;
         if value.is_nullish() {
-            parts.push(String::new());
             continue;
         }
-        let method =
-            interp.get_property_value(module, &value, &Value::string("toLocaleString"), &value)?;
-        if !interp.is_callable_value(&method)? {
-            return Err(InterpError::Throw(type_error_value(
-                "element toLocaleString is not callable",
-            )));
-        }
-        let result = interp.call_value(module, method, Vec::new(), value)?;
-        let primitive =
-            interp.to_primitive(module, result, crate::interp::ToPrimitiveHint::String)?;
-        parts.push(crate::interp::to_string_of_primitive(&primitive)?);
+        let method = interp.get_property_value(module, &value, &key, &value)?;
+        let result = interp.call_value(module, method, vec![locales.clone(), options.clone()], value)?;
+        units.extend_from_slice(string_value(interp, module, result)?.code_units());
     }
-    Ok(NativeResult::Value(Value::string(parts.join(","))))
+    Ok(NativeResult::Value(Value::string(JsString::from_code_units(units))))
 }
 
 pub fn array_from(
@@ -114,22 +111,7 @@ pub fn array_from(
             )?,
         );
         let mut index = 0usize;
-        loop {
-            let step = match interp.iterator_step(module, &record) {
-                Ok(Some(step)) => step,
-                Ok(None) => break,
-                Err(error) => {
-                    interp.iterator_close_on_abrupt(module, &record);
-                    return Err(error);
-                }
-            };
-            let mut value = match interp.iterator_value(module, &step) {
-                Ok(value) => value,
-                Err(error) => {
-                    interp.iterator_close_on_abrupt(module, &record);
-                    return Err(error);
-                }
-            };
+        while let Some(mut value) = interp.iterator_step_value(module, &record)? {
             if let Some((mapper, this_arg)) = &mapping {
                 value = match interp.call_value(
                     module,
@@ -198,12 +180,12 @@ pub fn array_from(
     };
     // Step 8: Set(A, "length", 𝔽(len), true) — observable (a poisoned length
     // setter on the prototype chain fires here).
-    interp.set_property_value(
+    set_property_or_throw(
+        interp,
         module,
         &result,
         &Value::string("length"),
         Value::number(length as f64),
-        &result,
     )?;
     Ok(NativeResult::Value(result))
 }
@@ -675,6 +657,9 @@ pub fn arr_push(
         )));
     }
     let new_length = length + args.len();
+    if let Some(result) = dense::push(&object, length, &args) {
+        return Ok(NativeResult::Value(result));
+    }
     for (offset, value) in args.into_iter().enumerate() {
         set_property_or_throw(
             interp,
@@ -711,6 +696,9 @@ pub fn arr_pop(
         return Ok(NativeResult::Value(Value::undefined()));
     }
 
+    if let Some(result) = dense::pop(&object, length) {
+        return Ok(NativeResult::Value(result));
+    }
     let new_length = length - 1;
     let key = array_index_value(new_length);
     let value = interp.get_property_value(module, &object, &key, &object)?;
@@ -1181,6 +1169,9 @@ pub fn arr_fill(
         None => len,
         Some(_) => len,
     };
+    if dense::fill(&object, start..end, &value).is_some() {
+        return Ok(NativeResult::Value(object));
+    }
     for index in start..end {
         let key = array_index_value(index);
         if !interp.set_property_value(module, &object, &key, value.clone(), &object)? {
@@ -1351,7 +1342,7 @@ pub fn arr_to_reversed(
     for k in 0..len {
         let from = array_index_value(len - k - 1);
         let value = interp.get_property_value(module, &object, &from, &object)?;
-        set_property_or_throw(interp, module, &out, &array_index_value(k), value)?;
+        interp.create_data_property(module, &out, &PropertyKey::from_str(&k.to_string()), value)?;
     }
     Ok(NativeResult::Value(out))
 }
@@ -1478,17 +1469,17 @@ pub fn arr_to_spliced(
     while i < actual_start {
         let value = interp
             .get_property_value(module, &object, &array_index_value(i), &object)?;
-        set_property_or_throw(interp, module, &out, &array_index_value(i), value)?;
+        interp.create_data_property(module, &out, &PropertyKey::from_str(&i.to_string()), value)?;
         i += 1;
     }
     for item in args.iter().skip(2) {
-        set_property_or_throw(interp, module, &out, &array_index_value(i), item.clone())?;
+        interp.create_data_property(module, &out, &PropertyKey::from_str(&i.to_string()), item.clone())?;
         i += 1;
     }
     while i < new_len {
         let value = interp
             .get_property_value(module, &object, &array_index_value(r), &object)?;
-        set_property_or_throw(interp, module, &out, &array_index_value(i), value)?;
+        interp.create_data_property(module, &out, &PropertyKey::from_str(&i.to_string()), value)?;
         i += 1;
         r += 1;
     }
@@ -1533,7 +1524,7 @@ pub fn arr_with(
         } else {
             interp.get_property_value(module, &object, &array_index_value(k), &object)?
         };
-        set_property_or_throw(interp, module, &out, &array_index_value(k), from_value)?;
+        interp.create_data_property(module, &out, &PropertyKey::from_str(&k.to_string()), from_value)?;
     }
     Ok(NativeResult::Value(out))
 }
@@ -1818,12 +1809,13 @@ pub fn arr_some_every(
 /// Install a real non-enumerable `%ArrayPrototype%.toString` (join ",") on the
 /// realm's array prototype so it shadows the generic `%ObjectPrototype%.toString`
 /// during ToPrimitive. Called once from the realm bootstrap.
-pub fn install_array_prototype_methods(array_proto: &JsObject) {
+pub fn install_array_prototype_methods(array_proto: &JsObject, realm: &js_runtime::Realm) {
+    let method = |name, id, length| native_method(realm, name, id, length);
     let mut prototype = array_proto.borrow_mut();
     prototype.insert_string_property(
         "toString".to_string(),
         PropertyDescriptor::Data {
-            value: native_fn("toString", id::ARRAY_PROTO_TO_STRING),
+            value: method("toString", id::ARRAY_PROTO_TO_STRING, 0),
             attr: Attribute {
                 writable: true,
                 enumerable: false,
@@ -1834,7 +1826,7 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
     prototype.insert_string_property(
         "splice".to_string(),
         PropertyDescriptor::Data {
-            value: native_fn_with_length("splice", id::ARRAY_PROTO_SPLICE, 2),
+            value: method("splice", id::ARRAY_PROTO_SPLICE, 2),
             attr: Attribute {
                 writable: true,
                 enumerable: false,
@@ -1845,7 +1837,7 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
     prototype.insert_string_property(
         "slice".to_string(),
         PropertyDescriptor::Data {
-            value: native_fn_with_length("slice", id::ARR_SLICE, 2),
+            value: method("slice", id::ARR_SLICE, 2),
             attr: Attribute {
                 writable: true,
                 enumerable: false,
@@ -1890,7 +1882,7 @@ pub fn install_array_prototype_methods(array_proto: &JsObject) {
         prototype.insert_string_property(
             name.into(),
             PropertyDescriptor::Data {
-                value: native_fn_with_length(name, native, length),
+                value: method(name, native, length),
                 attr: Attribute {
                     writable: true,
                     enumerable: false,

@@ -92,6 +92,18 @@ impl Interpreter {
                 false,
             )
         };
+        self.iterator_from_method(modules, iterable, method, async_from_sync)
+    }
+
+    /// GetIteratorFromMethod uses the method that GetMethod already returned.
+    /// Looking up a symbol again would run an accessor twice.
+    pub(crate) fn iterator_from_method(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        iterable: Value,
+        method: Value,
+        async_from_sync: bool,
+    ) -> Result<IteratorRecord, InterpError> {
         let iterator = self.call_value(modules, method, Vec::new(), iterable)?;
         if !iterator.is_object() {
             return Err(InterpError::Throw(type_error(
@@ -153,20 +165,8 @@ impl Interpreter {
         });
         let mut values = Vec::new();
         loop {
-            let result = match self.iterator_step(modules, &record) {
-                Ok(Some(result)) => result,
-                Ok(None) => return Ok(Some(values)),
-                Err(error) => {
-                    self.iterator_close_on_abrupt(modules, &record);
-                    return Err(error);
-                }
-            };
-            let mut value = match self.iterator_value(modules, &result) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.iterator_close_on_abrupt(modules, &record);
-                    return Err(error);
-                }
+            let Some(mut value) = self.iterator_step_value(modules, &record)? else {
+                return Ok(Some(values));
             };
             if let Some((mapper, this_arg)) = &mapping {
                 value = match self.call_value(
@@ -1255,6 +1255,21 @@ impl Interpreter {
         }
     }
 
+    /// IteratorStepValue. A failure while reading the result's value ends
+    /// iteration just like a failure in next() or in the done getter.
+    pub(crate) fn iterator_step_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        record: &Value,
+    ) -> Result<Option<Value>, InterpError> {
+        let Some(result) = self.iterator_step(modules, record)? else {
+            return Ok(None);
+        };
+        self.iterator_value(modules, &result).map(Some).inspect_err(|_| {
+            self.mark_iter_done(record);
+        })
+    }
+
     /// IteratorClose (ECMA-262 §7.4.6), with completion precedence.
     ///
     /// * `completion` — when `Some(Throw(_))`, the frame is already unwinding
@@ -1543,7 +1558,7 @@ impl Interpreter {
         let method = self.get_property_value(modules, object, &key, object)?;
         if method.is_nullish() {
             Ok(None)
-        } else if method.is_function() {
+        } else if self.is_callable_value(&method)? {
             Ok(Some(method))
         } else {
             Err(InterpError::Throw(type_error(
@@ -1676,7 +1691,7 @@ impl Interpreter {
         // replays the `DisposeResources` instruction; stash the continuation on
         // the frame so `dispose_scope` resumes it rather than starting fresh
         // (which would lose the already-disposed records).
-        frame.dispose_continuation = continuation.dispose;
+        frame.dispose_continuation = continuation.dispose.map(Box::new);
         self.push_frame(frame);
         // Route the settled result through the SAME completion router the
         // top-level module resume uses, so a `for await` close (AsyncIterClose)

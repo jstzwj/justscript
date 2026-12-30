@@ -1,21 +1,24 @@
 # Test262 Conformance Matrix
 
-Test262 results are maintained as five independent profiles. There is no
-project-wide aggregate pass rate because parsing, Early Errors, execution,
-Annex B and ECMA-402 measure different contracts and have different skip rules.
+The matrix reports parsing and Early Errors separately from execution.
+Every runtime variant excluded as a parse negative must be checked by the
+front end. Summing passes across both phases would double count scripts.
 
 | Profile | Test tree | Phases reported |
 | --- | --- | --- |
 | `language-front-end` | `test/language` | parse and Early Errors |
 | `language-runtime` | `test/language` | runtime |
+| `built-ins-front-end` | `test/built-ins` | parse and Early Errors |
 | `built-ins-runtime` | `test/built-ins` | runtime |
 | `annexB` | `test/annexB` | front-end and runtime, separately |
-| `intl402` | `test/intl402` | runtime |
+| `intl402` | `test/intl402` | front-end and runtime, separately |
 
-Use the complete Git checkout at `test262/test262`. The matrix checks
-[the pinned revision](../test262-revision.txt) and requires clean `test` and
-`harness` directories. It builds a release runner once per invocation.
-The [M32 report](release-checks.md) records the latest validated results.
+Use a complete Git checkout at `test262/test262` with clean `test` and
+`harness` directories. The matrix accepts the [historical pin](../test262-revision.txt)
+and the [M37 upstream revision](../scripts/test262-fixes-revision.txt).
+It builds a release runner once per invocation. The
+[release checks](release-checks.md) verify variant counts for the selected
+revision and compare engines on the same checkout.
 
 ```bash
 # One profile
@@ -27,12 +30,15 @@ scripts/test262-matrix.sh all
 # Four runtime reports, with JIT enabled in the workers
 scripts/test262-matrix.sh runtime test262/test262 target/test262-jit jit
 
+# Linked objects on Linux with ld.lld
+scripts/test262-matrix.sh runtime test262/test262 target/test262-aot aot
+
 # Compare the evaluated variants of one profile
 scripts/diff-profile.py target/test262-results/language-runtime/runtime.json \
   target/test262-jit/language-runtime/runtime.json --show-flips 10
 ```
 
-The `annexB` directory keeps `front-end.json` and `runtime.json` separate.
+The `annexB` and `intl402` directories each keep `front-end.json` and `runtime.json` separate.
 The other directories contain one report each. The CLI defaults to
 `execute --mode interpret`. Build `js-test262` with `--features jit` for
 `execute --mode jit`. The parent forwards the mode to each fresh worker,
@@ -45,10 +51,18 @@ entries, interpreted calls, numeric slow paths,
 can contain both native and interpreted calls. A missing worker counter
 record for a judged JIT outcome makes that variant incomplete.
 
+The [AOT worker](../crates/js-test262/src/aot.rs) compiles the test to a
+relocatable object, links with `ld.lld`, loads the sealed ELF image and
+calls its exported entry. Link and load errors fail the run. The gate
+checks the requested root body separately from helpers and dependencies.
+Dynamic source such as `eval` can still run in the VM. See
+[M37 execution coverage](release-checks.md#m37-coverage) for the cases
+that must throw before the root runs.
+
 The historical snapshots below describe earlier revisions. Use the
-[M32 report](reports/m32.json) for current totals and status checksums.
-The [M31](reports/m31.json), [M30](reports/m30.json), [M29](reports/m29.json), [M28](reports/m28.json), [M19](reports/m19.json), [M18](reports/m18.json), [M17](reports/m17.json), [M16](reports/m16.json) and [M15](reports/m15.json)
-results cover the same fixed revision.
+[M37 report](reports/m37.json) for current totals and status checksums.
+The [M36](reports/m36.json), [M35](reports/m35.json), [M34](reports/m34.json), [M33](reports/m33.json), [M32](reports/m32.json), [M31](reports/m31.json), [M30](reports/m30.json), [M29](reports/m29.json), [M28](reports/m28.json), [M19](reports/m19.json), [M18](reports/m18.json), [M17](reports/m17.json), [M16](reports/m16.json) and [M15](reports/m15.json)
+results cover the historical pin.
 Compared with [M10](reports/m10.json), ten previously incomplete built-in
 variants now pass after decoding Unicode escapes in RegExp group names.
 The [M9](reports/m9.json), [M8](reports/m8.json), [M7](reports/m7.json), [M6](reports/m6.json)

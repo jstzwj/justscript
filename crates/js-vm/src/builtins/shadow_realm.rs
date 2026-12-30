@@ -119,7 +119,7 @@ pub fn shadow_realm_data(this: &Value) -> Result<js_runtime::object::ShadowRealm
 /// `%WrappedFunction%` creation (ES §F.1.1): a callable whose `[[Call]]`
 /// activates the wrapped target realm, converts arguments via
 /// GetWrappedValue, calls the target, and wraps the result for the caller.
-/// Stored as `native = WRAPPED_FUNCTION_CALL`, `bound_target = target`,
+/// Stored as `native = WRAPPED_FUNCTION_CALL`, `wrapped_target = target`,
 /// non-constructor. The caller realm is recovered at call time from the
 /// wrapper's `[[Realm]]` (`function_realm`), which `invoke_native_function`
 /// sets before dispatch.
@@ -128,21 +128,6 @@ pub fn wrapped_function_create(
     modules: &BytecodeGraph<'_>,
     target: Value,
 ) -> Result<Value, InterpError> {
-    if !interp.is_callable_value(&target)? {
-        // GetWrappedValue: non-callable object → TypeError in the CALLER realm.
-        return Err(InterpError::Throw(type_error_value(
-            "only callable values can be wrapped",
-        )));
-    }
-    let mut function = JsFunction::new("", 0, 0);
-    function.native = Some(id::WRAPPED_FUNCTION_CALL);
-    function.bound_target = Some(Box::new(target.clone()));
-    // Wrapped functions are never constructors.
-    function.is_constructor = false;
-    // The wrapper is minted in `realm_id` (the caller of evaluate/importValue
-    // when wrapping a result, or the target realm when wrapping an argument),
-    // so `invoke` activates that realm when the wrapper is called. Its
-    // [[Prototype]] is that realm's %Function.prototype%.
     wrapped_function_create_in(interp, modules, target, interp.current_realm_id())
 }
 
@@ -169,7 +154,7 @@ pub fn wrapped_function_create_in(
     }
     let mut function = JsFunction::new("", 0, 0);
     function.native = Some(id::WRAPPED_FUNCTION_CALL);
-    function.bound_target = Some(Box::new(target.clone()));
+    function.object.borrow_mut().set_wrapped_target(Some(Box::new(target.clone())));
     // Wrapped functions are never constructors.
     function.is_constructor = false;
     let function_proto = interp.function_prototype();
@@ -188,10 +173,15 @@ pub fn wrapped_function_create_in(
     macro_rules! wrap_read {
         () => {
             return Err({
-                if prior != realm_id {
+                // A getter or proxy trap may have switched realms before
+                // throwing. Create the wrapper error in its own realm.
+                let error = ctor_realm_error(
+                    interp, modules, realm_id, "TypeError", "CopyNameAndLength failed",
+                );
+                if interp.current_realm_id() != prior {
                     let _ = interp.activate_realm_public(prior);
                 }
-                InterpError::Throw(type_error_value("CopyNameAndLength failed"))
+                error
             })
         };
     }
@@ -278,8 +268,9 @@ pub fn wrapped_function_call(
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
     let target = function
-        .bound_target
-        .as_ref()
+        .object
+        .borrow()
+        .wrapped_target()
         .map(|v| (**v).clone())
         .ok_or_else(|| InterpError::Internal("wrapped function lost its target".into()))?;
     // The realm whose TypeError surfaces is the wrapper's realm (the realm
@@ -490,13 +481,82 @@ pub fn shadow_realm_import_value(
     this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let _data = shadow_realm_data(this)?;
-    let _ = interp;
-    let _ = modules;
-    let _ = args;
-    Err(InterpError::Throw(type_error_value(
-        "ShadowRealm.prototype.importValue not yet implemented",
-    )))
+    let data = shadow_realm_data(this)?;
+    // Validation is synchronous. In particular a throwing ToString precedes
+    // the check that exportName is already a String.
+    let mut args = args.into_iter();
+    let specifier = string_value(interp, modules, args.next().unwrap_or_else(Value::undefined))?;
+    let export_name = args.next().unwrap_or_else(Value::undefined);
+    if !matches!(export_name.data(), ValueData::String(_)) {
+        return Err(InterpError::Throw(type_error_value(
+            "ShadowRealm.importValue requires a string export name",
+        )));
+    }
+
+    // The inner promise is private. PerformPromiseThen must not consult
+    // user-defined Promise species or a replaced Promise.prototype.then.
+    let inner = new_promise(interp);
+    let handler = |id, captures| {
+        let mut function = JsFunction::new("", 0, 1);
+        function.native = Some(id);
+        function.is_constructor = false;
+        function.bound_args = captures;
+        {
+            let mut object = function.object.borrow_mut();
+            object.set_function_realm(Some(interp.current_realm_id()));
+            object.proto = interp.function_prototype();
+            object.remove_string_property("prototype");
+        }
+        Value::function(function)
+    };
+    let fulfilled = handler(id::SHADOW_IMPORT_FULFILLED, vec![export_name]);
+    let rejected = handler(id::SHADOW_IMPORT_REJECTED, Vec::new());
+    let result = perform_promise_then_internal(
+        interp,
+        &Value::object(inner.clone()),
+        vec![fulfilled, rejected],
+    )?;
+    let realm_id = data.realm.realm.borrow().realm_id;
+    interp.request_shadow_import(realm_id, specifier.to_string(), inner);
+    Ok(result)
+}
+
+/// ExportGetter runs as a reaction in the requesting realm. Only primitive
+/// values and wrapped callables can cross the boundary.
+pub fn shadow_import_fulfilled(
+    interp: &mut Interpreter,
+    modules: &BytecodeGraph<'_>,
+    function: &JsFunction,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    let Some(ValueData::String(name)) = function.bound_args.first().map(Value::data) else {
+        return Err(InterpError::Internal("missing ShadowRealm export name".into()));
+    };
+    let missing = || InterpError::Throw(type_error_value("module export is unavailable"));
+    let namespace = args.last().and_then(obj_as_object).ok_or_else(missing)?;
+    let value = {
+        let object = namespace.borrow();
+        let cell = object.module_namespace_slot()
+            .and_then(|namespace| namespace.get(name.as_str()))
+            .ok_or_else(missing)?;
+        cell.get().map_err(|_| missing())?
+    };
+    if !value.is_object() {
+        return Ok(NativeResult::Value(value));
+    }
+    if !interp.is_callable_value(&value)? {
+        return Err(InterpError::Throw(type_error_value(
+            "cannot import a non-callable object from a ShadowRealm",
+        )));
+    }
+    wrapped_function_create(interp, modules, value)
+        .map(NativeResult::Value)
+        .map_err(|error| match error {
+            InterpError::Throw(_) => InterpError::Throw(type_error_value(
+                "the exported function could not be wrapped",
+            )),
+            other => other,
+        })
 }
 
 // ---- Atomics stubs ----------------------------------------------------------

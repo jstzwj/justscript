@@ -11,8 +11,8 @@ pub fn collection_object(class: &'static str) -> Value {
         data.set_collection(Some(match class {
             "Map" => CollectionData::Map(Vec::new()),
             "Set" => CollectionData::Set(Vec::new()),
-            "WeakMap" => CollectionData::WeakMap(Vec::new()),
-            "WeakSet" => CollectionData::WeakSet(Vec::new()),
+            "WeakMap" => CollectionData::WeakMap(Default::default()),
+            "WeakSet" => CollectionData::WeakSet(Default::default()),
             _ => unreachable!("unknown collection class"),
         }));
     }
@@ -34,7 +34,7 @@ pub fn set_property_or_throw(
         Ok(())
     } else {
         Err(InterpError::Throw(type_error_value(
-            "Array.prototype.splice could not set a property",
+            "cannot set property",
         )))
     }
 }
@@ -105,9 +105,11 @@ pub fn map_get_or_insert_computed(
         .filter_map(Option::as_mut)
         .find(|(existing, _)| same_value_zero(existing, &key))
     {
-        return Ok(NativeResult::Value(existing.clone()));
+        // Preserve the position of an entry inserted by the callback.
+        *existing = value.clone();
+    } else {
+        entries.push(Some((key, value.clone())));
     }
-    entries.push(Some((key, value.clone())));
     Ok(NativeResult::Value(value))
 }
 
@@ -142,42 +144,26 @@ pub fn group_by(
     // null-prototype object at the end (property insertion order preserved).
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
     let mut index = 0usize;
-    loop {
-        let step = match interp.iterator_step(module, &iterator) {
-            Ok(Some(result)) => result,
-            Ok(None) => break,
-            Err(error) => {
-                interp.iterator_close_on_abrupt(module, &iterator);
-                return Err(error);
-            }
-        };
-        let value = match interp.iterator_value(module, &step) {
-            Ok(value) => value,
-            Err(error) => {
-                interp.iterator_close_on_abrupt(module, &iterator);
-                return Err(error);
-            }
-        };
-        let key = interp.call_value(
-            module,
-            callback.clone(),
-            vec![value.clone(), Value::number(index as f64)],
-            Value::undefined(),
-        )?;
-        // Object.groupBy keys are ToPropertyKey'd; Map.groupBy keeps the raw
-        // key with only -0 canonicalized to +0 (1 and '1' stay distinct).
-        // ToPropertyKey 的规范产物是 String/Symbol —— Integer 直通形态
-        // (`a[i]` 下标优化)在此规范化为十进制字符串,保证 SameValueZero
-        // 分组判等与键插入一致(1 与 '1' 归同组)。
-        let key = if as_map {
-            canonical_collection_key(key)
-        } else {
-            let key = interp.to_property_key_value(module, key)?;
-            match key.data() {
-                ValueData::Integer(i) => Value::string(i.to_string()),
-                _ => key,
-            }
-        };
+    while let Some(value) = interp.iterator_step_value(module, &iterator)? {
+        // Errors in the callback or in ToPropertyKey close an active iterator.
+        let key = interp
+            .call_value(
+                module,
+                callback.clone(),
+                vec![value.clone(), Value::number(index as f64)],
+                Value::undefined(),
+            )
+            .and_then(|key| {
+                if as_map {
+                    return Ok(canonical_collection_key(key));
+                }
+                let key = interp.to_property_key_value(module, key)?;
+                Ok(match key.data() {
+                    ValueData::Integer(i) => Value::string(i.to_string()),
+                    _ => key,
+                })
+            })
+            .inspect_err(|_| interp.iterator_close_on_abrupt(module, &iterator))?;
         match groups
             .iter_mut()
             .find(|(existing, _)| same_value_zero(existing, &key))
@@ -309,6 +295,26 @@ pub fn set_data_entries(object: &JsObject) -> Vec<Option<Value>> {
     }
 }
 
+// Never hold the receiver borrow over a user callback. Deletions leave
+// holes and re-insertions append, so the cursor also observes new entries.
+fn next_set_item(object: &JsObject, cursor: &mut usize) -> Option<Value> {
+    let data = object.borrow();
+    let Some(CollectionData::Set(entries)) = data.collection() else {
+        return None;
+    };
+    while let Some(entry) = entries.get(*cursor) {
+        *cursor += 1;
+        if let Some(value) = entry {
+            return Some(value.clone());
+        }
+    }
+    None
+}
+
+fn live_set_has(object: &JsObject, value: &Value) -> bool {
+    matches!(object.borrow().collection(), Some(CollectionData::Set(entries)) if set_data_has(entries, value))
+}
+
 pub fn set_data_has(entries: &[Option<Value>], value: &Value) -> bool {
     entries
         .iter()
@@ -388,11 +394,10 @@ pub fn set_operation(
         .cloned()
         .unwrap_or_else(Value::undefined);
     let other_rec = get_set_record(interp, module, &other)?;
-    // The [[SetData]] snapshot is taken AFTER GetSetRecord: observing the
-    // argument's `size`/`has`/`keys` accessors may mutate `this`, and those
-    // mutations ARE part of the copied data (test262 set-like-class-mutation).
-    let this_entries = set_data_entries(&object);
-    let this_size = this_entries.iter().filter(|slot| slot.is_some()).count();
+    let this_size = match object.borrow().collection() {
+        Some(CollectionData::Set(entries)) => entries.iter().flatten().count(),
+        _ => unreachable!("checked Set receiver"),
+    };
     let other_has = |interp: &mut Interpreter, value: &Value| -> Result<bool, InterpError> {
         let result = interp.call_value(
             module,
@@ -402,43 +407,22 @@ pub fn set_operation(
         )?;
         Ok(is_truthy(&result))
     };
-    // Step-wise iteration over the other record's keys (call counts are
-    // observable). The iterator is created lazily on the first pull and kept
-    // in a cell so the closers can reach it without fighting the borrowck.
-    let other_iter: RefCell<Option<Value>> = RefCell::new(None);
-    let mut next_other =
-        |interp: &mut Interpreter| -> Result<Option<Value>, InterpError> {
-            let record = {
-                let mut slot = other_iter.borrow_mut();
-                if slot.is_none() {
-                    let record = get_iterator_from_method(
-                        interp,
-                        module,
-                        other_rec.object.clone(),
-                        other_rec.keys.clone(),
-                    )?;
-                    *slot = Some(crate::interp::iterator_record_value(record));
-                }
-                slot.clone().expect("iterator initialized")
-            };
-            match interp.iterator_step(module, &record) {
-                Ok(Some(result)) => {
-                    Ok(Some(interp.iterator_value(module, &result)?))
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            }
-        };
-    let close_other = |interp: &mut Interpreter| {
-        if let Some(record) = other_iter.borrow().clone() {
-            interp.iterator_close_on_abrupt(module, &record);
-        }
+    let other_keys = |interp: &mut Interpreter| {
+        get_iterator_from_method(
+            interp,
+            module,
+            other_rec.object.clone(),
+            other_rec.keys.clone(),
+        )
+        .map(crate::interp::iterator_record_value)
     };
 
     let result = match op {
         SetOp::Union => {
-            let mut result_entries = this_entries.clone();
-            while let Some(value) = next_other(interp)? {
+            // Both keys() and its next getter can mutate the receiver before the copy.
+            let keys = other_keys(interp)?;
+            let mut result_entries = set_data_entries(&object);
+            while let Some(value) = interp.iterator_step_value(module, &keys)? {
                 let value = canonical_set_value(&value);
                 if !set_data_has(&result_entries, &value) {
                     result_entries.push(Some(value));
@@ -449,22 +433,18 @@ pub fn set_operation(
         SetOp::Intersection => {
             let mut result_entries: Vec<Option<Value>> = Vec::new();
             if (this_size as f64) <= other_rec.size {
-                let mut index = 0;
-                while index < this_entries.len() {
-                    if let Some(e) = this_entries[index].clone() {
-                        if other_has(interp, &e)? {
-                            if !set_data_has(&result_entries, &e) {
-                                result_entries.push(Some(e));
-                            }
-                        }
+                let mut cursor = 0;
+                while let Some(e) = next_set_item(&object, &mut cursor) {
+                    if other_has(interp, &e)? && !set_data_has(&result_entries, &e) {
+                        result_entries.push(Some(e));
                     }
-                    index += 1;
                 }
             } else {
-                while let Some(value) = next_other(interp)? {
+                let keys = other_keys(interp)?;
+                while let Some(value) = interp.iterator_step_value(module, &keys)? {
                     let value = canonical_set_value(&value);
                     let already = set_data_has(&result_entries, &value);
-                    let in_this = set_data_has(&this_entries, &value);
+                    let in_this = live_set_has(&object, &value);
                     if !already && in_this {
                         result_entries.push(Some(value));
                     }
@@ -473,7 +453,7 @@ pub fn set_operation(
             make_set_from_entries(result_entries, interp)
         }
         SetOp::Difference => {
-            let mut result_entries = this_entries.clone();
+            let mut result_entries = set_data_entries(&object);
             if (this_size as f64) <= other_rec.size {
                 let mut index = 0;
                 while index < result_entries.len() {
@@ -485,7 +465,8 @@ pub fn set_operation(
                     index += 1;
                 }
             } else {
-                while let Some(value) = next_other(interp)? {
+                let keys = other_keys(interp)?;
+                while let Some(value) = interp.iterator_step_value(module, &keys)? {
                     let value = canonical_set_value(&value);
                     if let Some(index) = set_data_index(&result_entries, &value) {
                         result_entries[index] = None;
@@ -502,10 +483,12 @@ pub fn set_operation(
             //   else → append e to the RESULT **tail** (if not already there)
             // Both sides are keyed on different sets by design (test262
             // set-like-class-mutation + set-like-class-order pin each).
-            let mut result_entries = this_entries.clone();
-            while let Some(value) = next_other(interp)? {
+            // Both keys() and its next getter can mutate the receiver before the copy.
+            let keys = other_keys(interp)?;
+            let mut result_entries = set_data_entries(&object);
+            while let Some(value) = interp.iterator_step_value(module, &keys)? {
                 let value = canonical_set_value(&value);
-                let in_this_live = set_data_has(&set_data_entries(&object), &value);
+                let in_this_live = live_set_has(&object, &value);
                 if in_this_live {
                     if let Some(index) = set_data_index(&result_entries, &value) {
                         result_entries[index] = None;
@@ -523,25 +506,17 @@ pub fn set_operation(
                 // this must not be asked about entries deleted before the
                 // cursor reaches them (a snapshot would ask about ghosts).
                 let mut cursor = 0usize;
-                loop {
-                    let entries = set_data_entries(&object);
-                    while cursor < entries.len() && entries[cursor].is_none() {
-                        cursor += 1;
-                    }
-                    if cursor >= entries.len() {
-                        break;
-                    }
-                    let e = entries[cursor].clone().expect("non-empty slot");
-                    cursor += 1;
+                while let Some(e) = next_set_item(&object, &mut cursor) {
                     if other_has(interp, &e)? {
                         disjoint = false;
                         break;
                     }
                 }
             } else {
-                while let Some(value) = next_other(interp)? {
-                    if set_data_has(&this_entries, &value) {
-                        close_other(interp);
+                let keys = other_keys(interp)?;
+                while let Some(value) = interp.iterator_step_value(module, &keys)? {
+                    if live_set_has(&object, &value) {
+                        interp.iterator_close(module, &keys, false, Value::undefined())?;
                         disjoint = false;
                         break;
                     }
@@ -557,16 +532,7 @@ pub fn set_operation(
                 // presented to the other's `has`.
                 let mut subset = true;
                 let mut cursor = 0usize;
-                loop {
-                    let entries = set_data_entries(&object);
-                    while cursor < entries.len() && entries[cursor].is_none() {
-                        cursor += 1;
-                    }
-                    if cursor >= entries.len() {
-                        break;
-                    }
-                    let e = entries[cursor].clone().expect("non-empty slot");
-                    cursor += 1;
+                while let Some(e) = next_set_item(&object, &mut cursor) {
                     if !other_has(interp, &e)? {
                         subset = false;
                         break;
@@ -580,9 +546,10 @@ pub fn set_operation(
                 Value::boolean(false)
             } else {
                 let mut superset = true;
-                while let Some(value) = next_other(interp)? {
-                    if !set_data_has(&this_entries, &value) {
-                        close_other(interp);
+                let keys = other_keys(interp)?;
+                while let Some(value) = interp.iterator_step_value(module, &keys)? {
+                    if !live_set_has(&object, &value) {
+                        interp.iterator_close(module, &keys, false, Value::undefined())?;
                         superset = false;
                         break;
                     }
@@ -670,15 +637,7 @@ pub fn weak_map_set(
     let Some(CollectionData::WeakMap(entries)) = data.collection_mut() else {
         unreachable!()
     };
-    if let Some((_, existing)) = entries
-        .iter_mut()
-        .filter_map(Option::as_mut)
-        .find(|(existing, _)| same_value_zero(existing, &key))
-    {
-        *existing = value;
-    } else {
-        entries.push(Some((key, value)));
-    }
+    entries.insert(key, value);
     Ok(NativeResult::Value(this.clone()))
 }
 
@@ -697,12 +656,7 @@ pub fn weak_map_get(
         unreachable!()
     };
     Ok(NativeResult::Value(
-        entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .find(|(existing, _)| same_value_zero(existing, &key))
-            .map(|(_, value)| value.clone())
-            .unwrap_or_else(Value::undefined),
+        entries.get(&key).cloned().unwrap_or_else(Value::undefined),
     ))
 }
 
@@ -720,13 +674,7 @@ pub fn weak_map_has(
     let Some(CollectionData::WeakMap(entries)) = data.collection() else {
         unreachable!()
     };
-    Ok(NativeResult::Value(Value::boolean(entries.iter().any(
-        |entry| {
-            entry
-                .as_ref()
-                .is_some_and(|(existing, _)| same_value_zero(existing, &key))
-        },
-    ))))
+    Ok(NativeResult::Value(Value::boolean(entries.get(&key).is_some())))
 }
 
 pub fn weak_map_delete(
@@ -743,16 +691,7 @@ pub fn weak_map_delete(
     let Some(CollectionData::WeakMap(entries)) = data.collection_mut() else {
         unreachable!()
     };
-    if let Some(entry) = entries.iter_mut().find(|entry| {
-        entry
-            .as_ref()
-            .is_some_and(|(existing, _)| same_value_zero(existing, &key))
-    }) {
-        *entry = None;
-        Ok(NativeResult::Value(Value::boolean(true)))
-    } else {
-        Ok(NativeResult::Value(Value::boolean(false)))
-    }
+    Ok(NativeResult::Value(Value::boolean(entries.remove(&key))))
 }
 
 pub fn weak_map_get_or_insert(
@@ -772,14 +711,10 @@ pub fn weak_map_get_or_insert(
     let Some(CollectionData::WeakMap(entries)) = data.collection_mut() else {
         unreachable!()
     };
-    if let Some((_, existing)) = entries
-        .iter()
-        .filter_map(Option::as_ref)
-        .find(|(existing, _)| same_value_zero(existing, &key))
-    {
+    if let Some(existing) = entries.get(&key) {
         return Ok(NativeResult::Value(existing.clone()));
     }
-    entries.push(Some((key, value.clone())));
+    entries.insert(key, value.clone());
     Ok(NativeResult::Value(value))
 }
 
@@ -808,11 +743,7 @@ pub fn weak_map_get_or_insert_computed(
         let Some(CollectionData::WeakMap(entries)) = data.collection() else {
             unreachable!()
         };
-        if let Some((_, existing)) = entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .find(|(existing, _)| same_value_zero(existing, &key))
-        {
+        if let Some(existing) = entries.get(&key) {
             return Ok(NativeResult::Value(existing.clone()));
         }
     }
@@ -824,15 +755,7 @@ pub fn weak_map_get_or_insert_computed(
     let Some(CollectionData::WeakMap(entries)) = data.collection_mut() else {
         unreachable!()
     };
-    if let Some((_, existing)) = entries
-        .iter_mut()
-        .filter_map(Option::as_mut)
-        .find(|(existing, _)| same_value_zero(existing, &key))
-    {
-        *existing = value.clone();
-    } else {
-        entries.push(Some((key, value.clone())));
-    }
+    entries.insert(key, value.clone());
     Ok(NativeResult::Value(value))
 }
 
@@ -852,13 +775,7 @@ pub fn weak_set_add(
     let Some(CollectionData::WeakSet(entries)) = data.collection_mut() else {
         unreachable!()
     };
-    if !entries
-        .iter()
-        .filter_map(Option::as_ref)
-        .any(|existing| same_value_zero(existing, &value))
-    {
-        entries.push(Some(value));
-    }
+    entries.insert(value, ());
     Ok(NativeResult::Value(this.clone()))
 }
 
@@ -876,12 +793,7 @@ pub fn weak_set_has(
     let Some(CollectionData::WeakSet(entries)) = data.collection() else {
         unreachable!()
     };
-    Ok(NativeResult::Value(Value::boolean(
-        entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .any(|existing| same_value_zero(existing, &value)),
-    )))
+    Ok(NativeResult::Value(Value::boolean(entries.get(&value).is_some())))
 }
 
 pub fn weak_set_delete(
@@ -898,16 +810,7 @@ pub fn weak_set_delete(
     let Some(CollectionData::WeakSet(entries)) = data.collection_mut() else {
         unreachable!()
     };
-    if let Some(entry) = entries.iter_mut().find(|entry| {
-        entry
-            .as_ref()
-            .is_some_and(|existing| same_value_zero(existing, &value))
-    }) {
-        *entry = None;
-        Ok(NativeResult::Value(Value::boolean(true)))
-    } else {
-        Ok(NativeResult::Value(Value::boolean(false)))
-    }
+    Ok(NativeResult::Value(Value::boolean(entries.remove(&value))))
 }
 
 pub fn map_set(this: &Value, args: Vec<Value>) -> Result<NativeResult, InterpError> {
@@ -1276,6 +1179,21 @@ pub fn set_regexp_last_index(
     this: &Value,
     value: Value,
 ) -> Result<(), InterpError> {
+    // A real RegExp has an own, non-configurable lastIndex. Preserve
+    // strict Set for frozen properties, proxies and generic @@ methods.
+    if let ValueData::Object(object) = this.data() {
+        let mut data = object.borrow_mut();
+        if data.proxy().is_none() && data.regexp().is_some() {
+            if let Some(PropertyDescriptor::Data { value: slot, attr }) =
+                data.properties.get_mut("lastIndex")
+            {
+                if attr.writable {
+                    *slot = value;
+                    return Ok(());
+                }
+            }
+        }
+    }
     if interp.set_property_value(module, this, &Value::string("lastIndex"), value, this)? {
         Ok(())
     } else {

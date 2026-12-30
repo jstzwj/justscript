@@ -52,8 +52,8 @@ pub enum TokenKind {
     /// emits the substitution expression's tokens normally (the closing `}` of a
     /// substitution is consumed and turned into the next chunk).
     Template {
-        raw: String,
-        cooked: Option<String>,
+        raw: Utf16String,
+        cooked: Option<Utf16String>,
         tail: bool,
     },
     /// Private name `#foo`.

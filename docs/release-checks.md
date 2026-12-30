@@ -1,12 +1,106 @@
-# M32 release checks
+# Release checks
 
-The [M32 report](reports/m32.json) covers x86-64 Linux. It records the source
+## M37 coverage
+
+The [M37 report](reports/m37.json) records the x86-64 Linux run, including
+the source digest for this working tree, compiler versions and counts for
+each profile. The M32 reference and the candidate ran the same upstream
+checkout. The candidate used the upstream JavaScript assertion library.
+The [performance report](execution-performance.md) covers a separate run.
+
+| Workspace check | Passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| Default features | 1,550 | 0 | 0 |
+| All features | 1,730 | 0 | 0 |
+
+Both invocations include the normally ignored disassembly probe with an
+explicit input. The standalone mode check linked 232 separate programs
+and compared completion or exception and observable state, including the
+recursive `fib(30)` case. The [budget checks](execution-performance.md#what-changed)
+compare 17,656 step limits on 45 scripts against M36.
+
+| Upstream tree | Front-end passes | Parse negatives already checked | Runtime passes per backend |
+| --- | ---: | ---: | ---: |
+| Language | 44,478 | 8,252 | 36,226 |
+| Built-ins | 47,031 | 384 | 46,647 |
+| Annex B | 1,377 | 12 | 1,365 |
+| ECMA-402 | 6,682 | 0 | 6,682 |
+| Total | 99,568 | 8,648 | 90,920 |
+
+The runtime columns apply independently to the interpreter, JIT and linked
+AOT. The gate compares outcomes by path and variant. On the fixes revision
+it rejects any failure, incomplete result or skip other than a parse negative.
+For each native backend, 90,880 variants entered the requested root body.
+Another 34 must fail resolution, two must fail global declaration
+instantiation and four must fail evaluating dependencies. The gate checks
+those errors and also rejects an unexpected root entry. VM helpers,
+dynamically compiled code and nested calls can still execute in the VM.
+
+On the [historical pin](../test262-revision.txt), the same build passed
+99,565 front-end variants and 90,913 of 90,917 runtime variants in each
+mode. Two upstream files account for four failing runtime variants. The
+[Promise test](https://github.com/tc39/test262/blob/f2d1435644797268dca1f7988cad5a4e89ccd8d2/test/built-ins/Promise/allSettledKeyed/result-property-descriptors.js)
+now saves property values before the configurability assertion deletes them.
+The [TypedArray test](https://github.com/tc39/test262/blob/f2d1435644797268dca1f7988cad5a4e89ccd8d2/test/built-ins/TypedArray/prototype/slice/speciesctor-return-same-buffer-with-offset.js)
+now excludes immutable buffers for a test that writes through the same buffer.
+The newer checkout also includes three more language variants. Both checkouts
+are unmodified. Compare versions of the engine on one checkout at a time.
+
+### Additional checks
+
+The [additional report](reports/m37-additional.json) keeps the original
+pin results and the two other upstream test trees separate from the
+release matrix. The following results use the fixes revision. The outcome
+for every path and variant agrees across all three backends.
+
+| Tree | Passed | Failed | Incomplete | Parse negatives |
+| --- | ---: | ---: | ---: | ---: |
+| `test/harness` | 232 | 0 | 0 | 0 |
+| `test/staging` | 2,737 | 33 | 4 | 7 |
+
+The 37 non-passing executions span 27 experimental files. The incomplete
+ones involve class auto-accessors, generator syntax and a recursion limit.
+Some expect implementation-specific behavior. In particular, the staging
+expectation for the Annex B block function named `arguments` conflicts
+with the main Annex B test. Keep both results visible. Reproduce these
+checks against the same clean checkout with
+
+```bash
+cargo build --release --locked -p js-test262 --features jit,aot
+for mode in interpret jit aot
+do
+  for tree in harness staging
+  do
+    target/release/js-test262 execute test262/test262 --dir "test/$tree" \
+      --mode "$mode" --jobs 10 --json "target/$tree-$mode.json"
+  done
+done
+```
+
+### Coverage limits
+
+The results describe this revision and platform. They cannot establish
+complete ECMAScript or locale coverage. The ECMA-402 implementation uses
+ICU4X and checked-in data generated from CLDR 48.1.0. We regenerated the
+four data files and Unicode license with the
+[generator](../scripts/generate-intl-data.py) and compared the bytes.
+Date-time rendering uses the time-zone provider's offset for the requested
+instant. Choosing a standard or daylight display name uses a comparison
+with the offset 182 days away. That heuristic can give the wrong label
+in regions with unusual or historical transitions.
+
+## Earlier release reports
+
+The [M36 report](reports/m36.json) covers x86-64 Linux. It records the source
 digest, Git HEAD, compiler versions, build settings and per-profile results.
-The reference is the [M29 interpreter](reports/m29.json) at
-`05d235545170848ba935f2b2f31bc8767b5f7a8f`. The candidate working tree is
-identified by `source_sha256`. The [M30](reports/m30.json) and [M31](reports/m31.json) snapshots
-share the same Git base. Their separate source digests and recorded
-status checksums permit a direct comparison with M32. M29 used [M28](reports/m28.json), which
+The reference is the [M32 interpreter](reports/m32.json) at
+`59539979671a6726d74fc2a7e9467a3d038b408c`. [M33](reports/m33.json),
+[M34](reports/m34.json) and [M35](reports/m35.json) used the same
+reference. Source digests distinguish the four working trees. The
+[performance comparison](jit-arrays.md) uses archived M34 and M35 binaries.
+M32, [M31](reports/m31.json) and
+[M30](reports/m30.json) used [M29](reports/m29.json) for comparison.
+M29 used [M28](reports/m28.json), which
 used [M19](reports/m19.json).
 The M19 and [M18](reports/m18.json)
 checks used M17 as their reference. Earlier [M17](reports/m17.json),
@@ -20,7 +114,7 @@ interpreter. The [M5 report](reports/m5.json) compared against M4.
 ## Reproduce the checks
 
 Run from the workspace root with the repository's Rust toolchain, Git, Bash,
-Python 3 and the host linker. The quick check includes 201 linked comparisons
+Python 3 and the host linker. The quick check includes linked comparisons
 through `fib(10)` and needs no Test262 data. To include `fib(30)` without
 running Test262, invoke `scripts/test-modes.py --fib30` separately.
 
@@ -28,20 +122,21 @@ running Test262, invoke `scripts/test-modes.py --fib30` separately.
 scripts/check-release.py --quick
 ```
 
-The full check also needs the M29 commit in the local Git history and a complete
-Test262 checkout. To set up an empty checkout location and run it, use
+The full check also needs the M32 commit in the local Git history and a complete
+Test262 checkout. To reproduce the full M37 matrix on Linux with `ld.lld`,
+use an empty checkout location and run
 
 ```bash
 git clone https://github.com/tc39/test262.git test262/test262
-git -C test262/test262 checkout --detach "$(cat test262-revision.txt)"
-scripts/check-release.py
+git -C test262/test262 checkout --detach "$(cat scripts/test262-fixes-revision.txt)"
+scripts/check-release.py --parallel --aot-test262
 ```
 
-Use `--test262 /path/to/test262` for an existing checkout. On a machine
-with spare CPU and memory, use `--parallel` to run local checks, both
-candidate matrices and the reference concurrently. Each worker gets a
-separate Cargo target. The default keeps the two candidate matrices
-sequential. The [benchmark driver tests](../scripts/test-bench-regressions.py)
+Use `--test262 /path/to/test262` for an existing checkout. The AOT matrix
+uses Linux file descriptors under `/proc/self/fd` to load freshly linked
+ELF images. Omit `--aot-test262` to keep only standalone AOT comparisons.
+Omit `--parallel` to run the candidate matrices sequentially and reduce
+peak memory and disk use. The [benchmark driver tests](../scripts/test-bench-regressions.py)
 run in both quick and full checks. Run [latency checks](performance-regressions.md)
 separately on an idle CPU to avoid competition with the builds.
 
@@ -54,14 +149,14 @@ and transition matrices together. On failure the command stops with a nonzero
 exit status and retains the diagnostic logs. The checks do not tag or publish
 packages.
 
-## Execution coverage
+## M36 execution coverage
 
 | Check | Result |
 | --- | --- |
-| Default workspace | 1,434 passed, 0 failed, 1 ignored |
-| All features | 1,577 passed, 0 failed, 1 ignored |
+| Default workspace | 1,437 passed, 0 failed, 1 ignored |
+| All features | 1,606 passed, 0 failed, 1 ignored |
 | CLI | Default, JIT, AOT and combined builds passed. Verified backend info, file evaluation, inline evaluation, REPL recovery and both IR examples. |
-| JIT | The README example compiled `add` once and entered it twice. String addition used one VM slow path. The calling script entered native code once. Default-threshold checks exercised OSR, a [guarded array loop](jit-regions.md), a [second-tier branching loop](jit-traces.md), [optimized method calls](jit-functions.md) with shape hits and frame elision, and numeric deoptimization. Classic scripts report stage timings on stderr. |
+| JIT | The README example compiled `add` once and entered it twice. String addition used one VM slow path. The calling script entered native code once. Default-threshold checks exercised OSR, a [guarded array loop](jit-regions.md), a [second-tier branching loop](jit-traces.md), [optimized method calls](jit-values.md) with shape hits, frame elision and nested calls completed inside the native caller, [argument forwarding](jit-hot-paths.md) through a constructor, [inherited method lookup and two-target inlining](jit-object-access.md), [two array writes in a countdown loop](jit-arrays.md), and numeric deoptimization. Classic scripts report stage timings on stderr. |
 | Linked AOT | The Rust host ran after the source file was removed. It returned 42 and preserved exception and budget diagnostics. |
 | Three modes | 202 linked cases matched their expected completion or exception and the final global state in all three modes. |
 
@@ -165,7 +260,7 @@ cases. The three modes agree on the following observations.
 | Calls | Spread arguments preserved iterator order and method receivers. Bound, Proxy and Array subclass constructors produced the expected results. |
 | Lifetime | Generator and async methods retained private state. A method on an escaped instance still reached a captured cell after the linked invocation ended and a later script forced GC. |
 | Abrupt completion | A throwing field initializer skipped the constructor body. An uncaught constructor error preserved its `case.js:2:1` location in all modes. |
-| Property cache | Three field reads at a single site produced one miss, one fill and two hits. The constructor reused the shape transition for `this.x` created during interpreter execution. Other sites added four misses. JIT and AOT each recorded two load hits, one store hit, five misses and one fill. |
+| Property cache | The inherited method and the field inside it each produced one miss, one fill and two hits. The constructor reused the shape transition for `this.x` primed by the interpreter. JIT and AOT each recorded four load hits, one store hit, three misses and two fills. |
 
 The [engine tests](../crates/js-engine/tests/modes.rs) exercise 600 levels
 of inheritance and 400 recursive field initializers. The [JIT suite](../crates/js-engine/tests/jit.rs)
@@ -510,7 +605,7 @@ produces a fault. Use the [object API](aot.md#rust-api) for compilation.
 ## Test262 regression results
 
 The [fixed revision](../test262-revision.txt) is
-`64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`. The table shows M32 results.
+`64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1`. The table shows M36 results.
 The interpreter and JIT agreed on every runtime status. The two front-end
 profiles use the parser and early error checker.
 
@@ -525,7 +620,7 @@ profiles use the parser and early error checker.
 
 [The comparison](../scripts/diff-profile.py) keys each row by normalized
 path and variant. Both runtime backends agreed on all 99,565 variants.
-Compared with M29, M30 and M31, all statuses across the four runtime profiles
+Compared with M29, M30, M31, M32, M33, M34 and M35, all statuses across the four runtime profiles
 and the two frontend groups were unchanged. Compared with M19,
 42 Symbol variants and both variants of
 `built-ins/String/symbol-string-coercion.js` moved from fail to pass.
@@ -548,11 +643,11 @@ Temporal (764), DateTimeFormat (454) and NumberFormat (408).
 
 | Runtime profile | Executed variants | Variants entering native code | Native entries | Interpreted calls | Numeric slow paths | OSR entries | Deoptimizations |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Language | 36,122 | 36,086 | 838,186 | 153,285 | 4,231,722 | 0 | 35 |
-| Built-ins | 46,235 | 46,235 | 7,071,534 | 543,140 | 30,140,765 | 14 | 68 |
-| Annex B | 1,277 | 1,277 | 32,428 | 2,948 | 73,524 | 0 | 0 |
-| Intl402 | 6,332 | 6,332 | 109,556 | 48,930 | 1,325,276 | 0 | 0 |
-| Total | 89,966 | 89,930 | 8,051,704 | 748,303 | 35,771,287 | 14 | 103 |
+| Language | 36,122 | 36,086 | 838,186 | 153,285 | 4,231,549 | 0 | 35 |
+| Built-ins | 46,235 | 46,235 | 7,071,534 | 543,140 | 30,144,943 | 14 | 68 |
+| Annex B | 1,277 | 1,277 | 32,428 | 2,948 | 73,516 | 0 | 0 |
+| Intl402 | 6,332 | 6,332 | 109,556 | 48,930 | 1,324,828 | 0 | 0 |
+| Total | 89,966 | 89,930 | 8,051,704 | 748,303 | 35,774,836 | 14 | 103 |
 
 With the default threshold of 16, 89,930 of the 89,966 executed
 variants entered native code at least once, including harness scripts.
@@ -564,13 +659,13 @@ module graph measure AOT coverage separately.
 
 | Runtime profile | Variants with a hit | Load hits | Store hits | Dense hits | Misses | Fills |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Language | 232 | 533,683 | 229 | 533,357 | 2,919,230 | 9,631 |
-| Built-ins | 1,282 | 6,645,805 | 61,026 | 5,737,173 | 38,614,180 | 17,410 |
+| Language | 234 | 533,711 | 229 | 533,357 | 2,953,407 | 18,985 |
+| Built-ins | 1,284 | 6,651,209 | 61,026 | 5,742,553 | 38,616,460 | 18,364 |
 | Annex B | 6 | 190 | 0 | 0 | 202,852 | 176 |
 | Intl402 | 756 | 113,864 | 0 | 4,902 | 2,015,174 | 2,120 |
-| Total | 2,276 | 7,293,542 | 61,255 | 6,275,432 | 43,751,436 | 29,337 |
+| Total | 2,280 | 7,298,974 | 61,255 | 6,280,812 | 43,787,893 | 39,645 |
 
-The combined hit count was 7,354,797 (14.4% of probes).
+The combined hit count was 7,360,229 (14.4% of probes).
 Dense hits are included in load and store totals. Cold sites, accessors
 and inherited properties can all contribute misses.
 
@@ -579,12 +674,12 @@ and inherited properties can all contribute misses.
 | Runtime profile | Variants with a hit | Hits | Misses | Fills | Compact numeric calls |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Language | 12 | 1,290 | 11,356 | 50 | 0 |
-| Built-ins | 1,484 | 616,551 | 14,709 | 5,210 | 0 |
+| Built-ins | 1,484 | 618,971 | 14,709 | 5,210 | 0 |
 | Annex B | 2 | 29,862 | 527 | 6 | 0 |
 | Intl402 | 640 | 46,126 | 1,456 | 1,264 | 0 |
-| Total | 2,138 | 693,829 | 28,048 | 6,530 | 0 |
+| Total | 2,138 | 696,249 | 28,048 | 6,530 | 0 |
 
-The JIT used cached targets 700,359 times, including the first invocation
+The JIT used cached targets 702,779 times, including the first invocation
 of each newly installed target. Fills are a subset of misses. Calls excluded
 before probing are absent from this table. [Call-site counters](cranelift.md#call-site-counters)
 describe how inlined calls contribute to these totals.
@@ -599,7 +694,7 @@ describe how inlined calls contribute to these totals.
 | Intl402 | 0 | 0 | 4,436 | 0 | 0 | 0 | 0 |
 | Total | 0 | 0 | 256,759 | 0 | 0 | 0 | 1 |
 
-The default JIT threshold of 16 produced 700,359 direct transfers
+The default JIT threshold of 16 produced 702,779 direct transfers
 and 0 inlined calls through the cache. See the [loop and call
 measurements](loop-optimizations.md) for longer loops that repeatedly
 exercise the guarded paths. Counts include harness code.

@@ -94,7 +94,7 @@ for (const field of ['get', 'set']) {
 }
 
 #[test]
-fn array_set_length_coerces_once_and_deletes_trailing_elements() {
+fn array_set_length_coerces_twice_and_deletes_trailing_elements() {
     assert!(pass(
         r#"
 let calls = 0;
@@ -102,7 +102,10 @@ const array = [0, 1, 2, 3];
 Object.defineProperty(array, "length", {
   value: { valueOf() { calls++; return 2; } }
 });
-assert.sameValue(calls, 1);
+// ArraySetLength performs ToUint32 and then ToNumber on the input.
+assert.sameValue(calls, 2);
+assert.throws(RangeError, () => { array.length = { valueOf() { return calls++; } }; });
+assert.sameValue(calls, 4);
 assert.sameValue(array.length, 2);
 assert.sameValue(2 in array, false);
 assert.sameValue(3 in array, false);

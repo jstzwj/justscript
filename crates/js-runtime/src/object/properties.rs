@@ -151,6 +151,15 @@ impl Properties {
         key: String,
         descriptor: PropertyDescriptor,
     ) -> Option<PropertyDescriptor> {
+        self.insert_ordered(key, descriptor, None)
+    }
+
+    pub(super) fn insert_ordered(
+        &mut self,
+        key: String,
+        descriptor: PropertyDescriptor,
+        order: Option<&mut Vec<String>>,
+    ) -> Option<PropertyDescriptor> {
         let default_data = is_default_data(&descriptor);
         // 快形态：已有键的默认覆写原地换值；新键走转移；其余（非默认
         // 属性 / 树满 / 链长到顶）降级字典。分支内的提前 return 都在
@@ -180,6 +189,14 @@ impl Properties {
             _ => true,
         };
         if !handled {
+            // The shape still records insertion order here. Iterating the
+            // hash table after the conversion would lose that information.
+            if let Some(order) = order {
+                *order = self.keys().collect();
+                if !self.contains_key(&key) {
+                    order.push(key.clone());
+                }
+            }
             self.to_dict();
         }
         match &mut self.inner {
@@ -257,6 +274,19 @@ impl Properties {
             PropInner::Shape { slots, .. } => PropValues::Shape(slots.iter()),
             PropInner::Large(map) => PropValues::Large(map.values()),
             PropInner::Small(list) => PropValues::Small(list.iter()),
+        }
+    }
+
+    /// Check a range of dictionary indices without allocating key strings.
+    /// Dense elements live on ObjectData and are checked by the caller.
+    pub fn has_index_in(&self, range: &std::ops::Range<usize>) -> bool {
+        let indexed = |key: &String| {
+            super::canonical_array_index(key).is_some_and(|i| range.contains(&i))
+        };
+        match &self.inner {
+            PropInner::Shape { shape, .. } => shape.borrow().entries.iter().any(indexed),
+            PropInner::Large(map) => map.keys().any(indexed),
+            PropInner::Small(list) => list.iter().any(|(key, _)| indexed(key)),
         }
     }
 

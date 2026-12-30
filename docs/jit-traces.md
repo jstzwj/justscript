@@ -5,8 +5,9 @@ The first JIT tier still handles the existing bytecode paths, including
 For a numeric loop with internal branches or indexed reads, a second
 compiler can keep several locals and temporary values in registers
 across the branches. This avoids repeated calls to the VM in the loop.
-The additional tier is specific to JIT execution. Linked objects keep
-the v8 runtime interface.
+In M31 this tier was specific to JIT execution and linked objects kept
+the v8 runtime interface. [M37](execution-performance.md) shares numeric
+loop lowering with the linked backend and adds plans for the interpreter.
 
 ## Inspect a branch
 
@@ -26,29 +27,33 @@ if the first array access fails a guard.
 
 1. [First-tier lowering](../crates/js-codegen/src/lower/emit.rs) preserves
    the existing loop paths and inserts a profiling request at other
-   [eligible headers](../crates/js-codegen/src/trace.rs). A candidate has
-   11–80 instructions, a unit counter update, an independent bound,
-   forward branches inside the body and one back edge. The loop can have
-   a single dense store that dominates the back edge, with no later load.
-   Calls, allocations, nested back edges and shared writes stay on the
-   ordinary path.
+   [eligible headers](../crates/js-bytecode/src/trace.rs). A candidate has
+   11–144 instructions, a unit counter update in the condition or
+   before the back edge, an independent bound, forward branches inside
+   the body and one back edge. Up to two [dense writes](jit-arrays.md)
+   can dominate the back edge. Later reads must use other arrays.
+   Calls, allocations, nested back edges and shared binding writes
+   stay on the ordinary path.
 2. [Runtime feedback](../crates/js-vm/src/jit/trace.rs) belongs to the
    engine, code identity, function and header PC. Each function keeps
-   up to eight sites. A site tracks which of up to 16 numeric bindings
+   up to eight sites. A site tracks which of up to 32 bindings
    contain compact integers. The VM checks actual binding values,
    writability and array eligibility at each entry. The budget must
    cover four worst-case trips. Sampling starts when the distance to
-   the bound is at least 12.
-3. An [optimized Cranelift function](../crates/js-codegen/src/jit/trace/mod.rs)
+   the bound is at least 12. An existing kernel is eligible at a
+   distance of three. A local overwritten before any possible read
+   needs an initialized, writable cell and can start with a nonnumeric
+   value.
+3. An [optimized Cranelift function](../crates/js-codegen/src/trace/mod.rs)
    uses i32 variables for the observed integer slots. Arithmetic retains
    JS Number ordering. Before assigning an i32 slot, the result must
    round-trip bit-for-bit, including the sign of zero. A widening
    invalidates the integer assumptions together. The next compilation
    uses f64 slots. Each site has at most two compilation attempts.
    Two other guard failures disable speculation at that site.
-4. The [emitter](../crates/js-codegen/src/jit/trace/emit.rs) uses
-   Cranelift SSA variables for numeric locals, up to 24 temporary registers
-   and their value kinds. The frontend builds block parameters at joins
+4. The [emitter](../crates/js-codegen/src/trace/emit.rs) uses
+   Cranelift SSA variables for numeric locals and up to 24 temporary
+   registers and saved keys, including their value kinds. The frontend builds block parameters at joins
    and loop back edges. Cranelift assigns machine registers and spills.
    This also carries the actual number of remaining steps along each
    branch. The ordinary entry retains its original bytecode PCs.
@@ -56,8 +61,8 @@ if the first array access fails a guard.
 ## Memory and deoptimization
 
 The VM borrows up to four distinct dense arrays during the optimized
-call. Aliased inputs fall back. The code loads from the checked element
-slices only after checking the receiver identity, exact integral index,
+call. Read-only inputs can share one borrow. An alias involving an
+output falls back. The code loads from the checked element slices only after checking the receiver identity, exact integral index,
 bounds and primitive tag. A hole, string, object or invalid index exits
 before coercion or prototype lookup. A numeric store targets an existing
 numeric slot. Exclusive borrows use the normal generational write
@@ -66,8 +71,9 @@ is retained by feedback or code, and the optimized body cannot call JS,
 allocate or poll the GC.
 
 The loop header defines the recovery state. A successful trip performs
-its pending store at the back edge. Every exit uses the header's versions
-of locals, temporary registers, tags and remaining budget. This keeps
+its pending writes in source order at the back edge. Every exit uses
+the header's versions of locals, registers, member keys, tags and
+remaining budget. This keeps
 completed stores visible and discards the partial trip. If the budget
 cannot cover another full trip, ordinary JIT execution continues at the
 header with the initial load already charged. For a speculative failure
@@ -239,7 +245,10 @@ The [engine tests](../crates/js-engine/tests/jit_traces.rs) exercise
 branch joins, signed zero, integer widening, different array identities,
 mid-loop coercion, inherited setters, strict execution limits and throws
 through `finally`. The release gate also requires a second-tier entry on
-a 60,000-trip branching loop at the default call threshold.
+a 60,000-trip branching loop and committed writes in a countdown
+loop at the default call threshold. The measurements below and the
+M31 comparisons above use the original M31 implementation.
+See [M36](jit-arrays.md) for current array measurements.
 
 - M30 and M31 ran 12 scripts at a JIT threshold of one with every positive
   step budget up to the first success. All 5,777 exit statuses, outputs

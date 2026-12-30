@@ -564,10 +564,15 @@ fn parse_do_while(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, V
 
 /// `for (` — C-style, for-in, or for-of.
 fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Diagnostic>> {
-    // `for await ( ... of ... )` — only valid inside async functions, and only
-    // with a `for...of` body (not for-in / C-style). The `await` is recognized
-    // positionally here rather than via context tracking.
+    // Modules and async function bodies set the Await grammar parameter.
+    // A direct eval parses a new Script and does not inherit this flag.
     let for_await = if matches!(tokens.peek_kind(), TokenKind::Keyword(Keyword::Await)) {
+        if !tokens.current_ctx().is_async || tokens.current_token_contains_escape() {
+            return Err(vec![Diagnostic::error(
+                tokens.span(),
+                "expected an unescaped `await` in an async function or module",
+            )]);
+        }
         tokens.bump();
         true
     } else {
@@ -719,7 +724,7 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
                 Some(init) => Some(init),
                 None => {
                     if tokens.eat_punctuator(Punctuator::Assign) {
-                        Some(expr::parse_assignment(tokens)?)
+                        Some(expr::parse_assignment_no_in(tokens)?)
                     } else {
                         None
                     }
@@ -747,7 +752,7 @@ fn parse_for(tokens: &mut ParserTokenStream, start: Span) -> Result<Stmt, Vec<Di
 
     // No declaration: empty init (`;`), an expression init (C-style), or a
     // for-in/of with an expression LHS.
-    if matches!(
+    if !for_await && matches!(
         tokens.peek_kind(),
         TokenKind::Punctuator(Punctuator::Semicolon)
     ) {

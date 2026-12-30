@@ -51,6 +51,12 @@ pub trait ModuleLoader {
     /// [`Self::resolve`].
     fn load(&self, key: &str) -> Result<Arc<str>, String>;
 
+    /// Read a bytes module without decoding it as JavaScript source. Hosts
+    /// backed by strings can use their original UTF-8 representation.
+    fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
+        self.load(key).map(|s| s.as_bytes().to_vec())
+    }
+
     /// Whether this host module provides a source-phase Module Source value.
     /// Source Text Modules return false; hosts may opt specific synthetic
     /// module records in.
@@ -62,7 +68,12 @@ pub trait ModuleLoader {
 /// Deterministic in-memory host used by embedders and module unit tests.
 #[derive(Default)]
 pub struct MemoryModuleLoader {
-    modules: HashMap<String, Arc<str>>,
+    modules: HashMap<String, ModuleSource>,
+}
+
+enum ModuleSource {
+    Text(Arc<str>),
+    Bytes(Arc<[u8]>),
 }
 
 impl MemoryModuleLoader {
@@ -72,7 +83,12 @@ impl MemoryModuleLoader {
 
     pub fn insert(&mut self, key: impl Into<String>, source: impl Into<Arc<str>>) {
         self.modules
-            .insert(normalize_key(&key.into()), source.into());
+            .insert(normalize_key(&key.into()), ModuleSource::Text(source.into()));
+    }
+
+    pub fn insert_bytes(&mut self, key: impl Into<String>, bytes: impl Into<Arc<[u8]>>) {
+        self.modules
+            .insert(normalize_key(&key.into()), ModuleSource::Bytes(bytes.into()));
     }
 }
 
@@ -93,10 +109,21 @@ impl ModuleLoader for MemoryModuleLoader {
     }
 
     fn load(&self, key: &str) -> Result<Arc<str>, String> {
-        self.modules
-            .get(key)
-            .cloned()
-            .ok_or_else(|| format!("module `{key}` is not registered"))
+        match self.modules.get(key) {
+            Some(ModuleSource::Text(s)) => Ok(s.clone()),
+            Some(ModuleSource::Bytes(b)) => std::str::from_utf8(b)
+                .map(Arc::from)
+                .map_err(|error| format!("cannot decode `{key}`: {error}")),
+            None => Err(format!("module `{key}` is not registered")),
+        }
+    }
+
+    fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
+        match self.modules.get(key) {
+            Some(ModuleSource::Text(s)) => Ok(s.as_bytes().to_vec()),
+            Some(ModuleSource::Bytes(b)) => Ok(b.to_vec()),
+            None => Err(format!("module `{key}` is not registered")),
+        }
     }
 }
 
@@ -118,6 +145,10 @@ impl ModuleLoader for FileModuleLoader {
         std::fs::canonicalize(&path)
             .map(|path| path.display().to_string())
             .map_err(|error| format!("cannot resolve `{}`: {error}", path.display()))
+    }
+
+    fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(key).map_err(|error| format!("cannot load `{key}`: {error}"))
     }
 
     fn load(&self, key: &str) -> Result<Arc<str>, String> {
@@ -270,6 +301,7 @@ pub(crate) enum ModuleType {
     JavaScript,
     Json,
     Text,
+    Bytes,
 }
 
 impl ModuleType {
@@ -277,6 +309,7 @@ impl ModuleType {
     ///
     /// - no `type` attribute → [`ModuleType::JavaScript`];
     /// - `type: "json"` → [`ModuleType::Json`];
+    /// - `type: "bytes"` → [`ModuleType::Bytes`];
     /// - `type: "text"` → [`ModuleType::Text`];
     /// - any other value → an `Err` carrying the structured diagnostic. The
     ///   caller surfaces this as a module link error (a SyntaxError-like
@@ -286,6 +319,7 @@ impl ModuleType {
             None => Ok(ModuleType::JavaScript),
             Some("json") => Ok(ModuleType::Json),
             Some("text") => Ok(ModuleType::Text),
+            Some("bytes") => Ok(ModuleType::Bytes),
             Some(other) => Err(format!("unsupported import attribute `type: {other:?}`")),
         }
     }
@@ -308,6 +342,9 @@ impl RequestEntry {
 /// cache key carry the full ModuleRequest identity.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ModuleIdentity {
+    /// A ShadowRealm owns a distinct module map, including static dependencies.
+    /// None denotes the host engine's original realm.
+    pub realm: Option<js_runtime::code::RealmId>,
     pub canonical_url: String,
     pub module_type: ModuleType,
 }
@@ -315,9 +352,15 @@ pub(crate) struct ModuleIdentity {
 impl ModuleIdentity {
     pub fn new(canonical_url: impl Into<String>, module_type: ModuleType) -> Self {
         Self {
+            realm: None,
             canonical_url: canonical_url.into(),
             module_type,
         }
+    }
+
+    pub fn in_realm(mut self, realm: Option<js_runtime::code::RealmId>) -> Self {
+        self.realm = realm;
+        self
     }
 }
 
@@ -376,6 +419,7 @@ pub(crate) enum DynamicResolution {
 }
 
 pub(crate) struct RuntimeModule {
+    pub realm: Option<js_runtime::code::RealmId>,
     pub key: String,
     pub compiled: Rc<CompiledModule>,
     pub metadata: ModuleMetadata,
@@ -406,14 +450,12 @@ pub(crate) struct RuntimeModule {
     /// means this record is its own cycle root (including acyclic modules).
     pub cycle_root: Option<usize>,
     pub evaluation_value: Option<Value>,
-    /// Pre-parsed default export for synthetic JSON modules (`ParseJSONModule`):
-    /// the value produced by the engine's intrinsic JSON parser at load time,
-    /// injected into the `*default*` cell without evaluating any bytecode. This
-    /// makes the module's default export independent of a realm-global
-    /// `JSON.parse` a dependency could have mutated. `None` for ordinary and
-    /// text modules (which evaluate their own `export default`).
+    /// The intrinsic parser's JSON value or an immutable bytes view.
+    /// Both are installed before linking and bypass placeholder bytecode.
     pub default_export_value: Option<Value>,
-    pub dynamic_import_waiters: Vec<js_runtime::object::JsObject>,
+    /// Stored on the cycle root. A fulfilled import must still expose the
+    /// requested member's namespace, not the root's namespace.
+    pub dynamic_import_waiters: Vec<(usize, js_runtime::object::JsObject)>,
     /// The type selected for this Module Record from its importer's normalized
     /// attributes (or [`ModuleType::JavaScript`] for the entry). Synthetic
     /// JSON/text records carry [`ModuleType::Json`] / [`ModuleType::Text`] so
@@ -849,7 +891,7 @@ fn normalize_key(key: &str) -> String {
 /// This skeleton only exists so the compiler allocates the `*default*` local and
 /// a default-export entry (the AST analysis and linker need them). Its literal
 /// value is irrelevant because evaluation is skipped.
-pub(crate) const SYNTHETIC_JSON_MODULE_SOURCE: &str = "export default null;\n";
+pub(crate) const SYNTHETIC_DEFAULT_MODULE_SOURCE: &str = "export default null;\n";
 
 /// Build the source text of a synthetic text Module Record.
 ///

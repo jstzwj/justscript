@@ -1,6 +1,7 @@
 //! ArrayBuffer/SharedArrayBuffer/DataView（阶段 2 从原 builtins.rs 机械搬出）。
 
 use super::*;
+use js_runtime::numeric::{decode_float16, encode_float16, number_word};
 
 
 pub fn array_buffer_storage(this: &Value) -> Result<js_runtime::object::ArrayBufferStore, InterpError> {
@@ -361,7 +362,7 @@ pub fn array_buffer_slice(
             )));
         }
     }
-    if Rc::ptr_eq(&source, &target_storage) {
+    if source.ptr_eq(&target_storage) {
         return Err(InterpError::Throw(type_error_value(
             "ArrayBuffer species returned the source buffer",
         )));
@@ -555,14 +556,14 @@ pub fn array_buffer_object(
             .map_err(|_| InterpError::Throw(range_error_value("ArrayBuffer allocation failed")))?;
         bytes.resize(byte_length, 0);
     }
-    let storage = Rc::new(RefCell::new(ArrayBufferData {
+    let storage = js_runtime::object::ArrayBufferStore::new(ArrayBufferData {
         bytes,
         detached: false,
         immutable: false,
         shared,
         pending_allocation_error: exceeds_host_limit,
         max_byte_length,
-    }));
+    });
     let object = js_runtime::object::ObjectData::new_handle();
     {
         let mut data = object.borrow_mut();
@@ -686,12 +687,13 @@ pub fn data_view_get(
         )));
     }
     let start = view.byte_offset + index;
-    let mut bytes = view.storage.borrow().bytes[start..start + size].to_vec();
+    let mut bytes = [0; 8];
+    bytes[..size].copy_from_slice(&view.storage.borrow().bytes[start..start + size]);
     let little_endian = args.get(1).is_some_and(is_truthy);
     if !little_endian && size > 1 {
-        bytes.reverse();
+        bytes[..size].reverse();
     }
-    Ok(NativeResult::Value(decode_data_view_value(kind, &bytes)))
+    Ok(NativeResult::Value(decode_data_view_value(kind, &bytes[..size])))
 }
 
 pub fn data_view_set(
@@ -727,10 +729,10 @@ pub fn data_view_set(
     }
     let little_endian = args.get(2).is_some_and(is_truthy);
     if !little_endian && size > 1 {
-        bytes.reverse();
+        bytes[..size].reverse();
     }
     let start = view.byte_offset + index;
-    view.storage.borrow_mut().bytes[start..start + size].copy_from_slice(&bytes);
+    view.storage.borrow_mut().bytes[start..start + size].copy_from_slice(&bytes[..size]);
     Ok(NativeResult::Value(Value::undefined()))
 }
 
@@ -770,18 +772,18 @@ pub fn decode_data_view_value(kind: DataViewElement, bytes: &[u8]) -> Value {
     }
 }
 
-pub fn encode_data_view_value(
+fn encode_data_view_value(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     kind: DataViewElement,
     value: Value,
-) -> Result<Vec<u8>, InterpError> {
+) -> Result<[u8; 8], InterpError> {
     if kind.is_bigint() {
         let numeric = coerce_typed_array_element(interp, module, TypedArrayKind::BigInt64, value)?;
         let ValueData::BigInt(bigint) = numeric.data() else {
             unreachable!("BigInt element conversion yielded a non-BigInt")
         };
-        return Ok(bigint.low_u64().to_le_bytes().to_vec());
+        return Ok(bigint.low_u64().to_le_bytes());
     }
     let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
     let number = crate::interp::to_number_of_primitive(&primitive)?;
@@ -790,69 +792,14 @@ pub fn encode_data_view_value(
         ValueData::Number(value) => *value,
         _ => unreachable!("ToNumber yielded a non-Number"),
     };
-    Ok(match kind {
-        DataViewElement::Int8 | DataViewElement::Uint8 => vec![to_uint_n(number, 8) as u8],
-        DataViewElement::Int16 | DataViewElement::Uint16 => {
-            (to_uint_n(number, 16) as u16).to_le_bytes().to_vec()
-        }
-        DataViewElement::Int32 | DataViewElement::Uint32 => {
-            (to_uint_n(number, 32) as u32).to_le_bytes().to_vec()
-        }
-        DataViewElement::Float16 => encode_float16(number).to_le_bytes().to_vec(),
-        DataViewElement::Float32 => (number as f32).to_le_bytes().to_vec(),
-        DataViewElement::Float64 => number.to_le_bytes().to_vec(),
+    let word = match kind {
+        DataViewElement::Int8 | DataViewElement::Uint8
+        | DataViewElement::Int16 | DataViewElement::Uint16
+        | DataViewElement::Int32 | DataViewElement::Uint32 => u64::from(number_word(number)),
+        DataViewElement::Float16 => u64::from(encode_float16(number)),
+        DataViewElement::Float32 => u64::from((number as f32).to_bits()),
+        DataViewElement::Float64 => number.to_bits(),
         DataViewElement::BigInt64 | DataViewElement::BigUint64 => unreachable!(),
-    })
-}
-
-pub fn to_uint_n(number: f64, bits: u32) -> u64 {
-    if !number.is_finite() || number == 0.0 {
-        return 0;
-    }
-    let modulo = (1u64 << bits) as f64;
-    number.trunc().rem_euclid(modulo) as u64
-}
-
-pub fn decode_float16(bits: u16) -> f64 {
-    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
-    let exponent = (bits >> 10) & 0x1f;
-    let fraction = bits & 0x03ff;
-    match exponent {
-        0 if fraction == 0 => sign * 0.0,
-        0 => sign * (fraction as f64) * 2f64.powi(-24),
-        0x1f if fraction == 0 => sign * f64::INFINITY,
-        0x1f => f64::NAN,
-        _ => sign * (1.0 + fraction as f64 / 1024.0) * 2f64.powi(exponent as i32 - 15),
-    }
-}
-
-pub fn encode_float16(number: f64) -> u16 {
-    let sign = if number.is_sign_negative() { 0x8000 } else { 0 };
-    let value = number.abs();
-    if value.is_nan() {
-        return sign | 0x7e00;
-    }
-    if value.is_infinite() {
-        return sign | 0x7c00;
-    }
-    if value == 0.0 {
-        return sign;
-    }
-    if value < 2f64.powi(-14) {
-        let fraction = (value * 2f64.powi(24)).round_ties_even() as u16;
-        return sign | fraction.min(0x0400);
-    }
-    let mut exponent = value.log2().floor() as i32;
-    if exponent > 15 {
-        return sign | 0x7c00;
-    }
-    let mut fraction = ((value / 2f64.powi(exponent) - 1.0) * 1024.0).round_ties_even() as u16;
-    if fraction == 0x0400 {
-        fraction = 0;
-        exponent += 1;
-        if exponent > 15 {
-            return sign | 0x7c00;
-        }
-    }
-    sign | (((exponent + 15) as u16) << 10) | fraction
+    };
+    Ok(word.to_le_bytes())
 }

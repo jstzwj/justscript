@@ -25,6 +25,7 @@ pub fn create_proxy(target: Value, handler: Value) -> Result<Value, InterpError>
     if let Some(target_function) = target.as_function() {
         let mut proxy_function = target_function.clone();
         proxy_function.object = object;
+        proxy_function.is_html_dda = false;
         Ok(Value::function(proxy_function))
     } else {
         Ok(Value::object(object))
@@ -53,6 +54,8 @@ pub fn proxy_revocable(interp: &Interpreter, args: &[Value]) -> Result<NativeRes
     let mut revoke = JsFunction::new_with_length("", 0, 0, 0);
     revoke.native = Some(id::PROXY_REVOKE);
     revoke.bound_object = Some(proxy_object);
+    revoke.is_constructor = false;
+    revoke.object.borrow_mut().proto = interp.function_prototype();
     revoke
         .object
         .borrow_mut()

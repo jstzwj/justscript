@@ -175,26 +175,67 @@ fn weak_map_entry_dropped_when_key_dead() {
     {
         let key = ObjectData::new_handle();
         let val = ObjectData::new_handle();
-        map.borrow_mut().set_collection(Some(CollectionData::WeakMap(vec![Some((
-            Value::object(key),
-            Value::object(val),
-        ))])));
+        let mut entries = crate::object::WeakEntries::default();
+        entries.insert(Value::object(key), Value::object(val));
+        map.borrow_mut().set_collection(Some(CollectionData::WeakMap(entries)));
         crate::gc::heap::register_weak_container(map.header_ptr());
     }
     let before = GcHeap::allocation_count();
     push_root(Value::object(map.clone()));
     gc();
-    // mark 先于弱清理:本轮 value 已被标记(key 死亡信息 mark 时还未知),
-    // 故只回收 key;条目本身已被删除(spec:value 至少存活到本轮末)。
-    assert_eq!(GcHeap::allocation_count(), before - 1);
-    gc();
-    // value 随条目删除失去可达性,下一轮回收。
+    // The unmarked key cannot keep its value alive, even for one cycle.
     assert_eq!(GcHeap::allocation_count(), before - 2);
     match map.borrow().collection().as_ref() {
-        Some(CollectionData::WeakMap(entries)) => assert!(entries.iter().all(|e| e.is_none())),
+        Some(CollectionData::WeakMap(entries)) => assert!(entries.is_empty()),
         other => panic!("unexpected collection: {other:?}"),
     }
     pop_root();
+}
+
+fn rooted_weak_map(pairs: &[(Value, Value)]) -> crate::object::JsObject {
+    let map = ObjectData::new_handle();
+    let mut entries = crate::object::WeakEntries::default();
+    for (key, value) in pairs {
+        entries.insert(key.clone(), value.clone());
+    }
+    map.borrow_mut().set_collection(Some(CollectionData::WeakMap(entries)));
+    crate::gc::heap::register_weak_container(map.header_ptr());
+    push_root(Value::object(map.clone()));
+    map
+}
+
+#[test]
+fn weak_map_cycle_does_not_resurrect_its_own_keys() {
+    let before = GcHeap::allocation_count();
+    let first = Value::object(ObjectData::new_handle());
+    let second = Value::object(ObjectData::new_handle());
+    let map = rooted_weak_map(&[(first.clone(), second.clone()), (second, first)]);
+    gc();
+    assert_eq!(GcHeap::allocation_count(), before + 1);
+    assert!(matches!(
+        map.borrow().collection(),
+        Some(CollectionData::WeakMap(entries)) if entries.is_empty()
+    ));
+    pop_root();
+}
+
+#[test]
+fn weak_maps_reach_a_fixed_point_across_shared_keys() {
+    let before = GcHeap::allocation_count();
+    let key = || Value::object(ObjectData::new_handle());
+    let (head, shared, left, right, tail) = (key(), key(), key(), key(), key());
+    push_root(head.clone());
+    rooted_weak_map(&[(head, shared.clone())]);
+    rooted_weak_map(&[(shared.clone(), left)]);
+    rooted_weak_map(&[(shared, right.clone())]);
+    rooted_weak_map(&[(right, tail)]);
+    gc();
+    assert_eq!(GcHeap::allocation_count(), before + 9);
+    for _ in 0..5 {
+        pop_root();
+    }
+    gc();
+    assert_eq!(GcHeap::allocation_count(), before);
 }
 
 /// WeakSet 元素死亡后条目被移除。
@@ -203,15 +244,15 @@ fn weak_set_entry_dropped_when_element_dead() {
     let set = ObjectData::new_handle();
     {
         let element = ObjectData::new_handle();
-        set.borrow_mut().set_collection(Some(CollectionData::WeakSet(vec![Some(Value::object(
-            element,
-        ))])));
+        let mut entries = crate::object::WeakEntries::default();
+        entries.insert(Value::object(element), ());
+        set.borrow_mut().set_collection(Some(CollectionData::WeakSet(entries)));
         crate::gc::heap::register_weak_container(set.header_ptr());
     }
     push_root(Value::object(set.clone()));
     gc();
     match set.borrow().collection().as_ref() {
-        Some(CollectionData::WeakSet(entries)) => assert!(entries.iter().all(|e| e.is_none())),
+        Some(CollectionData::WeakSet(entries)) => assert!(entries.is_empty()),
         other => panic!("unexpected collection: {other:?}"),
     }
     pop_root();
@@ -565,4 +606,29 @@ fn old_bytes_returns_to_zero_after_old_generation_dies() {
         0,
         "全部对象回收后堆必须为空(初始即 0,单测独享线程堆)"
     );
+}
+
+#[test]
+fn collection_restarts_from_roots_after_an_interrupted_trace() {
+    let root = ObjectData::new_handle();
+    let child = ObjectData::new_handle();
+    root.borrow_mut().proto = Some(Value::object(child.clone()));
+    crate::gc::root::push_root(Value::object(root.clone()));
+    // EXTRA_ROOT_TRACERS run after the ordinary roots are marked and
+    // before their children have been traced. The partial mark of root
+    // must not cause its child to be skipped by the next marking pass.
+    let once = std::cell::Cell::new(true);
+    crate::gc::heap::add_extra_root_tracer(move |_| {
+        if once.replace(false) {
+            panic!("simulated host tracer failure");
+        }
+    });
+    assert!(std::panic::catch_unwind(gc).is_err());
+    let before = GcHeap::allocation_count();
+    gc_minor();
+    assert_eq!(GcHeap::allocation_count(), before);
+    assert!(root.borrow().proto.is_some());
+    assert!(child.borrow().properties.is_empty());
+    crate::gc::root::pop_root();
+    gc();
 }

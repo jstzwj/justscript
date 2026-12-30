@@ -232,3 +232,79 @@ assert.compareArray(writes, [7]);
 "#,
     ));
 }
+
+#[test]
+fn dense_fill_rechecks_resize_descriptors_and_prototype_after_coercion() {
+    assert!(pass(r#"
+let a = new Array(2048);
+let start = { valueOf() {
+    a.length = 10;
+    Object.defineProperty(a, 99, { value: 3, writable: false });
+    return 20;
+} };
+assert.throws(TypeError, () => a.fill(7, start));
+assert.sameValue(a[98], 7);
+assert.sameValue(a[99], 3);
+assert.sameValue(a.length, 100);
+let b = new Array(256), hits = 0;
+let proto = Object.create(Array.prototype);
+Object.defineProperty(proto, 113, { set(v) { hits += v } });
+Object.setPrototypeOf(b, proto);
+assert.sameValue(b.fill(42), b);
+assert.sameValue(hits, 42);
+assert.sameValue(Object.hasOwn(b, 113), false);
+assert.sameValue(b[112], 42);
+assert.sameValue(b[114], 42);
+let c = new Array(32);
+Object.defineProperty(c, "length", { writable: false });
+c.fill(1, 10, 15);
+assert.sameValue(c[14], 1);
+assert.sameValue(9 in c, false);
+assert.sameValue(15 in c, false);
+assert.sameValue(c.length, 32);
+"#));
+}
+
+#[test]
+fn bulk_array_writes_keep_gc_roots_and_observable_push_pop_order() {
+    assert!(pass(r#"
+let a = new Array(1500);
+$262.gc();
+a.fill({x: 42}, 25, 1400);
+$262.gc();
+assert.sameValue(a[25], a[1399]);
+assert.sameValue(a[979].x, 42);
+assert.sameValue(24 in a, false);
+assert.sameValue(1400 in a, false);
+let b = [1, 2], proto = Object.create(Array.prototype);
+let log = '';
+Object.defineProperty(proto, 2, {
+    set(x){ log += 's' + x },
+    get(){ log += 'g'; return 7 }
+});
+Object.setPrototypeOf(b, proto);
+assert.sameValue(b.push(3,4), 4);
+assert.sameValue(b.pop(), 4);
+assert.sameValue(b.pop(), 7);
+assert.sameValue(log, 's3g');
+assert.sameValue(b.length, 2);
+let c = [1,2,3];
+Object.defineProperty(c, 'length', { writable: false });
+assert.throws(TypeError, () => c.pop());
+assert.sameValue(c.length, 3);
+assert.sameValue(2 in c, false);
+assert.throws(TypeError, () => c.push(9));
+"#));
+}
+
+#[test]
+fn dense_array_literals_can_exceed_the_register_and_constant_index_width() {
+    let elements = (0..65_537).map(|i| format!("[{i}]")).collect::<Vec<_>>().join(",");
+    let source = format!(
+        "const a=[{elements}]; assert.sameValue(a.length,65537);
+         assert.sameValue(a[0][0],0); assert.sameValue(a[65536][0],65536);
+         let total=0; for (let i=65533;i<a.length;i++) total+=a[i][0];
+         assert.sameValue(total,262138);"
+    );
+    assert!(pass(&source));
+}

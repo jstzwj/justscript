@@ -2,6 +2,8 @@
 //! 存取/clamp）、`ArrayBufferData`、`DataViewData`。阶段 4 从原 object/mod.rs 机械搬出。
 
 use super::*;
+use crate::numeric::{decode_float16, encode_float16, number_word};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypedArrayKind {
     Int8,
@@ -11,6 +13,7 @@ pub enum TypedArrayKind {
     Uint16,
     Int32,
     Uint32,
+    Float16,
     Float32,
     Float64,
     BigInt64,
@@ -21,7 +24,7 @@ impl TypedArrayKind {
     pub fn bytes_per_element(self) -> usize {
         match self {
             TypedArrayKind::Int8 | TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => 1,
-            TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
+            TypedArrayKind::Int16 | TypedArrayKind::Uint16 | TypedArrayKind::Float16 => 2,
             TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
             TypedArrayKind::Float64 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 8,
         }
@@ -36,6 +39,7 @@ impl TypedArrayKind {
             TypedArrayKind::Uint16 => "Uint16Array",
             TypedArrayKind::Int32 => "Int32Array",
             TypedArrayKind::Uint32 => "Uint32Array",
+            TypedArrayKind::Float16 => "Float16Array",
             TypedArrayKind::Float32 => "Float32Array",
             TypedArrayKind::Float64 => "Float64Array",
             TypedArrayKind::BigInt64 => "BigInt64Array",
@@ -69,8 +73,6 @@ pub struct ArrayBufferData {
     /// `bytes.len()` so every view observes resize atomically.
     pub max_byte_length: Option<usize>,
 }
-
-pub type ArrayBufferStore = Rc<RefCell<ArrayBufferData>>;
 
 /// Non-reflectable DataView slots. An omitted constructor byteLength creates a
 /// length-tracking view over a resizable/growable backing store.
@@ -112,11 +114,22 @@ pub struct TypedArrayData {
 }
 
 impl TypedArrayData {
+    /// IsTypedArrayFixedLength. Even an explicitly sized view on a
+    /// resizable ArrayBuffer can lose and regain indexed properties.
+    pub fn is_fixed_length(&self) -> bool {
+        let storage = self.storage.borrow();
+        storage.max_byte_length.is_none() || (storage.shared && self.fixed_length.is_some())
+    }
+
+
     /// Current element length, or `None` when the buffer is detached or this
     /// view is out of bounds. A fixed-length view can become valid again after
     /// its resizable buffer grows back into range.
     pub fn current_length(&self) -> Option<usize> {
-        let storage = self.storage.borrow();
+        self.length_in(&self.storage.borrow())
+    }
+
+    fn length_in(&self, storage: &ArrayBufferData) -> Option<usize> {
         if storage.detached || self.byte_offset > storage.bytes.len() {
             return None;
         }
@@ -135,8 +148,12 @@ impl TypedArrayData {
             .checked_mul(self.kind.bytes_per_element())
     }
 
-    fn byte_range(&self, index: usize) -> Option<std::ops::Range<usize>> {
-        if index >= self.current_length()? {
+    fn byte_range(
+        &self,
+        storage: &ArrayBufferData,
+        index: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        if index >= self.length_in(storage)? {
             return None;
         }
         let size = self.kind.bytes_per_element();
@@ -145,13 +162,31 @@ impl TypedArrayData {
     }
 
     pub fn get(&self, index: usize) -> Option<Value> {
-        let range = self.byte_range(index)?;
         let storage = self.storage.borrow();
-        if storage.detached || range.end > storage.bytes.len() {
+        let range = self.byte_range(&storage, index)?;
+        Some(self.decode(&storage.bytes[range]))
+    }
+
+    /// Numeric conversion is finished by the caller before the critical section.
+    /// `old` contains exactly the low bits of the selected element.
+    pub fn atomic_update(&self, index: usize, update: impl FnOnce(u64) -> u64) -> Option<Value> {
+        let mut storage = self.storage.borrow_mut();
+        if storage.immutable {
             return None;
         }
-        let b = &storage.bytes[range];
-        Some(match self.kind {
+        let range = self.byte_range(&storage, index)?;
+        let bytes = &mut storage.bytes[range];
+        let size = bytes.len();
+        let mut old = [0; 8];
+        old[..size].copy_from_slice(bytes);
+        let new = update(u64::from_le_bytes(old));
+        bytes.copy_from_slice(&new.to_le_bytes()[..size]);
+        drop(storage);
+        Some(self.decode(&old))
+    }
+
+    fn decode(&self, b: &[u8]) -> Value {
+        match self.kind {
             TypedArrayKind::Int8 => Value::integer(i8::from_le_bytes([b[0]]) as i32),
             TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => Value::integer(b[0] as i32),
             TypedArrayKind::Int16 => Value::integer(i16::from_le_bytes([b[0], b[1]]) as i32),
@@ -159,6 +194,9 @@ impl TypedArrayData {
             TypedArrayKind::Int32 => Value::integer(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
             TypedArrayKind::Uint32 => {
                 Value::number(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+            }
+            TypedArrayKind::Float16 => {
+                Value::number(decode_float16(u16::from_le_bytes([b[0], b[1]])))
             }
             TypedArrayKind::Float32 => {
                 Value::number(f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
@@ -172,36 +210,32 @@ impl TypedArrayData {
             TypedArrayKind::BigUint64 => Value::bigint(crate::value::JsBigInt(
                 u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]).to_string(),
             )),
-        })
+        }
     }
 
     pub fn set_number(&self, index: usize, number: f64) -> bool {
-        let Some(range) = self.byte_range(index) else {
+        let mut storage = self.storage.borrow_mut();
+        let Some(range) = self.byte_range(&storage, index) else {
             return false;
         };
-        let mut storage = self.storage.borrow_mut();
-        if storage.detached || storage.immutable || range.end > storage.bytes.len() {
+        if storage.immutable {
             return false;
         }
-        let bytes: Vec<u8> = match self.kind {
-            TypedArrayKind::Int8 => vec![(number.trunc() as i128).rem_euclid(1 << 8) as u8],
-            TypedArrayKind::Uint8 => vec![(number.trunc() as i128).rem_euclid(1 << 8) as u8],
-            TypedArrayKind::Uint8Clamped => vec![clamp_uint8(number)],
+        let dst = &mut storage.bytes[range];
+        match self.kind {
+            TypedArrayKind::Int8 | TypedArrayKind::Uint8 => dst[0] = number_word(number) as u8,
+            TypedArrayKind::Uint8Clamped => dst[0] = clamp_uint8(number),
             TypedArrayKind::Int16 | TypedArrayKind::Uint16 => {
-                ((number.trunc() as i128).rem_euclid(1 << 16) as u16)
-                    .to_le_bytes()
-                    .to_vec()
+                dst.copy_from_slice(&(number_word(number) as u16).to_le_bytes())
             }
             TypedArrayKind::Int32 | TypedArrayKind::Uint32 => {
-                ((number.trunc() as i128).rem_euclid(1i128 << 32) as u32)
-                    .to_le_bytes()
-                    .to_vec()
+                dst.copy_from_slice(&number_word(number).to_le_bytes())
             }
-            TypedArrayKind::Float32 => (number as f32).to_le_bytes().to_vec(),
-            TypedArrayKind::Float64 => number.to_le_bytes().to_vec(),
+            TypedArrayKind::Float16 => dst.copy_from_slice(&encode_float16(number).to_le_bytes()),
+            TypedArrayKind::Float32 => dst.copy_from_slice(&(number as f32).to_le_bytes()),
+            TypedArrayKind::Float64 => dst.copy_from_slice(&number.to_le_bytes()),
             TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => return false,
-        };
-        storage.bytes[range].copy_from_slice(&bytes);
+        }
         true
     }
 
@@ -209,11 +243,11 @@ impl TypedArrayData {
         if !self.kind.is_bigint() {
             return false;
         }
-        let Some(range) = self.byte_range(index) else {
+        let mut storage = self.storage.borrow_mut();
+        let Some(range) = self.byte_range(&storage, index) else {
             return false;
         };
-        let mut storage = self.storage.borrow_mut();
-        if storage.detached || storage.immutable || range.end > storage.bytes.len() {
+        if storage.immutable {
             return false;
         }
         storage.bytes[range].copy_from_slice(&value.low_u64().to_le_bytes());

@@ -1,6 +1,6 @@
-//! Acyclic whole-function compilation. SSA values are indices into an
-//! invocation-local array. A new result gets its own slot, so moves,
-//! parameters, branch joins and inline returns need no JS value copies.
+//! Acyclic whole-function compilation with single-word SSA values.
+mod word;
+use word::{Spills, MISS, UNDEFINED};
 mod emit;
 mod inputs;
 use super::*;
@@ -12,12 +12,16 @@ use std::ffi::c_void;
 const LIMIT: usize = 80;
 const PARAMS: usize = 6;
 const FIRST: usize = 2 + PARAMS;
-type Bank = [Value; LIMIT + FIRST];
+// input words and optional closed-expression outputs
+const OUTPUTS: usize = 12;
+type Bank = [u64; FIRST + OUTPUTS];
 
 #[derive(Clone, Copy)]
 pub struct Site {
     pub ins: Instruction,
     pub target: Option<usize>,
+    /// A two-target guard returns a Boolean selecting the inlined body.
+    pub alternate: Option<usize>,
     pub intrinsic: bool,
 }
 
@@ -34,46 +38,49 @@ pub trait Host {
     ) -> Option<Value>;
 }
 
-type Helper = unsafe extern "C" fn(*mut c_void, *mut Bank, u32, u32, u32, u32) -> u32;
+type Helper = unsafe extern "C" fn(*mut c_void, u32, u64, u64, u64) -> u64;
 type Entry = unsafe extern "C" fn(*mut Bank, *mut c_void, Helper) -> u32;
 struct Context<'a, H> {
     sites: &'a [Site],
     host: &'a mut H,
+    spills: &'a mut Spills,
 }
-
-unsafe extern "C" fn helper<H: Host>(
-    ctx: *mut c_void,
-    bank: *mut Bank,
-    id: u32,
-    x: u32,
-    y: u32,
-    z: u32,
-) -> u32 {
-    // SAFETY: run supplies both live pointers and the matching monomorphized
-    // callback. No bank or host reference is retained after this call.
+unsafe extern "C" fn helper<H: Host>(ctx: *mut c_void, id: u32, x: u64, y: u64, z: u64) -> u64 {
+    // SAFETY: invoke keeps the host and spills live for the synchronous call.
     let ctx = unsafe { &mut *ctx.cast::<Context<'_, H>>() };
-    let bank = unsafe { &mut *bank };
-    let id = id as usize;
-    let site = &ctx.sites[id];
-    let a = &bank[x as usize];
+    let site = &ctx.sites[id as usize];
+    let a = ctx.spills.unpack(x);
+    let undefined = Value::undefined();
+    // Most loads have a single input. The unused operands are emitted as
+    // undefined, so they need no decoding or spill access.
     let result = match site.ins.op {
-        Opcode::JumpIfFalse | Opcode::JumpIfTrue => return u32::from(a.to_boolean()),
-        Opcode::JumpIfNullish => return u32::from(a.is_nullish()),
+        Opcode::JumpIfFalse | Opcode::JumpIfTrue => return u64::from(a.to_boolean()),
         Opcode::Not => Value::boolean(!a.to_boolean()),
-        _ => match ctx
-            .host
-            .operation(site, id, a, &bank[y as usize], &bank[z as usize])
-        {
+        Opcode::GetNamedProp | Opcode::GetGlobal | Opcode::LdaConst
+        | Opcode::LdaUpvalue | Opcode::StaUpvalue | Opcode::Typeof => {
+            let Some(v) = ctx.host.operation(site,id as usize,&a,&undefined,&undefined) else {
+                return MISS;
+            };
+            v
+        }
+        _ => match ctx.host.operation(
+            site,
+            id as usize,
+            &a,
+            &ctx.spills.unpack(y),
+            &ctx.spills.unpack(z),
+        ) {
             Some(v) => v,
-            None => return 0,
+            None => return MISS,
         },
     };
-    bank[FIRST + id] = result;
-    1
+    ctx.spills.pack(&result)
 }
 
 pub struct Kernel {
     sites: Vec<Site>,
+    params: usize,
+    uses_this: bool,
     entry: Entry,
     _memory: ExecutableMemory,
 }
@@ -89,42 +96,44 @@ impl Kernel {
         self.sites.len()
     }
     pub fn run<H: Host>(&self, host: &mut H, this: &Value, args: &[Value]) -> Option<Completed> {
-        let mut bank: Bank = std::array::from_fn(|_| Value::undefined());
-        bank[1] = this.clone();
-        for (dst, arg) in bank[2..FIRST].iter_mut().zip(args) {
-            *dst = arg.clone();
+        let mut bank = [UNDEFINED; FIRST + OUTPUTS];
+        let mut spills = Spills::new();
+        if self.uses_this {
+            bank[1] = spills.pack(this);
         }
-        let word = self.invoke(host, &mut bank);
+        for (dst, arg) in bank[2..2 + self.params].iter_mut().zip(args) {
+            *dst = spills.pack(arg);
+        }
+        let word = self.invoke(host, &mut bank, &mut spills);
         if word == 0 {
             return None;
         }
         Some(Completed {
-            result: bank[(word & 255) as usize].clone(),
-            pc: ((word >> 8) & 255) as usize,
+            result: spills.unpack(bank[0]),
+            pc: (word & 0xffff) as usize,
             steps: u64::from(word >> 16),
         })
     }
-
-    fn invoke<H: Host>(&self, host: &mut H, bank: &mut Bank) -> u32 {
+    #[inline]
+    fn invoke<H: Host>(&self, host: &mut H, bank: &mut Bank, spills: &mut Spills) -> u32 {
         let mut ctx = Context {
             sites: &self.sites,
             host,
+            spills,
         };
-        // SAFETY: the code is owned by self and uses the verified host ABI.
-        // Each SSA index is either an input, zero (undefined), or FIRST+id
-        // for a statically bounded site. Only numeric slots are written by
-        // machine code. Rust handles all references and other variants.
+        // SAFETY: all input loads and the bounded output stores use fixed
+        // offsets within bank. A miss leaves no observable VM writes.
         unsafe { (self.entry)(bank, (&mut ctx as *mut Context<'_, H>).cast(), helper::<H>) }
     }
 }
 
 // Reachability and lexical initialization are checked before generating
-// code. Inline targets are suggestions from monomorphic call feedback.
+// code. Inline targets are suggestions from bounded call feedback.
 // A live function identity check dominates every inlined body.
 struct Body<'a> {
     func: &'a BytecodeFunction,
     ids: Vec<Option<usize>>,
-    children: Vec<(usize, Body<'a>)>,
+    children: Vec<(usize, Body<'a>, Option<Body<'a>>)>,
 }
 impl<'a> Body<'a> {
     fn plan(
@@ -132,7 +141,7 @@ impl<'a> Body<'a> {
         index: usize,
         nested: bool,
         sites: &mut Vec<Site>,
-        lookup: &impl Fn(u32) -> Option<usize>,
+        lookup: &impl Fn(u32) -> Option<(usize, Option<usize>)>,
     ) -> Option<Self> {
         use Opcode::*;
         let f = module.functions.get(index.checked_sub(1)?)?;
@@ -203,6 +212,7 @@ impl<'a> Body<'a> {
                 ins,
                 intrinsic: false,
                 target: None,
+                alternate: None,
             });
             body.ids[pc] = Some(id);
             match ins.op {
@@ -248,13 +258,20 @@ impl<'a> Body<'a> {
                         reachable[pc + 1] = true;
                         continue;
                     }
-                    let target = lookup(pc as u32)?;
-                    if target == index {
+                    let (target, alternate) = lookup(pc as u32)?;
+                    if target == index || alternate == Some(index) {
                         return None;
                     }
+                    // Both arms share the instruction and spill limit. Only
+                    // the taken path contributes steps and logical calls.
                     let child = Body::plan(module, target, true, sites, lookup)?;
+                    let other = match alternate {
+                        Some(other) => Some(Body::plan(module, other, true, sites, lookup)?),
+                        None => None,
+                    };
                     sites[id].target = Some(target);
-                    body.children.push((pc, child));
+                    sites[id].alternate = alternate;
+                    body.children.push((pc, child, other));
                 }
                 LdaUndefined | LdaNull | LdaTrue | LdaFalse | LdaConst | Mov | GetGlobal
                 | GetNamedProp | GetProp | Neg | Pos | ToNumeric | Inc | Dec | Add | Sub | Mul
@@ -276,16 +293,28 @@ pub fn compile(
     index: usize,
     lookup: impl Fn(u32) -> Option<usize>,
 ) -> Result<Option<Kernel>, String> {
+    compile_with_feedback(module, index, |pc| Some((lookup(pc)?, None)))
+}
+
+pub fn compile_with_feedback(
+    module: &BytecodeModule,
+    index: usize,
+    lookup: impl Fn(u32) -> Option<(usize, Option<usize>)>,
+) -> Result<Option<Kernel>, String> {
     let mut sites = Vec::new();
     let Some(plan) = Body::plan(module, index, false, &mut sites, &lookup) else {
         return Ok(None);
     };
-    finish(&plan, sites).map(Some)
+    finish(&plan, sites, Some(module)).map(Some)
 }
 
-fn finish(plan: &Body<'_>, sites: Vec<Site>) -> Result<Kernel, String> {
+fn finish(
+    plan: &Body<'_>,
+    sites: Vec<Site>,
+    module: Option<&BytecodeModule>,
+) -> Result<Kernel, String> {
     let isa = isa::optimized_host().map_err(|e| e.to_string())?;
-    let ir = emit::lower(plan, isa.as_ref());
+    let ir = emit::lower(plan, isa.as_ref(), module);
     cranelift_codegen::verify_function(&ir, isa.as_ref()).map_err(|e| e.to_string())?;
     let mut memory = ExecutableMemory(Some(JITModule::new(JITBuilder::with_isa(
         isa,
@@ -304,6 +333,8 @@ fn finish(plan: &Body<'_>, sites: Vec<Site>) -> Result<Kernel, String> {
     // pointer with the host calling convention and returns one u32.
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(jit.get_finalized_function(id)) };
     Ok(Kernel {
+        params: plan.func.param_count as usize,
+        uses_this: plan.func.code.iter().any(|i| i.op == Opcode::LdaThis),
         sites,
         entry,
         _memory: memory,

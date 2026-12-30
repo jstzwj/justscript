@@ -251,3 +251,23 @@ fn jit_region_has_a_call_free_back_edge_and_preserves_the_slow_path() {
         assert!(slow);
     }
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn shared_verification_requires_the_exact_immutable_allocation() {
+    use js_codegen::jit::Verification;
+    use js_codegen::{JitCompiler, JitError};
+    use std::rc::Rc;
+    let jit = JitCompiler::for_host();
+    let mut verified = Verification::default();
+    let original = Rc::new(compile("function f(){return 1} f()"));
+    jit.compile_shared(&original, 0, &mut verified).unwrap();
+    jit.compile_shared(&original, 1, &mut verified).unwrap();
+    assert_eq!(Rc::strong_count(&original), 1);
+    let mut invalid = Rc::try_unwrap(original).unwrap();
+    invalid.main.code[0] = Instruction::a(Opcode::Jump, u16::MAX);
+    assert!(
+        matches!(jit.compile_shared(&Rc::new(invalid),1,&mut verified),
+        Err(JitError::Lowering(e)) if matches!(*e,LowerError::InvalidBytecode{..}))
+    );
+}

@@ -1,35 +1,24 @@
 //! Lower forward CFGs and embedded callees into a single native function.
-//! Immutable value slots make a speculative exit independent of the path.
+//! The SSA values carry raw f64 bits, small tags or opaque spill indices.
 //! An unsuccessful exit returns zero, leaving the ordinary entry intact.
-use super::{Body, FIRST};
+use super::{word, Body, FIRST};
 use cranelift_codegen::ir::{
     condcodes::{FloatCC, IntCC},
-    types::{F64, I32, I64, I8},
-    AbiParam, Block, Function, InstBuilder, MemFlags, SigRef, Signature, SourceLoc, Type,
-    UserFuncName, Value,
+    types::{F64, I32, I64},
+    AbiParam, Block, Function, InstBuilder, MemFlags, SigRef, Signature, SourceLoc, UserFuncName,
+    Value,
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use js_bytecode::BytecodeModule;
 use js_bytecode::{local::BindingKind, Opcode::*};
-use js_runtime::value::register as tag;
-
-// Same repr(u8) primitive ABI as ordinary register lowering.
-#[repr(C)]
-struct Variant<T>(u8, T);
-const _: () = {
-    assert!(std::mem::size_of::<js_runtime::value::Value>() == 16);
-    assert!(!std::mem::needs_drop::<js_runtime::value::Value>());
-    assert!(
-        std::mem::offset_of!(Variant<i32>, 1) == 4 && std::mem::offset_of!(Variant<f64>, 1) == 8
-    );
-};
 
 struct Graph<'a> {
     b: FunctionBuilder<'a>,
     next: u32,
     cost: Variable,
     miss: Block,
-    ptr: Type,
+    module: Option<&'a BytecodeModule>,
     bank: Value,
     host: Value,
     helper: Value,
@@ -38,13 +27,13 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
-    fn constant(&mut self, v: usize) -> Value {
-        self.b.ins().iconst(I32, v as i64)
+    fn constant(&mut self, v: u64) -> Value {
+        self.b.ins().iconst(I64, v as i64)
     }
     fn var(&mut self, init: Value) -> Variable {
         let var = Variable::from_u32(self.next);
         self.next += 1;
-        self.b.declare_var(var, I32);
+        self.b.declare_var(var, I64);
         self.b.def_var(var, init);
         var
     }
@@ -54,45 +43,120 @@ impl Graph<'_> {
         self.b.switch_to_block(ok);
     }
     fn call(&mut self, id: usize, x: Value, y: Value, z: Value) -> Value {
-        let id = self.constant(id);
-        let c =
-            self.b
-                .ins()
-                .call_indirect(self.sig, self.helper, &[self.host, self.bank, id, x, y, z]);
-        self.b.inst_results(c)[0]
-    }
-    fn number(&mut self, index: Value) -> Value {
-        let word = if self.ptr == I32 {
-            index
-        } else {
-            self.b.ins().uextend(self.ptr, index)
-        };
-        let off = self.b.ins().ishl_imm(word, 4);
-        let addr = self.b.ins().iadd(self.bank, off);
-        let kind = self.b.ins().load(I8, MemFlags::new(), addr, 0);
-        let int = self
+        let site = self.b.ins().iconst(I32, id as i64);
+        let c = self
             .b
             .ins()
-            .icmp_imm(IntCC::Equal, kind, i64::from(tag::INTEGER));
-        let a = self.b.create_block();
-        let b = self.b.create_block();
-        let join = self.b.create_block();
-        let result = self.b.append_block_param(join, F64);
-        self.b.ins().brif(int, a, &[], b, &[]);
-        self.b.switch_to_block(a);
-        let n = self.b.ins().load(I32, MemFlags::new(), addr, 4);
-        let f = self.b.ins().fcvt_from_sint(F64, n);
-        self.b.ins().jump(join, &[f]);
-        self.b.switch_to_block(b);
+            .call_indirect(self.sig, self.helper, &[self.host, site, x, y, z]);
+        let value = self.b.inst_results(c)[0];
         let valid = self
             .b
             .ins()
-            .icmp_imm(IntCC::Equal, kind, i64::from(tag::NUMBER));
+            .icmp_imm(IntCC::NotEqual, value, word::MISS as i64);
         self.guard(valid);
-        let f = self.b.ins().load(F64, MemFlags::new(), addr, 8);
-        self.b.ins().jump(join, &[f]);
+        value
+    }
+    fn truthy(&mut self, id: usize, bits: Value, negate: bool) -> Value {
+        // All immediate tags are NaNs. Only true overrides ordered != 0.
+        let immediate = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, bits, word::MISS as i64);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, I64);
+        self.b.ins().brif(immediate, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let n = self.b.ins().bitcast(F64, MemFlags::new(), bits);
+        let zero = self.b.ins().f64const(0.0);
+        let nonzero = self.b.ins().fcmp(FloatCC::OrderedNotEqual, n, zero);
+        let yes = self.b.ins().icmp_imm(IntCC::Equal, bits, word::TRUE as i64);
+        let test = self.b.ins().bor(nonzero, yes);
+        // Conditional jumps need a predicate. Logical negation writes a
+        // tagged Boolean, including on the host path for spilled inputs.
+        let test = if negate {
+            let falsy = self.constant(word::FALSE);
+            let truthy = self.constant(word::TRUE);
+            self.b.ins().select(test, falsy, truthy)
+        } else {
+            self.b.ins().uextend(I64, test)
+        };
+        self.b.ins().jump(join, &[test]);
+        self.b.switch_to_block(slow);
+        let test = self.call(id, bits, self.zero, self.zero);
+        self.b.ins().jump(join, &[test]);
         self.b.switch_to_block(join);
-        result
+        self.b.block_params(join)[0]
+    }
+    fn equal(&mut self, id: usize, x: Value, y: Value) -> Value {
+        // This fast case has the same semantics for both equality operators.
+        // Compare the decoded numbers, so NaN and either sign of zero have
+        // the ECMAScript result. Objects and integral doubles go to the host.
+        let raw_x = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, x, word::UNDEFINED as i64);
+        let raw_y = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, y, word::UNDEFINED as i64);
+        let raw = self.b.ins().band(raw_x, raw_y);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, I64);
+        self.b.ins().brif(raw, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let a = self.b.ins().bitcast(F64, MemFlags::new(), x);
+        let b = self.b.ins().bitcast(F64, MemFlags::new(), y);
+        let equal = self.b.ins().fcmp(FloatCC::Equal, a, b);
+        let yes = self.constant(word::TRUE);
+        let no = self.constant(word::FALSE);
+        let result = self.b.ins().select(equal, yes, no);
+        self.b.ins().jump(join, &[result]);
+        self.b.switch_to_block(slow);
+        let result = self.call(id, x, y, self.zero);
+        self.b.ins().jump(join, &[result]);
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+    fn check_number(&mut self, bits: Value) {
+        let ok = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, bits, word::UNDEFINED as i64);
+        self.guard(ok);
+    }
+    fn number(&mut self, bits: Value) -> Value {
+        let raw = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, bits, word::UNDEFINED as i64);
+        let plain = self.b.ins().bitcast(F64, MemFlags::new(), bits);
+        let tagged = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, F64);
+        self.b.ins().brif(raw, join, &[plain], tagged, &[]);
+        self.b.switch_to_block(tagged);
+        let tag = self.b.ins().ushr_imm(bits, 32);
+        let double = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, tag, (word::INTEGRAL_DOUBLE >> 32) as i64);
+        self.guard(double);
+        let i = self.b.ins().ireduce(I32, bits);
+        let v = self.b.ins().fcvt_from_sint(F64, i);
+        self.b.ins().jump(join, &[v]);
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+    fn pack(&mut self, v: Value) -> Value {
+        let bits = self.b.ins().bitcast(I64, MemFlags::new(), v);
+        // e.g. negating a positive NaN may produce a reserved payload.
+        // Replay the original operation instead of creating a fake handle.
+        self.check_number(bits);
+        bits
     }
     fn integer(&mut self, v: Value) -> Value {
         // ToInt32 wraps exact integral Numbers, including unsigned shifts
@@ -106,34 +170,6 @@ impl Graph<'_> {
         self.guard(ok);
         self.b.ins().ireduce(I32, i)
     }
-    fn store(&mut self, id: usize, v: Value, kind: u8, offset: i32) {
-        let base = ((FIRST + id) * 16) as i32;
-        let tag = self.b.ins().iconst(I8, kind as i64);
-        self.b
-            .ins()
-            .store(MemFlags::new(), v, self.bank, base + offset);
-        self.b.ins().store(MemFlags::new(), tag, self.bank, base);
-    }
-    fn store_number(&mut self, id: usize, v: Value) {
-        // Preserve negative zero and all non-integral results.
-        let i = self.b.ins().fcvt_to_sint_sat(I32, v);
-        let f = self.b.ins().fcvt_from_sint(F64, i);
-        let a = self.b.ins().bitcast(I64, MemFlags::new(), f);
-        let b = self.b.ins().bitcast(I64, MemFlags::new(), v);
-        let same = self.b.ins().icmp(IntCC::Equal, a, b);
-        let int = self.b.create_block();
-        let float = self.b.create_block();
-        let end = self.b.create_block();
-        self.b.ins().brif(same, int, &[], float, &[]);
-        self.b.switch_to_block(int);
-        self.store(id, i, tag::INTEGER, 4);
-        self.b.ins().jump(end, &[]);
-        self.b.switch_to_block(float);
-        self.store(id, v, tag::NUMBER, 8);
-        self.b.ins().jump(end, &[]);
-        self.b.switch_to_block(end);
-    }
-
     fn body(
         &mut self,
         plan: &Body<'_>,
@@ -170,7 +206,7 @@ impl Graph<'_> {
             let spent = self.b.ins().iadd_imm(steps, 1);
             self.b.def_var(self.cost, spent);
             let (a, b, c) = (i.a as usize, i.b as usize, i.c as usize);
-            let dst = self.constant(FIRST + id);
+
             let result = match i.op {
                 Return => {
                     let value = self.b.use_var(regs[a]);
@@ -178,8 +214,8 @@ impl Graph<'_> {
                         self.b.ins().jump(join, &[value]);
                     } else {
                         let word = self.b.ins().ishl_imm(spent, 16);
-                        let word = self.b.ins().bor_imm(word, (pc << 8) as i64);
-                        let word = self.b.ins().bor(word, value);
+                        let word = self.b.ins().bor_imm(word, pc as i64);
+                        self.b.ins().store(MemFlags::new(), value, self.bank, 0);
                         self.b.ins().return_(&[word]);
                     }
                     continue;
@@ -190,7 +226,14 @@ impl Graph<'_> {
                 }
                 JumpIfTrue | JumpIfFalse | JumpIfNullish => {
                     let v = self.b.use_var(regs[b]);
-                    let test = self.call(id, v, zero, zero);
+                    let test = if i.op == JumpIfNullish {
+                        let bits = self.b.ins().band_imm(v, -2);
+                        self.b
+                            .ins()
+                            .icmp_imm(IntCC::Equal, bits, word::UNDEFINED as i64)
+                    } else {
+                        self.truthy(id, v, false)
+                    };
                     let (yes, no) = if i.op == JumpIfFalse {
                         (pc + 1, a)
                     } else {
@@ -203,6 +246,13 @@ impl Graph<'_> {
                 LdaThis => this,
                 Mov => self.b.use_var(regs[b]),
                 LdaUndefined => zero,
+                LdaNull => self.constant(word::NULL),
+                LdaFalse => self.constant(word::FALSE),
+                LdaTrue => self.constant(word::TRUE),
+                LdaConst => match word::primitive(self.module.unwrap().constants.get(i.b)) {
+                    Some(bits) => self.constant(bits),
+                    None => self.call(id, zero, zero, zero),
+                },
                 StaLocal | InitLocal => {
                     let value = self.b.use_var(regs[b]);
                     self.b.def_var(locals[a], value);
@@ -218,26 +268,44 @@ impl Graph<'_> {
                     } else {
                         zero
                     };
-                    if !plan.children.iter().any(|(site, _)| *site == pc) {
+                    let Some((_, child, alternate)) =
+                        plan.children.iter().find(|(site, ..)| *site == pc)
+                    else {
                         let arg = self.b.use_var(regs[callee + 1]);
-                        let ok = self.call(id, target, receiver, arg);
-                        self.guard(ok);
+                        let dst = self.call(id, target, receiver, arg);
                         self.b.def_var(regs[a], dst);
                         self.b.ins().jump(block(pc + 1), &[]);
                         continue;
-                    }
-                    let ok = self.call(id, target, receiver, zero);
-                    self.guard(ok);
+                    };
+                    let arm = self.call(id, target, receiver, zero);
                     let args: Vec<_> = regs[callee + 1..callee + 1 + c]
                         .iter()
                         .map(|&r| self.b.use_var(r))
                         .collect();
-                    let child = &plan.children.iter().find(|(p, _)| *p == pc).unwrap().1;
                     let join = self.b.create_block();
-                    let output = self.b.append_block_param(join, I32);
+                    let output = self.b.append_block_param(join, I64);
+                    if let Some(other) = alternate {
+                        let first = self.b.create_block();
+                        let second = self.b.create_block();
+                        let take_second =
+                            self.b.ins().icmp_imm(IntCC::Equal, arm, word::TRUE as i64);
+                        self.b.ins().brif(take_second, second, &[], first, &[]);
+                        self.b.switch_to_block(second);
+                        self.body(other, receiver, &args, target, Some(join));
+                        self.b.switch_to_block(first);
+                    }
                     self.body(child, receiver, &args, target, Some(join));
                     self.b.switch_to_block(join);
                     output
+                }
+                Not => {
+                    let x = self.b.use_var(regs[b]);
+                    self.truthy(id, x, true)
+                }
+                Eq | StrictEq => {
+                    let x = self.b.use_var(regs[b]);
+                    let y = self.b.use_var(regs[c]);
+                    self.equal(id, x, y)
                 }
                 Neg | Pos | ToNumeric | Inc | Dec | Add | Sub | Mul | Div | BitAnd | BitOr
                 | BitXor | BitNot | Shl | Shr | Ushr | Lt | Le | Gt | Ge => {
@@ -258,7 +326,9 @@ impl Graph<'_> {
                                 _ => FloatCC::GreaterThanOrEqual,
                             };
                             let v = self.b.ins().fcmp(cc, x, y);
-                            self.store(id, v, tag::BOOLEAN, 1)
+                            let t = self.constant(word::TRUE);
+                            let f = self.constant(word::FALSE);
+                            self.b.ins().select(v, t, f)
                         }
                         BitAnd | BitOr | BitXor | BitNot | Shl | Shr | Ushr => {
                             let x = self.integer(x);
@@ -272,12 +342,12 @@ impl Graph<'_> {
                                 Shr => self.b.ins().sshr(x, y),
                                 _ => self.b.ins().ushr(x, y),
                             };
-                            if i.op == Ushr {
-                                let f = self.b.ins().fcvt_from_uint(F64, v);
-                                self.store_number(id, f)
+                            let f = if i.op == Ushr {
+                                self.b.ins().fcvt_from_uint(F64, v)
                             } else {
-                                self.store(id, v, tag::INTEGER, 4)
-                            }
+                                self.b.ins().fcvt_from_sint(F64, v)
+                            };
+                            self.b.ins().bitcast(I64, MemFlags::new(), f)
                         }
                         _ => {
                             let v = match i.op {
@@ -289,10 +359,9 @@ impl Graph<'_> {
                                 Div => self.b.ins().fdiv(x, y),
                                 _ => unreachable!(),
                             };
-                            self.store_number(id, v)
+                            self.pack(v)
                         }
                     }
-                    dst
                 }
                 _ => {
                     let (x, y, z) = match i.op {
@@ -304,19 +373,24 @@ impl Graph<'_> {
                         SetNamedProp | SetNamedPropStrict => {
                             (self.b.use_var(regs[a]), zero, self.b.use_var(regs[c]))
                         }
-                        Eq | StrictEq | GetProp => {
-                            (self.b.use_var(regs[b]), self.b.use_var(regs[c]), zero)
-                        }
+                        GetProp => (self.b.use_var(regs[b]), self.b.use_var(regs[c]), zero),
                         StaUpvalue => (self.b.use_var(regs[b]), zero, zero),
                         LdaUpvalue => (callee_value, zero, zero),
-                        GetNamedProp | Not | Typeof => (self.b.use_var(regs[b]), zero, zero),
+                        GetNamedProp | Typeof => (self.b.use_var(regs[b]), zero, zero),
                         _ => (zero, zero, zero),
                     };
-                    let ok = self.call(id, x, y, z);
-                    self.guard(ok);
-                    dst
+                    self.call(id, x, y, z)
                 }
             };
+            // Only argument kernels materialize their output registers.
+            if self.module.is_none() && i.op != LdaLocal {
+                self.b.ins().store(
+                    MemFlags::new(),
+                    result,
+                    self.bank,
+                    ((FIRST + id) * 8) as i32,
+                );
+            }
             if !matches!(
                 i.op,
                 StaUpvalue | SetProp | SetPropStrict | SetNamedProp | SetNamedPropStrict
@@ -328,7 +402,11 @@ impl Graph<'_> {
     }
 }
 
-pub(super) fn lower(plan: &Body<'_>, isa: &dyn TargetIsa) -> Function {
+pub(super) fn lower(
+    plan: &Body<'_>,
+    isa: &dyn TargetIsa,
+    module: Option<&BytecodeModule>,
+) -> Function {
     let ptr = isa.pointer_type();
     let mut signature = Signature::new(isa.default_call_conv());
     signature.params.extend([AbiParam::new(ptr); 3]);
@@ -343,32 +421,37 @@ pub(super) fn lower(plan: &Body<'_>, isa: &dyn TargetIsa) -> Function {
     let host = b.block_params(entry)[1];
     let helper = b.block_params(entry)[2];
     let mut signature = Signature::new(isa.default_call_conv());
-    signature.params.extend([AbiParam::new(ptr); 2]);
-    signature.params.extend([AbiParam::new(I32); 4]);
-    signature.returns.push(AbiParam::new(I32));
+    signature
+        .params
+        .extend([AbiParam::new(ptr), AbiParam::new(I32)]);
+    signature.params.extend([AbiParam::new(I64); 3]);
+    signature.returns.push(AbiParam::new(I64));
     let sig = b.import_signature(signature);
     let miss = b.create_block();
-    let zero = b.ins().iconst(I32, 0);
+    let zero = b.ins().iconst(I64, word::UNDEFINED as i64);
+    let nil = b.ins().iconst(I32, 0);
     let cost = Variable::from_u32(0);
     b.declare_var(cost, I32);
-    b.def_var(cost, zero);
+    b.def_var(cost, nil);
     let mut g = Graph {
         b,
         next: 1,
         cost,
         miss,
-        ptr,
+        module,
         bank,
         host,
         helper,
         sig,
         zero,
     };
-    let this = g.constant(1);
-    let args: Vec<_> = (2..FIRST).map(|i| g.constant(i)).collect();
+    let this = g.b.ins().load(I64, MemFlags::new(), bank, 8);
+    let args: Vec<_> = (2..2 + plan.func.param_count as usize)
+        .map(|i| g.b.ins().load(I64, MemFlags::new(), bank, (i * 8) as i32))
+        .collect();
     g.body(plan, this, &args, zero, None);
     g.b.switch_to_block(miss);
-    g.b.ins().return_(&[zero]);
+    g.b.ins().return_(&[nil]);
     g.b.seal_all_blocks();
     g.b.finalize();
     ir

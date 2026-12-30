@@ -457,17 +457,7 @@ pub(crate) fn emit_field_function_name(
     func: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
-    let expression = match expression {
-        Expr::Paren { expr, .. } => expr.as_ref(),
-        expression => expression,
-    };
-    let anonymous = match expression {
-        Expr::Function(function) => function.name.is_none(),
-        Expr::Arrow(_) => true,
-        Expr::Class(class) => class.name.is_none(),
-        _ => false,
-    };
-    if !anonymous {
+    if !is_anonymous_function_definition(expression) {
         return;
     }
     let name = match &member.key {
@@ -475,7 +465,8 @@ pub(crate) fn emit_field_function_name(
             name.clone()
         }
         js_syntax::ast::pat::PropKey::Private(name) => format!("#{name}"),
-        _ => return,
+        js_syntax::ast::pat::PropKey::Number(n) => js_runtime::value::number_to_string(*n),
+        js_syntax::ast::pat::PropKey::Computed(_) => return,
     };
     let name = ctx.constants.intern_str(name);
     // 原地命名：值在 r[freereg-1]。
@@ -551,6 +542,12 @@ pub(crate) fn emit_class_element_definition(
                 ClassMemberKind::Get => Opcode::DefineGetter,
                 ClassMemberKind::Set => Opcode::DefineSetter,
                 _ if method => Opcode::DefineMethod,
+                // The key was coerced exactly once at class definition.
+                // Use it to name only anonymous field initializers.
+                _ if computed_key.is_some() && matches!(&member.value,
+                    js_syntax::ast::expr::ClassMemberValue::Field(Some(expression))
+                    if is_anonymous_function_definition(expression)
+                ) => Opcode::DefineObjectPropertyComputed,
                 _ => Opcode::DefineDataProperty,
             },
             1, // a=obj=this
@@ -633,8 +630,12 @@ pub(crate) fn emit_class_value(
         func.free_to(class_reg + 1);
     }
     func.e0(Opcode::DeactivateClassPrivateEnvironment);
-    // 类值 = r_class_reg。
-    func.free_to(class_reg + 1);
+    // A class expression, including one with heritage, produces exactly
+    // one register. The temporary superclass slot is no longer needed.
+    if class_reg != base {
+        func.e2(Opcode::Mov, base, class_reg);
+    }
+    func.free_to(base + 1);
 }
 
 /// Compile one class static block as its own strict, method-like function.

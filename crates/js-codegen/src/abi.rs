@@ -1,21 +1,13 @@
-//! Native entry and helper ABI. Native code can access primitive
-//! register fields until the next callback. Cells and heap objects stay opaque.
+//! Native entry and helper ABI. Register and frame-local pointers are valid
+//! only until the next callback. Shared bindings and heap objects stay opaque.
 
-use js_runtime::value::{Value, ValueData};
+use js_runtime::value::{Cell, Value, ValueData};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-/// Guarded scalar inputs for a counted loop. The stop value is exclusive.
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LoopInputs {
-    pub start: i32,
-    pub stop: i32,
-    pub accumulator: f64,
-    pub operand: f64,
-}
+pub use js_bytecode::region::{LoopInputs, RegionInputs};
 
-/// Avoid clearing the JIT-only scalar snapshot on ordinary calls. Each
+/// Avoid clearing the scalar snapshot on ordinary calls. Each
 /// successful BeginRegion initializes the entire array before any CLIF load.
 #[repr(transparent)]
 #[derive(Debug)]
@@ -25,12 +17,6 @@ impl Default for RegionValues {
     fn default() -> Self {
         Self(std::mem::MaybeUninit::uninit())
     }
-}
-
-#[derive(Default)]
-pub struct RegionInputs {
-    pub bounds: LoopInputs,
-    pub values: [f64; crate::region::MAX_INPUTS],
 }
 
 #[repr(C)]
@@ -54,8 +40,15 @@ pub struct Scratch {
     pub element_adds: u64,
     pub field_adds: u64,
     pub elided_allocations: u64,
-    // JIT-only extension. No linked object references this tail.
+    // The snapshot is shared with v9 linked objects.
     pub(crate) region_values: RegionValues,
+    /// A lossy hint only. The host checks the live target at this exact PC.
+    pub hot_calls: u32,
+    /// Successful transfers from a combined receiver, lookup and call.
+    pub method_calls: u64,
+    // Keep the v7-v9 prefix intact. Compact call hosts can provide zero slots.
+    pub(crate) locals: *mut Cell,
+    pub(crate) local_count: u32,
 }
 
 pub const UNDEFINED: u32 = u32::MAX;
@@ -111,6 +104,11 @@ pub(crate) enum Request {
     LoadNamed,
     Trace,
     PrepareCall,
+    HotCall,
+    Indexed,
+    InlinePair,
+    BindPair,
+    Method,
 }
 
 pub type Helper = unsafe extern "C" fn(*mut c_void, *mut Scratch, u32, u32, u32) -> u32;
@@ -119,6 +117,31 @@ pub type Entry = unsafe extern "C" fn(*mut c_void, *mut Scratch, Helper) -> u32;
 /// An active VM frame. Implementations keep thrown values and fault details
 /// rooted on the host until the entry returns.
 pub trait Host {
+    /// Complete an already charged call without leaving the caller's
+    /// machine code. A miss must leave both the frame and budget intact.
+    fn try_hot_call(&mut self, _pc: u32, _remaining: &mut u64) -> Status {
+        Status::Call
+    }
+
+    /// The JIT supplies the verified operands so a hit does not need to
+    /// decode the original bytecode or load a constant pool entry.
+    fn try_receiver(&mut self, kind: u32, dst: usize, slot: usize) -> bool {
+        kind == 1 && self.try_load_local(dst, slot)
+    }
+    fn try_named(&mut self, pc: u32, _src: usize, _dst: usize) -> bool {
+        self.try_property(pc)
+    }
+    fn try_indexed(
+        &mut self,
+        pc: u32,
+        _base: usize,
+        _index: usize,
+        _reg: usize,
+        _store: bool,
+    ) -> bool {
+        self.try_property(pc)
+    }
+
     fn prepare_call(&mut self, _pc: u32, _len: u32) -> bool {
         false
     }
@@ -136,6 +159,12 @@ pub trait Host {
     /// until the next host callback. Callbacks may move the backing storage.
     fn registers(&mut self) -> &mut [Value];
 
+    /// An optional view of the current activation. Generated code may copy
+    /// live values only between disjoint registers and private inline cells.
+    fn frame_slots(&mut self) -> (&mut [Value], &mut [Cell]) {
+        (self.registers(), &mut [])
+    }
+
     /// Only initialized, inline bindings may bypass ordinary dispatch.
     /// A refused access must leave registers and bindings untouched.
     fn try_load_local(&mut self, _dst: usize, _slot: usize) -> bool {
@@ -152,7 +181,7 @@ pub trait Host {
         false
     }
 
-    /// Execute two loads, integer comparison and branch. None leaves
+    /// Execute two loads, an integer comparison or bitwise test and a branch. None leaves
     /// the frame untouched. A successful result says whether to jump.
     fn try_integer_branch(&mut self, _pc: u32) -> Option<bool> {
         None
@@ -163,6 +192,15 @@ pub trait Host {
     fn try_loop_step(&mut self, _pc: u32, _head: u32) -> Option<bool> {
         None
     }
+
+    /// The ordinary step is already reserved. A guarded batch can debit
+    /// additional complete iterations before entering the next body.
+    fn loop_step_with_budget(&mut self, pc: u32, head: u32, _remaining: &mut u64) -> Option<bool> {
+        self.try_loop_step(pc, head)
+    }
+
+    /// Optional batch after a successful integer header with a separate update.
+    fn fold_header(&mut self, _back: u32, _head: u32, _remaining: &mut u64) {}
 
     /// A non-empty, side-effect-free reduction ending at the charged Jump.
     fn loop_inputs(&mut self, _pc: u32) -> Option<LoopInputs> {
@@ -182,6 +220,13 @@ pub trait Host {
 
     fn end_region(&mut self, _id: u32, _stop: i32, _value: f64) -> bool {
         false
+    }
+
+    /// Select the live target once for two inlined numeric bodies.
+    /// The first flag selects the second arm. The second requests a GC
+    /// poll after native code publishes the return value.
+    fn try_inline_pair(&mut self, _pc: u32, _arms: [(u32, u32); 2]) -> Option<(bool, bool)> {
+        None
     }
 
     /// Guard the live callable against the body inlined by the compiler.
@@ -238,7 +283,9 @@ pub unsafe fn invoke<H: Host>(entry: Entry, host: &mut H, scratch: &mut Scratch)
     // its length against the verified function before any register access.
     let context = std::ptr::from_mut(host);
     // SAFETY: context is the live, exclusively borrowed host.
-    let regs = unsafe { (*context).registers() };
+    let (regs, locals) = unsafe { (*context).frame_slots() };
+    scratch.locals = locals.as_mut_ptr();
+    scratch.local_count = u32::try_from(locals.len()).unwrap_or(u32::MAX);
     scratch.register_count = u32::try_from(regs.len()).unwrap_or(u32::MAX);
     scratch.registers = regs.as_mut_ptr();
     // SAFETY: the caller guarantees a matching native entry. The two distinct
@@ -246,6 +293,8 @@ pub unsafe fn invoke<H: Host>(entry: Entry, host: &mut H, scratch: &mut Scratch)
     let status = unsafe { entry(context.cast(), scratch, helper::<H>) };
     scratch.registers = std::ptr::null_mut();
     scratch.register_count = 0;
+    scratch.locals = std::ptr::null_mut();
+    scratch.local_count = 0;
     match status {
         0 => Status::Ok,
         1 => Status::Throw,
@@ -282,7 +331,9 @@ unsafe extern "C" fn helper<H: Host>(
         if matches!(status, Status::Ok | Status::NonNumeric) {
             // Reentry may have relocated the frame or replaced its storage.
             // Never reuse a pointer derived before the host borrow.
-            let regs = host.registers();
+            let (regs, locals) = host.frame_slots();
+            s.locals = locals.as_mut_ptr();
+            s.local_count = u32::try_from(locals.len()).unwrap_or(u32::MAX);
             if regs.len() < s.register_count as usize {
                 return Status::Fault;
             }
@@ -291,6 +342,73 @@ unsafe extern "C" fn helper<H: Host>(
         status
     }));
     result.unwrap_or(Status::Fault) as u32
+}
+
+// The receiver load has been charged by the native block. Advance once
+// per following bytecode, including the call on a cold or missed target.
+#[inline]
+fn advance(s: &mut Scratch) -> bool {
+    s.pc += 1;
+    if s.remaining == 0 {
+        return false;
+    }
+    s.remaining -= 1;
+    true
+}
+
+// The low two bits select this/local/upvalue. The high half contains
+// the argument slot when present.
+pub(crate) const THROUGH_FIELD: u32 = 4;
+pub(crate) const LOCAL_ARG: u32 = 8;
+
+/// Load a receiver, optionally follow one field, then load the method
+/// before its argument. No borrow spans a getter or a call.
+fn method<H: Host>(host: &mut H, s: &mut Scratch, a: u32, b: u32) -> Status {
+    let base = (a & 0xffff) as usize;
+    if !host.try_receiver(b & 3, base, (a >> 16) as usize) {
+        let status = host.execute(s.pc, &mut s.remaining);
+        if status != Status::Ok {
+            return status;
+        }
+    }
+    let first = if b & THROUGH_FIELD != 0 {
+        base
+    } else {
+        base + 1
+    };
+    for dst in first..=base + 1 {
+        if !advance(s) {
+            return Status::Budget;
+        }
+        if !host.try_named(s.pc, base, dst) {
+            let status = host.execute(s.pc, &mut s.remaining);
+            if status != Status::Ok {
+                return status;
+            }
+        }
+    }
+    if b & LOCAL_ARG != 0 {
+        if !advance(s) {
+            return Status::Budget;
+        }
+        if !host.try_load_local(base + 2, (b >> 16) as usize) {
+            let status = host.execute(s.pc, &mut s.remaining);
+            if status != Status::Ok {
+                return status;
+            }
+        }
+    }
+    if !advance(s) {
+        return Status::Budget;
+    }
+    if s.hot_calls & 1u32.rotate_left(s.pc) == 0 {
+        return Status::Call;
+    }
+    let status = host.try_hot_call(s.pc, &mut s.remaining);
+    if matches!(status, Status::Ok | Status::Poll) {
+        s.method_calls += 1;
+    }
+    status
 }
 
 fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32) -> Status {
@@ -352,10 +470,11 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
         if s.remaining < 8 {
             return Status::NonNumeric;
         }
-        let Some(jump) = host.try_loop_step(s.pc, a) else {
+        let mut remaining = s.remaining - 8;
+        let Some(jump) = host.loop_step_with_budget(s.pc, a, &mut remaining) else {
             return Status::NonNumeric;
         };
-        s.remaining -= 8;
+        s.remaining = remaining;
         s.pc = a + 3;
         s.predicate = u32::from(jump);
         s.integer_branches += 1;
@@ -369,10 +488,16 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
             return Status::NonNumeric;
         };
         s.remaining -= 3;
+        if a != 0 && !jump {
+            host.fold_header(a - 1, s.pc, &mut s.remaining);
+        }
         s.pc += 3;
         s.predicate = u32::from(jump);
         s.integer_branches += 1;
         return Status::Ok;
+    }
+    if request == Request::HotCall as u32 {
+        return host.try_hot_call(s.pc, &mut s.remaining);
     }
     if request == Request::PrepareCall as u32 {
         // The first input load has already been charged.
@@ -437,6 +562,18 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
             Status::Fault
         };
     }
+    if request == Request::InlinePair as u32 {
+        let arms = [a, b].map(|v| (v >> 8, v & 255));
+        if s.remaining < u64::from(arms[0].1.max(arms[1].1)) {
+            return Status::NonNumeric;
+        }
+        let Some((second, poll)) = host.try_inline_pair(s.pc, arms) else {
+            return Status::NonNumeric;
+        };
+        s.remaining -= u64::from(arms[usize::from(second)].1);
+        s.predicate = u32::from(second) | (u32::from(poll) << 1);
+        return Status::Ok;
+    }
     if request == Request::InlineCall as u32 || request == Request::InlineImport as u32 {
         if s.remaining < u64::from(b) {
             return Status::NonNumeric;
@@ -464,8 +601,23 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
         s.pc += 3;
         return Status::Ok;
     }
+    if request == Request::Indexed as u32 {
+        if host.try_indexed(
+            s.pc,
+            (a & 0xffff) as usize,
+            (a >> 16) as usize,
+            (b & 0xffff) as usize,
+            b >> 16 != 0,
+        ) {
+            return Status::Ok;
+        }
+        return host.execute(s.pc, &mut s.remaining);
+    }
+    if request == Request::Method as u32 {
+        return method(host, s, a, b);
+    }
     if request == Request::LoadNamed as u32 {
-        if b == 0 || !host.try_load_local((a & 0xffff) as usize, (a >> 16) as usize) {
+        if !host.try_receiver(b & 0xffff, (a & 0xffff) as usize, (a >> 16) as usize) {
             let status = host.execute(s.pc, &mut s.remaining);
             if status != Status::Ok {
                 return status;
@@ -476,14 +628,26 @@ fn dispatch<H: Host>(host: &mut H, s: &mut Scratch, request: u32, a: u32, b: u32
             return Status::Budget;
         }
         s.remaining -= 1;
-        return if host.try_property(s.pc) {
+        return if host.try_named(s.pc, (a & 0xffff) as usize, (b >> 16) as usize) {
             Status::Ok
         } else {
             host.execute(s.pc, &mut s.remaining)
         };
     }
-    if request == Request::LoadPair as u32 {
-        // One callback, two separately charged bytecode operations.
+    if request == Request::LoadPair as u32 || request == Request::BindPair as u32 {
+        // The binding may throw. Charge each load only after the previous
+        // operation has succeeded, preserving the precise failing PC.
+        if request == Request::BindPair as u32 {
+            let status = host.execute(s.pc, &mut s.remaining);
+            if status != Status::Ok {
+                return status;
+            }
+            s.pc += 1;
+            if s.remaining == 0 {
+                return Status::Budget;
+            }
+            s.remaining -= 1;
+        }
         // Each operand packs a destination (low half) and local (high).
         let load = |host: &mut H, s: &mut Scratch, pair: u32| {
             if host.try_load_local((pair & 0xffff) as usize, (pair >> 16) as usize) {

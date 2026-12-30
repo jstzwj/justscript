@@ -177,3 +177,32 @@ fn finalization_registry_live_target_never_fires() {
          assert.sameValue(fired, false);"
     ));
 }
+
+#[test]
+fn weak_collection_identity_and_reentrant_insertion() {
+    assert!(pass(r#"
+        const map = new WeakMap(), set = new WeakSet();
+        const keys = [{}, {}, function(){}, function*(){}, (function*(){})(),
+                      Symbol("k"), Symbol("k"), new Proxy({}, {})];
+        for (let i = 0; i < keys.length; i++) {
+            map.set(keys[i], i);
+            set.add(keys[i]);
+        }
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            assert.sameValue(map.get(k), i);
+            assert.sameValue(map.delete(k), true);
+            assert.sameValue(map.delete(k), false);
+            assert.sameValue(set.has(k), true);
+            assert.sameValue(set.delete(k), true);
+            assert.sameValue(set.has(k), false);
+            assert.sameValue(map.getOrInsertComputed(k, key => {
+                map.set(key, 100);
+                return 200;
+            }), 200);
+            assert.sameValue(map.getOrInsert(k, 0), 200);
+        }
+        assert.throws(TypeError, () => map.set(Symbol.for("k"), 0));
+        assert.throws(TypeError, () => set.add(Symbol.for("k")));
+    "#));
+}

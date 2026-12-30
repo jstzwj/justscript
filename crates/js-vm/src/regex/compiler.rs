@@ -107,6 +107,9 @@ impl Compiler {
                     Insn::Split(l3, l1)
                 };
             }
+            // RepeatMatcher rejects an optional repetition which made no
+            // progress. In particular /()?/ must leave group 1 undefined.
+            Ast::Quest(body, _) if super::parser::is_always_zero_width(body) => {}
             Ast::Quest(body, greedy) => {
                 let split = self.emit(Insn::Split(0, 0));
                 let l1 = self.here();
@@ -155,6 +158,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<RegexProgram, String> {
         c.insns
     };
     Ok(RegexProgram {
+        filter: filter::Filter::new(&ast, &insns, num_groups),
         insns,
         ast,
         num_groups,
@@ -170,13 +174,16 @@ pub fn compile(pattern: &str, flags: &str) -> Result<RegexProgram, String> {
 /// Compile an ECMAScript UTF-16 pattern without conflating lone surrogates
 /// with valid Unicode scalar values used by the parser's internal tape.
 pub fn compile_js_string(pattern: &JsString, flags: &str) -> Result<RegexProgram, String> {
-    let mut source = String::new();
-    for &unit in pattern.code_units() {
-        if (0xd800..=0xdfff).contains(&unit) {
-            source.push_str(&format!("\\u{unit:04x}"));
-        } else {
-            source.push(char::from_u32(u32::from(unit)).expect("BMP scalar"));
+    // Keep literal surrogate units distinct from textual Unicode escapes.
+    // Only two adjacent raw units or two fixed-width escapes form a pair.
+    let mut source = String::with_capacity(pattern.len());
+    let units = pattern.code_units().iter().copied();
+    if flags.contains('u') || flags.contains('v') {
+        for scalar in char::decode_utf16(units) {
+            source.push(scalar.unwrap_or_else(|e| super::vm::code_unit_tape_char(e.unpaired_surrogate())));
         }
+    } else {
+        source.extend(units.map(super::vm::code_unit_tape_char));
     }
     compile(&source, flags)
 }

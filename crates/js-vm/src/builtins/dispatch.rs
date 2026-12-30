@@ -18,6 +18,13 @@ impl NativeFn for Builtin {
         new_target: Option<Value>,
     ) -> Result<NativeResult, InterpError> {
         use id::*;
+        if matches!(self.id, INTL_CANONICAL_LOCALES..=INTL_LAST) {
+            return intl::dispatch(interp, module, self.id, &this, _f, &args).map(NativeResult::Value);
+        }
+        if let Some(op) = unary_math(self.id) {
+            let x = math_number(interp, module, args.first())?;
+            return Ok(NativeResult::Value(op(x)));
+        }
         if let Some((kind, write)) = data_view_element_from_native(self.id) {
             return if write {
                 data_view_set(interp, module, &this, &args, kind)
@@ -75,7 +82,7 @@ impl Builtin {
             ARR_SOME => return arr_some_every(interp, module, &this, args, false),
             ARR_EVERY => return arr_some_every(interp, module, &this, args, true),
             ARR_SORT => return arr_sort(interp, module, &this, args),
-            ARR_TO_LOCALE_STRING => return array_to_locale_string(interp, module, &this),
+            ARR_TO_LOCALE_STRING => return array_to_locale_string(interp, module, &this, &args),
             ARR_FLAT => return arr_flat(interp, module, &this, args),
             ARR_FLAT_MAP => return arr_flat_map(interp, module, &this, args),
             ARR_FILL => return arr_fill(interp, module, &this, args),
@@ -310,91 +317,6 @@ impl Builtin {
                 }
                 Value::number(if saw_nan { f64::NAN } else { best })
             }
-            MATH_ABS => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.abs())
-            }
-            MATH_FLOOR => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.floor())
-            }
-            MATH_CEIL => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.ceil())
-            }
-            MATH_ROUND => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(math_round(x))
-            }
-            MATH_TRUNC => {
-                let value = args.first().cloned().unwrap_or_else(Value::undefined);
-                let primitive =
-                    interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
-                let number = crate::interp::to_number_of_primitive(&primitive)?;
-                Value::number(match number.data() {
-                    ValueData::Integer(value) => f64::from(*value),
-                    ValueData::Number(value) => value.trunc(),
-                    _ => unreachable!("ToNumber returned a non-number"),
-                })
-            }
-            MATH_SQRT => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.sqrt())
-            }
-            MATH_CBRT => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.cbrt())
-            }
-            MATH_CLZ32 => {
-                let x = math_number(interp, module, args.first())?;
-                // ToUint32: NaN/±∞/out-of-range wrap through modulo 2^32.
-                let uint = to_uint32_f64(x);
-                Value::integer(uint.leading_zeros() as i32)
-            }
-            MATH_COSH => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.cosh())
-            }
-            MATH_SINH => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.sinh())
-            }
-            MATH_TANH => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.tanh())
-            }
-            MATH_ACOSH => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.acosh())
-            }
-            MATH_F16ROUND => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(f16round(x))
-            }
-            MATH_ASINH => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.asinh())
-            }
-            MATH_ATANH => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.atanh())
-            }
-            MATH_EXPM1 => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.exp_m1())
-            }
-            MATH_LOG1P => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.ln_1p())
-            }
-            MATH_LOG2 => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.log2())
-            }
-            MATH_FROUND => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number((x as f32) as f64)
-            }
             MATH_IMUL => {
                 let a = to_int32_f64(math_number(interp, module, args.first())?);
                 let b = to_int32_f64(math_number(interp, module, args.get(1))?);
@@ -410,28 +332,10 @@ impl Builtin {
             MATH_SUM_PRECISE => {
                 return math_sum_precise(interp, module, &this, &args)
             }
-            MATH_SIN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).sin()),
-            MATH_EXP => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).exp()),
-            MATH_ACOS => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).acos()),
-            MATH_ASIN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).asin()),
-            MATH_ATAN => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).atan()),
-            MATH_ATAN2 => Value::number(
-                arg_f64(&args, 0)
-                    .unwrap_or(f64::NAN)
-                    .atan2(arg_f64(&args, 1).unwrap_or(f64::NAN)),
-            ),
-            MATH_COS => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).cos()),
-            MATH_LOG => Value::number(arg_f64(&args, 0).unwrap_or(f64::NAN).ln()),
-            MATH_LOG10 => {
-                let value = args.first().cloned().unwrap_or_else(Value::undefined);
-                let primitive =
-                    interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
-                let number = crate::interp::to_number_of_primitive(&primitive)?;
-                Value::number(match number.data() {
-                    ValueData::Integer(value) => f64::from(*value).log10(),
-                    ValueData::Number(value) => value.log10(),
-                    _ => unreachable!("ToNumber returned a non-number"),
-                })
+            MATH_ATAN2 => {
+                let y = math_number(interp, module, args.first())?;
+                let x = math_number(interp, module, args.get(1))?;
+                Value::number(y.atan2(x))
             }
             MATH_RANDOM => {
                 let nanos = std::time::SystemTime::now()
@@ -440,19 +344,11 @@ impl Builtin {
                     .unwrap_or(0);
                 Value::number(nanos as f64 / (u32::MAX as f64 + 1.0))
             }
-            MATH_TAN => {
-                let x = math_number(interp, module, args.first())?;
-                Value::number(x.tan())
-            }
             MATH_POW => {
                 let base = math_number(interp, module, args.first())?;
                 let exponent =
                     math_number(interp, module, args.get(1))?;
                 Value::number(number_pow(base, exponent))
-            }
-            MATH_SIGN => {
-                let x = math_number(interp, module, args.first())?;
-                math_sign(x)
             }
             OBJECT_KEYS | OBJECT_VALUES | OBJECT_ENTRIES | OBJECT_ASSIGN => match self.id {
                 OBJECT_KEYS => {
@@ -509,7 +405,14 @@ impl Builtin {
                 return Ok(NativeResult::Value(value));
             }
             BOOLEAN_FN => Value::boolean(args.get(0).map(|v| is_truthy(v)).unwrap_or(false)),
-            BIGINT_FN => return bigint_coerce(interp, module, args.first().cloned()),
+            BIGINT_FN => {
+                if is_construct {
+                    return Err(InterpError::Throw(type_error_value(
+                        "BigInt is not intended to be used as a constructor",
+                    )));
+                }
+                return bigint_coerce(interp, module, args.first().cloned());
+            }
             DECODE_URI => return uri_decode(interp, module, &args, false),
             DECODE_URI_COMPONENT => return uri_decode(interp, module, &args, true),
             ENCODE_URI => return uri_encode(interp, module, &args, false),
@@ -522,7 +425,7 @@ impl Builtin {
                     interp,
                     module,
                     &args,
-                    interp.regexp_prototype(),
+                    None,
                     Some(_f),
                 )
                 .map(NativeResult::Value);
@@ -542,6 +445,7 @@ impl Builtin {
             | UINT16_ARRAY_CTOR
             | INT32_ARRAY_CTOR
             | UINT32_ARRAY_CTOR
+            | FLOAT16_ARRAY_CTOR
             | FLOAT32_ARRAY_CTOR
             | FLOAT64_ARRAY_CTOR
             | BIGINT64_ARRAY_CTOR
@@ -684,7 +588,7 @@ impl Builtin {
             }
             OBJECT_PROTO_IS_PROTOTYPE_OF => {
                 return Ok(NativeResult::Value(Value::boolean(
-                    object_proto_is_prototype_of(interp, &this, args.first())?,
+                    object_proto_is_prototype_of(interp, module, &this, args.first())?,
                 )));
             }
             OBJECT_PROTO_PROTO_GET => {
@@ -836,30 +740,28 @@ impl Builtin {
                         "Function.prototype.toString receiver is not callable",
                     )));
                 }
-                let name = this
-                    .as_function()
-                    .map(|function| function.name.clone())
-                    .unwrap_or_default();
-                Value::string(format!("function {name}() {{ [native code] }}"))
+                if let Some(source) = interp.function_source(&this) {
+                    source
+                } else {
+                    let name = this.as_function().filter(|f| {
+                        f.native.is_some() && f.bound_target.is_none()
+                            && f.object.borrow().proxy().is_none()
+                    }).map(|f| f.name.clone()).unwrap_or_default();
+                    // Legacy property keys such as RegExp.$& cannot be
+                    // interpolated into a NativeFunction's IdentifierName.
+                    let key = name.strip_prefix("get ").or_else(|| name.strip_prefix("set "))
+                        .unwrap_or(&name);
+                    let identifier = !key.starts_with(|c: char| c.is_ascii_digit())
+                        && key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'));
+                    let name = if identifier || (key.starts_with('[') && key.ends_with(']')) {
+                        name.as_str()
+                    } else {
+                        ""
+                    };
+                    Value::string(format!("function {name}() {{ [native code] }}"))
+                }
             }
-            STR_LOCALE_COMPARE => {
-                let left = string_this_value(interp, module, &this, "localeCompare")?;
-                let right_value = args.first().cloned().unwrap_or_else(Value::undefined);
-                let right = interp.to_primitive(
-                    module,
-                    right_value,
-                    crate::interp::ToPrimitiveHint::String,
-                )?;
-                let right = match right.data() {
-                    ValueData::String(string) => string.clone(),
-                    _ => JsString::from(crate::interp::to_string_of_primitive(&right)?),
-                };
-                Value::integer(match left.code_units().cmp(right.code_units()) {
-                    std::cmp::Ordering::Less => -1,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
-                })
-            }
+            STR_LOCALE_COMPARE => intl::compare_strings(interp, module, &this, &args)?,
             EVAL => {
                 let value = args.into_iter().next().unwrap_or_else(Value::undefined);
                 return interp
@@ -874,6 +776,14 @@ impl Builtin {
             }
             TEST262_CREATE_REALM => return interp.create_test262_realm().map(NativeResult::Value),
             TEST262_DETACH_ARRAY_BUFFER => return test262_detach_array_buffer(&this, &args),
+            TEST262_HTML_DDA => {
+                if args.first().is_none_or(|arg| matches!(arg.data(), ValueData::String(s) if s.is_empty())) {
+                    Value::null()
+                } else {
+                    Value::undefined()
+                }
+            }
+            AGENT_START..=AGENT_SLEEP => return agent_method(interp, module, self.id, args),
             TEST262_GC => {
                 // Full pass; FinalizationRegistry cleanup callbacks queued
                 // by the weak-processing phase run at the next opcode boundary
@@ -1206,6 +1116,7 @@ impl Builtin {
                 return test262_regexp_build_string(interp, module, &args)
             }
             STR_CODE_POINT_AT => return str_code_point_at(interp, module, &this, &args),
+            REGEXP_COMPILE => return regexp_compile(interp, module, &this, &args),
             REGEX_TEST => return regex_test(interp, module, &this, &args),
             REGEX_EXEC => {
                 let array_prototype = interp.array_prototype();
@@ -1367,16 +1278,19 @@ impl Builtin {
             PROXY_CTOR => return proxy_constructor(&args, is_construct),
             PROXY_REVOCABLE => return proxy_revocable(interp, &args),
             PROXY_REVOKE => return proxy_revoke(_f),
-            // Test262 `%AbstractModuleSource%` host constructor. Returns a fresh
-            // ModuleSource object tagged with this constructor identity so the
-            // existing `instanceof` machinery recognises it.
             ABSTRACT_MODULE_SOURCE_CTOR => {
-                // `new $262.AbstractModuleSource()` mints a ModuleSource whose
-                // [[Prototype]] is %AbstractModuleSourcePrototype% (linked by
-                // identity to `$262.AbstractModuleSource.prototype`).
-                return Ok(NativeResult::Value(new_module_source(
-                    interp.abstract_module_source_prototype(),
+                return Err(InterpError::Throw(type_error_value(
+                    "AbstractModuleSource cannot be instantiated",
                 )));
+            }
+            MODULE_SOURCE_TAG => {
+                let tag = match this.data() {
+                    ValueData::Object(object) if object.borrow().class == "ModuleSource" => {
+                        Value::string("ModuleSource")
+                    }
+                    _ => Value::undefined(),
+                };
+                return Ok(NativeResult::Value(tag));
             }
             SPECIES_GETTER => return Ok(NativeResult::Value(this.clone())),
             PROMISE_THEN => return promise_then(interp, module, &this, args),
@@ -1474,6 +1388,15 @@ impl Builtin {
                 return shadow_realm_ctor(interp, module, &this, args, is_construct, new_target)
             }
             SHADOW_REALM_EVALUATE => return shadow_realm_evaluate(interp, module, &this, args),
+            SHADOW_IMPORT_FULFILLED => {
+                return shadow_import_fulfilled(interp, module, _f, args);
+            }
+            SHADOW_IMPORT_REJECTED => {
+                // Never pass a foreign exception (or its properties) to the caller.
+                return Err(InterpError::Throw(type_error_value(
+                    "the module could not be imported into the ShadowRealm",
+                )));
+            }
             SHADOW_REALM_IMPORT_VALUE => {
                 return shadow_realm_import_value(interp, module, &this, args)
             }
@@ -1490,8 +1413,8 @@ impl Builtin {
             ATOMICS_OR => return atomics_or(interp, module, &this, args),
             ATOMICS_XOR => return atomics_xor(interp, module, &this, args),
             ATOMICS_NOTIFY => return atomics_notify(interp, module, &this, args),
-            ATOMICS_WAIT => return atomics_wait(interp, module, &this, args),
-            ATOMICS_WAIT_ASYNC => return atomics_wait_async(interp, module, &this, args),
+            ATOMICS_WAIT => return atomics_wait(interp, module, args, false),
+            ATOMICS_WAIT_ASYNC => return atomics_wait(interp, module, args, true),
             ATOMICS_IS_LOCK_FREE => return atomics_is_lock_free(interp, module, &this, args),
             ATOMICS_PAUSE => return atomics_pause(interp, module, &this, args),
             PROMISE_FINALLY => return promise_finally(interp, module, &this, args),
@@ -1767,7 +1690,7 @@ impl Builtin {
             }
             TYPED_ARRAY_PROTO_WITH => return typed_array_with(interp, module, &this, &args),
             TYPED_ARRAY_PROTO_TO_LOCALE_STRING => {
-                return typed_array_to_locale_string(interp, module, &this)
+                return typed_array_to_locale_string(interp, module, &this, &args)
             }
             TYPED_ARRAY_PROTO_TO_STRING_TAG => return typed_array_to_string_tag(&this),
             TEMPORAL_PLAIN_DATE_CTOR => {
@@ -1912,28 +1835,14 @@ impl Builtin {
                 let date = temporal_plain_date_value(&this)?;
                 let fields = args.first().cloned().unwrap_or_else(Value::undefined);
                 temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
-                let day = temporal_positive_u8_field(
-                    temporal_integer_field(interp, module, &fields, "day")?,
-                    "day",
-                )?;
-                let month = temporal_positive_u8_field(
-                    temporal_integer_field(interp, module, &fields, "month")?,
-                    "month",
-                )?;
-                let month_code = temporal_month_code_field(interp, module, &fields)?;
-                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let prepared = temporal_date_fields(interp, module, &fields, date.calendar(), true)?;
                 let overflow = temporal_overflow_option(
                     interp,
                     module,
                     args.get(1).cloned().unwrap_or_else(Value::undefined),
                 )?;
-                let fields = temporal_rs::fields::CalendarFields::new()
-                    .with_optional_year(year)
-                    .with_optional_month(month)
-                    .with_optional_month_code(month_code)
-                    .with_optional_day(day);
                 let result = date
-                    .with(fields, Some(overflow))
+                    .with(prepared, Some(overflow))
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_plain_date_object(interp, result).map(NativeResult::Value);
             }
@@ -2000,9 +1909,14 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_plain_year_month_object(interp, result).map(NativeResult::Value);
             }
-            TEMPORAL_PLAIN_DATE_TO_LOCALE_STRING => {
-                let date = temporal_plain_date_value(&this)?;
-                Value::string(date.to_ixdtf_string(temporal_rs::options::DisplayCalendar::Auto))
+            TEMPORAL_PLAIN_DATE_TO_LOCALE_STRING
+            | TEMPORAL_PLAIN_MONTH_DAY_TO_LOCALE_STRING
+            | TEMPORAL_PLAIN_YEAR_MONTH_TO_LOCALE_STRING
+            | TEMPORAL_PLAIN_DATE_TIME_TO_LOCALE_STRING
+            | TEMPORAL_PLAIN_TIME_TO_LOCALE_STRING
+            | TEMPORAL_INSTANT_TO_LOCALE_STRING
+            | TEMPORAL_ZONED_DATE_TIME_TO_LOCALE_STRING => {
+                intl::temporal_locale(interp, module, &this, &args, self.id)?
             }
             TEMPORAL_PLAIN_MONTH_DAY_CTOR => {
                 return Err(InterpError::Throw(type_error_value(
@@ -2046,10 +1960,11 @@ impl Builtin {
                         "Temporal.PlainMonthDay.toPlainDate requires an object",
                     )));
                 }
+                let era_fields = temporal_era_fields(interp, module, &fields, month_day.calendar())?;
                 let year = temporal_integer_field(interp, module, &fields, "year")?;
                 let result = month_day
                     .to_plain_date(Some(
-                        temporal_rs::fields::CalendarFields::new().with_optional_year(year),
+                        era_fields.with_optional_year(year),
                     ))
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_plain_date_object(interp, result).map(NativeResult::Value);
@@ -2063,7 +1978,7 @@ impl Builtin {
                 )?;
                 Value::string(month_day.to_ixdtf_string(display))
             }
-            TEMPORAL_PLAIN_MONTH_DAY_TO_JSON | TEMPORAL_PLAIN_MONTH_DAY_TO_LOCALE_STRING => {
+            TEMPORAL_PLAIN_MONTH_DAY_TO_JSON => {
                 let month_day = temporal_plain_month_day_value(&this)?;
                 Value::string(
                     month_day.to_ixdtf_string(temporal_rs::options::DisplayCalendar::Auto),
@@ -2079,28 +1994,14 @@ impl Builtin {
                 let month_day = temporal_plain_month_day_value(&this)?;
                 let fields = args.first().cloned().unwrap_or_else(Value::undefined);
                 temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
-                let day = temporal_positive_u8_field(
-                    temporal_integer_field(interp, module, &fields, "day")?,
-                    "day",
-                )?;
-                let month = temporal_positive_u8_field(
-                    temporal_integer_field(interp, module, &fields, "month")?,
-                    "month",
-                )?;
-                let month_code = temporal_month_code_field(interp, module, &fields)?;
-                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let prepared = temporal_date_fields(interp, module, &fields, month_day.calendar(), true)?;
                 let overflow = temporal_overflow_option(
                     interp,
                     module,
                     args.get(1).cloned().unwrap_or_else(Value::undefined),
                 )?;
-                let calendar_fields = temporal_rs::fields::CalendarFields::new()
-                    .with_optional_year(year)
-                    .with_optional_month(month)
-                    .with_optional_month_code(month_code)
-                    .with_optional_day(day);
                 let result = month_day
-                    .with(calendar_fields, Some(overflow))
+                    .with(prepared, Some(overflow))
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_plain_month_day_object(interp, result).map(NativeResult::Value);
             }
@@ -2182,7 +2083,7 @@ impl Builtin {
                 )?;
                 Value::string(year_month.to_ixdtf_string(display))
             }
-            TEMPORAL_PLAIN_YEAR_MONTH_TO_JSON | TEMPORAL_PLAIN_YEAR_MONTH_TO_LOCALE_STRING => {
+            TEMPORAL_PLAIN_YEAR_MONTH_TO_JSON => {
                 let year_month = temporal_plain_year_month_value(&this)?;
                 Value::string(
                     year_month.to_ixdtf_string(temporal_rs::options::DisplayCalendar::Auto),
@@ -2198,23 +2099,14 @@ impl Builtin {
                 let year_month = temporal_plain_year_month_value(&this)?;
                 let fields = args.first().cloned().unwrap_or_else(Value::undefined);
                 temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
-                let month = temporal_positive_u8_field(
-                    temporal_integer_field(interp, module, &fields, "month")?,
-                    "month",
-                )?;
-                let month_code = temporal_month_code_field(interp, module, &fields)?;
-                let year = temporal_integer_field(interp, module, &fields, "year")?;
+                let prepared = temporal_date_fields(interp, module, &fields, year_month.calendar(), false)?;
                 let overflow = temporal_overflow_option(
                     interp,
                     module,
                     args.get(1).cloned().unwrap_or_else(Value::undefined),
                 )?;
-                let fields = temporal_rs::fields::YearMonthCalendarFields::new()
-                    .with_optional_year(year)
-                    .with_optional_month(month)
-                    .with_optional_month_code(month_code);
                 let result = year_month
-                    .with(fields, Some(overflow))
+                    .with(prepared.into(), Some(overflow))
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 return temporal_plain_year_month_object(interp, result).map(NativeResult::Value);
             }
@@ -2446,7 +2338,8 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 Value::string(result)
             }
-            TEMPORAL_DURATION_TO_JSON | TEMPORAL_DURATION_TO_LOCALE_STRING => {
+            TEMPORAL_DURATION_TO_LOCALE_STRING => intl::temporal_duration_string(interp, module, &this, &args)?,
+            TEMPORAL_DURATION_TO_JSON => {
                 let duration = temporal_duration_value(&this)?;
                 Value::string(duration.to_string())
             }
@@ -2621,7 +2514,7 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 Value::string(string)
             }
-            TEMPORAL_ZONED_DATE_TIME_TO_JSON | TEMPORAL_ZONED_DATE_TIME_TO_LOCALE_STRING => {
+            TEMPORAL_ZONED_DATE_TIME_TO_JSON => {
                 let zoned = temporal_zoned_date_time_value(&this)?;
                 let string = zoned
                     .to_string_with_provider(&*temporal_rs::provider::COMPILED_TZ_PROVIDER)
@@ -2740,7 +2633,7 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 Value::string(string)
             }
-            TEMPORAL_PLAIN_DATE_TIME_TO_JSON | TEMPORAL_PLAIN_DATE_TIME_TO_LOCALE_STRING => {
+            TEMPORAL_PLAIN_DATE_TIME_TO_JSON => {
                 let date_time = temporal_plain_date_time_value(&this)?;
                 let string = date_time
                     .to_ixdtf_string(
@@ -2836,7 +2729,7 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 Value::string(string)
             }
-            TEMPORAL_PLAIN_TIME_TO_JSON | TEMPORAL_PLAIN_TIME_TO_LOCALE_STRING => {
+            TEMPORAL_PLAIN_TIME_TO_JSON => {
                 let time = temporal_plain_time_value(&this)?;
                 let string = time
                     .to_ixdtf_string(temporal_rs::options::ToStringRoundingOptions::default())
@@ -3015,7 +2908,7 @@ impl Builtin {
                     .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
                 Value::string(string)
             }
-            TEMPORAL_INSTANT_TO_JSON | TEMPORAL_INSTANT_TO_LOCALE_STRING => {
+            TEMPORAL_INSTANT_TO_JSON => {
                 let instant = temporal_instant_value(&this)?;
                 let string = instant
                     .to_ixdtf_string_with_provider(
@@ -3288,29 +3181,16 @@ impl Builtin {
                 let date_time = temporal_plain_date_time_value(&this)?;
                 let fields = args.first().cloned().unwrap_or_else(Value::undefined);
                 temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
-                let day = temporal_small_integer_field::<u8>(interp, module, &fields, "day")?;
+                let day = temporal_positive_field(interp, module, &fields, "day")?;
+                let era_fields = temporal_era_fields(interp, module, &fields, date_time.calendar())?;
                 let hour = temporal_small_integer_field::<u8>(interp, module, &fields, "hour")?;
                 let microsecond =
                     temporal_small_integer_field::<u16>(interp, module, &fields, "microsecond")?;
                 let millisecond =
                     temporal_small_integer_field::<u16>(interp, module, &fields, "millisecond")?;
                 let minute = temporal_small_integer_field::<u8>(interp, module, &fields, "minute")?;
-                let month = temporal_small_integer_field::<u8>(interp, module, &fields, "month")?;
-                let month_code_value = interp.get_property_value(
-                    module,
-                    &fields,
-                    &Value::string("monthCode"),
-                    &fields,
-                )?;
-                let month_code = if month_code_value.is_undefined() {
-                    None
-                } else {
-                    Some(
-                        temporal_string_field(interp, module, month_code_value, "monthCode")?
-                            .parse::<temporal_rs::MonthCode>()
-                            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
-                    )
-                };
+                let month = temporal_positive_field(interp, module, &fields, "month")?;
+                let month_code = temporal_month_code_field(interp, module, &fields)?;
                 let nanosecond =
                     temporal_small_integer_field::<u16>(interp, module, &fields, "nanosecond")?;
                 let second = temporal_small_integer_field::<u8>(interp, module, &fields, "second")?;
@@ -3320,7 +3200,7 @@ impl Builtin {
                     module,
                     args.get(1).cloned().unwrap_or_else(Value::undefined),
                 )?;
-                let date_fields = temporal_rs::fields::CalendarFields::new()
+                let date_fields = era_fields
                     .with_optional_year(year)
                     .with_optional_month(month)
                     .with_optional_month_code(month_code)
@@ -3346,29 +3226,16 @@ impl Builtin {
                 let zoned = temporal_zoned_date_time_value(&this)?;
                 let fields = args.first().cloned().unwrap_or_else(Value::undefined);
                 temporal_reject_calendar_or_time_zone(interp, module, &fields)?;
-                let day = temporal_small_integer_field::<u8>(interp, module, &fields, "day")?;
+                let day = temporal_positive_field(interp, module, &fields, "day")?;
+                let era_fields = temporal_era_fields(interp, module, &fields, zoned.calendar())?;
                 let hour = temporal_small_integer_field::<u8>(interp, module, &fields, "hour")?;
                 let microsecond =
                     temporal_small_integer_field::<u16>(interp, module, &fields, "microsecond")?;
                 let millisecond =
                     temporal_small_integer_field::<u16>(interp, module, &fields, "millisecond")?;
                 let minute = temporal_small_integer_field::<u8>(interp, module, &fields, "minute")?;
-                let month = temporal_small_integer_field::<u8>(interp, module, &fields, "month")?;
-                let month_code_value = interp.get_property_value(
-                    module,
-                    &fields,
-                    &Value::string("monthCode"),
-                    &fields,
-                )?;
-                let month_code = if month_code_value.is_undefined() {
-                    None
-                } else {
-                    Some(
-                        temporal_string_field(interp, module, month_code_value, "monthCode")?
-                            .parse::<temporal_rs::MonthCode>()
-                            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
-                    )
-                };
+                let month = temporal_positive_field(interp, module, &fields, "month")?;
+                let month_code = temporal_month_code_field(interp, module, &fields)?;
                 let nanosecond =
                     temporal_small_integer_field::<u16>(interp, module, &fields, "nanosecond")?;
                 let offset_value = interp.get_property_value(
@@ -3393,11 +3260,11 @@ impl Builtin {
                     "with",
                 )?;
                 let (disambiguation, offset_option, overflow) =
-                    temporal_zoned_options(interp, module, options)?;
+                    temporal_zoned_options(interp, module, options, temporal_rs::options::OffsetDisambiguation::Prefer)?;
                 let result = zoned
                     .with_with_provider(
                         temporal_rs::fields::ZonedDateTimeFields {
-                            calendar_fields: temporal_rs::fields::CalendarFields::new()
+                            calendar_fields: era_fields
                                 .with_optional_year(year)
                                 .with_optional_month(month)
                                 .with_optional_month_code(month_code)

@@ -8,7 +8,7 @@ license.workspace = true
 description = "AST compiler, register bytecode, verifier and disassembler for JustScript"
 
 [features]
-aot = ["dep:serde"]
+aot = ["dep:serde", "js-syntax/serde"]
 
 [dependencies]
 serde = { workspace = true, optional = true }

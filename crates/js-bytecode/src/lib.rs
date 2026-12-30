@@ -12,10 +12,12 @@ pub mod local;
 pub mod module;
 pub mod opcode;
 pub mod reg;
+pub mod region;
+pub mod trace;
 pub mod verify;
 
 pub use compiler::{
-    compile_eval_program_with_source, compile_program, compile_program_with_source,
+    compile_eval_program_with_scope, compile_eval_program_with_source, compile_program, compile_program_with_source,
     eval_var_declared_names,
 };
 pub use constant::ConstantPool;

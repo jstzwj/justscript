@@ -7,14 +7,96 @@ use super::*;
 
 
 impl Interpreter {
+    /// The base for a prepared identifier is chosen before the RHS. Only
+    /// specialize an own data property on the active global, and check the
+    /// live descriptor again after any intervening user code. A miss leaves
+    /// the reference intact for ordinary GetBindingValue / SetMutableBinding.
+    pub(super) fn try_global_reference(
+        &mut self,
+        op: Opcode,
+        a: u16,
+        b: u16,
+        fallback: u16,
+    ) -> Option<()> {
+        let frame = self.frames.last_mut()?;
+        let realm = self.ctx.realm.borrow();
+        match op {
+            Opcode::PrepareNameRef | Opcode::PrepareNameRefStrict => {
+                if fallback != 0 || !frame.with_environments.is_empty() {
+                    return None;
+                }
+                let module = frame.stored_module()?;
+                let body = func_ref(module, frame.func_index);
+                let ValueData::String(key) = module.constants.get(b).data() else {
+                    return None;
+                };
+                let name = key.as_str();
+                // Closures retain their caller's variable environment even
+                // when it is empty. Only a binding of this particular name
+                // changes resolution. Check it afresh before preparing the
+                // reference, never again after evaluating the RHS.
+                if body.locals.get(name).is_some()
+                    || body.upvalue_names.iter().any(|n| n == name)
+                    || frame.dynamic_environment.iter()
+                        .chain(&frame.outer_dynamic_environments)
+                        .any(|env| env.borrow().contains_key(name))
+                    || realm.global_lexical.borrow().contains(name)
+                    || !matches!(
+                        realm.global_object.borrow().properties.get(name),
+                        Some(PropertyDescriptor::Data { .. })
+                    )
+                {
+                    return None;
+                }
+                frame.binding_references.prepare_global(
+                    a, realm.global_object.clone(), key.clone(),
+                    op == Opcode::PrepareNameRefStrict || body.is_strict || module.is_module,
+                );
+            }
+            Opcode::GetNameRef | Opcode::PutNameRef => {
+                let store = op == Opcode::PutNameRef;
+                let id = if store { a } else { b };
+                let (handle, name) = frame.binding_references.global(id)?;
+                if !Gc::ptr_eq(handle, &realm.global_object) {
+                    return None;
+                }
+                if store {
+                    {
+                        let mut data = handle.borrow_mut();
+                        let PropertyDescriptor::Data { value, attr } = data.properties.get_mut(name)? else {
+                            return None;
+                        };
+                        if !attr.writable {
+                            return None;
+                        }
+                        *value = frame.registers[b as usize].clone();
+                    }
+                    frame.binding_references.finish_global(id);
+                } else {
+                    let data = handle.borrow();
+                    let PropertyDescriptor::Data { value, .. } = data.properties.get(name)? else {
+                        return None;
+                    };
+                    frame.registers[a as usize] = value.clone();
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
 
     /// Object Environment Record `HasBinding`, including @@unscopables.
     pub(crate) fn with_binding_object(
         &mut self,
         modules: &BytecodeGraph<'_>,
         name: &str,
+        outside: u16,
     ) -> Result<Option<Value>, InterpError> {
-        let environments = self.top().with_environments.clone();
+        let environments = self.top().with_environments
+            .get(usize::from(outside)..)
+            .ok_or_else(|| InterpError::Internal("invalid object environment depth".into()))?
+            .to_vec();
         let name_key = Value::string(name);
         for object in environments.into_iter().rev() {
             if !self.has_property_value(modules, &object, &name_key)? {
@@ -43,9 +125,14 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         module: &BytecodeModule,
         name: String,
+        fallback: Option<u16>,
+        outside: u16,
     ) -> Result<(Value, Value), InterpError> {
-        let Some(object) = self.with_binding_object(modules, &name)? else {
-            return Ok((Value::undefined(), self.static_name_value(module, &name)?));
+        let Some(object) = self.with_binding_object(modules, &name, outside)? else {
+            return Ok((
+                Value::undefined(),
+                self.static_name_value(modules, module, &name, false, fallback)?,
+            ));
         };
         let strict = {
             let frame = self.frames.last().expect("active frame");
@@ -71,12 +158,14 @@ impl Interpreter {
         module: &BytecodeModule,
         name: &str,
         force_strict: bool,
+        fallback: Option<u16>,
+        outside: u16,
     ) -> Result<BindingReference, InterpError> {
         let strict = force_strict || {
             let frame = self.frames.last().expect("active frame");
             func_ref(module, frame.func_index).is_strict || module.is_module
         };
-        if let Some(base) = self.with_binding_object(modules, name)? {
+        if let Some(base) = self.with_binding_object(modules, name, outside)? {
             return Ok(BindingReference::Object {
                 base,
                 name: name.to_string(),
@@ -91,9 +180,7 @@ impl Interpreter {
             let frame = self.frames.last_mut().expect("active frame");
             let function = func_ref(module, frame.func_index);
             (
-                function
-                    .locals
-                    .get(name)
+                fallback.or_else(|| function.locals.get(name))
                     .map(|slot| frame.locals[slot as usize].ensure_shared()),
                 function
                     .upvalue_names
@@ -128,9 +215,7 @@ impl Interpreter {
 
         let global = Value::object(self.ctx.realm.borrow().global_object.clone());
         let key = Value::string(name);
-        if self.has_property_value(modules, &global, &key)?
-            || self.ctx.realm.borrow().globals.contains_key(name)
-        {
+        if self.has_property_value(modules, &global, &key)? {
             Ok(BindingReference::Object {
                 base: global,
                 name: name.to_string(),
@@ -302,10 +387,17 @@ impl Interpreter {
         None
     }
 
-    pub(crate) fn static_name_value(&self, module: &BytecodeModule, name: &str) -> Result<Value, InterpError> {
+    pub(super) fn static_name_value(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        module: &BytecodeModule,
+        name: &str,
+        allow_missing: bool,
+        fallback: Option<u16>,
+    ) -> Result<Value, InterpError> {
         let frame = self.frames.last().expect("active frame");
         let function = func_ref(module, frame.func_index);
-        if let Some(slot) = function.locals.get(name) {
+        if let Some(slot) = fallback.or_else(|| function.locals.get(name)) {
             return frame.locals[slot as usize]
                 .get()
                 .map_err(binding_error_value);
@@ -336,19 +428,7 @@ impl Interpreter {
         if let Some(cell) = lexical_cell {
             return cell.get().map_err(binding_error_value);
         }
-        let global_binding = self.ctx.realm.borrow().globals.get(name).cloned();
-        let global_binding = global_binding.or_else(|| {
-            let global = Value::object(self.ctx.realm.borrow().global_object.clone());
-            has_property(&global, &Value::string(name))
-                .then(|| get_property(&global, &Value::string(name)))
-        });
-        global_binding.ok_or_else(|| {
-            InterpError::Throw(crate::builtins::error_ctor(
-                &Value::undefined(),
-                &[Value::string(format!("{name} is not defined"))],
-                "ReferenceError",
-            ))
-        })
+        self.global_object_value(modules, &Value::string(name), name, allow_missing)
     }
 
     pub(crate) fn set_static_name(
@@ -357,12 +437,13 @@ impl Interpreter {
         name: &str,
         value: Value,
         force_strict: bool,
+        fallback: Option<u16>,
     ) -> Result<(), InterpError> {
         let (local, upvalue, is_strict) = {
             let frame = self.frames.last().expect("active frame");
             let function = func_ref(module, frame.func_index);
             (
-                function.locals.get(name),
+                fallback.or_else(|| function.locals.get(name)),
                 function
                     .upvalue_names
                     .iter()
@@ -664,6 +745,92 @@ impl Interpreter {
         }
     }
 
+    /// Ordinary invocations from a native transfer and the interpreter use
+    /// the same frame initialization and parameter binding rules.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_ordinary_frame(
+        &mut self,
+        callee: &Value,
+        f: &JsFunction,
+        module: &Rc<BytecodeModule>,
+        this: Value,
+        args: std::ops::Range<usize>,
+        borrow_args: bool,
+        dst: u16,
+    ) -> Result<(), InterpError> {
+        let index = f.id as usize;
+        let func = func_ref(module, index);
+        let caller = self.frames.last().unwrap();
+        // Read the actual closure, lexical cells and receiver on every hit.
+        let module_index = f.module_instance.and_then(|id| self.slot_for(id));
+        let mut frame =
+            CallFrame::with_upvalues(module_index, index, func.span, f.upvalues.clone());
+        frame.module_instance = f.module_instance;
+        frame.realm_id = Some(self.realm_id);
+        frame.set_stored_code(f.code, module.clone());
+        frame.ret_dst = dst;
+        let staged = if borrow_args {
+            Some(args)
+        } else {
+            frame.arguments = self.frame_buffers.arguments(self.frames.len());
+            frame.arguments.extend_from_slice(&caller.registers[args]);
+            None
+        };
+        let receiver = if !func.is_strict && !func.is_arrow {
+            self.ordinary_call_bind_this(this)?
+        } else {
+            this
+        };
+        self.initialize_call_frame(&mut frame, func, callee, f, receiver, staged)?;
+        self.push_frame(frame);
+        Ok(())
+    }
+
+    /// A call into the same code store and realm can read arguments out of
+    /// the caller directly, with no values kept by the call cache.
+    fn interpret_ordinary(&mut self, modules: &BytecodeGraph<'_>, ins: js_bytecode::Instruction) -> Result<bool, InterpError> {
+        let depth = self.frames.len();
+        if depth >= MAX_FRAMES {
+            return Ok(false);
+        }
+        let caller = self.frames.last().expect("active caller");
+        let base = ins.b as usize;
+        let method = ins.op == Opcode::CallMethod;
+        let target = base + usize::from(method);
+        let callee = caller.registers[target].clone();
+        let Some(f) = callee.as_function() else { return Ok(false) };
+        if !ordinary_target(caller, &f, self.realm_id)
+            || (method && caller.registers[base].is_function())
+        {
+            return Ok(false);
+        }
+        let Some(module) = caller.share_code(f.code) else { return Ok(false) };
+        let body = func_ref(&module, f.id as usize);
+        if body.is_class_constructor || body.is_generator || body.is_async {
+            return Ok(false);
+        }
+        if method {
+            if let Some(done) = self.short_method(ins) {
+                self.steps += done.steps;
+                if self.dispatch_depth == 1 {
+                    self.poll_countdown -= done.steps as u32;
+                }
+                drop(f);
+                self.top().registers[ins.a as usize] = done.value;
+                return Ok(true);
+            }
+        }
+        let this = if method { caller.registers[base].clone() } else { Value::undefined() };
+        let start = target + 1;
+        // Non-simple parameters include the rest binding. Class constructors
+        // (including implicit argument forwarding) are excluded above.
+        let borrow = body.is_simple_params && body.arguments_object_slot.is_none();
+        self.push_ordinary_frame(&callee, &f, &module, this, start..start + ins.c as usize, borrow, ins.a)?;
+        drop(f);
+        self.finish_tail_call(modules, depth);
+        Ok(true)
+    }
+
     /// Both dispatchers arrive with the call charged and PC advanced.
     /// Copy operands before running getters, native code or pushing a frame.
     pub(super) fn dispatch_call(
@@ -671,14 +838,52 @@ impl Interpreter {
         modules: &BytecodeGraph<'_>,
         ins: js_bytecode::Instruction,
     ) -> Result<(), InterpError> {
+        if ins.op == Opcode::CallMethod && self.frames.last().is_some_and(|f| f.deferred_arguments.is_some())
+            && self.forward_arguments(modules, ins)? {
+            return Ok(());
+        }
         use Opcode::*;
+        #[cfg(any(feature = "jit", feature = "aot"))]
+        let interpret = !self.native_budget();
+        #[cfg(not(any(feature = "jit", feature = "aot")))]
+        let interpret = true;
+        if interpret && ins.op == New {
+            let remaining = self.max_steps.saturating_sub(self.steps);
+            if let Some(done) = self.inline_new(ins, remaining, false, |_, _, _| true) {
+                self.steps += done.steps;
+                if self.dispatch_depth == 1 {
+                    self.poll_countdown -= done.cost;
+                }
+                self.top().registers[ins.a as usize] = done.result;
+                return Ok(());
+            }
+        }
+        if interpret && ins.op == Call && ins.c == 1 {
+            if let Some(done) = self.recursive_call(ins) {
+                done.commit(self, ins.a);
+                return Ok(());
+            }
+        }
+        if interpret && matches!(ins.op, Call | CallMethod) && self.interpret_ordinary(modules, ins)? {
+            return Ok(());
+        }
         let caller = self.frames.last().expect("active caller");
         let regs = &caller.registers;
+        if ins.c == 1 && matches!(ins.op, Call | CallMethod) && self.frames.len() < MAX_FRAMES {
+            let start = ins.b as usize + usize::from(ins.op == CallMethod);
+            let value = regs[start].as_function().and_then(|f| {
+                short_call::numeric_builtin(self, &f, &regs[start + 1..start + 2])
+            });
+            if let Some(value) = value {
+                self.top().registers[ins.a as usize] = value;
+                return Ok(());
+            }
+        }
         let (callee, args) = match ins.op {
             Call | New | CallDirectEval => {
-                staging_args(regs, &mut self.spare_arguments, ins.b, 1, ins.c)
+                staging_args(regs, self.frame_buffers.arguments(self.frames.len()), ins.b, 1, ins.c)
             }
-            CallMethod => staging_args(regs, &mut self.spare_arguments, ins.b, 2, ins.c),
+            CallMethod => staging_args(regs, self.frame_buffers.arguments(self.frames.len()), ins.b, 2, ins.c),
             CallWithArgumentList | NewWithArgumentList | CallDirectEvalWithArgumentList => (
                 regs[ins.b as usize].clone(),
                 argument_list_values(&regs[ins.c as usize])?,
@@ -721,7 +926,63 @@ impl Interpreter {
         } else {
             Value::undefined()
         };
-        self.invoke(modules, callee, args, this, false, None, ins.a)
+        let depth = self.frames.len();
+        self.invoke(modules, callee, args, this, false, None, ins.a)?;
+        self.finish_tail_call(modules, depth);
+        Ok(())
+    }
+
+    /// A strict caller with no pending handler or cleanup can transfer its
+    /// return destination to the callee. Wait until argument evaluation and
+    /// frame initialization have succeeded. A host call, an inlined call or
+    /// a suspended async function may not have pushed a frame at all.
+    #[inline]
+    pub(super) fn finish_tail_call(&mut self, modules: &BytecodeGraph<'_>, depth: usize) {
+        if self.frames.len() != depth + 1 {
+            return;
+        }
+        let caller = &self.frames[depth - 1];
+        if caller.func_index == 0 {
+            return;
+        }
+        let Some(module) = Self::frame_module_ref(modules, caller) else {
+            return;
+        };
+        let body = func_ref(module, caller.func_index);
+        if !body.is_strict || body.is_generator || body.is_async || caller.is_construct
+            || !matches!(caller.return_action, ReturnAction::Deliver)
+            || !caller.disposable_scopes.is_empty() || caller.dispose_continuation.is_some()
+            || caller.try_stack.iter().any(|entry| {
+                matches!(entry, js_runtime::value::GeneratorTryState::Handler { .. })
+            })
+        {
+            return;
+        }
+        let next = &self.frames[depth];
+        if next.is_construct || next.generator.is_some() || next.async_promise.is_some()
+            || !matches!(next.return_action, ReturnAction::Deliver)
+        {
+            return;
+        }
+        // Only follow forward jumps and result moves. This covers the join
+        // points of conditional, optional, logical and comma expressions.
+        let mut pc = caller.pc;
+        let mut result = next.ret_dst;
+        loop {
+            let Some(ins) = body.code.get(pc) else { return };
+            match ins.op {
+                Opcode::Return if ins.a == result => break,
+                Opcode::Mov if ins.b == result => {
+                    result = ins.a;
+                    pc += 1;
+                }
+                Opcode::Jump if ins.a as usize > pc => pc = ins.a as usize,
+                _ => return,
+            }
+        }
+        self.frames[depth].ret_dst = caller.ret_dst;
+        self.frames.swap(depth, depth - 1);
+        self.discard_frame();
     }
 
     /// BindThisValue follows successful construction, including when a
@@ -826,6 +1087,33 @@ impl Interpreter {
         };
         if is_construct && !f.is_constructor {
             return Err(InterpError::Throw(type_error("value is not a constructor")));
+        }
+        if !is_construct && f.bound_target.is_some() {
+            // A bound function calls its target with the target's own realm
+            // and identity. Flatten consecutive wrappers without crossing a
+            // Proxy, whose [[Call]] must still observe its apply trap.
+            drop(f);
+            let mut target = callee;
+            let mut receiver = this;
+            let mut args = args;
+            loop {
+                let Some(function) = target.as_function() else { break };
+                let Some(inner) = function.bound_target.as_deref().cloned() else { break };
+                if function.object.borrow().proxy().is_some() {
+                    break;
+                }
+                if let Some(bound) = &function.bound_this {
+                    receiver = (**bound).clone();
+                }
+                if !function.bound_args.is_empty() {
+                    let mut combined = function.bound_args.clone();
+                    combined.extend(args);
+                    args = combined;
+                }
+                drop(function);
+                target = inner;
+            }
+            return self.invoke(modules, target, args, receiver, false, None, ret_dst);
         }
         let callee_realm = f.object.borrow().function_realm().copied().unwrap_or(self.realm_id);
         self.activate_realm(callee_realm)?;
@@ -1185,7 +1473,7 @@ impl Interpreter {
         this: Value,
         staged: Option<std::ops::Range<usize>>,
     ) -> Result<(), InterpError> {
-        nf.locals = std::mem::take(&mut self.spare_locals);
+        self.frame_buffers.restore(self.frames.len(), nf);
         let args = match staged {
             Some(range) => &self.frames.last().expect("staged caller").registers[range],
             None => nf.arguments.as_slice(),
@@ -1193,13 +1481,11 @@ impl Interpreter {
         fill_locals(&mut nf.locals, func, args);
         // 阶段 10：寄存器文件按 register_count 精确分配，入口填 undefined
         //（GC 扫描安全 + verify 的索引上界成立）。
-        nf.registers = std::mem::take(&mut self.spare_registers);
         nf.registers
             .resize(func.register_count as usize, Value::undefined());
-        promote_eval_site_locals(func, &mut nf.locals);
         initialize_function_name_binding(func, callee, &nf.locals)?;
-        nf.outer_dynamic_environments = f.dynamic_environments.clone();
-        nf.with_environments = f.with_environments.clone();
+        nf.outer_dynamic_environments.extend_from_slice(&f.dynamic_environments);
+        nf.with_environments.extend_from_slice(&f.with_environments);
         if func.is_async {
             nf.async_promise = Some(crate::builtins::promise_pending(self));
         }
@@ -1241,8 +1527,12 @@ impl Interpreter {
         nf.class_field_keys = Some(f.class_field_keys.clone());
         // Non-arrow functions get an Arguments exotic object bound to the
         // `arguments` local slot. Arrows resolve `arguments` lexically.
-        if !func.is_arrow {
-            self.install_arguments_object(func, callee, &nf.arguments, &mut nf.locals);
+        if !func.is_arrow && func.arguments_object_slot.is_some() {
+            if nf.stored_module().is_some_and(|m| Forward::plan(m, func).is_some()) {
+                nf.deferred_arguments = Some(callee.clone());
+            } else {
+                self.install_arguments_object(func, callee, &nf.arguments, &mut nf.locals);
+            }
         }
         Ok(())
     }
@@ -1450,14 +1740,14 @@ impl Interpreter {
 /// `&[Value]` 借用形态是 M3 优化点）。
 fn staging_args(
     regs: &[Value],
-    spare: &mut Vec<Value>,
+    mut args: Vec<Value>,
     base: u16,
     skip: usize,
     argc: u16,
 ) -> (Value, Vec<Value>) {
     let start = base as usize + skip;
     let callee = regs[start - 1].clone();
-    let mut args = std::mem::take(spare);
+    debug_assert!(args.is_empty());
     args.extend_from_slice(&regs[start..start + argc as usize]);
     (callee, args)
 }
@@ -1628,26 +1918,6 @@ fn fill_locals(locals: &mut Vec<js_runtime::value::Cell>, func: &BytecodeFunctio
     }
     for _ in locals.len()..slot_count {
         locals.push(Cell::inline_mutable(Value::undefined()));
-    }
-}
-
-/// sloppy direct eval 在运行期把帧局部绑定 cell 随 outer_bindings 带出帧
-///（eval 代码可读写该绑定）。eval site 引用的局部槽编译期已知
-///（`BytecodeFunction.eval_environments`）—— 在帧构造时就把这些 Inline
-/// 槽一次性提升为 Shared，eval_realm 的捕获路径无需再感知提升（那里的
-/// frame 借用结构也容不下临时提升 pass）。无 eval 的函数零开销。
-pub(crate) fn promote_eval_site_locals(
-    func: &BytecodeFunction,
-    locals: &mut [js_runtime::value::Cell],
-) {
-    for site in &func.eval_environments {
-        for binding in &site.bindings {
-            if let js_bytecode::module::EvalBindingSource::Local(slot) = binding.source {
-                if let Some(cell) = locals.get_mut(slot as usize) {
-                    cell.ensure_shared();
-                }
-            }
-        }
     }
 }
 

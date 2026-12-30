@@ -16,7 +16,7 @@ use std::fmt;
 
 /// Version of the in-memory bytecode contract. This is intentionally separate
 /// from any future serialized file-format version.
-pub const BYTECODE_FORMAT_VERSION: u32 = 20;
+pub const BYTECODE_FORMAT_VERSION: u32 = 22;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifyError {
@@ -182,10 +182,12 @@ fn verify_function(
         }
         for binding in &site.bindings {
             let valid = match binding.source {
-                crate::module::EvalBindingSource::Local(slot) => {
+                crate::module::EvalBindingSource::Local(slot)
+                | crate::module::EvalBindingSource::LocalAfterWith(slot, _) => {
                     usize::from(slot) < function.locals.slot_count() as usize
                 }
-                crate::module::EvalBindingSource::Upvalue(slot) => {
+                crate::module::EvalBindingSource::Upvalue(slot)
+                | crate::module::EvalBindingSource::UpvalueAfterWith(slot, _) => {
                     usize::from(slot) < function.upvalues.len()
                 }
             };
@@ -202,6 +204,28 @@ fn verify_function(
         }
     }
 
+    for parts in &function.array_segments {
+        let mut depth = 0;
+        let valid = !parts.is_empty()
+            && parts.len() <= crate::module::ARRAY_SEGMENT_LIMIT
+            && parts.iter().all(|part| {
+                if let crate::module::ArrayPart::Array(count) = part {
+                    if depth < *count as usize {
+                        return false;
+                    }
+                    depth -= *count as usize;
+                }
+                depth += 1;
+                true
+            });
+        if !valid {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: None,
+                message: "invalid array literal segment".into(),
+            });
+        }
+    }
     for site in &function.template_sites {
         if site.raw.is_empty() || site.raw.len() != site.cooked.len() {
             errors.push(VerifyError {
@@ -253,6 +277,15 @@ fn verify_function(
         }
     }
     for (pc, ins) in function.code.iter().enumerate() {
+        if ins.op == Opcode::AppendArrayLiteral
+            && ins.array_segment() >= function.array_segments.len()
+        {
+            errors.push(VerifyError {
+                function: function_id,
+                pc: Some(pc),
+                message: "invalid array literal segment index".into(),
+            });
+        }
         if matches!(
             ins.op,
             Opcode::CallDirectEval | Opcode::CallDirectEvalWithArgumentList
@@ -412,6 +445,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_missing_and_malformed_array_literal_segments() {
+        use crate::module::ArrayPart;
+        let mut function = BytecodeFunction::new(Span::DUMMY, "<main>", 0);
+        function.register_count = 1;
+        function.code.push(Instruction::abc(Opcode::NewArray, 0, 0, 0));
+        function.code.push(Instruction::abc(Opcode::AppendArrayLiteral, 0, 0, 1));
+        function.code.push(Instruction::a(Opcode::Return, 0));
+        function.source_map.resize(function.code.len(), Span::DUMMY);
+        function.array_segments.push(vec![ArrayPart::Array(1)]);
+        let module = BytecodeModule::new(ConstantPool::new(), function);
+        let errors = verify_module(&module).expect_err("invalid segments");
+        assert!(errors.iter().any(|e| e.message == "invalid array literal segment"));
+        assert!(errors.iter().any(|e| e.message == "invalid array literal segment index"));
+    }
+
+    #[test]
     fn rejects_instruction_source_map_mismatch() {
         let mut function = BytecodeFunction::new(Span::DUMMY, "<main>", 0);
         function.register_count = 1;
@@ -470,7 +519,9 @@ mod disasm_probe {
     #[test]
     #[ignore]
     fn dump() {
-        let src = std::env::var("PROBE_SRC").unwrap();
+        let src = std::env::var("PROBE_SRC").unwrap_or_else(|_| {
+            "function add(x){return y=>x+y} let a=[1,2];a[1]=add(a[0])(a[1]);a[1]".into()
+        });
         let program = js_parser::parse_script(&src).unwrap();
         let module = crate::compile_program(&program).unwrap();
         let mut out = String::new();

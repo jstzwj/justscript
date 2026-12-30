@@ -11,7 +11,7 @@ pub struct CallInputs {
 impl CallInputs {
     pub fn compile(f: &BytecodeFunction, pc: usize, len: usize) -> Result<Self, String> {
         let tail = f.code.get(pc..).ok_or("missing input loads")?;
-        if crate::trace::call_inputs(tail) != Some(len) {
+        if len > OUTPUTS || crate::trace::call_inputs(tail) != Some(len) {
             return Err("invalid call inputs".into());
         }
         let mut body = BytecodeFunction::new(f.span, "", PARAMS as u16);
@@ -43,6 +43,7 @@ impl CallInputs {
                 ins,
                 intrinsic: false,
                 target: None,
+                alternate: None,
             })
             .collect();
         let plan = Body {
@@ -50,7 +51,7 @@ impl CallInputs {
             ids: (0..body.code.len()).map(Some).collect(),
             children: vec![],
         };
-        let code = finish(&plan, sites)?;
+        let code = finish(&plan, sites, None)?;
         Ok(Self {
             code,
             sources,
@@ -65,15 +66,16 @@ impl CallInputs {
         mut load: impl FnMut(Instruction) -> Option<Value>,
         regs: &mut [Value],
     ) -> Option<()> {
-        let mut bank: Bank = std::array::from_fn(|_| Value::undefined());
+        let mut bank = [UNDEFINED; FIRST + OUTPUTS];
+        let mut spills = Spills::new();
         for (slot, &ins) in bank[2..FIRST].iter_mut().zip(&self.sources) {
-            *slot = load(ins)?;
+            *slot = spills.pack(&load(ins)?);
         }
-        if self.code.invoke(host, &mut bank) == 0 {
+        if self.code.invoke(host, &mut bank, &mut spills) == 0 {
             return None;
         }
         for &(reg, index) in &self.outputs {
-            regs[reg as usize] = bank[index].clone();
+            regs[reg as usize] = spills.unpack(bank[index]);
         }
         Some(())
     }

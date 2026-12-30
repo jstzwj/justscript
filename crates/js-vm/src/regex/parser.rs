@@ -9,6 +9,7 @@ pub(super) struct Parser<'a> {
     chars: &'a [char],
     pos: usize,
     group_count: usize,
+    total_captures: Option<usize>,
     names: Vec<(String, usize)>,
     unicode: bool,
     unicode_sets: bool,
@@ -27,6 +28,7 @@ impl<'a> Parser<'a> {
             chars: &chars,
             pos: 0,
             group_count: 0,
+            total_captures: None,
             names: Vec::new(),
             unicode,
             unicode_sets,
@@ -623,19 +625,8 @@ impl<'a> Parser<'a> {
                 u32::from('9'),
             )])),
             'D' => UnicodeSet::from_ranges(vec![(u32::from('0'), u32::from('9'))]).complement(),
-            'w' => Ok(UnicodeSet::from_ranges(vec![
-                (u32::from('0'), u32::from('9')),
-                (u32::from('A'), u32::from('Z')),
-                (u32::from('_'), u32::from('_')),
-                (u32::from('a'), u32::from('z')),
-            ])),
-            'W' => UnicodeSet::from_ranges(vec![
-                (u32::from('0'), u32::from('9')),
-                (u32::from('A'), u32::from('Z')),
-                (u32::from('_'), u32::from('_')),
-                (u32::from('a'), u32::from('z')),
-            ])
-            .complement(),
+            'w' => Ok(UnicodeSet::from_ranges(self.word_ranges())),
+            'W' => UnicodeSet::from_ranges(self.word_ranges()).complement(),
             's' => Ok(UnicodeSet::from_ranges(regexp_whitespace_ranges())),
             'S' => UnicodeSet::from_ranges(regexp_whitespace_ranges()).complement(),
             'b' => Ok(UnicodeSet::code_point(0x08)),
@@ -708,6 +699,14 @@ impl<'a> Parser<'a> {
         Ok(UnicodeSet::from_strings(alternatives))
     }
 
+    fn word_ranges(&self) -> Vec<(u32, u32)> {
+        let mut ranges = vec![(48, 57), (65, 90), (95, 95), (97, 122)];
+        if self.unicode && self.modifiers.ignore_case {
+            ranges.extend([(0x017f, 0x017f), (0x212a, 0x212a)]);
+        }
+        ranges
+    }
+
     fn class_escape_ranges(&mut self) -> Result<Vec<(u32, u32)>, String> {
         let c = self.bump().ok_or("bad class escape")?;
         let singleton = |value: char| {
@@ -715,12 +714,7 @@ impl<'a> Parser<'a> {
             vec![(value, value)]
         };
         let digits = vec![(u32::from('0'), u32::from('9'))];
-        let word = vec![
-            (u32::from('0'), u32::from('9')),
-            (u32::from('A'), u32::from('Z')),
-            (u32::from('_'), u32::from('_')),
-            (u32::from('a'), u32::from('z')),
-        ];
+        let word = self.word_ranges();
         let whitespace = regexp_whitespace_ranges();
         Ok(match c {
             'd' => digits,
@@ -729,6 +723,7 @@ impl<'a> Parser<'a> {
             'W' => complement_code_point_ranges(&word),
             's' => whitespace,
             'S' => complement_code_point_ranges(&whitespace),
+            '0'..='9' if !self.unicode => singleton(self.legacy_digit()),
             '0' if self.unicode && self.peek().is_some_and(|next| next.is_ascii_digit()) => {
                 return Err("legacy octal escape is not allowed in Unicode mode".into());
             }
@@ -739,12 +734,15 @@ impl<'a> Parser<'a> {
             't' => singleton('\t'),
             'r' => singleton('\r'),
             'v' => singleton('\u{000B}'),
-            'x' => singleton(self.read_fixed_hex_escape(2)?),
-            'u' => singleton(self.read_unicode_escape()?),
-            'c' if self.peek().is_some_and(|next| next.is_ascii_alphabetic()) => {
-                let letter = self.bump().unwrap() as u32;
-                let value = (letter % 32) as u8 as char;
-                singleton(value)
+            'x' => singleton(self.read_character_escape('x')?),
+            'u' => singleton(self.read_character_escape('u')?),
+            'c' if self.peek().is_some_and(|next| {
+                next.is_ascii_alphabetic()
+                    || (!self.unicode && (next.is_ascii_digit() || next == '_'))
+            }) => singleton(char::from(self.bump().unwrap() as u8 % 32)),
+            'c' if !self.unicode => {
+                self.pos -= 1;
+                singleton('\\')
             }
             'p' | 'P' if self.unicode && !self.unicode_sets => {
                 let negated = c == 'P';
@@ -787,24 +785,9 @@ impl<'a> Parser<'a> {
                 true,
                 self.modifiers.ignore_case,
             )),
-            'w' => Ok(Ast::Class(
-                vec![
-                    (u32::from('a'), u32::from('z')),
-                    (u32::from('A'), u32::from('Z')),
-                    (u32::from('0'), u32::from('9')),
-                    (u32::from('_'), u32::from('_')),
-                ],
-                false,
-                self.modifiers.ignore_case,
-            )),
-            'W' => Ok(Ast::Class(
-                vec![
-                    (u32::from('a'), u32::from('z')),
-                    (u32::from('A'), u32::from('Z')),
-                    (u32::from('0'), u32::from('9')),
-                    (u32::from('_'), u32::from('_')),
-                ],
-                true,
+            'w' | 'W' => Ok(Ast::Class(
+                self.word_ranges(),
+                c == 'W',
                 self.modifiers.ignore_case,
             )),
             's' => Ok(Ast::Class(
@@ -840,6 +823,7 @@ impl<'a> Parser<'a> {
                     self.unicode_sets,
                 ))
             }
+            '0' if !self.unicode => Ok(Ast::Char(self.legacy_digit(), self.modifiers.ignore_case)),
             '0' if self.unicode && self.peek().is_some_and(|next| next.is_ascii_digit()) => {
                 Err("legacy octal escape is not allowed in Unicode mode".into())
             }
@@ -850,11 +834,11 @@ impl<'a> Parser<'a> {
             'r' => Ok(Ast::Char('\r', self.modifiers.ignore_case)),
             'v' => Ok(Ast::Char('\u{000B}', self.modifiers.ignore_case)),
             'x' => Ok(Ast::Char(
-                self.read_fixed_hex_escape(2)?,
+                self.read_character_escape('x')?,
                 self.modifiers.ignore_case,
             )),
             'u' => Ok(Ast::Char(
-                self.read_unicode_escape()?,
+                self.read_character_escape('u')?,
                 self.modifiers.ignore_case,
             )),
             'c' if self.peek().is_some_and(|next| next.is_ascii_alphabetic()) => {
@@ -863,6 +847,10 @@ impl<'a> Parser<'a> {
                     char::from_u32(letter % 32).unwrap(),
                     self.modifiers.ignore_case,
                 ))
+            }
+            'c' if !self.unicode => {
+                self.pos -= 1;
+                Ok(Ast::Char('\\', self.modifiers.ignore_case))
             }
             'k' => {
                 // named backreference: \k<name> or \k'name'
@@ -880,25 +868,39 @@ impl<'a> Parser<'a> {
                     Err(error) => Err(error),
                 }
             }
-            ch if ch.is_ascii_digit() && ch != '0' => {
-                // numeric backreference \1..\9 (possibly multi-digit, take greedy)
-                let mut digits = String::from(ch);
-                while let Some(d) = self.peek() {
-                    if d.is_ascii_digit() {
-                        digits.push(d);
-                        self.bump();
-                    } else {
-                        break;
+            '1'..='9' => {
+                // An escaped decimal is a backreference only when the whole
+                // number names an existing capture, including a later one.
+                // Saturation avoids a panic on an arbitrarily long sequence.
+                let mut end = self.pos - 1;
+                let mut index = 0usize;
+                while let Some(digit) = self.chars.get(end).and_then(|ch| ch.to_digit(10)) {
+                    index = index.saturating_mul(10).saturating_add(digit as usize);
+                    end += 1;
+                }
+                if !self.unicode && index > self.group_count {
+                    let count = self.total_captures.get_or_insert_with(|| {
+                        js_parser::regexp_capture_count(self.chars)
+                    });
+                    if index > *count {
+                        return Ok(Ast::Char(self.legacy_digit(), self.modifiers.ignore_case));
                     }
                 }
-                let num: usize = digits.parse().unwrap();
-                Ok(Ast::Backref(vec![num], self.modifiers.ignore_case))
+                self.pos = end;
+                Ok(Ast::Backref(vec![index], self.modifiers.ignore_case))
             }
             character if self.unicode && !is_unicode_atom_identity_escape(character) => {
                 Err("invalid identity escape in Unicode pattern".into())
             }
             _ => Ok(Ast::Char(c, self.modifiers.ignore_case)), // Annex B identity escape
         }
+    }
+
+    fn legacy_digit(&mut self) -> char {
+        let (value, used) = js_parser::legacy_regexp_digit(&self.chars[self.pos - 1..])
+            .expect("first decimal digit was already consumed");
+        self.pos += used - 1;
+        value
     }
 
     fn read_backref_name(&mut self) -> Result<String, String> {
@@ -924,6 +926,25 @@ impl<'a> Parser<'a> {
                 Ok(name)
             }
             _ => Err("expected < or ' after \\k".into()),
+        }
+    }
+
+    /// Annex B CharacterEscape: in a non-Unicode pattern an incomplete
+    /// hexadecimal escape is an identity escape. Leave subsequent characters
+    /// for the normal atom or quantifier parser (including braces after u).
+    fn read_character_escape(&mut self, prefix: char) -> Result<char, String> {
+        let digits = if prefix == 'x' { 2 } else { 4 };
+        if !self.unicode {
+            let valid = self.chars.get(self.pos..self.pos + digits)
+                .is_some_and(|hex| hex.iter().all(char::is_ascii_hexdigit));
+            if !valid {
+                return Ok(prefix);
+            }
+        }
+        if prefix == 'u' {
+            self.read_unicode_escape()
+        } else {
+            self.read_fixed_hex_escape(digits)
         }
     }
 
@@ -984,7 +1005,11 @@ impl<'a> Parser<'a> {
             u32::from_str_radix(&self.chars[start..self.pos].iter().collect::<String>(), 16)
                 .map_err(|_| "invalid Unicode code point escape")?;
         self.bump();
-        char::from_u32(value).ok_or_else(|| "invalid Unicode code point escape".into())
+        if (0xd800..=0xdfff).contains(&value) {
+            Ok(code_unit_tape_char(value as u16))
+        } else {
+            char::from_u32(value).ok_or_else(|| "invalid Unicode code point escape".into())
+        }
     }
 }
 

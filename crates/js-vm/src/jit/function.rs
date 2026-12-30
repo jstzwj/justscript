@@ -1,10 +1,11 @@
 //! Hot ordinary calls and initialized frame entries share one compiled CFG.
 //! Only code, property slot numbers and permanently rooted shape identities
 //! survive a call. A miss discards the scratch results and starts at PC 0.
+mod forward;
 use super::*;
 use crate::interp::{eq_strict, key_as_array_index, ordinary_target, typeof_};
 use crate::{CallFrame, Interpreter};
-use js_codegen::jit::function::{compile, Completed, Host, Kernel, Site};
+use js_codegen::jit::function::{compile_with_feedback, Completed, Host, Kernel, Site};
 use js_runtime::code::RealmId;
 use js_runtime::object::{JsObject, PropertyDescriptor};
 use js_runtime::value::{Cell, JsString, Value, ValueData};
@@ -12,6 +13,7 @@ use js_runtime::value::{Cell, JsString, Value, ValueData};
 pub(super) enum Tier {
     Cold,
     Rejected,
+    Forward(forward::Forward),
     Ready(Box<Optimized>),
 }
 
@@ -28,12 +30,13 @@ struct Guard {
     // A second layout can be learned after compilation. Identities are
     // equality tokens only. No object, descriptor or slot address is saved.
     layouts: [(usize, usize); 2],
+    inherited: Vec<crate::property_ic::Prototype>,
 }
 
 impl Function {
     #[inline]
     pub(super) fn hot(&self) -> bool {
-        self.stats.native_entries >= 128 && !matches!(self.tier, Tier::Rejected)
+        self.stats.native_entries >= 320 && !matches!(self.tier, Tier::Rejected)
     }
 }
 
@@ -128,6 +131,7 @@ struct Invocation<'a, 'b> {
     builtins: u32,
     hits: u64,
     inlines: [usize; 3],
+    polymorphic: u64,
     count: usize,
 }
 
@@ -204,21 +208,35 @@ impl Invocation<'_, '_> {
         if !object.plain_for_ic() {
             return None;
         }
-        let name = string(key)?;
         if named {
+            let guard = &mut self.guards[id];
             if let Some(shape) = object.shape_addr() {
-                let guard = &mut self.guards[id];
                 if let Some(&(_, slot)) = guard.layouts.iter().find(|&&(s, _)| s == shape) {
                     self.hits += 1;
                     return data(object.properties.shape_slot(slot)?);
                 }
+            }
+            let name = string(key)?;
+            if let Some(value) = guard.inherited.iter().find_map(|g| g.read(&object, name)) {
+                self.hits += 1;
+                return Some(value);
+            }
+            if let Some(shape) = object.shape_addr() {
                 if let Some(slot) = object.properties.shape_key_slot(name) {
                     guard.layouts[1] = guard.layouts[0];
                     guard.layouts[0] = (shape, slot);
                     return data(object.properties.shape_slot(slot)?);
                 }
             }
+            if object.shape_addr().is_some() || object.properties.is_empty() {
+                let (path, value) = crate::property_ic::Prototype::learn(&object, name)?;
+                if guard.inherited.len() < guard.layouts.len() {
+                    guard.inherited.push(path);
+                }
+                return Some(value);
+            }
         }
+        let name = string(key)?;
         if let Some(desc) = object.properties.get(name) {
             return data(desc);
         }
@@ -274,7 +292,8 @@ impl Host for Invocation<'_, '_> {
             StrictEq | Eq => {
                 if i.op == Eq {
                     if x.is_nullish() || y.is_nullish() {
-                        return Some(Value::boolean(x.is_nullish() && y.is_nullish()));
+                        let other = if x.is_nullish() { y } else { x };
+                        return Some(Value::boolean(other.is_nullish() || other.is_html_dda()));
                     }
                     if std::mem::discriminant(x.data()) != std::mem::discriminant(y.data())
                         && !(js_bytecode::fusion::is_number(x) && js_bytecode::fusion::is_number(y))
@@ -313,8 +332,9 @@ impl Host for Invocation<'_, '_> {
             }
             Call | CallMethod if self.stores.count == 0 => {
                 let f = x.as_function()?;
-                let index = site.target?;
-                if f.id as usize != index
+                let index = f.id as usize;
+                let second = site.alternate == Some(index);
+                if (!second && index != site.target?)
                     || !ordinary_target(self.input.frame, &f, self.input.realm)
                     || (f.this_cell.is_some() && !module.functions[index - 1].is_arrow)
                     || f.dynamic_environments
@@ -335,7 +355,8 @@ impl Host for Invocation<'_, '_> {
                 }
                 self.inlines[self.count] = index;
                 self.count += 1;
-                Some(Value::undefined())
+                self.polymorphic += u64::from(site.alternate.is_some());
+                Some(Value::boolean(second))
             }
             _ => None,
         }
@@ -343,23 +364,51 @@ impl Host for Invocation<'_, '_> {
 }
 
 impl JitCache {
+    pub(crate) fn resident_call(
+        &mut self,
+        caller: usize,
+        pc: u32,
+        index: usize,
+        input: Inputs<'_>,
+        construct: bool,
+    ) -> Option<(Completed, u32)> {
+        let code = input.frame.code_id();
+        let slot = if construct {
+            *self.indices.get(&(code, index))?
+        } else {
+            self.functions[caller].sites.installed(pc, code, index)?
+        };
+        if !matches!(self.functions[slot].tier, Tier::Ready(_) | Tier::Forward(_)) {
+            return None;
+        }
+        let result = self.optimized_call(slot, input)?;
+        if !construct {
+            self.functions[caller].sites.stats.hits += 1;
+        }
+        let stats = &mut self.functions[slot].stats;
+        stats.native_entries += 1;
+        stats.calls += 1;
+        stats.heat += 1;
+        stats.resident_calls += 1;
+        Some(result)
+    }
+
     pub(crate) fn prepared_constructor(
         &mut self,
         code: CodeId,
         index: usize,
         input: Inputs<'_>,
-    ) -> Option<Completed> {
+    ) -> Option<(Completed, u32)> {
         let slot = *self.indices.get(&(code, index))?;
-        if !matches!(self.functions[slot].tier, Tier::Ready(_)) {
+        if !matches!(self.functions[slot].tier, Tier::Ready(_) | Tier::Forward(_)) {
             return None;
         }
         let (done, ticks) = self.optimized_call(slot, input)?;
-        debug_assert_eq!(ticks, 0);
         let stats = &mut self.functions[slot].stats;
         stats.native_entries += 1;
         stats.calls += 1;
         stats.heat += 1;
-        Some(done)
+        Some((done, ticks))
     }
 
     pub(crate) fn hot(&self, slot: usize) -> bool {
@@ -367,10 +416,22 @@ impl JitCache {
     }
 
     #[cold]
-    fn promote(f: &mut Function, module: &BytecodeModule) {
+    pub(super) fn promote(f: &mut Function, module: &BytecodeModule) {
         let index = f.stats.function_index;
+        if let Some(plan) = forward::Forward::plan(module, &module.functions[index - 1]) {
+            f.tier = Tier::Forward(plan);
+            return;
+        }
+        // Numeric leaves already have compact frames and first-tier
+        // inlining. Avoid compiling a second body on an occasional VM entry.
+        if js_bytecode::fusion::numeric_leaf(module, &module.functions[index - 1]) != 0 {
+            f.tier = Tier::Rejected;
+            return;
+        }
         let started = std::time::Instant::now();
-        let result = compile(module, index, |pc| f.sites.monomorphic(pc, f.stats.code_id));
+        let result = compile_with_feedback(module, index, |pc| {
+            f.sites.inline_targets(pc, f.stats.code_id)
+        });
         f.stats.compilation_time += started.elapsed();
         f.tier = match result {
             Ok(Some(code)) => {
@@ -405,6 +466,9 @@ impl JitCache {
         if matches!(f.tier, Tier::Cold) {
             Self::promote(f, input.module)
         }
+        if let Tier::Forward(plan) = f.tier {
+            return plan.run(self, slot, input);
+        }
         let Tier::Ready(tier) = &mut f.tier else {
             return None;
         };
@@ -424,6 +488,7 @@ impl JitCache {
             builtins: 0,
             hits: 0,
             inlines: [0; 3],
+            polymorphic: 0,
             count: 0,
         };
         let _scope = js_runtime::gc::heap::NativeScope::enter();
@@ -444,6 +509,7 @@ impl JitCache {
         f.stats.shape_hits += invocation.hits;
         f.stats.frame_elisions += u64::from(input.direct);
         f.stats.function_inlines += count as u64;
+        f.stats.polymorphic_inlines += invocation.polymorphic;
         f.sites.stats.hits += count as u64;
         // Resolve by stable identity after compaction. The store retains
         // all functions of a live CodeId together.

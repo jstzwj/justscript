@@ -156,6 +156,35 @@ impl PartialEq<String> for Utf16String {
     }
 }
 
+// Keep well-formed strings compatible with existing AOT images. Only
+// strings containing unpaired surrogates require a code-unit array.
+#[cfg(feature = "serde")]
+impl serde::Serialize for Utf16String {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.code_units.iter().copied().eq(self.utf8_lossy.encode_utf16()) {
+            serializer.serialize_str(&self.utf8_lossy)
+        } else {
+            self.code_units.serialize(serializer)
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Utf16String {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Text {
+            Scalar(String),
+            Units(Vec<u16>),
+        }
+        Ok(match Text::deserialize(deserializer)? {
+            Text::Scalar(text) => Self::new(text),
+            Text::Units(units) => Self::from_code_units(units),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Utf16String;

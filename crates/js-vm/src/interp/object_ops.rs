@@ -282,6 +282,9 @@ impl Interpreter {
         }
         let object = obj_as_object(value)
             .ok_or_else(|| InterpError::Throw(type_error("PreventExtensions on a non-object")))?;
+        if object.borrow().typed_array().is_some_and(|view| !view.is_fixed_length()) {
+            return Ok(false);
+        }
         object.borrow_mut().set_non_extensible(true);
         Ok(true)
     }
@@ -358,17 +361,36 @@ impl Interpreter {
             if trap.is_nullish() {
                 return self.get_property_value(modules, &proxy.target, key, receiver);
             }
-            if !trap.is_function() {
-                return Err(InterpError::Throw(type_error(
-                    "Proxy get trap is not callable",
-                )));
+            if !self.is_callable_value(&trap)? {
+                return Err(InterpError::Throw(type_error("Proxy get trap is not callable")));
             }
-            return self.call_value(
+            let key = proxy_trap_key(key);
+            let result = self.call_value(
                 modules,
                 trap,
-                vec![proxy.target, proxy_trap_key(key), receiver.clone()],
+                vec![proxy.target.clone(), key.clone(), receiver.clone()],
                 proxy.handler,
-            );
+            )?;
+            // The trap may have changed the target. Check its current own
+            // descriptor, including [[GetOwnProperty]] on a nested proxy.
+            let key = self.value_to_property_key(&key).ok_or_else(|| {
+                InterpError::Internal("Proxy get requires a property key".into())
+            })?;
+            let invalid = match self.get_own_property(modules, &proxy.target, &key)? {
+                Some(PropertyDescriptor::Data { attr, value }) => {
+                    !attr.configurable && !attr.writable && !same_value_runtime(&value, &result)
+                }
+                Some(PropertyDescriptor::Accessor { attr, get: None, .. }) => {
+                    !attr.configurable && !result.is_undefined()
+                }
+                _ => false,
+            };
+            if invalid {
+                return Err(InterpError::Throw(type_error(
+                    "Proxy get trap violates a non-configurable property invariant",
+                )));
+            }
+            return Ok(result);
         }
         // `native_static_value` already honours own properties first (it checks
         // `!properties.contains_key(name)` before consulting the RegExp internal
@@ -420,16 +442,8 @@ impl Interpreter {
 
             // A primitive string's virtual own `length` and indexed properties
             // precede `%StringPrototype%` in its boxed view.
-            if matches!(object.data(), ValueData::String(_)) {
-                let own_string_key = match key.data() {
-                    ValueData::String(name) => {
-                        name.as_str() == "length" || array_index(name.as_str()).is_some()
-                    }
-                    ValueData::Integer(index) => *index >= 0,
-                    ValueData::Number(index) => index.fract() == 0.0 && *index >= 0.0,
-                    _ => false,
-                };
-                if own_string_key {
+            if let ValueData::String(string) = object.data() {
+                if string_own_key(string, key) {
                     return get_property_checked(object, key).map_err(binding_error_value);
                 }
             }
@@ -1781,23 +1795,33 @@ impl Interpreter {
             && prop_name(key) == "length"
             && obj_as_object(receiver).is_some_and(|object| object.borrow().is_exotic_array())
         {
-            let primitive = self.to_primitive(modules, value, ToPrimitiveHint::Number)?;
-            let number = to_number_of_primitive(&primitive)?;
-            let number = match number.data() {
-                ValueData::Integer(value) => *value as f64,
-                ValueData::Number(value) => *value,
-                _ => unreachable!("ToNumber returned a non-number"),
-            };
-            if !number.is_finite()
-                || number < 0.0
-                || number.fract() != 0.0
-                || number > u32::MAX as f64
-            {
-                return Err(InterpError::Throw(range_error("invalid array length")));
-            }
-            return Ok(set_array_length(receiver, number as u32));
+            let length = self.coerce_array_length(modules, value)?;
+            return Ok(set_array_length(receiver, length));
         }
         Ok(set_property_checked(receiver, key, value))
+    }
+
+    /// ArraySetLength invokes ToUint32 and then ToNumber on the original
+    /// value before fetching the array's length descriptor. For an object,
+    /// both conversions are observable and may return different primitives.
+    pub(crate) fn coerce_array_length(
+        &mut self,
+        modules: &BytecodeGraph<'_>,
+        value: Value,
+    ) -> Result<u32, InterpError> {
+        let first = self.to_primitive(modules, value.clone(), ToPrimitiveHint::Number)?;
+        let first = to_number_of_primitive(&first)?;
+        let length = to_uint32(&first);
+        let second = if value.is_object() {
+            let primitive = self.to_primitive(modules, value, ToPrimitiveHint::Number)?;
+            to_number_of_primitive(&primitive)?
+        } else {
+            first
+        };
+        if crate::builtins::array_length_number(&second)? != f64::from(length) {
+            return Err(InterpError::Throw(range_error("invalid array length")));
+        }
+        Ok(length)
     }
 
     pub(crate) fn set_typed_array_receiver_property(
@@ -1920,6 +1944,23 @@ impl Interpreter {
         new_target: &Value,
         native: Option<u16>,
     ) -> Result<Option<Value>, InterpError> {
+        if native.is_none() {
+            return Ok(None);
+        }
+        if let Some(id) = native.filter(|&id| crate::builtins::intl::constructor_name(id).is_some()) {
+            let prototype = self.get_property_value(modules, new_target, &Value::string("prototype"), new_target)?;
+            let prototype = if prototype.is_object() {
+                Some(prototype)
+            } else {
+                self.function_realm_intrinsic_prototype(new_target, id)?
+            };
+            let value = crate::builtins::intl::construct(self, modules, id, args)?;
+            if let Some(obj) = obj_as_object(&value) {
+                obj.borrow_mut().proto = prototype;
+            }
+            set_constructor_chain(&value, target);
+            return Ok(Some(value));
+        }
         if matches!(native, Some(crate::builtins::id::AGGREGATE_ERROR_CTOR)) {
             let prototype = self.get_property_value(
                 modules,
@@ -1983,6 +2024,37 @@ impl Interpreter {
             set_constructor_chain(&value, target);
             return Ok(Some(value));
         }
+        if native == Some(crate::builtins::id::REGEXP_CTOR) {
+            let value = crate::builtins::regexp_constructor(
+                self, modules, args, Some(new_target), None,
+            )?;
+            let realm = if same_value_runtime(target, new_target) {
+                Some(self.constructor_realm_id(target)?)
+            } else {
+                None
+            };
+            if let Some(object) = obj_as_object(&value) {
+                if let Some(data) = object.borrow_mut().regexp_mut() {
+                    data.legacy_realm = realm;
+                }
+            }
+            set_constructor_chain(&value, target);
+            return Ok(Some(value));
+        }
+        // InitializeTypedArrayFromArrayBuffer and InitializeTypedArrayFromArrayLike
+        // run after AllocateTypedArray has resolved NewTarget.prototype.
+        let typed_prototype = if args.first().is_some_and(Value::is_object)
+            && native.and_then(crate::builtins::typed_array_kind_from_native).is_some()
+        {
+            Some(self.get_property_value(
+                modules,
+                new_target,
+                &Value::string("prototype"),
+                new_target,
+            )?)
+        } else {
+            None
+        };
         let realm = self.ctx.realm.clone();
         let array_proto = self.array_prototype();
         let Some(value) =
@@ -1990,8 +2062,10 @@ impl Interpreter {
         else {
             return Ok(None);
         };
-        let prototype =
-            self.get_property_value(modules, new_target, &Value::string("prototype"), new_target)?;
+        let prototype = match typed_prototype {
+            Some(proto) => proto,
+            None => self.get_property_value(modules, new_target, &Value::string("prototype"), new_target)?,
+        };
         if prototype.is_object() {
             if let Some(object) = obj_as_object(&value) {
                 object.borrow_mut().proto = Some(prototype);
@@ -2025,10 +2099,6 @@ impl Interpreter {
         } else if let Some(name) = native.and_then(crate::builtins::error_ctor_name) {
             if let Some(object) = obj_as_object(&value) {
                 object.borrow_mut().proto = self.function_realm_error_prototype(new_target, name)?;
-            }
-        } else if matches!(native, Some(crate::builtins::id::REGEXP_CTOR)) {
-            if let Some(object) = obj_as_object(&value) {
-                object.borrow_mut().proto = self.function_realm_regexp_prototype(new_target)?;
             }
         } else if matches!(native, Some(crate::builtins::id::PROMISE_CTOR)) {
             if let Some(object) = obj_as_object(&value) {
@@ -2180,11 +2250,6 @@ impl Interpreter {
         args: Vec<Value>,
         new_target: Value,
     ) -> Result<Construction, InterpError> {
-        let target_realm = target
-            .as_function()
-            .and_then(|function| function.object.borrow().function_realm().copied())
-            .unwrap_or(self.realm_id);
-        self.activate_realm(target_realm)?;
         let target_function = target
             .as_function()
             .map(|f| f.clone())
@@ -2196,6 +2261,11 @@ impl Interpreter {
         {
             return Err(InterpError::Throw(type_error("value is not a constructor")));
         }
+        // EvaluateNew checks both constructors in the calling realm. Enter
+        // the callee's realm only once [[Construct]] can actually start.
+        let target_realm = target_function.object.borrow().function_realm().copied()
+            .unwrap_or(self.realm_id);
+        self.activate_realm(target_realm)?;
 
         // Proxy exotic [[Construct]] delegates to the target or invokes the
         // handler's `construct` trap. The Proxy's own function payload exists
@@ -2423,22 +2493,7 @@ impl Interpreter {
         }
         let record = self.get_iterator_record(modules, iterable, false)?;
         let record = iterator_record_value(record);
-        loop {
-            let result = match self.iterator_step(modules, &record) {
-                Ok(Some(result)) => result,
-                Ok(None) => return Ok(()),
-                Err(error) => {
-                    self.iterator_close_on_abrupt(modules, &record);
-                    return Err(error);
-                }
-            };
-            let item = match self.iterator_value(modules, &result) {
-                Ok(item) => item,
-                Err(error) => {
-                    self.iterator_close_on_abrupt(modules, &record);
-                    return Err(error);
-                }
-            };
+        while let Some(item) = self.iterator_step_value(modules, &record)? {
             let arguments = if map {
                 if !item.is_object() {
                     self.iterator_close_on_abrupt(modules, &record);
@@ -2471,6 +2526,7 @@ impl Interpreter {
                 return Err(error);
             }
         }
+        Ok(())
     }
 
     /// ArraySpeciesCreate step 6.a: a foreign realm's intrinsic `%Array%`
@@ -2688,7 +2744,7 @@ pub(crate) fn get_property_string_checked(
         if name == "length" {
             return Ok(Some(Value::integer(s.len() as i32)));
         }
-        if let Ok(i) = name.parse::<usize>() {
+        if let Some(i) = array_index(&name) {
             if let Some(code_unit) = s.code_units().get(i) {
                 return Ok(Some(Value::string(JsString::from_code_units(vec![
                     *code_unit,
@@ -2828,6 +2884,11 @@ pub(crate) fn has_property(obj: &Value, key: &Value) -> bool {
     false
 }
 
+fn string_own_key(string: &js_runtime::value::JsString, key: &Value) -> bool {
+    matches!(key.data(), ValueData::String(name) if name.as_str() == "length")
+        || key_as_array_index(key).is_some_and(|index| index < string.len())
+}
+
 /// Delete an own property, respecting its `[[Configurable]]` attribute, with
 /// strict-mode semantics: a non-configurable own property in strict mode throws
 /// `TypeError` instead of returning `false` (ECMA-262 [[Delete]] for
@@ -2842,6 +2903,15 @@ pub(crate) fn delete_property_strict(
     key: &Value,
     strict: bool,
 ) -> Result<bool, InterpError> {
+    if let ValueData::String(string) = obj.data() {
+        if string_own_key(string, key) {
+            if strict {
+                return Err(InterpError::Throw(type_error("cannot delete string property")));
+            }
+            return Ok(false);
+        }
+        return Ok(true);
+    }
     let Some(handle) = obj_as_object(obj) else {
         return Ok(true);
     };
@@ -3289,21 +3359,16 @@ pub(crate) fn make_array(vals: Vec<Value>, array_proto: Option<Value>) -> Value 
         b.class = "Array";
         b.set_is_exotic_array(true);
         b.proto = array_proto;
-        // Insert through `insert_string_property` so `property_order` stays in
-        // lockstep (a raw HashMap insert desynchronizes the two and forces the
-        // lexicographic rebuild, losing the spec's index→length→creation
-        // order). Array [[OwnPropertyKeys]]: indices ascending, then `length`
-        // (it exists from creation, before any later string key).
-        for (i, v) in vals.iter().enumerate() {
-            b.insert_string_property(
-                i.to_string(),
-                js_runtime::object::PropertyDescriptor::data(v.clone()),
-            );
+        // Fresh arrays own only default data elements. Reuse the input
+        // vector directly. Indexed keys are enumerated from it before length.
+        let length = vals.len();
+        if length != 0 {
+            b.elements = Some(vals);
         }
         b.insert_string_property(
             "length".to_string(),
             js_runtime::object::PropertyDescriptor::data_with(
-                Value::integer(vals.len() as i32),
+                array_length_value(length as u32),
                 // Array `length` is non-enumerable, non-configurable (spec).
                 js_runtime::object::Attribute {
                     writable: true,
@@ -3324,47 +3389,6 @@ pub(crate) fn make_array_with_length(length: u32, array_proto: Option<Value>) ->
     let updated = set_array_length(&value, length);
     debug_assert!(updated, "fresh array length must be writable");
     value
-}
-
-/// Read an array/object's numeric length (0 for non-arrays).
-pub(crate) fn array_len(arr: &Value) -> usize {
-    match arr.data() {
-        ValueData::Object(o) => {
-            let b = o.borrow();
-            if let Some(view) = &b.typed_array() {
-                return view.current_length().unwrap_or(0);
-            }
-            // The `length` property is the logical truth: dense `elements`
-            // may be a lazily-materialized prefix shorter than it
-            // (`new Array(1e9)` allocates nothing).
-            b.properties
-                .get("length")
-                .and_then(|d| match d {
-                    js_runtime::object::PropertyDescriptor::Data { value, .. } => {
-                        Some(value.clone())
-                    }
-                    _ => None,
-                })
-                .and_then(|v| match v.data() {
-                    ValueData::Integer(i) => Some(*i as usize),
-                    ValueData::Number(n) => Some(*n as usize),
-                    _ => None,
-                })
-                .unwrap_or(0)
-        }
-        ValueData::String(s) => s.len(),
-        _ => 0,
-    }
-}
-
-/// Read element `i` of an array (undefined if missing).
-pub(crate) fn array_get(arr: &Value, i: usize) -> Value {
-    if let ValueData::Object(_) = arr.data() {
-        if let Some(value) = dense_element(arr, i) {
-            return value;
-        }
-    }
-    get_property(arr, &Value::string(i.to_string()))
 }
 
 pub(crate) fn array_append(arr: &Value, v: Value) {

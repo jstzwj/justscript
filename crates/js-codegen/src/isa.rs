@@ -47,7 +47,7 @@ fn host_with_speed(speed: bool) -> Result<Target, TargetError> {
         triple: host_triple(),
         reason: reason.into(),
     })?;
-    finish(builder, false, speed)
+    finish(builder, false, speed, false)
 }
 
 pub fn named_target(name: &str) -> Result<Target, TargetError> {
@@ -66,11 +66,35 @@ pub fn named_target(name: &str) -> Result<Target, TargetError> {
         reason: e.to_string(),
     })?;
     // AOT references the runtime and read-only data through relocations.
-    finish(builder, true, true)
+    finish(builder, true, true, false)
 }
 
-fn finish(builder: isa::Builder, pic: bool, speed: bool) -> Result<Target, TargetError> {
+/// Very large top-level scripts have long overlapping live ranges for
+/// their entry arguments. Backtracking can dominate startup on these.
+#[cfg(feature = "jit")]
+pub(crate) fn large_script_target() -> Result<Target, TargetError> {
+    let builder = cranelift_native::builder().map_err(|reason| TargetError::Unavailable {
+        triple: host_triple(),
+        reason: reason.into(),
+    })?;
+    finish(builder, false, false, true)
+}
+
+fn finish(
+    builder: isa::Builder,
+    pic: bool,
+    speed: bool,
+    single_pass: bool,
+) -> Result<Target, TargetError> {
     let mut flags = settings::builder();
+    if single_pass {
+        flags
+            .set("regalloc_algorithm", "single_pass")
+            .map_err(|e| TargetError::Configuration {
+                triple: builder.triple().to_string(),
+                reason: e.to_string(),
+            })?;
+    }
     if speed {
         flags
             .set("opt_level", "speed")

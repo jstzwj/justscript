@@ -266,54 +266,9 @@ pub fn resolve_promise(
         return Ok(());
     }
 
-    // Promise Resolve Functions step 8: `Get(resolution, "then")` is
-    // observable even when the resolution is a genuine Promise — a
-    // user-overwritten `then` must run through the thenable job path. The
-    // intrinsic adoption fast path below applies only when `then` is still
-    // `%Promise.prototype.then%`.
-    let is_intrinsic_then = |value: &Value| {
-        crate::interp::get_property(value, &Value::string("then"))
-            .as_function()
-            .and_then(|function| function.native)
-            == Some(id::PROMISE_THEN)
-    };
-    if let Some(source) = promise_object(&value).filter(|source| is_intrinsic_then(&value)) {
-        let reaction = PromiseReaction {
-            on_fulfilled: None,
-            on_rejected: None,
-            result: promise,
-            continuation: None,
-            capability: None,
-            promise_all: None,
-            promise_all_settled: None,
-            promise_any: None,
-        };
-        let state = {
-            let mut source = source.borrow_mut();
-            let data = source.promise_slot_mut().unwrap();
-            match &data.state {
-                PromiseState::Pending => {
-                    data.reactions.push(reaction.clone());
-                    None
-                }
-                state => Some(state.clone()),
-            }
-        };
-        if let Some(state) = state {
-            let (argument, rejected) = match state {
-                PromiseState::Fulfilled(value) => (value, false),
-                PromiseState::Rejected(value) => (value, true),
-                PromiseState::Pending => unreachable!(),
-            };
-            interp.enqueue_promise_job(crate::interp::PromiseJob::Reaction {
-                reaction,
-                argument,
-                rejected,
-            });
-        }
-        return Ok(());
-    }
-
+    // Even the original Promise.prototype.then must run in a separate
+    // NewPromiseResolveThenableJob. Invoking it observes the constructor
+    // and @@species and creates the dependent capability for subclasses.
     if value.is_object() {
         // Read `then` through the FULL property access path (invoking an
         // accessor getter), not the sloppy `get_property` which returns a
@@ -330,7 +285,7 @@ pub fn resolve_promise(
             }
             Err(error) => return Err(error),
         };
-        if then.is_function() {
+        if interp.is_callable_value(&then)? {
             interp.enqueue_promise_job(crate::interp::PromiseJob::ResolveThenable {
                 promise,
                 thenable: value,
@@ -768,7 +723,7 @@ pub fn promise_all_settled_reject_element(
 /// one own data property per entry, in the original OwnPropertyKeys order.
 pub fn make_keyed_result_object(entries: Vec<(Value, Value)>) -> Value {
     let object = js_runtime::object::ObjectData::new_handle();
-    // OrdinaryObjectCreate(null): proto stays `None`.
+    object.borrow_mut().set_explicit_null_prototype(true);
     for (key, value) in entries {
         match key.data() {
             ValueData::Symbol(symbol) => {
@@ -969,7 +924,7 @@ pub fn promise_finally(
     let on_finally = args.into_iter().next().unwrap_or_else(Value::undefined);
     let default_ctor = interp.promise_constructor().unwrap_or_else(|| this.clone());
     let ctor = species_constructor(interp, modules, this, &default_ctor)?;
-    let (then_finally, catch_finally) = if on_finally.is_function() {
+    let (then_finally, catch_finally) = if interp.is_callable_value(&on_finally)? {
         let make = |rejected: bool| {
             let mut function = JsFunction::new("", 0, 1);
             function.native = Some(id::PROMISE_FINALLY_HANDLER);

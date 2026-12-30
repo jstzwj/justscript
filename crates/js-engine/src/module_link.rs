@@ -48,7 +48,7 @@ pub(crate) fn module_graph_gc_roots(
             module
                 .dynamic_import_waiters
                 .iter()
-                .map(|promise| Value::object(promise.clone())),
+                .map(|(_, promise)| Value::object(promise.clone())),
         );
     }
     for waiter in &graph.dynamic_deferred_waiters {
@@ -58,7 +58,7 @@ pub(crate) fn module_graph_gc_roots(
 }
 
 pub(crate) fn instantiate_module_functions_from(
-    interpreter: &js_vm::Interpreter,
+    interpreter: &mut js_vm::Interpreter,
     graph: &mut ModuleGraph,
     code_ids: &[js_runtime::code::CodeId],
     module_instance_ids: &[js_runtime::code::ModuleInstanceId],
@@ -71,7 +71,7 @@ pub(crate) fn instantiate_module_functions_from(
         let module = &mut graph.modules[module_index];
         for &(slot, function_id) in &module.compiled.bytecode.module_function_initializers {
             let value = interpreter
-                .instantiate_module_function(
+                .instantiate_module_function_in_realm(
                     &module.compiled.bytecode,
                     module_index,
                     function_id,

@@ -57,7 +57,7 @@ fn parse_class(
         None
     };
     let body = parse_class_body(tokens)?;
-    let end = body_end(&body).unwrap_or(start.end);
+    let end = tokens.previous_span().end;
     Ok(Class {
         span: Span::new(start.start, end),
         name,
@@ -176,10 +176,6 @@ fn decorator_ref_name(tokens: &mut ParserTokenStream) -> Result<String, Vec<Diag
     }
 }
 
-fn body_end(body: &[ClassMember]) -> Option<js_syntax::source::BytePos> {
-    body.last().map(|m| m.span.end)
-}
-
 fn parse_class_body(tokens: &mut ParserTokenStream) -> Result<Vec<ClassMember>, Vec<Diagnostic>> {
     let _ = expr::expect_punctuator(tokens, Punctuator::LBrace)?;
     let mut members = Vec::new();
@@ -234,6 +230,8 @@ fn parse_class_member(tokens: &mut ParserTokenStream) -> Result<ClassMember, Vec
         tokens.bump();
         static_ = true;
     }
+
+    let method_start = tokens.span().start;
 
     // Stage-3 auto-accessor: `accessor name [= initializer]`. The current AST
     // represents it as a field until auto-accessor runtime semantics exist, but
@@ -313,7 +311,7 @@ fn parse_class_member(tokens: &mut ParserTokenStream) -> Result<ClassMember, Vec
                 span,
                 key,
                 value: ClassMemberValue::Method(Box::new(FunctionExpr {
-                    span,
+                    span: Span::new(method_start, close.end),
                     name,
                     params,
                     body,
@@ -330,9 +328,13 @@ fn parse_class_member(tokens: &mut ParserTokenStream) -> Result<ClassMember, Vec
         return result;
     }
 
-    // Field, with optional initializer.
+    // Only the computed name inherits Await and Yield. Field initializers
+    // have their own synchronous, strict function context.
     let init = if tokens.eat_punctuator(Punctuator::Assign) {
-        Some(expr::parse_assignment(tokens)?)
+        tokens.enter_strict_fn(false, false);
+        let expr = expr::parse_assignment(tokens);
+        tokens.pop_ctx();
+        Some(expr?)
     } else {
         None
     };
@@ -417,6 +419,7 @@ pub(crate) fn is_plain_prop_name_start(kind: &TokenKind) -> bool {
             | TokenKind::Keyword(_)
             | TokenKind::String(_)
             | TokenKind::Numeric(_)
+            | TokenKind::Bigint(_)
             | TokenKind::PrivateName(_)
     )
 }
@@ -473,7 +476,7 @@ fn propkey_name(key: &PropKey) -> Option<String> {
 }
 
 fn is_constructor_key(key: &PropKey) -> bool {
-    matches!(key, PropKey::Ident(n) if n == "constructor")
+    matches!(key, PropKey::Ident(n) | PropKey::String(n) if n == "constructor")
 }
 
 /// Whether the token after `static`/`get`/`set` could *not* begin a member key,

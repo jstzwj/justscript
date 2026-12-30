@@ -54,6 +54,9 @@ pub struct Realm {
     pub object_proto: Option<JsObject>,
     /// `%FunctionPrototype%`.
     pub function_proto: Option<Value>,
+    /// Stable intrinsics, independent of changes to global properties.
+    pub intrinsic_eval: Option<Value>,
+    pub abstract_module_source: Option<Value>,
     /// `%GeneratorFunctionPrototype%`, shared by synchronous generator
     /// functions in this realm and inheriting from FunctionPrototype.
     pub generator_function_proto: Option<JsObject>,
@@ -80,6 +83,9 @@ pub struct Realm {
     /// `%DatePrototype%`, used by GetPrototypeFromConstructor when a Date
     /// construction supplies a non-object `newTarget.prototype`.
     pub date_proto: Option<JsObject>,
+    /// ECMA-402 intrinsic prototypes remain live if JS replaces globalThis.Intl.
+    pub intl_fallback: std::cell::OnceCell<crate::value::JsSymbol>,
+    pub intl_prototypes: FxHashMap<&'static str, JsObject>,
     /// `%Temporal.PlainDate.prototype%`. Temporal values carry their data in a
     /// non-reflectable `ObjectData::temporal` slot; this handle supplies the
     /// realm-local prototype identity and methods.
@@ -229,6 +235,8 @@ impl Realm {
             error_prototypes: HashMap::new(),
             object_proto: None,
             function_proto: None,
+            intrinsic_eval: None,
+            abstract_module_source: None,
             generator_function_proto: None,
             generator_proto: None,
             async_function_proto: None,
@@ -237,6 +245,8 @@ impl Realm {
             array_proto: None,
             regexp_proto: None,
             date_proto: None,
+            intl_fallback: std::cell::OnceCell::new(),
+            intl_prototypes: FxHashMap::default(),
             temporal_plain_date_proto: None,
             temporal_plain_month_day_proto: None,
             temporal_plain_year_month_proto: None,
@@ -294,6 +304,26 @@ impl Realm {
     }
 }
 
+/// Legacy RegExp accessors use the last successful match. Assigning
+/// RegExp.input changes that property independently of the match subject.
+#[derive(Default)]
+pub struct LegacyRegExpStatics {
+    pub input: crate::value::JsString,
+    pub match_record: Option<LegacyRegExpMatch>,
+}
+
+/// UTF-16 ranges into the immutable match subject. Keep the original
+/// subject alive even when RegExp.input is reassigned, and materialize the
+/// legacy substrings only when script reads them.
+#[derive(Clone)]
+pub struct LegacyRegExpMatch {
+    pub subject: crate::value::JsString,
+    pub index: usize,
+    pub end: usize,
+    /// Captures 1..n. A non-participating capture has no range.
+    pub groups: Vec<Option<(usize, usize)>>,
+}
+
 /// The Declarative Environment Record of a realm's GlobalEnvironmentRecord:
 /// the home of every classic Script's top-level `let`/`const`/`class`
 /// bindings. Name-keyed (not slot-indexed) because the bindings are realm-
@@ -304,29 +334,6 @@ impl Realm {
 ///
 /// Encapsulation: the inner map is private so that all mutation flows through
 /// GlobalDeclarationInstantiation (`insert` at GDI) and the runtime opcodes
-/// The per-realm "last match" record behind the Annex B legacy RegExp statics
-/// (§22.2.10). `RegExpBuiltinExec` overwrites the whole record on success;
-/// `RegExp.input = v` (the setter) only replaces `input` with `? ToString(v)`
-/// and clears the match record per `SetLegacyRegExpStaticProperty`.
-#[derive(Default)]
-pub struct LegacyRegExpStatics {
-    /// The most recent input string (`[[RegExpInput]]`).
-    pub input: crate::value::JsString,
-    /// The most recent successful match: `(index, matched, groups)` in UTF-16
-    /// code units, where `groups[n-1]` is capture n (`$1`…).
-    pub match_record: Option<LegacyRegExpMatch>,
-}
-
-#[derive(Clone)]
-pub struct LegacyRegExpMatch {
-    /// UTF-16 code-unit offset of the match within `input`.
-    pub index: usize,
-    /// The matched substring (the `$&` value).
-    pub matched: crate::value::JsString,
-    /// Captures 1..n; `None` for a group that did not participate.
-    pub groups: Vec<Option<crate::value::JsString>>,
-}
-
 /// (`get` for reads), matching the spec's CreateMutableBinding/
 /// CreateImmutableBinding/InitializeBinding entry points.
 #[derive(Default)]

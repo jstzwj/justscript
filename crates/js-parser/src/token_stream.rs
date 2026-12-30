@@ -286,6 +286,11 @@ impl ParserTokenStream {
         self.tokens[self.pos].token.span
     }
 
+    /// Last consumed token, excluding whitespace and comments before lookahead.
+    pub(crate) fn previous_span(&self) -> Span {
+        self.tokens[self.pos - 1].token.span
+    }
+
     /// Consume and return the current token.
     pub fn bump(&mut self) -> Token {
         let tok = self.tokens[self.pos].token.clone();

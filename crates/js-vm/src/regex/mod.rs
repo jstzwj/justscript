@@ -283,6 +283,7 @@ impl Insn {
 /// A compiled regex program (AST + optional NFA instructions + flags + groups).
 #[derive(Debug, Clone)]
 pub struct RegexProgram {
+    filter: filter::Filter,
     /// NFA instructions for the Pike VM fast path. Empty when `needs_backtrack`.
     pub insns: Vec<Insn>,
     /// The parsed pattern AST (used by the backtracking fallback path).
@@ -360,6 +361,7 @@ impl RegexProgram {
 use vm::complement_code_point_ranges;
 
 mod compiler;
+mod filter;
 mod parser;
 mod properties;
 mod vm;

@@ -64,6 +64,50 @@ if "$work/host" --max-steps 5 > "$work/stdout" 2> "$work/stderr"; then
 fi
 grep -F 'step budget exceeded' "$work/stderr"
 
+# Linked loops use separately compiled machine code, even in an AOT-only
+# embedding. Both stores must be committed together on each complete trip.
+check_result 'function pair(a,b,n){for(let i=0;i<n;i++){a[i]=i*0.5;b[i]=i+1}}
+let a=new Array(256).fill(0),b=new Array(256).fill(0);pair(a,b,256);
+a[255]===127.5 && b[255]===256 ? 42:0' 'Integer(42)'
+"$work/host" --stats > "$work/stdout" 2> "$work/stderr"
+grep -F 'trace_entries=1 trace_iterations=256 trace_stores=512 trace_exits=0' "$work/stderr"
+# A conversion after a staged update throws. Ordinary lowering must perform
+# the first write of that trip exactly once and preserve earlier writes.
+check_result 'function update(a,b,n){try{while(--n>=0){a[n]+=1;b[n]*=3}}catch(e){return n+e}}
+let a=new Array(64).fill(1), b=new Array(64).fill(2), hits=0;
+b[25]={valueOf(){hits++;throw 17}};
+update(a,b,64)===42 && hits===1 && a[25]===2 && a[24]===1 && b[26]===6?42:0' 'Integer(42)'
+"$work/host" --stats > "$work/stdout" 2> "$work/stderr"
+grep -F 'trace_entries=1 trace_iterations=38 trace_stores=76 trace_exits=1' "$work/stderr"
+# An alias involving writes must preserve read-after-write ordering.
+check_result 'function update(a,b,n){for(let i=0;i<n;i++){a[i]+=1;b[i]+=a[i]}}
+let a=new Array(64).fill(20);update(a,a,64);a[63]' 'Integer(42)'
+
+# Cross-function reductions must use the live closure on both arms.
+check_result 'function make(x){return s=>s+x}
+function run(a,b,n){let s=42;for(let i=0;i<n;i++){let f=i&1?a:b;s=f(s)}return s}
+run(make(1),make(-1),1000)' 'Integer(42)'
+"$work/host" --stats > "$work/stdout" 2> "$work/stderr"
+grep -E 'fold_iterations=[1-9][0-9]{2}' "$work/stderr"
+grep -E 'inlined_calls=[1-9][0-9]{2}' "$work/stderr"
+# A scalar capture must be written back to the same binding read by an
+# escaping closure. The running sum checks every intermediate value.
+check_result 'function make(x){return [function(){x=(x+3)&255;return x},()=>x]}
+function sum(f,n){let s=0;for(let i=0;i<n;i++)s+=f();return s}
+let c=make(42);
+sum(c[0],1024)===130560?c[1]():0' 'Integer(42)'
+"$work/host" --stats > "$work/stdout" 2> "$work/stderr"
+grep -E 'fold_iterations=[1-9][0-9]{2}' "$work/stderr"
+
+# Elide only receivers with pure local uses and writable prototype paths.
+check_result 'function P(x,y){this.x=x;this.y=y}
+function run(n){let s=0;for(let i=0;i<n;i++){let p=new P(i,3);s+=p.x+p.y}return s}
+let before=run(1000),writes=0;
+Object.defineProperty(P.prototype,"x",{set(v){writes++},get(){return 4}});
+before===502500 && run(1000)===7000 && writes===1000 ? 42:0' 'Integer(42)'
+"$work/host" --stats > "$work/stdout" 2> "$work/stderr"
+grep -E 'elided_allocations=[1-9][0-9]{2}' "$work/stderr"
+
 # ES modules are bundled in graph order. Remove every JS source before
 # linking to ensure import.meta, live bindings and TLA use the object image.
 echo 'import "./dep.mjs"; export const flag=true' > "$work/cycle.mjs"

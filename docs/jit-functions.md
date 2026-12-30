@@ -1,5 +1,9 @@
 # M32 function compilation
 
+This page records M32. [M33](jit-values.md) changed the promotion threshold,
+value format and transfer between native functions. [M35](jit-object-access.md)
+added guarded prototype reads and inlining for two observed targets.
+
 A hot method can now finish without allocating a callee frame. Its caller
 can also include the method body directly, even when the body reads a
 captured variable, tests a condition or has several returns. The [M31
@@ -75,13 +79,13 @@ distinguish calls, complete functions, loop trips and argument expressions.
 The compiler excludes loop back edges, exception handlers, direct eval,
 mapped arguments, class constructors and suspendable functions. It
 does not inline recursive calls or calls between different scripts.
-The backend uses the existing JIT executable memory owner. Linked AOT
-objects retain the v8 runtime interface.
+The backend uses the existing JIT executable memory owner. M32 linked AOT
+objects used the v8 runtime interface. See the [current contract](aot.md#runtime-contract).
 
 ## Calls inside larger loops
 
 A loop that invokes a built-in may spend time finding the argument in a
-dense array. The [selector](../crates/js-codegen/src/trace.rs) finds a
+dense array. The [selector](../crates/js-bytecode/src/trace.rs) finds a
 short expression with at least one indexed load and no external register
 inputs. After 256 visits the [same backend](../crates/js-codegen/src/jit/function/inputs.rs)
 can compile up to 12 instructions with six input loads. Each function

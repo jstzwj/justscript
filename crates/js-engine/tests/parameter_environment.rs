@@ -261,7 +261,10 @@ fn direct_eval_inherits_execution_context_metadata() {
 function NewTargetProbe() { return eval("new.target"); }
 assert.sameValue(NewTargetProbe(), undefined);
 assert.sameValue(new NewTargetProbe(), NewTargetProbe);
-assert.throws(SyntaxError, function() { return (() => eval("new.target"))(); });
+function LexicalProbe() { return (() => eval("new.target"))(); }
+assert.sameValue(LexicalProbe(), undefined);
+assert.sameValue(new LexicalProbe(), LexicalProbe);
+assert.throws(SyntaxError, () => (() => eval("new.target"))());
 
 var base = { marker: 41 };
 var object = {

@@ -1,8 +1,8 @@
-//! Primitive register access for both native backends. Each load is guarded
-//! by its variant tag. Never read enum padding or follow a heap handle.
+//! Register and frame-local access for both native backends. Only interpret
+//! payloads after checking their tag. Whole-value copies are opaque.
 use super::*;
 use cranelift_codegen::ir::types::I8;
-use js_runtime::value::{register as tag, Value as JsValue};
+use js_runtime::value::{local_abi, register as tag, Value as JsValue};
 use std::mem::{needs_drop, size_of};
 
 // repr(transparent) Value wraps a repr(u8) data-carrying enum. Each variant
@@ -85,6 +85,41 @@ impl Emitter<'_> {
             let v = self.b.ins().f64const(Ieee64::with_bits(n.to_bits()));
             self.store(base, dst, tag::NUMBER, Some(v), next);
         }
+    }
+
+    /// x === false / x === true. Other types fail without coercion.
+    /// Only a Boolean has an initialized byte at the Boolean payload offset.
+    fn compare_boolean(&mut self, base: Value, reg: u16, expected: bool, dst: u16, next: Block) {
+        let kind = self.tag(base, reg);
+        let other = self.b.create_block();
+        self.guard_tag(kind, tag::BOOLEAN, other);
+        let bit = self
+            .b
+            .ins()
+            .load(I8, MemFlags::new(), base, offset(reg) + BOOL);
+        let result = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, bit, i64::from(expected));
+        self.store(base, dst, tag::BOOLEAN, Some(result), next);
+        self.b.switch_to_block(other);
+        let no = self.b.ins().iconst(I8, 0);
+        self.store(base, dst, tag::BOOLEAN, Some(no), next);
+    }
+
+    pub(super) fn logical_not(&mut self, ins: Instruction, next: Block) {
+        let base = self.registers();
+        let kind = self.tag(base, ins.b);
+        let slow = self.b.create_block();
+        self.guard_tag(kind, tag::BOOLEAN, slow);
+        let bit = self
+            .b
+            .ins()
+            .load(I8, MemFlags::new(), base, offset(ins.b) + BOOL);
+        let result = self.b.ins().bxor_imm(bit, 1);
+        self.store(base, ins.a, tag::BOOLEAN, Some(result), next);
+        self.b.switch_to_block(slow);
+        self.execute(Request::Execute, next);
     }
 
     pub(super) fn branch(&mut self, ins: Instruction, next: Block) {
@@ -183,6 +218,101 @@ impl Emitter<'_> {
         self.store(base, dst, tag::NUMBER, Some(value), next);
     }
 
+    /// A shallow, non-overlapping copy of a live Value, including any
+    /// padding. No tag-dependent field is read, and no helper or safepoint
+    /// can run during the copy. See the needs_drop check above.
+    fn copy_value(&mut self, dst: Value, src: Value) {
+        let align = std::mem::align_of::<JsValue>() as u8;
+        self.b.emit_small_memory_copy(
+            self.config,
+            dst,
+            src,
+            STRIDE as u64,
+            align,
+            align,
+            true,
+            MemFlags::new(),
+        );
+    }
+
+    pub(super) fn move_value(&mut self, ins: Instruction, next: Block) {
+        if ins.a != ins.b {
+            let base = self.registers();
+            let src = self.b.ins().iadd_imm(base, i64::from(offset(ins.b)));
+            let dst = self.b.ins().iadd_imm(base, i64::from(offset(ins.a)));
+            self.copy_value(dst, src);
+        }
+        self.b.ins().jump(next, &[]);
+    }
+
+    pub(super) fn local(&mut self, ins: Instruction, next: Block) {
+        let (reg, slot, request) = match ins.op {
+            Opcode::LdaLocal => (ins.a, ins.b, Request::LoadLocal),
+            Opcode::StaLocal => (ins.b, ins.a, Request::StoreLocal),
+            Opcode::InitLocal => (ins.b, ins.a, Request::Execute),
+            _ => unreachable!(),
+        };
+        let slow = self.b.create_block();
+        let available = self.b.create_block();
+        let count = self.b.ins().load(
+            I32,
+            MemFlags::new(),
+            self.scratch,
+            offset_of!(Scratch, local_count) as i32,
+        );
+        let in_range = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThan, count, i64::from(slot));
+        self.b.ins().brif(in_range, available, &[], slow, &[]);
+        self.b.switch_to_block(available);
+        let base = self.b.ins().load(
+            self.config.pointer_type(),
+            MemFlags::new(),
+            self.scratch,
+            offset_of!(Scratch, locals) as i32,
+        );
+        let addr = self
+            .b
+            .ins()
+            .iadd_imm(base, i64::from(slot) * local_abi::STRIDE as i64);
+        // The discriminant is the only field common to shared and inline
+        // cells. Promotion can happen at any call, including direct eval.
+        let tag = self.b.ins().load(I8, MemFlags::new(), addr, 0);
+        self.guard_tag(tag, local_abi::INLINE, slow);
+        let live = self
+            .b
+            .ins()
+            .load(I8, MemFlags::new(), addr, local_abi::INITIALIZED as i32);
+        self.guard_tag(live, u8::from(ins.op != Opcode::InitLocal), slow);
+        if ins.op == Opcode::StaLocal {
+            let writable = self
+                .b
+                .ins()
+                .load(I8, MemFlags::new(), addr, local_abi::MUTABLE as i32);
+            self.guard_tag(writable, 1, slow);
+        }
+        let registers = self.registers();
+        let register = self.b.ins().iadd_imm(registers, i64::from(offset(reg)));
+        let value = self.b.ins().iadd_imm(addr, local_abi::VALUE as i64);
+        if ins.op == Opcode::LdaLocal {
+            self.copy_value(register, value);
+        } else {
+            self.copy_value(value, register);
+            if ins.op == Opcode::InitLocal {
+                let one = self.b.ins().iconst(I8, 1);
+                self.b
+                    .ins()
+                    .store(MemFlags::new(), one, addr, local_abi::INITIALIZED as i32);
+            }
+        }
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(slow);
+        let source = self.constant(ins.b.into());
+        let status = self.call(request, ins.a, source);
+        self.check(status, next);
+    }
+
     pub(super) fn copy_number(&mut self, ins: Instruction, next: Block) {
         let base = self.registers();
         let kind = self.tag(base, ins.b);
@@ -216,13 +346,7 @@ impl Emitter<'_> {
             self.store(base, ins.a, tag::NUMBER, Some(n), next);
         }
         self.b.switch_to_block(slow);
-        if ins.op == Opcode::Mov {
-            let src = self.constant(ins.b.into());
-            let status = self.call(Request::Move, ins.a, src);
-            self.check(status, next);
-        } else {
-            self.execute(Request::NumericSlow, next);
-        }
+        self.execute(Request::NumericSlow, next);
     }
 
     fn read_i32(&mut self, base: Value, reg: u16, slow: Block) -> Value {
@@ -310,6 +434,56 @@ impl Emitter<'_> {
     ) {
         use Opcode::*;
         let base = self.registers();
+        // A literal dominates a comparison only on straight-line paths.
+        // Stop at independent branch, resume and exception handler entries.
+        if matches!(ins.op, Eq | StrictEq) && pc > 0 && !self.entry_points[pc] {
+            let mut prev = self.code[pc - 1];
+            // Also cover a literal on the left followed by an independent read.
+            if pc > 1
+                && !self.entry_points[pc - 1]
+                && matches!(prev.op, LdaLocal | LdaUpvalue | LdaThis | LdaConst)
+                && prev.a != self.code[pc - 2].a
+            {
+                prev = self.code[pc - 2];
+            }
+            let operand = prev.a == ins.b || prev.a == ins.c;
+            if operand && ins.op == StrictEq && matches!(prev.op, LdaTrue | LdaFalse) {
+                let reg = if prev.a == ins.b { ins.c } else { ins.b };
+                self.compare_boolean(base, reg, prev.op == LdaTrue, ins.a, next);
+                return;
+            }
+            if operand && matches!(prev.op, LdaNull | LdaUndefined) {
+                let reg = if prev.a == ins.b { ins.c } else { ins.b };
+                let kind = self.tag(base, reg);
+                let (condition, slow) = if ins.op == Eq {
+                    // Annex B [[IsHTMLDDA]] callables can equal null. Consult
+                    // the VM for function values without following a GC handle.
+                    let slow = self.b.create_block();
+                    let plain = self.b.create_block();
+                    let callable =
+                        self.b
+                            .ins()
+                            .icmp_imm(IntCC::Equal, kind, i64::from(tag::FUNCTION));
+                    self.b.ins().brif(callable, slow, &[], plain, &[]);
+                    self.b.switch_to_block(plain);
+                    (IntCC::UnsignedLessThanOrEqual, Some(slow))
+                } else {
+                    (IntCC::Equal, None)
+                };
+                let literal = if ins.op == Eq || prev.op == LdaNull {
+                    tag::NULL
+                } else {
+                    tag::UNDEFINED
+                };
+                let result = self.b.ins().icmp_imm(condition, kind, i64::from(literal));
+                self.store(base, ins.a, tag::BOOLEAN, Some(result), next);
+                if let Some(slow) = slow {
+                    self.b.switch_to_block(slow);
+                    self.execute(Request::NumericSlow, next);
+                }
+                return;
+            }
+        }
         let mut slow = None;
         let mut read = |reg| {
             if let Some(v) = self.immediate(module, pc, reg) {

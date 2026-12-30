@@ -12,6 +12,7 @@ pub mod module_item;
 pub mod parser;
 mod pattern;
 mod regexp;
+pub use regexp::{capture_count as regexp_capture_count, legacy_regexp_digit, RegExpProperty};
 pub mod sess;
 mod static_semantics;
 pub mod stmt;

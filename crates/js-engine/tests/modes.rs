@@ -248,6 +248,9 @@ fn linked_script_matches_both_vm_modes() {
     let check_site = |ic: js_engine::CallIcStats| {
         if case.starts_with("site-") {
             assert!(ic.hits > 0 && ic.fills > 0, "{case}: {ic:?}");
+            if matches!(case.as_str(), "site-compact" | "site-nested-compact" | "site-numeric-builtin") {
+                assert!(ic.compact_methods > 0, "{case}: {ic:?}");
+            }
             assert_eq!(
                 ic.leaf_calls > 0,
                 matches!(case.as_str(), "site-fixed" | "site-poly" | "site-coercion"),
@@ -258,6 +261,11 @@ fn linked_script_matches_both_vm_modes() {
     let check_optimized = |opt: &[js_engine::OptimizationStats]| {
         let total = |f: fn(&js_engine::OptimizationStats) -> u64| opt.iter().map(f).sum::<u64>();
         match case.as_str() {
+            "opt-new" | "opt-new-apply" => {
+                for stats in &opt[1..] {
+                    assert!(stats.initializer_inlines > 0 && stats.initializer_inlines <= stats.inlined_calls, "{case}: {opt:?}");
+                }
+            }
             "site-fixed" | "site-coercion" | "opt-rebind" | "opt-inline" => {
                 assert!(total(|o| o.inlined_calls) > 0, "{case}: {opt:?}");
             }
@@ -288,6 +296,22 @@ fn linked_script_matches_both_vm_modes() {
             _ => {}
         }
     };
+    // The two constructor cases both perform exactly two property
+    // operations per activation (two stores, or method and apply loads).
+    // Tiered calls and initializer inlines complete them without IC probes.
+    // Count each operation once, regardless of how early a backend inlines.
+    let constructors = matches!(case.as_str(), "opt-new" | "opt-new-apply");
+    let check_constructor = |i: usize, ic: js_engine::PropertyIcStats, optimized: u64| {
+        let wrapper = case == "opt-new-apply" && i == 1;
+        assert!(ic.prototype_hits <= ic.load_hits && ic.fills <= ic.misses, "{ic:?}");
+        assert_eq!(ic.dense_hits, 0);
+        assert_eq!(if wrapper { ic.store_hits } else { ic.load_hits }, 0);
+        assert_eq!(
+            ic.store_hits + ic.load_hits + ic.misses + 2 * optimized,
+            2 * counts[i],
+            "{case} function {i}, {ic:?}, optimized {optimized}"
+        );
+    };
     let mut jit_ic = vec![js_engine::PropertyIcStats::default(); counts.len()];
     let mut traces = Vec::new();
     for mode in [
@@ -306,6 +330,9 @@ fn linked_script_matches_both_vm_modes() {
             max_steps: 100_000_000,
             ..Default::default()
         });
+        if case == "host-null-checks" {
+            engine.install_test262_harness();
+        }
         if case == "bridge" {
             // Function 1 of a different script must not pick up entry 1 of
             // the linked table. The JIT uses the defining script's own entry.
@@ -330,7 +357,15 @@ fn linked_script_matches_both_vm_modes() {
                 .collect();
             assert_eq!(activations, counts, "AOT: {src}");
             check_site(stats.call_ic[0]);
-            assert_eq!(stats.property_ic, jit_ic, "AOT and JIT probes: {src}");
+            if constructors {
+                assert_eq!(stats.property_ic.len(), jit_ic.len());
+                assert_eq!(stats.property_ic[0], jit_ic[0], "{case} caller probes");
+                for (i, ic) in stats.property_ic.iter().copied().enumerate().skip(1) {
+                    check_constructor(i, ic, stats.optimizations[i].initializer_inlines);
+                }
+            } else {
+                assert_eq!(stats.property_ic, jit_ic, "AOT and JIT probes: {src}");
+            }
             if let Some(expected) = expected_ic {
                 let mut totals = [0; 5];
                 for ic in &jit_ic {
@@ -370,6 +405,13 @@ fn linked_script_matches_both_vm_modes() {
                 entries[f.function_index] = f.native_entries + f.optimizations.inlined_calls;
                 if f.function_index == 0 {
                     check_site(f.call_ic);
+                }
+                if constructors && f.function_index != 0 {
+                    check_constructor(
+                        f.function_index,
+                        f.property_ic,
+                        f.optimizations.initializer_inlines + f.function_entries + f.forwarded_calls,
+                    );
                 }
                 jit_ic[f.function_index] = f.property_ic;
             }

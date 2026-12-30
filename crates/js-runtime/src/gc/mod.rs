@@ -77,6 +77,12 @@ pub trait Visitor {
     /// 标记一个 GC 对象(以 header 指针表示)。幂等:已标记对象不重复入队。
     fn visit_gc(&mut self, header: NonNull<GcHeader>);
 
+    /// WeakMap values are reachable only when their key is reachable.
+    /// Generational write-barrier probes must conservatively see the value.
+    fn visit_ephemeron(&mut self, _key: &crate::value::Value, value: &crate::value::Value) {
+        self.visit_value(value);
+    }
+
     fn visit_value(&mut self, v: &crate::value::Value) {
         use crate::value::ValueData;
         match v.data() {

@@ -73,7 +73,6 @@ pub fn wire_date_constructor(realm: &mut js_runtime::Realm) {
             ("setFullYear", 3),
             ("setUTCFullYear", 3),
             ("toUTCString", 0),
-            ("toGMTString", 0),
             ("toISOString", 0),
             ("toJSON", 1),
             ("toTemporalInstant", 0),
@@ -88,6 +87,9 @@ pub fn wire_date_constructor(realm: &mut js_runtime::Realm) {
                 },
             );
         }
+        // Annex B requires both properties to reference the same function.
+        let utc = data.properties.get("toUTCString").unwrap().clone();
+        data.insert_string_property("toGMTString".into(), utc);
         data.insert_symbol_property(
             js_runtime::value::JsSymbol::to_primitive().id,
             PropertyDescriptor::Data {
@@ -188,13 +190,18 @@ pub fn make_date_value(
     {
         return f64::NAN;
     }
-    let year = year.trunc() as i64;
-    let month = month.trunc() as i64;
-    let normalized_year = year + month.div_euclid(12);
-    let normalized_month = month.rem_euclid(12) + 1;
-    let days = days_from_civil(normalized_year, normalized_month, date.trunc() as i64);
+    // Normalize before conversion. A saturating float-to-i64 cast followed
+    // by integer addition can overflow on finite inputs such as MAX_VALUE.
+    let month = month.trunc();
+    let normalized_year = year.trunc() + (month / 12.0).floor();
+    if normalized_year.abs() > 9_007_199_254_740_991.0 {
+        return f64::NAN;
+    }
+    let normalized_month = month.rem_euclid(12.0) as i64 + 1;
+    let first = days_from_civil(normalized_year as i64, normalized_month, 1);
+    let days = first as f64 + date.trunc() - 1.0;
     time_clip(
-        days as f64 * MS_PER_DAY as f64
+        days * MS_PER_DAY as f64
             + hour.trunc() * MS_PER_HOUR as f64
             + minute.trunc() * MS_PER_MINUTE as f64
             + second.trunc() * MS_PER_SECOND as f64
@@ -623,7 +630,7 @@ pub fn date_setter(
             date = optional(1, parts.date);
         }
         "setYear" => {
-            year = first;
+            year = first.trunc();
             if (0.0..=99.0).contains(&year) {
                 year += 1900.0;
             }
@@ -698,9 +705,12 @@ pub fn date_prototype_method(
                 .ok_or_else(|| InterpError::Throw(range_error_value("invalid time value")))?,
         ),
         "toUTCString" | "toGMTString" => Value::string(format_utc_string(value)),
-        "toString" | "toLocaleString" => Value::string(format_date_string(value)),
-        "toDateString" | "toLocaleDateString" => Value::string(format_date_only(value)),
-        "toTimeString" | "toLocaleTimeString" => Value::string(format_time_only(value)),
+        "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString" => {
+            intl::date_locale(interp, module, value, args, name)?
+        }
+        "toString" => Value::string(format_date_string(value)),
+        "toDateString" => Value::string(format_date_only(value)),
+        "toTimeString" => Value::string(format_time_only(value)),
         "toTemporalInstant" => {
             if !value.is_finite() {
                 return Err(InterpError::Throw(range_error_value("invalid time value")));

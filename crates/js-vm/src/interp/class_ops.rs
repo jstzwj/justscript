@@ -8,6 +8,39 @@ use super::*;
 
 impl Interpreter {
 
+    /// Use the defining code store entry even when another Script calls
+    /// toString. Bound and proxy functions have no source text of their own.
+    pub(crate) fn function_source(&self, value: &Value) -> Option<Value> {
+        let function = value.as_function()?;
+        if function.bound_target.is_some() || function.object.borrow().proxy().is_some() {
+            return None;
+        }
+        if function.native.is_some() || function.id == 0 {
+            return None;
+        }
+        let module = self.persistent.borrow().resolve_code(function.code)?;
+        let span = module.functions.get(function.id as usize - 1)?.span;
+        let source = module.source.as_ref()?;
+        let start = span.start.0 as usize;
+        let text = source.src.get(start..span.end.0 as usize)?;
+        if text.is_empty() {
+            return None;
+        }
+        if source.lone_surrogates.is_empty() {
+            return Some(Value::string(text));
+        }
+        let mut units = Vec::with_capacity(text.len());
+        for (index, c) in text.char_indices() {
+            let pos = js_syntax::BytePos((start + index) as u32);
+            if let Some(unit) = source.lone_surrogate_at(pos) {
+                units.push(unit);
+            } else {
+                units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+            }
+        }
+        Some(Value::string(js_runtime::JsString::from_code_units(units)))
+    }
+
     pub(crate) fn initialize_instance_elements(
         &mut self,
         modules: &BytecodeGraph<'_>,
@@ -214,7 +247,7 @@ impl Interpreter {
             .then(|| {
                 self.frames
                     .last()
-                    .and_then(|frame| frame.new_target.clone())
+                    .and_then(CallFrame::lexical_new_target)
                     .map(Box::new)
             })
             .flatten();
@@ -373,7 +406,7 @@ pub(crate) fn create_template_object(site: &js_bytecode::module::TemplateSite) -
             object.insert_string_property(
                 index.to_string(),
                 PropertyDescriptor::Data {
-                    value: Value::string(value.as_str()),
+                    value: Value::string(value),
                     attr: element_attributes,
                 },
             );
@@ -396,7 +429,7 @@ pub(crate) fn create_template_object(site: &js_bytecode::module::TemplateSite) -
                 index.to_string(),
                 PropertyDescriptor::Data {
                     value: value
-                        .as_deref()
+                        .as_ref()
                         .map(Value::string)
                         .unwrap_or_else(Value::undefined),
                     attr: element_attributes,
@@ -421,44 +454,12 @@ pub(crate) fn create_template_object(site: &js_bytecode::module::TemplateSite) -
     Value::object(cooked)
 }
 
-/// ECMA-262 §9.2.10 SetFunctionName for a property key that is already a
-/// string or Symbol (the `name` argument). For a Symbol key the function name
-/// becomes `"[" + Description + "]"`; for a string key it is the string.
-/// Only applied when the function has no own `name` property (the compiler
-/// supplies static keys up front, so this only fills computed keys at
-/// runtime).
+/// Both object and class definitions consume an already converted key.
 pub(crate) fn set_function_name_from_key(function: &mut Value, key: &Value) {
-    let Some(mut callable) = function.as_function_mut() else {
-        return;
-    };
-    let name = match key.data() {
-        ValueData::String(s) => s.as_str().to_string(),
-        ValueData::Symbol(symbol) => match symbol.description_text().as_deref() {
-            // A Symbol with no [[Description]] names the function with the
-            // empty string, not "[]" (§9.2.10 SetFunctionName step 4).
-            Some(desc) => format!("[{desc}]"),
-            None => String::new(),
-        },
-        _ => return,
-    };
-    callable.name = name.clone();
-    callable.object.borrow_mut().insert_string_property(
-        "name".into(),
-        js_runtime::object::PropertyDescriptor::Data {
-            value: Value::string(name),
-            attr: js_runtime::object::Attribute {
-                writable: false,
-                enumerable: false,
-                configurable: true,
-            },
-        },
-    );
+    set_class_element_name(function, key, "");
 }
 
-/// ECMA-262 §9.2.10 SetFunctionName for a class element whose key was
-/// computed at runtime. `prefix` is `""` for methods/fields and `"get "/"set "`
-/// for accessors. Applies the prefix + key-derived name only when the function
-/// has no own `name` property.
+/// SetFunctionName with the optional getter/setter prefix.
 pub(crate) fn set_class_element_name(function: &mut Value, key: &Value, prefix: &str) {
     let Some(mut callable) = function.as_function_mut() else {
         return;
@@ -469,6 +470,9 @@ pub(crate) fn set_class_element_name(function: &mut Value, key: &Value, prefix: 
     // with an underscripted Symbol yields the name "get ".
     let base = match key.data() {
         ValueData::String(s) => s.as_str().to_string(),
+        // Canonical index keys remain unboxed through ToPropertyKey.
+        ValueData::Integer(i) => i.to_string(),
+        ValueData::Number(n) => format_number(*n),
         ValueData::Symbol(symbol) => match symbol.description_text().as_deref() {
             Some(desc) => format!("[{desc}]"),
             None => String::new(),

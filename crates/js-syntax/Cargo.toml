@@ -8,3 +8,4 @@ license.workspace = true
 description = "Source positions, tokens, keywords, punctuators and AST for JustScript"
 
 [dependencies]
+serde = { workspace = true, optional = true }

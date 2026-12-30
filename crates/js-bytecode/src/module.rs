@@ -37,6 +37,9 @@ pub struct EvalBinding {
 pub enum EvalBindingSource {
     Local(u16),
     Upvalue(u16),
+    /// (slot, outer object environments shadowed by this declaration).
+    LocalAfterWith(u16, u16),
+    UpvalueAfterWith(u16, u16),
 }
 
 /// The lexical environment snapshot associated with a direct-eval opcode.
@@ -130,6 +133,7 @@ pub struct BytecodeFunction {
     /// Parsed template sites used by tagged-template evaluation. Each source
     /// site has a stable index within its function.
     pub template_sites: Vec<TemplateSite>,
+    pub array_segments: Vec<Vec<ArrayPart>>,
     /// For `function*` / `async function*` with non-simple parameters
     /// (destructuring / defaults / rest): the pc immediately *after* the
     /// parameter prologue. A generator *call* runs `[0, prologue_end)`
@@ -153,11 +157,25 @@ pub struct BytecodeFunction {
     pub function_name_slot: Option<u16>,
 }
 
+/// Postfix data for constructing fresh nested arrays without staging all
+/// elements in consecutive registers. Use code units to retain lone surrogates.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
+pub enum ArrayPart {
+    String(Vec<u16>),
+    Number(u64),
+    Boolean(bool),
+    Null,
+    Array(u16),
+}
+
+pub const ARRAY_SEGMENT_LIMIT: usize = 64;
+
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "aot", derive(serde::Serialize, serde::Deserialize))]
 pub struct TemplateSite {
-    pub cooked: Vec<Option<String>>,
-    pub raw: Vec<String>,
+    pub cooked: Vec<Option<js_syntax::Utf16String>>,
+    pub raw: Vec<js_syntax::Utf16String>,
 }
 
 /// A compiled `try` handler: where to jump on a caught exception, and where to
@@ -210,6 +228,7 @@ impl BytecodeFunction {
             handlers: Vec::new(),
             abrupt_jumps: Vec::new(),
             template_sites: Vec::new(),
+            array_segments: Vec::new(),
             prologue_end: 0,
             arguments_object_slot: None,
             function_name_slot: None,

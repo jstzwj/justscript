@@ -2,7 +2,43 @@
 
 use super::*;
 
-
+/// Single implementation for the observable (coercing) dispatcher and
+/// guarded calls whose argument is already a Number.
+pub(crate) fn unary_math(id: u16) -> Option<fn(f64) -> Value> {
+    use id::*;
+    Some(match id {
+        MATH_ABS => |x| Value::number(x.abs()),
+        MATH_FLOOR => |x| Value::number(x.floor()),
+        MATH_CEIL => |x| Value::number(x.ceil()),
+        MATH_ROUND => |x| Value::number(math_round(x)),
+        MATH_TRUNC => |x| Value::number(x.trunc()),
+        MATH_SQRT => |x| Value::number(x.sqrt()),
+        MATH_CBRT => |x| Value::number(x.cbrt()),
+        MATH_COSH => |x| Value::number(x.cosh()),
+        MATH_SINH => |x| Value::number(x.sinh()),
+        MATH_TANH => |x| Value::number(x.tanh()),
+        MATH_ACOSH => |x| Value::number(x.acosh()),
+        MATH_F16ROUND => |x| Value::number(f16round(x)),
+        MATH_ASINH => |x| Value::number(x.asinh()),
+        MATH_ATANH => |x| Value::number(x.abs().atanh().copysign(x)),
+        MATH_EXPM1 => |x| Value::number(x.exp_m1()),
+        MATH_LOG1P => |x| Value::number(x.ln_1p()),
+        MATH_LOG2 => |x| Value::number(x.log2()),
+        MATH_FROUND => |x| Value::number((x as f32) as f64),
+        MATH_SIN => |x| Value::number(x.sin()),
+        MATH_EXP => |x| Value::number(x.exp()),
+        MATH_ACOS => |x| Value::number(x.acos()),
+        MATH_ASIN => |x| Value::number(x.asin()),
+        MATH_ATAN => |x| Value::number(x.atan()),
+        MATH_COS => |x| Value::number(x.cos()),
+        MATH_LOG => |x| Value::number(x.ln()),
+        MATH_LOG10 => |x| Value::number(x.log10()),
+        MATH_TAN => |x| Value::number(x.tan()),
+        MATH_SIGN => math_sign,
+        MATH_CLZ32 => |x| Value::integer(to_uint32_f64(x).leading_zeros() as i32),
+        _ => return None,
+    })
+}
 /// Shared radix resolution for `%NumberPrototype%.toString` and
 /// `%BigIntPrototype%.toString` (ECMA-262 §7.1.5 `ToIntegerOrInfinity` applied
 /// to the optional `radix` argument, then the [2,36] range check of §21.1.3.6 /
@@ -68,26 +104,11 @@ pub fn math_number(
 /// IEEE-754 binary16 (half-precision) rounding: round to the nearest f16
 /// (ties to even) and widen back to f64.
 pub fn f16round(x: f64) -> f64 {
-    if x.is_nan() || x.is_infinite() || x == 0.0 {
-        return x;
-    }
-    const SCALE: f64 = 1.0 / (1 << 10) as f64; // 2^-10
-    const MAX: f64 = 65504.0;
-    if x.abs() > MAX {
-        return x;
-    }
-    let scaled = x / SCALE;
-    let rounded = scaled.round_ties_even();
-    rounded * SCALE
+    use js_runtime::numeric::{decode_float16, encode_float16};
+    decode_float16(encode_float16(x))
 }
 
-/// ToUint32 of an already-ToNumber'd f64 (NaN/±∞ map to 0, others wrap).
-pub fn to_uint32_f64(x: f64) -> u32 {
-    if !x.is_finite() {
-        return 0;
-    }
-    (x.trunc().rem_euclid(4294967296.0)) as u32
-}
+pub use js_runtime::numeric::number_word as to_uint32_f64;
 
 pub fn to_int32_f64(x: f64) -> i32 {
     to_uint32_f64(x) as i32
@@ -165,22 +186,7 @@ pub fn math_sum_precise(
         interp, module, source,
     )?);
     let mut values: Vec<f64> = Vec::new();
-    loop {
-        let step = match interp.iterator_step(module, &iterator) {
-            Ok(Some(result)) => result,
-            Ok(None) => break,
-            Err(error) => {
-                interp.iterator_close_on_abrupt(module, &iterator);
-                return Err(error);
-            }
-        };
-        let value = match interp.iterator_value(module, &step) {
-            Ok(value) => value,
-            Err(error) => {
-                interp.iterator_close_on_abrupt(module, &iterator);
-                return Err(error);
-            }
-        };
+    while let Some(value) = interp.iterator_step_value(module, &iterator)? {
         // Elements must be Numbers outright — no ToNumber coercion (the
         // spec throws TypeError on anything else, after closing the iterator).
         if !matches!(
@@ -468,124 +474,72 @@ pub fn bigint_pow_two(bits: u64) -> js_runtime::value::JsBigInt {
     result
 }
 
-/// `BigInt.asUintN(bits, bigint)` (§25.2.2.1): `bigint` reduced modulo
-/// `2^bits` into the unsigned range.
-pub fn bigint_as_uint_n(
+/// BigInt.asIntN and BigInt.asUintN perform ToIndex, then ToBigInt (even
+/// with a zero width). Neither conversion is repeated for the signed case.
+fn bigint_as_n(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
-    this: &Value,
     args: Vec<Value>,
+    signed: bool,
 ) -> Result<NativeResult, InterpError> {
+    use js_runtime::value::JsBigInt;
     let bits = interp.to_index_value(
         module,
         args.first().cloned().unwrap_or_else(Value::undefined),
     )?;
-    let bigint = match bigint_coerce(
-        interp,
-        module,
-        args.get(1).cloned(),
-    )? {
-        NativeResult::Value(value) => match value.data() {
-            ValueData::BigInt(b) => b.clone(),
-            _ => {
-                return Err(InterpError::Throw(type_error_value(
-                    "cannot convert to a BigInt",
-                )))
-            }
-        },
-        _ => unreachable!("bigint_coerce returned a non-value"),
-    };
-    let _ = this;
-    if bits == 0 {
-        return Ok(NativeResult::Value(Value::bigint(
-            js_runtime::value::JsBigInt::zero(),
-        )));
-    }
-    // Fast path: |value| < 2^bits already.
-    let bigint = js_runtime::value::bigint_ref(&bigint);
-    let magnitude_bits = bigint.magnitude_str().len() as f64 * 3.33;
-    if magnitude_bits < bits as f64 - 1.0 {
-        if !bigint.is_negative() {
-            return Ok(NativeResult::Value(Value::bigint(bigint.clone())));
+    let value = super::helpers::to_bigint(interp, module, args.get(1).cloned(), false)?;
+    let result = if bits == 0 {
+        JsBigInt::zero()
+    } else if bits <= 64 {
+        let shift = 64 - bits;
+        let word = value.low_u64() << shift;
+        if signed {
+            JsBigInt::from_i64((word as i64) >> shift)
+        } else {
+            JsBigInt((word >> shift).to_string())
         }
-    }
-    let modulus = bigint_pow_two(bits as u64);
-    let (_, remainder) = bigint.abs().div_rem(&modulus).expect("2^bits is non-zero");
-    let result = if !bigint.is_negative() {
-        remainder
-    } else if remainder.is_zero() {
-        js_runtime::value::JsBigInt::zero()
+    } else if (signed || !value.is_negative())
+        && bits > value.magnitude_str().len().saturating_mul(4)
+    {
+        // Four bits per decimal digit is a strict upper bound. In particular
+        // avoid constructing 2^bits for a huge, valid width and a tiny value.
+        value
     } else {
-        modulus.sub(&remainder)
+        if bits as u64 > JsBigInt::MAX_BIGINT_BITS {
+            return Err(InterpError::Throw(range_error_value("BigInt is too large")));
+        }
+        let modulus = bigint_pow_two(bits as u64);
+        let (_, rem) = value.abs().div_rem(&modulus).expect("nonzero modulus");
+        let unsigned = if value.is_negative() && !rem.is_zero() {
+            modulus.sub(&rem)
+        } else {
+            rem
+        };
+        if signed && unsigned.add(&unsigned).cmp_signed(&modulus).is_ge() {
+            unsigned.sub(&modulus)
+        } else {
+            unsigned
+        }
     };
     Ok(NativeResult::Value(Value::bigint(result)))
 }
 
-/// `BigInt.asIntN(bits, bigint)` (§25.2.2.2): `asUintN` re-centred into the
-/// signed range `[-2^bits-1, 2^bits-1)`.
+pub fn bigint_as_uint_n(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    _this: &Value,
+    args: Vec<Value>,
+) -> Result<NativeResult, InterpError> {
+    bigint_as_n(interp, module, args, false)
+}
+
 pub fn bigint_as_int_n(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
-    this: &Value,
+    _this: &Value,
     args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let bits = interp.to_index_value(
-        module,
-        args.first().cloned().unwrap_or_else(Value::undefined),
-    )?;
-    let bigint = match bigint_coerce(
-        interp,
-        module,
-        args.get(1).cloned(),
-    )? {
-        NativeResult::Value(value) => match value.data() {
-            ValueData::BigInt(b) => b.clone(),
-            _ => {
-                return Err(InterpError::Throw(type_error_value(
-                    "cannot convert to a BigInt",
-                )))
-            }
-        },
-        _ => unreachable!("bigint_coerce returned a non-value"),
-    };
-    let _ = this;
-    if bits == 0 {
-        return Ok(NativeResult::Value(Value::bigint(
-            js_runtime::value::JsBigInt::zero(),
-        )));
-    }
-    let unsigned = match bigint_as_uint_n(
-        interp,
-        module,
-        this,
-        vec![
-            Value::number(bits as f64),
-            Value::bigint(js_runtime::value::bigint_ref(&bigint).clone()),
-        ],
-    )? {
-        NativeResult::Value(v) => match v.data() {
-            ValueData::BigInt(b) => b.clone(),
-            _ => unreachable!("asUintN returned a non-BigInt"),
-        },
-        _ => unreachable!("asUintN returned a non-value"),
-    };
-    if bits == 1 {
-        // The signed range is exactly {0n, -1n}.
-        let unsigned = js_runtime::value::bigint_ref(&unsigned);
-        let result = if unsigned.is_zero() {
-            js_runtime::value::JsBigInt::zero()
-        } else {
-            js_runtime::value::JsBigInt::from_i64(-1)
-        };
-        return Ok(NativeResult::Value(Value::bigint(result)));
-    }
-    let half = bigint_pow_two(bits as u64 - 1);
-    if unsigned.cmp_signed(&half) == std::cmp::Ordering::Less {
-        Ok(NativeResult::Value(Value::bigint(js_runtime::value::bigint_ref(&unsigned).clone())))
-    } else {
-        let modulus = bigint_pow_two(bits as u64);
-        Ok(NativeResult::Value(Value::bigint(unsigned.sub(&modulus))))
-    }
+    bigint_as_n(interp, module, args, true)
 }
 
 pub fn math_min_max(args: Vec<Value>, is_min: bool) -> Value {

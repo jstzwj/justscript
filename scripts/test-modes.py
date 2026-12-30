@@ -10,6 +10,26 @@ import tempfile
 # Each row gives source, completion (or exception and position) and the final
 # global counter. -1 means no counter should have been installed.
 CASES = {
+    "intl-locale": (
+        'let loc=new Intl.Locale("iw-il-u-kn");loc.language==="he"&&loc.numeric'
+        '&&"i".toLocaleUpperCase("tr")==="İ"', "Boolean(true)", -1),
+    "intl-segment": (
+        'let parts=new Intl.Segmenter("en").segment("a\\u0301b");'
+        'parts.containing(1).index===0&&[...parts].length===2', "Boolean(true)", -1),
+    "intl-collation-list": (
+        'let cmp=new Intl.Collator("en",{numeric:true}).compare;'
+        'new Intl.ListFormat("en-US").format(["x10","x2"].sort(cmp))==="x2 and x10"',
+        "Boolean(true)", -1),
+    "intl-numbers": (
+        'new Intl.NumberFormat("en",{useGrouping:false}).format(9007199254740993n)==="9007199254740993"'
+        '&&new Intl.PluralRules("ar").select(2)==="two"', "Boolean(true)", -1),
+    "intl-duration": (
+        'new Intl.DurationFormat("en",{style:"digital"}).format({hours:1,minutes:2,seconds:3})==="1:02:03"'
+        '&&new Intl.RelativeTimeFormat("en",{numeric:"auto"}).format(-1,"day")==="yesterday"'
+        '&&new Intl.DisplayNames("en",{type:"region"}).of("JP")==="Japan"', "Boolean(true)", -1),
+    "temporal-era": (
+        'Temporal.PlainDate.from({era:"bce",eraYear:1,month:1,day:1,calendar:"gregory"}).year',
+        "number:0", -1),
     "arithmetic": ("40+2", "number:42", -1),
     "register-product-zero": ("Object.is(0*(-1),-0)&&Object.is(-42*0,-0)", "Boolean(true)", -1),
     "register-shifts": (
@@ -46,6 +66,16 @@ CASES = {
 
 # Include the main entry at index zero. A resumed caller is not a new entry.
 CALLS = {
+    "intl-dates": (
+        'const f=new Intl.DateTimeFormat("en",{hour:"numeric",minute:"numeric",hour12:false,timeZone:"+05:30"});'
+        'f.format(0)==="05:30"&&f.format(new Temporal.PlainTime(1,2))==="01:02"'
+        '&&f.formatRangeToParts(0,0).every(p=>p.source==="shared")', "Boolean(true)", -1, [1, 3]),
+    "literal-test": (
+        'function count(s,n){let c=0;for(let i=0;i<n;i++)c+=/a(b+)c/g.test(s);return c}'
+        'let ok=count("zaabbc",1024)===1024&&RegExp.$1==="bb";'
+        'let old=RegExp.prototype.exec;var hits=0;'
+        'RegExp.prototype.exec=function(s){hits++;return old.call(this,s)};'
+        'ok&&count("abc",350)===350', "Boolean(true)", 350, [1, 2, 350]),
     "register-reentry": (
         "var hits=0; let x={valueOf(){hits++;return 39}};"
         "((x|1)+3)===42 && hits===1", "Boolean(true)", 1, [1, 1]),
@@ -376,6 +406,23 @@ CLASSES = {
 }
 
 LITERALS = {
+    "array-literal-segments": (
+        'var hits=0;function build(){return [hits++,'
+        + '[42,true,null,"\\ud800"],' * 300 +
+        'hits++]}let a=build(),b=build();a[17][0]=0;'
+        'a.length===302&&a[0]===0&&b[0]===2&&b[301]===3&&a[17]!==b[17]'
+        '&&b[17][0]===42&&a[1][1]&&b[2][2]===null&&a[300][3].charCodeAt(0)===55296',
+        "Boolean(true)", 4, [1, 2]),
+    "regex-long-capture": (
+        'let s="x".repeat(65536);let r=/(x+)(y?)/.exec(s);'
+        'r[1]===s&&r[2]===""&&/abc()?/.exec("abc")[1]===undefined',
+        "Boolean(true)", -1, [1]),
+    "regex-replace-limit": (
+        'let ok=false;try{"x".repeat(65536).replace(/(.+)/g,"$1".repeat(1024))}'
+        'catch(e){ok=e instanceof RangeError}ok', "Boolean(true)", -1, [1]),
+    "string-raw-absent": (
+        'let ok=false;try{String.raw()}catch(e){ok=e instanceof TypeError}ok',
+        "Boolean(true)", -1, [1]),
     "regex-fresh": (
         "function re(){return /a/g}let a=re(),b=re();"
         "a.test('a')&&a.lastIndex===1&&b.lastIndex===0&&a!==b",
@@ -389,6 +436,11 @@ LITERALS = {
     "regex-unicode": (
         "let r=/a:😀/gu; r.test(\"a:😀\")&&r.lastIndex===4",
         "Boolean(true)", -1, [1]),
+    "template-utf16": (
+        r'function tag(a,x){return a[0]==="\ud800"&&a[1]==="\udc00"&&a.raw[0]==="\\ud800"&&x==="🐸"}'
+        r'tag`\ud800${"🐸"}\u{dc00}`&&`\ud800${""}\udc00`==="\ud800\udc00"'
+        r'&&eval("String.raw`"+"\ud800"+"`")==="\ud800"',
+        "Boolean(true)", -1, [1, 1]),
     "template-identity": (
         "function tag(a){return a}function f(){return tag`x`}let a=f();"
         "a===f()&&a!==tag`x`&&Object.isFrozen(a)&&Object.isFrozen(a.raw)",
@@ -403,6 +455,48 @@ LITERALS = {
 }
 
 SCOPES = {
+    "tail-transfer": (
+        "'use strict';function run(n,x){return n===0?x:run(n-1,x+1)}run(5000,0)",
+        "number:5000", -1, [1, 5001]),
+    "tail-eval-rebound": (
+        "function f(n){'use strict';if(!n)return 42;return eval(n-1)}eval=f;f(3000)",
+        "number:42", -1, [1, 3001]),
+    "half-conversions": (
+        "const a=new Float16Array([65520,32767,-0,2**-24]);"
+        "const v=new DataView(a.buffer);v.setFloat16(2,32767,true);"
+        "a[0]===Infinity&&a[1]===32768&&Object.is(a[2],-0)&&v.getFloat16(6,true)===2**-24"
+        "&&Math.f16round(32767)===a[1]&&new Uint8Array([Infinity])[0]===0",
+        "Boolean(true)", -1, [1]),
+    "source-span": (
+        "let f=(x) /*a*/ => x + 1; String(f)==='(x) /*a*/ => x + 1'",
+        "Boolean(true)", -1, [1, 0]),
+    "host-null-checks": (
+        "function check(v){return v==null && null==v && undefined==v && !v && (v??1)===v"
+        " && typeof v==='undefined' && v!==undefined && v!==null}"
+        "var hits=0;for(let i=0;i<300;i++)if(check($262.IsHTMLDDA))hits++;hits",
+        "number:300", 300, [1, 300]),
+    "sloppy-block-copy": (
+        "function f(t){if(t){const x=g();function g(){return 42;}if(x!==42)throw x;}"
+        "return g} f(false)===undefined && f(true)()===42",
+        "Boolean(true)", -1, [1, 2, 2]),
+    "legacy-regexp": (
+        r"let r=/old/g;r.compile(/\400/i);r.test(' 0') && /\1(a)/.test('a') && /[\c1]/.test('\x11')",
+        "Boolean(true)", -1, [1]),
+    "length-coercion": (
+        "var hits=0;let a=[1,2,3];a.length={valueOf(){hits++;return 1}};a.length",
+        "number:1", 2, [1, 2]),
+    "eval-with-order": (
+        "with({x:1}){(function(){let x=40;with({}){(eval)('x+=2')}return x})()}",
+        "number:42", -1, [1, 1]),
+    "eval-arrow-target": (
+        "function Probe(){return (()=>eval('new.target'))()}new Probe()===Probe",
+        "Boolean(true)", -1, [1, 1, 1]),
+    "local-slots": (
+        "function swap(a,b){let t=a;a=b;b=t;return b.n+a}swap({n:40},2)",
+        "number:42", -1, [1, 1]),
+    "eval-live-binding": (
+        "try{throw 40}catch(e){let n=1;eval('function get(){return e+n}');n++}get()",
+        "number:42", -1, [1]),
     "eval-local": (
         "function f(x){eval(\"x+=2\");return x}f(40)",
         "number:42", -1, [1, 1]),
@@ -489,6 +583,15 @@ RESOURCES = {
 
 # load hits, store hits, dense hits (subset), misses, fills
 OPTIMIZED = {
+    "opt-new": (
+        "function Point(x,y){this.x=x;this.y=y}let a=[];"
+        "for(let i=0;i<640;i++)a.push(new Point(i,2));a[40].x+a[0].y",
+        "number:42", -1, [1, 640]),
+    "opt-new-apply": (
+        "function C(){this.init.apply(this,arguments)}"
+        "C.prototype.init=function init(x,y){if(!x)x=40;this.x=x;this.y=y?y:2};"
+        "let a=[];for(let i=0;i<640;i++)a.push(new C(i,0));a[0].x+a[139].y",
+        "number:42", -1, [1, 640, 640]),
     "perf-mask": ("function f(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i&3];return s}"
                   "f([1,2,3,15],8)", "number:42", -1, [1, 1]),
     "perf-down": ("function f(a,n){let s=0;for(let i=n-1;i>=0;i--)s+=a[i^1];return s}"
@@ -541,6 +644,20 @@ OPTIMIZED = {
 }
 
 CALL_SITES = {
+    "site-numeric-builtin": (
+        'var hits=0;function root(x){return Math.sqrt(x)}let o={root},t=0;'
+        'for(let i=0;i<150;i++)t+=o.root(4);t+=o.root({valueOf(){hits++;return 9}});'
+        'Math.sqrt=new Proxy(Math.sqrt,{apply(){hits++;return 8}});t+o.root(4)',
+        "number:311", 2, [1, 152, 1, 1]),
+    "site-nested-compact": (
+        'var hits=0;function read(i){return this.data[i].n}function forward(i){return this.inner.read(i)}'
+        'let item={n:1},o={forward,inner:{read,data:[item]}},t=0;'
+        'for(let i=0;i<450;i++)t+=o.forward(0);Object.defineProperty(item,"n",{get(){hits++;return 9}});'
+        't+o.forward(0)', "number:459", 1, [1, 451, 451, 1]),
+    "site-compact": (
+        'var hits=0;function read(i){return this.data[i].n}let item={n:1},o={read,data:[item]},t=0;'
+        'for(let i=0;i<101;i++)t+=o.read(0);Object.defineProperty(item,"n",{get(){hits++;return 9}});'
+        't+o.read(0)', "number:110", 1, [1, 102, 1]),
     "site-fixed": ("function add(a,b){return a+b}let n=0;for(let i=0;i<21;i++)n=add(n,2);n",
                    "number:42", -1, [1, 21]),
     "site-coercion": ("var hits=0;function add(a,b){return a+b}"
@@ -564,7 +681,9 @@ CALL_SITES = {
 IC = {
     # The interpreted run primes the root -> x transition. Both native
     # modes reuse it for this.x even though the constructor runs only once.
-    "class-ic": [2, 1, 0, 5, 1],
+    # read() and this.x each fill once and then hit twice. Replacing
+    # a method can change its value without changing the prototype path.
+    "class-ic": [4, 1, 0, 3, 2],
     "yield-ic": [2, 0, 0, 1, 1],
     "await-ic": [2, 0, 0, 1, 1],
     "resume-ic": [4, 4, 0, 5, 5],

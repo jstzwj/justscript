@@ -266,12 +266,27 @@ fn class_images_validate_constructor_flags_private_names_and_capture_owners() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn template_images_round_trip_unpaired_surrogates() {
+    let bytes = emit(r"function tag(s){return s} tag`\uD800${1}\u{DC00}`");
+    let data = script_image(&bytes);
+    let module = decode_script(data).unwrap();
+    let site = &module.main.template_sites[0];
+    assert_eq!(site.cooked[0].as_ref().unwrap().code_units(), &[0xd800]);
+    assert_eq!(site.cooked[1].as_ref().unwrap().code_units(), &[0xdc00]);
+    assert_eq!(site.raw, [r"\uD800", r"\u{DC00}"]);
+    let mut image: serde_json::Value = serde_json::from_slice(data).unwrap();
+    image["main"]["templates"][0]["cooked"][0] = serde_json::json!([65536]);
+    assert!(decode_script(&serde_json::to_vec(&image).unwrap()).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn literal_images_verify_template_layout_and_regexp_boundaries() {
     let bytes = emit(r"function tag(s){return s.raw} tag`\u{}${1}☃`; /a:😀/gu");
     let data = script_image(&bytes);
     let mut module = decode_script(data).unwrap();
     let site = &module.main.template_sites[0];
-    assert_eq!(site.cooked, [None, Some("☃".to_owned())]);
+    assert_eq!(site.cooked, [None, Some("☃".into())]);
     assert_eq!(site.raw, [r"\u{}", "☃"]);
     let mut image: serde_json::Value = serde_json::from_slice(data).unwrap();
     image["main"]["templates"][0]["raw"] = serde_json::json!([]);
@@ -317,4 +332,34 @@ fn eval_snapshots_must_match_their_call_and_binding_slots() {
             "{field}"
         );
     }
+}
+
+#[test]
+fn linked_loop_table_only_relocates_eligible_bodies() {
+    let bytes = emit(
+        "function scale(a,b,n){for(let i=0;i<n;i++)a[i]=b[i]*2}
+         function effects(a,n){for(let i=0;i<n;i++)a[i]=unknown(i)}",
+    );
+    let obj = object::File::parse(bytes.as_slice()).unwrap();
+    let loops: Vec<_> = obj
+        .symbols()
+        .filter(|s| s.name().is_ok_and(|n| n.contains("justscript_loop_")))
+        .collect();
+    assert_eq!(loops.len(), 1);
+    assert!(loops[0].name().unwrap().contains("justscript_loop_1_"));
+    assert!(loops[0].is_local() && loops[0].is_definition());
+    let table = obj
+        .symbols()
+        .find(|s| {
+            s.name()
+                .is_ok_and(|n| n.trim_start_matches('_') == "justscript_loops")
+        })
+        .unwrap();
+    assert!(table.is_local());
+    let section = obj
+        .section_by_index(table.section_index().unwrap())
+        .unwrap();
+    assert!(section
+        .relocations()
+        .any(|(offset, _)| { offset + section.address() == table.address() + 8 }));
 }

@@ -1474,6 +1474,9 @@ pub fn temporal_calendar_slot_or_iso(
     module: &BytecodeGraph<'_>,
     value: &Value,
 ) -> Result<temporal_rs::Calendar, InterpError> {
+    if let Some(calendar) = temporal_calendar_slot(value) {
+        return Ok(calendar);
+    }
     let calendar = interp.get_property_value(module, value, &Value::string("calendar"), value)?;
     if calendar.is_undefined() {
         Ok(temporal_rs::Calendar::ISO)
@@ -1503,71 +1506,67 @@ pub fn temporal_month_code_field(
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
 
-pub fn temporal_positive_u8_field(value: Option<i32>, name: &str) -> Result<Option<u8>, InterpError> {
-    value
-        .map(|value| {
-            u8::try_from(value)
-                .ok()
-                .filter(|value| *value != 0)
-                .ok_or_else(|| {
-                    InterpError::Throw(range_error_value(&format!(
-                        "Temporal {name} field is outside the supported range"
-                    )))
-                })
+/// PrepareCalendarFields observes era and eraYear between day and hour, and
+/// only for calendars whose year can be specified relative to an era.
+pub fn temporal_era_fields(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+    calendar: &temporal_rs::Calendar,
+) -> Result<temporal_rs::fields::CalendarFields, InterpError> {
+    let fields = temporal_rs::fields::CalendarFields::new();
+    if matches!(calendar.identifier(), "iso8601" | "chinese" | "dangi") {
+        return Ok(fields);
+    }
+    let value = interp.get_property_value(module, object, &Value::string("era"), object)?;
+    let era = if value.is_undefined() {
+        None
+    } else {
+        let name = temporal_string_field(interp, module, value, "era")?;
+        Some(name.parse().map_err(|_| InterpError::Throw(range_error_value("Invalid Temporal era")))?)
+    };
+    let era_year = temporal_integer_field(interp, module, object, "eraYear")?;
+    Ok(fields.with_era(era).with_era_year(era_year))
+}
+
+pub fn temporal_positive_field(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+    name: &str,
+) -> Result<Option<u8>, InterpError> {
+    temporal_integer_field(interp, module, object, name)?
+        .map(|n| {
+            if n <= 0 {
+                return Err(InterpError::Throw(range_error_value("Expected a positive calendar field")));
+            }
+            // Saturate to the transport type only. The calendar resolves the
+            // actual upper limit (including month 13) after reading overflow.
+            Ok(n.min(u8::MAX as i32) as u8)
         })
         .transpose()
 }
 
-/// RegulateISODate month: clamp to 1..=12 for "constrain", reject out of range
-/// for "reject". Zero/negative are invalid under either policy.
-pub fn temporal_month_field(
-    value: Option<i32>,
-    overflow: temporal_rs::options::Overflow,
-) -> Result<Option<u8>, InterpError> {
-    value
-        .map(|value| {
-            if value <= 0 {
-                return Err(InterpError::Throw(range_error_value(
-                    "Temporal month field is outside the supported range",
-                )));
-            }
-            match overflow {
-                temporal_rs::options::Overflow::Constrain => Ok(value.min(12) as u8),
-                temporal_rs::options::Overflow::Reject if value > 12 => {
-                    Err(InterpError::Throw(range_error_value(
-                        "Temporal month field is outside the supported range",
-                    )))
-                }
-                temporal_rs::options::Overflow::Reject => Ok(value as u8),
-            }
-        })
-        .transpose()
-}
-
-/// RegulateISODate day: clamp to 1..=31 for "constrain", reject out of range
-/// for "reject". Zero/negative are invalid under either policy.
-pub fn temporal_day_field(
-    value: Option<i32>,
-    overflow: temporal_rs::options::Overflow,
-) -> Result<Option<u8>, InterpError> {
-    value
-        .map(|value| {
-            if value <= 0 {
-                return Err(InterpError::Throw(range_error_value(
-                    "Temporal day field is outside the supported range",
-                )));
-            }
-            match overflow {
-                temporal_rs::options::Overflow::Constrain => Ok(value.min(31) as u8),
-                temporal_rs::options::Overflow::Reject if value > 31 => {
-                    Err(InterpError::Throw(range_error_value(
-                        "Temporal day field is outside the supported range",
-                    )))
-                }
-                temporal_rs::options::Overflow::Reject => Ok(value as u8),
-            }
-        })
-        .transpose()
+pub fn temporal_date_fields(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    object: &Value,
+    calendar: &temporal_rs::Calendar,
+    include_day: bool,
+) -> Result<temporal_rs::fields::CalendarFields, InterpError> {
+    let day = if include_day {
+        temporal_positive_field(interp, module, object, "day")?
+    } else {
+        None
+    };
+    let fields = temporal_era_fields(interp, module, object, calendar)?;
+    let month = temporal_positive_field(interp, module, object, "month")?;
+    let month_code = temporal_month_code_field(interp, module, object)?;
+    let year = temporal_integer_field(interp, module, object, "year")?;
+    Ok(fields.with_optional_year(year)
+        .with_optional_month(month)
+        .with_optional_month_code(month_code)
+        .with_optional_day(day))
 }
 
 pub fn to_temporal_plain_month_day(
@@ -1581,6 +1580,7 @@ pub fn to_temporal_plain_month_day(
         return Ok(month_day);
     }
     if let ValueData::String(source) = value.data() {
+        check_temporal_calendar(source.as_ref())?;
         let result = temporal_rs::PlainMonthDay::from_utf8(source.as_bytes())
             .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
         temporal_overflow_option(interp, module, options)?;
@@ -1592,26 +1592,15 @@ pub fn to_temporal_plain_month_day(
         )));
     }
     let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
-    let day_raw = temporal_integer_field(interp, module, &value, "day")?;
-    let month_raw = temporal_integer_field(interp, module, &value, "month")?;
-    let month_code = temporal_month_code_field(interp, module, &value)?;
-    let year = temporal_integer_field(interp, module, &value, "year")?;
+    let fields = temporal_date_fields(interp, module, &value, &calendar, true)?;
     let overflow = temporal_overflow_option(interp, module, options)?;
-    // CalendarResolveFields validates field presence BEFORE ranges: a missing
-    // required field is a TypeError even when an out-of-range value is present.
-    if day_raw.is_none() || (month_raw.is_none() && month_code.is_none()) {
-        return Err(InterpError::Throw(type_error_value(
-            "Temporal.PlainMonthDay property bag is missing a required field",
-        )));
+    if fields.day.is_none() || (fields.month.is_none() && fields.month_code.is_none()) {
+        return Err(InterpError::Throw(type_error_value("Missing month or day")));
     }
-    let day = temporal_day_field(day_raw, overflow)?;
-    let month = temporal_month_field(month_raw, overflow)?;
-    let partial = temporal_rs::partial::PartialDate::new()
-        .with_calendar(calendar)
-        .with_year(year)
-        .with_month(month)
-        .with_month_code(month_code)
-        .with_day(day);
+    let partial = temporal_rs::partial::PartialDate {
+        calendar_fields: fields,
+        calendar,
+    };
     temporal_rs::PlainMonthDay::from_partial(partial, Some(overflow))
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
@@ -1627,6 +1616,7 @@ pub fn to_temporal_plain_year_month(
         return Ok(year_month);
     }
     if let ValueData::String(source) = value.data() {
+        check_temporal_calendar(source.as_ref())?;
         let result = temporal_rs::PlainYearMonth::from_utf8(source.as_bytes())
             .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
         temporal_overflow_option(interp, module, options)?;
@@ -1638,21 +1628,13 @@ pub fn to_temporal_plain_year_month(
         )));
     }
     let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
-    let month_raw = temporal_integer_field(interp, module, &value, "month")?;
-    let month_code = temporal_month_code_field(interp, module, &value)?;
-    let year = temporal_integer_field(interp, module, &value, "year")?;
+    let fields = temporal_date_fields(interp, module, &value, &calendar, false)?;
     let overflow = temporal_overflow_option(interp, module, options)?;
-    let month = temporal_month_field(month_raw, overflow)?;
-    if year.is_none() || (month.is_none() && month_code.is_none()) {
-        return Err(InterpError::Throw(type_error_value(
-            "Temporal.PlainYearMonth property bag is missing a required field",
-        )));
+    if (fields.year.is_none() && fields.era.is_none()) || (fields.month.is_none() && fields.month_code.is_none()) {
+        return Err(InterpError::Throw(type_error_value("Missing year or month")));
     }
     let partial = temporal_rs::partial::PartialYearMonth {
-        calendar_fields: temporal_rs::fields::YearMonthCalendarFields::new()
-            .with_optional_year(year)
-            .with_optional_month(month)
-            .with_optional_month_code(month_code),
+        calendar_fields: fields.into(),
         calendar,
     };
     temporal_rs::PlainYearMonth::from_partial(partial, Some(overflow))
@@ -1682,92 +1664,12 @@ pub fn to_temporal_plain_date(
     }
     if value.is_object() {
         let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
-        let day = temporal_integer_field(interp, module, &value, "day")?;
-        let month = temporal_integer_field(interp, module, &value, "month")?;
-        let month_code_value =
-            interp.get_property_value(module, &value, &Value::string("monthCode"), &value)?;
-        let month_code = if month_code_value.is_undefined() {
-            None
-        } else {
-            let primitive = interp.to_primitive(
-                module,
-                month_code_value,
-                crate::interp::ToPrimitiveHint::String,
-            )?;
-            match primitive.data() {
-                ValueData::String(value) => {
-                    let value = value.to_string();
-                    // Parse the grammar now, before later fields are coerced.
-                    // Calendar-specific suitability is checked by
-                    // `from_partial` after all required fields are present.
-                    value
-                        .parse::<temporal_rs::MonthCode>()
-                        .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
-                    Some(value)
-                }
-                _ => {
-                    return Err(InterpError::Throw(type_error_value(
-                        "Temporal monthCode must be a string",
-                    )))
-                }
-            }
-        };
-        let year = temporal_integer_field(interp, module, &value, "year")?;
+        let fields = temporal_date_fields(interp, module, &value, &calendar, true)?;
         let overflow = temporal_overflow_option(interp, module, options)?;
-
-        if year.is_none() || (month.is_none() && month_code.is_none()) || day.is_none() {
-            return Err(InterpError::Throw(type_error_value(
-                "Temporal.PlainDate property bag is missing a required field",
-            )));
-        }
-        let month_code = month_code
-            .map(|value| value.parse::<temporal_rs::MonthCode>())
-            .transpose()
-            .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
-        // RegulateISODate: month/day are clamped for "constrain", rejected for
-        // "reject". Zero/negative are invalid under either policy. Month is
-        // clamped to 12 and day to 31 here only to fit the u8 `PartialDate`
-        // slots; temporal_rs then applies the real constrain (days-in-month)
-        // for in-range values.
-        let regulate_month = |value: i32| -> Result<u8, InterpError> {
-            if value <= 0 {
-                return Err(InterpError::Throw(range_error_value(
-                    "Temporal.PlainDate field is outside the supported range",
-                )));
-            }
-            match overflow {
-                temporal_rs::options::Overflow::Constrain => Ok(value.min(12) as u8),
-                temporal_rs::options::Overflow::Reject if value > 12 => {
-                    Err(InterpError::Throw(range_error_value(
-                        "Temporal.PlainDate field is outside the supported range",
-                    )))
-                }
-                temporal_rs::options::Overflow::Reject => Ok(value as u8),
-            }
+        let partial = temporal_rs::partial::PartialDate {
+            calendar_fields: fields,
+            calendar,
         };
-        let month_u8 = month.map(regulate_month).transpose()?;
-        let regulate_day = |value: i32| -> Result<u8, InterpError> {
-            if value <= 0 {
-                return Err(InterpError::Throw(range_error_value(
-                    "Temporal.PlainDate field is outside the supported range",
-                )));
-            }
-            match overflow {
-                temporal_rs::options::Overflow::Constrain => Ok(value.min(31) as u8),
-                temporal_rs::options::Overflow::Reject if value > 31 => {
-                    Err(InterpError::Throw(range_error_value(
-                        "Temporal.PlainDate field is outside the supported range",
-                    )))
-                }
-                temporal_rs::options::Overflow::Reject => Ok(value as u8),
-            }
-        };
-        let partial = temporal_rs::partial::PartialDate::new()
-            .with_calendar(calendar)
-            .with_year(year)
-            .with_month(month_u8)
-            .with_month_code(month_code)
-            .with_day(day.map(regulate_day).transpose()?);
         return temporal_rs::PlainDate::from_partial(partial, Some(overflow))
             .map_err(|error| InterpError::Throw(temporal_error_value(error)));
     }
@@ -1776,6 +1678,7 @@ pub fn to_temporal_plain_date(
             "Temporal.PlainDate input must be a string or object",
         )));
     };
+    check_temporal_calendar(source.as_ref())?;
     let date = temporal_rs::PlainDate::from_utf8(source.as_bytes())
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
     temporal_overflow_option(interp, module, options)?;
@@ -2006,27 +1909,15 @@ pub fn temporal_duration_relative_to_property_bag(
     module: &BytecodeGraph<'_>,
     value: &Value,
 ) -> Result<temporal_rs::options::RelativeTo, InterpError> {
-    let calendar_value =
-        interp.get_property_value(module, value, &Value::string("calendar"), value)?;
-    let calendar = temporal_calendar_slot_aware(interp, module, &calendar_value)?;
-    let day = temporal_small_integer_field::<u8>(interp, module, value, "day")?;
+    let calendar = temporal_calendar_slot_or_iso(interp, module, value)?;
+    let day = temporal_positive_field(interp, module, value, "day")?;
+    let era_fields = temporal_era_fields(interp, module, value, &calendar)?;
     let hour = temporal_small_integer_field::<u8>(interp, module, value, "hour")?;
     let microsecond = temporal_small_integer_field::<u16>(interp, module, value, "microsecond")?;
     let millisecond = temporal_small_integer_field::<u16>(interp, module, value, "millisecond")?;
     let minute = temporal_small_integer_field::<u8>(interp, module, value, "minute")?;
-    let month = temporal_small_integer_field::<u8>(interp, module, value, "month")?;
-    let month_code_value =
-        interp.get_property_value(module, value, &Value::string("monthCode"), value)?;
-    let month_code = if month_code_value.is_undefined() {
-        None
-    } else {
-        let string = temporal_string_field(interp, module, month_code_value, "monthCode")?;
-        Some(
-            string
-                .parse::<temporal_rs::MonthCode>()
-                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
-        )
-    };
+    let month = temporal_positive_field(interp, module, value, "month")?;
+    let month_code = temporal_month_code_field(interp, module, value)?;
     let nanosecond = temporal_small_integer_field::<u16>(interp, module, value, "nanosecond")?;
     let offset_value = interp.get_property_value(module, value, &Value::string("offset"), value)?;
     let offset = if offset_value.is_undefined() {
@@ -2043,7 +1934,7 @@ pub fn temporal_duration_relative_to_property_bag(
         interp.get_property_value(module, value, &Value::string("timeZone"), value)?;
     let year = temporal_integer_field(interp, module, value, "year")?;
 
-    let fields = temporal_rs::fields::CalendarFields::new()
+    let fields = era_fields
         .with_optional_year(year)
         .with_optional_month(month)
         .with_optional_month_code(month_code)
@@ -2388,65 +2279,44 @@ pub fn to_temporal_time_zone_identifier(
     .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
 
+fn temporal_calendar_slot(value: &Value) -> Option<temporal_rs::Calendar> {
+    use js_runtime::object::TemporalValue;
+    crate::interp::obj_as_object(value).and_then(|object| match &object.borrow().temporal() {
+        Some(TemporalValue::PlainDate(date)) => Some(date.calendar().clone()),
+        Some(TemporalValue::PlainMonthDay(date)) => Some(date.calendar().clone()),
+        Some(TemporalValue::PlainYearMonth(date)) => Some(date.calendar().clone()),
+        Some(TemporalValue::PlainDateTime(date)) => Some(date.calendar().clone()),
+        Some(TemporalValue::ZonedDateTime(date)) => Some(date.calendar().clone()),
+        _ => None,
+    })
+}
+
+fn check_temporal_calendar(id: &str) -> Result<(), InterpError> {
+    // The generic Hijri fallback is allowed only in Intl.DateTimeFormat.
+    if id.eq_ignore_ascii_case("islamic") || id.split('[').skip(1)
+        .any(|s| s.trim_start_matches('!').split(']').next().is_some_and(|key| key.eq_ignore_ascii_case("u-ca=islamic"))) {
+        return Err(InterpError::Throw(range_error_value("Ambiguous Hijri calendar")));
+    }
+    Ok(())
+}
+
 pub fn to_temporal_calendar_identifier(
     _interp: &mut Interpreter,
     _module: &BytecodeGraph<'_>,
     value: Value,
 ) -> Result<temporal_rs::Calendar, InterpError> {
-    if let Ok(date) = temporal_plain_date_value(&value) {
-        return Ok(date.calendar().clone());
-    }
-    if let Ok(month_day) = temporal_plain_month_day_value(&value) {
-        return Ok(month_day.calendar().clone());
-    }
-    if let Ok(year_month) = temporal_plain_year_month_value(&value) {
-        return Ok(year_month.calendar().clone());
-    }
-    if let Ok(date_time) = temporal_plain_date_time_value(&value) {
-        return Ok(date_time.calendar().clone());
-    }
-    if let Ok(zoned) = temporal_zoned_date_time_value(&value) {
-        return Ok(zoned.calendar().clone());
+    if let Some(calendar) = temporal_calendar_slot(&value) {
+        return Ok(calendar);
     }
     let ValueData::String(identifier) = value.data() else {
         return Err(InterpError::Throw(type_error_value(
             "Temporal calendar must be a string",
         )));
     };
+    check_temporal_calendar(identifier.as_ref())?;
     identifier
         .parse::<temporal_rs::Calendar>()
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))
-}
-
-pub fn temporal_calendar_from_value(
-    value: Option<&Value>,
-) -> Result<temporal_rs::Calendar, InterpError> {
-    let Some(value) = value.filter(|value| !value.is_undefined()) else {
-        return Ok(temporal_rs::Calendar::ISO);
-    };
-    let ValueData::String(identifier) = value.data() else {
-        return Err(InterpError::Throw(type_error_value(
-            "Temporal calendar must be a string",
-        )));
-    };
-    identifier
-        .parse::<temporal_rs::Calendar>()
-        .map_err(|error| InterpError::Throw(temporal_error_value(error)))
-}
-
-/// GetTemporalCalendarWithISODefault + ToTemporalCalendar: a calendar-like
-/// that is a Temporal object with a [[Calendar]] internal slot yields that
-/// slot's calendar directly (no getter / no string coercion); anything else
-/// must be a calendar-identifier string.
-pub fn temporal_calendar_slot_aware(
-    interp: &mut Interpreter,
-    module: &BytecodeGraph<'_>,
-    calendar_value: &Value,
-) -> Result<temporal_rs::Calendar, InterpError> {
-    if calendar_value.is_undefined() {
-        return Ok(temporal_rs::Calendar::ISO);
-    }
-    to_temporal_calendar_identifier(interp, module, calendar_value.clone())
 }
 
 pub fn temporal_calendar_identifier_from_value(
@@ -2460,6 +2330,7 @@ pub fn temporal_calendar_identifier_from_value(
             "Temporal calendar must be a string",
         )));
     };
+    check_temporal_calendar(identifier.as_ref())?;
     temporal_rs::Calendar::try_from_utf8(identifier.as_bytes())
         .map_err(|error| InterpError::Throw(temporal_error_value(error)))
 }
@@ -2687,6 +2558,7 @@ pub fn temporal_zoned_options(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     options: Value,
+    default_offset: temporal_rs::options::OffsetDisambiguation,
 ) -> Result<
     (
         temporal_rs::options::Disambiguation,
@@ -2712,7 +2584,7 @@ pub fn temporal_zoned_options(
         module,
         &options,
         "offset",
-        temporal_rs::options::OffsetDisambiguation::Reject,
+        default_offset,
     )?;
     let overflow = temporal_string_option(
         interp,
@@ -2845,6 +2717,7 @@ pub fn to_temporal_plain_date_time(
         return Ok(zoned.to_plain_date_time());
     }
     if let ValueData::String(source) = value.data() {
+        check_temporal_calendar(source.as_ref())?;
         let date_time = temporal_rs::PlainDateTime::from_utf8(source.as_bytes())
             .map_err(|error| InterpError::Throw(temporal_error_value(error)))?;
         temporal_overflow_option(interp, module, options)?;
@@ -2856,39 +2729,28 @@ pub fn to_temporal_plain_date_time(
         )));
     }
 
-    let calendar_value =
-        interp.get_property_value(module, &value, &Value::string("calendar"), &value)?;
-    let calendar = temporal_calendar_slot_aware(interp, module, &calendar_value)?;
-    let day = temporal_small_integer_field::<u8>(interp, module, &value, "day")?;
+    let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
+    let day = temporal_positive_field(interp, module, &value, "day")?;
+    let era_fields = temporal_era_fields(interp, module, &value, &calendar)?;
     let hour = temporal_small_integer_field::<u8>(interp, module, &value, "hour")?;
     let microsecond = temporal_small_integer_field::<u16>(interp, module, &value, "microsecond")?;
     let millisecond = temporal_small_integer_field::<u16>(interp, module, &value, "millisecond")?;
     let minute = temporal_small_integer_field::<u8>(interp, module, &value, "minute")?;
-    let month = temporal_small_integer_field::<u8>(interp, module, &value, "month")?;
-    let month_code_value =
-        interp.get_property_value(module, &value, &Value::string("monthCode"), &value)?;
-    let month_code = if month_code_value.is_undefined() {
-        None
-    } else {
-        Some(
-            temporal_string_field(interp, module, month_code_value, "monthCode")?
-                .parse::<temporal_rs::MonthCode>()
-                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
-        )
-    };
+    let month = temporal_positive_field(interp, module, &value, "month")?;
+    let month_code = temporal_month_code_field(interp, module, &value)?;
     let nanosecond = temporal_small_integer_field::<u16>(interp, module, &value, "nanosecond")?;
     let second = temporal_small_integer_field::<u8>(interp, module, &value, "second")?;
     let year = temporal_integer_field(interp, module, &value, "year")?;
     let overflow = temporal_overflow_option(interp, module, options)?;
 
-    if year.is_none() || (month.is_none() && month_code.is_none()) || day.is_none() {
+    if (year.is_none() && era_fields.era.is_none()) || (month.is_none() && month_code.is_none()) || day.is_none() {
         return Err(InterpError::Throw(type_error_value(
             "Temporal.PlainDateTime property bag is missing a required field",
         )));
     }
     let fields = temporal_rs::fields::DateTimeFields::new()
         .with_partial_date(
-            temporal_rs::fields::CalendarFields::new()
+            era_fields
                 .with_optional_year(year)
                 .with_optional_month(month)
                 .with_optional_month_code(month_code)
@@ -3048,10 +2910,11 @@ pub fn to_temporal_zoned_date_time_with_options(
                     InterpError::Throw(type_error_value("Temporal options must be an object"))
                 })?
         };
-        temporal_zoned_options(interp, module, Value::object(options))?;
+        temporal_zoned_options(interp, module, Value::object(options), temporal_rs::options::OffsetDisambiguation::Reject)?;
         return Ok(zoned);
     }
     if let ValueData::String(source) = value.data() {
+        check_temporal_calendar(source.as_ref())?;
         // Parse before GetOptionsObject, but defer exact-time interpretation until
         // after the options are known. In particular, offset="use" and "ignore"
         // accept strings that the default "reject" interpretation does not.
@@ -3067,7 +2930,7 @@ pub fn to_temporal_zoned_date_time_with_options(
                 })?
         };
         let (disambiguation, offset, _) =
-            temporal_zoned_options(interp, module, Value::object(options))?;
+            temporal_zoned_options(interp, module, Value::object(options), temporal_rs::options::OffsetDisambiguation::Reject)?;
         return temporal_rs::ZonedDateTime::from_utf8(source.as_bytes(), disambiguation, offset)
             .map_err(|error| InterpError::Throw(temporal_error_value(error)));
     }
@@ -3077,27 +2940,15 @@ pub fn to_temporal_zoned_date_time_with_options(
         )));
     }
 
-    let calendar_value =
-        interp.get_property_value(module, &value, &Value::string("calendar"), &value)?;
-    let calendar = temporal_calendar_slot_aware(interp, module, &calendar_value)?;
-    let day = temporal_small_integer_field::<u8>(interp, module, &value, "day")?;
+    let calendar = temporal_calendar_slot_or_iso(interp, module, &value)?;
+    let day = temporal_positive_field(interp, module, &value, "day")?;
+    let era_fields = temporal_era_fields(interp, module, &value, &calendar)?;
     let hour = temporal_small_integer_field::<u8>(interp, module, &value, "hour")?;
     let microsecond = temporal_small_integer_field::<u16>(interp, module, &value, "microsecond")?;
     let millisecond = temporal_small_integer_field::<u16>(interp, module, &value, "millisecond")?;
     let minute = temporal_small_integer_field::<u8>(interp, module, &value, "minute")?;
-    let month = temporal_small_integer_field::<u8>(interp, module, &value, "month")?;
-    let month_code_value =
-        interp.get_property_value(module, &value, &Value::string("monthCode"), &value)?;
-    let month_code = if month_code_value.is_undefined() {
-        None
-    } else {
-        let string = temporal_string_field(interp, module, month_code_value, "monthCode")?;
-        Some(
-            string
-                .parse::<temporal_rs::MonthCode>()
-                .map_err(|error| InterpError::Throw(temporal_error_value(error)))?,
-        )
-    };
+    let month = temporal_positive_field(interp, module, &value, "month")?;
+    let month_code = temporal_month_code_field(interp, module, &value)?;
     let nanosecond = temporal_small_integer_field::<u16>(interp, module, &value, "nanosecond")?;
     let offset_value =
         interp.get_property_value(module, &value, &Value::string("offset"), &value)?;
@@ -3122,8 +2973,8 @@ pub fn to_temporal_zoned_date_time_with_options(
         options
     };
     let (disambiguation, offset_option, overflow) =
-        temporal_zoned_options(interp, module, options)?;
-    let calendar_fields = temporal_rs::fields::CalendarFields::new()
+        temporal_zoned_options(interp, module, options, temporal_rs::options::OffsetDisambiguation::Reject)?;
+    let calendar_fields = era_fields
         .with_optional_year(year)
         .with_optional_month(month)
         .with_optional_month_code(month_code)

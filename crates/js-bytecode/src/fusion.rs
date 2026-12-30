@@ -8,13 +8,21 @@ use js_runtime::value::{Value, ValueData};
 /// testing that comparison. The comparison can overwrite either input.
 #[inline]
 pub fn local_branch(code: &[Instruction]) -> bool {
+    local_test(code, false)
+}
+
+/// A bitwise result can be tested for truthiness, but cannot serve as
+/// the ordered comparison in a counted loop or an SSA reduction.
+#[inline]
+pub fn local_test(code: &[Instruction], allow_bits: bool) -> bool {
     use Opcode::*;
     let [left, right, cmp, jump, ..] = code else {
         return false;
     };
     left.op == LdaLocal
         && matches!(right.op, LdaLocal | LdaConst)
-        && matches!(cmp.op, Lt | Le | Gt | Ge)
+        && (matches!(cmp.op, Lt | Le | Gt | Ge)
+            || (allow_bits && matches!(cmp.op, BitAnd | BitOr | BitXor)))
         && matches!(jump.op, JumpIfFalse | JumpIfTrue)
         && left.a != right.a
         && cmp.b == left.a

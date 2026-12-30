@@ -19,6 +19,9 @@ enum ClassAtom {
 pub(crate) fn validate_pattern(pattern: &str, flags: &str) -> Result<(), &'static str> {
     let chars: Vec<char> = pattern.chars().collect();
     let unicode_sets = flags.contains('v');
+    if unicode_sets && flags.contains('u') {
+        return Err("the u and v regular expression flags are mutually exclusive");
+    }
     let unicode = flags.contains('u') || unicode_sets;
     let captures = capture_count(&chars);
     let mut groups = Vec::new();
@@ -494,13 +497,8 @@ fn parse_unicode_set_atom(
         return Ok((end, ClassAtom::Set, true));
     }
     if matches!(chars.get(pos + 1), Some('p' | 'P')) {
-        let (end, property) = parse_property_name(chars, pos + 2)?;
-        if is_string_property(property) {
-            if chars[pos + 1] == 'P' {
-                return Err("a Unicode property of strings cannot be negated");
-            }
-            return Ok((end, ClassAtom::Set, true));
-        }
+        let (end, strings) = parse_property_name(chars, pos + 2, true, chars[pos + 1] == 'P')?;
+        return Ok((end, ClassAtom::Set, strings));
     }
     let (end, atom) = parse_escape_kind(chars, pos, true, true, captures)?;
     Ok((end, atom, false))
@@ -533,35 +531,86 @@ fn parse_class_string_disjunction(chars: &[char], mut pos: usize) -> Result<usiz
     }
 }
 
-fn parse_property_name(chars: &[char], mut pos: usize) -> Result<(usize, &str), &'static str> {
+/// Recognize exactly the Unicode property names permitted by ECMAScript.
+/// Literal validation and the dynamic RegExp compiler share this classifier.
+/// Loose Unicode alias matching (case folding or whitespace) is forbidden.
+pub enum RegExpProperty {
+    Binary(icu_properties::CodePointSetDataBorrowed<'static>),
+    Category(icu_properties::props::GeneralCategoryGroup),
+    Script(icu_properties::props::Script, bool),
+    Any,
+    Ascii,
+    Assigned,
+    Strings,
+}
+
+impl RegExpProperty {
+    pub fn parse(property: &str) -> Option<Self> {
+        use icu_properties::props::{GeneralCategory, GeneralCategoryGroup as Group, Script};
+        use icu_properties::PropertyParser;
+        let category = |value: &str| {
+            let group = match value {
+                "C" | "Other" => Group::Other,
+                "LC" | "Cased_Letter" => Group::CasedLetter,
+                "L" | "Letter" => Group::Letter,
+                "M" | "Mark" | "Combining_Mark" => Group::Mark,
+                "N" | "Number" => Group::Number,
+                "P" | "Punctuation" | "punct" => Group::Punctuation,
+                "S" | "Symbol" => Group::Symbol,
+                "Z" | "Separator" => Group::Separator,
+                "cntrl" => GeneralCategory::Control.into(),
+                "digit" => GeneralCategory::DecimalNumber.into(),
+                _ => PropertyParser::<GeneralCategory>::new().get_strict(value)?.into(),
+            };
+            Some(Self::Category(group))
+        };
+        if let Some((key,value)) = property.split_once('=') {
+            return match key {
+                "Script" | "sc" | "Script_Extensions" | "scx" => {
+                    let script = PropertyParser::<Script>::new().get_strict(value)?;
+                    Some(Self::Script(script, matches!(key,"Script_Extensions"|"scx")))
+                }
+                "General_Category" | "gc" => category(value),
+                _ => None,
+            };
+        }
+        let name = match property {
+            "Any" => return Some(Self::Any),
+            "ASCII" => return Some(Self::Ascii),
+            "Assigned" => return Some(Self::Assigned),
+            "Basic_Emoji" | "Emoji_Keycap_Sequence" | "RGI_Emoji" | "RGI_Emoji_Flag_Sequence"
+            | "RGI_Emoji_Modifier_Sequence" | "RGI_Emoji_Tag_Sequence" | "RGI_Emoji_ZWJ_Sequence"
+                => return Some(Self::Strings),
+            "space" => "White_Space",
+            "IDSB" | "IDS_Binary_Operator" => "Ids_Binary_Operator",
+            "IDST" | "IDS_Trinary_Operator" => "Ids_Trinary_Operator",
+            "IDC" | "ID_Continue" => "Id_Continue",
+            "IDS" | "ID_Start" => "Id_Start",
+            "Ids_Binary_Operator" | "Ids_Trinary_Operator" | "Id_Continue" | "Id_Start" => return None,
+            _ => property,
+        };
+        icu_properties::CodePointSetData::new_for_ecma262(name.as_bytes())
+            .map(Self::Binary)
+            .or_else(|| category(property))
+    }
+}
+
+fn parse_property_name(chars: &[char], mut pos: usize, sets:bool, negated:bool) -> Result<(usize, bool), &'static str> {
     if chars.get(pos) != Some(&'{') {
         return Err("invalid Unicode property escape");
     }
     pos += 1;
     let start = pos;
-    while chars.get(pos).is_some_and(|character| *character != '}') {
-        pos += 1;
-    }
+    while chars.get(pos).is_some_and(|character| *character != '}') { pos += 1; }
     if pos == start || chars.get(pos) != Some(&'}') {
         return Err("invalid Unicode property escape");
     }
-    // Every property-of-strings name is ASCII, so this allocation-free lookup
-    // can use a small sentinel below instead of reconstructing the source str.
-    let property = match chars[start..pos].iter().collect::<String>().as_str() {
-        "Basic_Emoji" => "Basic_Emoji",
-        "Emoji_Keycap_Sequence" => "Emoji_Keycap_Sequence",
-        "RGI_Emoji" => "RGI_Emoji",
-        "RGI_Emoji_Flag_Sequence" => "RGI_Emoji_Flag_Sequence",
-        "RGI_Emoji_Modifier_Sequence" => "RGI_Emoji_Modifier_Sequence",
-        "RGI_Emoji_Tag_Sequence" => "RGI_Emoji_Tag_Sequence",
-        "RGI_Emoji_ZWJ_Sequence" => "RGI_Emoji_ZWJ_Sequence",
-        _ => "",
-    };
-    Ok((pos + 1, property))
-}
-
-fn is_string_property(property: &str) -> bool {
-    !property.is_empty()
+    let name = chars[start..pos].iter().collect::<String>();
+    let property=RegExpProperty::parse(&name).ok_or("unknown Unicode property")?;
+    let strings=matches!(property,RegExpProperty::Strings);
+    if strings && !sets {return Err("properties of strings require the Unicode Sets flag");}
+    if strings && negated {return Err("a Unicode property of strings cannot be negated");}
+    Ok((pos+1,strings))
 }
 
 fn is_reserved_double_punctuator(character: char) -> bool {
@@ -621,17 +670,9 @@ fn parse_escape(
     in_class: bool,
     captures: usize,
 ) -> Result<(usize, bool), &'static str> {
-    if chars.get(pos + 1) == Some(&'P') && unicode_sets {
-        let (_, property) = parse_property_name(chars, pos + 2)?;
-        if is_string_property(property) {
-            return Err("a Unicode property of strings cannot be negated");
-        }
-    }
-    if chars.get(pos + 1) == Some(&'p') && unicode && !unicode_sets {
-        let (_, property) = parse_property_name(chars, pos + 2)?;
-        if is_string_property(property) {
-            return Err("properties of strings require the Unicode Sets flag");
-        }
+    if unicode && matches!(chars.get(pos + 1), Some('p' | 'P')) {
+        let (end, _) = parse_property_name(chars, pos + 2, unicode_sets, chars[pos + 1]=='P')?;
+        return Ok((end,false));
     }
     let (end, kind) = parse_escape_kind(chars, pos, unicode, in_class, captures)?;
     let assertion = !in_class
@@ -658,17 +699,25 @@ fn parse_escape_kind(
         'b' if in_class => ClassAtom::Singleton('\u{0008}'),
         'f' | 'n' | 'r' | 't' | 'v' => ClassAtom::Singleton(escaped),
         'c' => {
-            let Some(&control) = chars.get(end) else {
-                return Err("incomplete regular expression control escape");
-            };
-            if !control.is_ascii_alphabetic() {
-                if unicode {
-                    return Err("invalid regular expression control escape");
+            match chars.get(end).copied() {
+                Some(control) if control.is_ascii_alphabetic()
+                    || (!unicode && in_class && (control.is_ascii_digit() || control == '_')) =>
+                {
+                    end += 1;
+                    ClassAtom::Singleton(char::from(control as u8 % 32))
                 }
-            } else {
-                end += 1;
+                _ if unicode => return Err("invalid regular expression control escape"),
+                _ => {
+                    // Annex B treats the slash as literal and parses c next.
+                    end -= 1;
+                    ClassAtom::Singleton('\\')
+                }
             }
-            ClassAtom::Singleton(control)
+        }
+        '0'..='9' if !unicode && in_class => {
+            let (value, used) = legacy_regexp_digit(&chars[pos + 1..]).unwrap();
+            end = pos + 1 + used;
+            ClassAtom::Singleton(value)
         }
         'x' if unicode => {
             end = fixed_hex_escape(chars, end, 2)?;
@@ -713,18 +762,7 @@ fn parse_escape_kind(
             ClassAtom::Singleton('\0')
         }
         'p' | 'P' if unicode => {
-            if chars.get(end) != Some(&'{') {
-                return Err("invalid Unicode property escape");
-            }
-            end += 1;
-            let property_start = end;
-            while end < chars.len() && chars[end] != '}' {
-                end += 1;
-            }
-            if end == property_start || end == chars.len() {
-                return Err("invalid Unicode property escape");
-            }
-            end += 1;
+            (end, _) = parse_property_name(chars,end,false,escaped=='P')?;
             ClassAtom::Set
         }
         _ if unicode => {
@@ -769,7 +807,29 @@ fn unicode_escape(chars: &[char], start: usize) -> Result<usize, &'static str> {
     }
 }
 
-fn capture_count(chars: &[char]) -> usize {
+/// Decode one non-Unicode decimal escape that is not a backreference.
+/// Octal digits starting with 0..3 consume up to three digits, 4..7 only
+/// two. 8 and 9 are identity escapes. The returned length excludes the slash.
+pub fn legacy_regexp_digit(digits: &[char]) -> Option<(char, usize)> {
+    let &first = digits.first()?;
+    let width = match first {
+        '0'..='3' => 3,
+        '4'..='7' => 2,
+        '8' | '9' => return Some((first, 1)),
+        _ => return None,
+    };
+    let mut value = 0u8;
+    let mut consumed = 0;
+    for digit in digits.iter().take(width).map_while(|c| c.to_digit(8)) {
+        value = value * 8 + digit as u8;
+        consumed += 1;
+    }
+    Some((char::from(value), consumed))
+}
+
+/// Count the capturing groups in the entire pattern, including forward
+/// references, without counting escaped parentheses or class contents.
+pub fn capture_count(chars: &[char]) -> usize {
     let mut count = 0;
     let mut pos = 0;
     let mut in_class = false;
@@ -949,4 +1009,17 @@ mod tests {
         assert!(validate_pattern(r"\p{RGI_Emoji}", "u").is_err());
         assert!(validate_pattern(r"\P{RGI_Emoji}", "v").is_err());
     }
+}
+
+#[test]
+fn unicode_property_aliases_are_exact_in_literals_and_classes() {
+    for name in ["ASCII", "L", "gc=Letter", "scx=Grek", "Script=Latin", "space", "ID_Start"] {
+        assert!(validate_pattern(&format!(r"\p{{{name}}}"),"u").is_ok(),"{name}");
+    }
+    for name in ["ascii", "ASCII=Y", "Id_Start", "sc=latin", "scx= Grek", "Letter=Y", "Latin"] {
+        for flags in ["u","v"] {
+            assert!(validate_pattern(&format!(r"[\P{{{name}}}]"), flags).is_err(),"{name}");
+        }
+    }
+    assert!(validate_pattern(".","uv").is_err());
 }

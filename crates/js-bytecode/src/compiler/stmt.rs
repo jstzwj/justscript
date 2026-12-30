@@ -831,6 +831,25 @@ pub(crate) fn compile_function_decl(
     module_level: bool,
 ) {
     if ctx.preinitialized_block_functions.remove(&f.span) {
+        let scope = ctx.current_function_scope_idx();
+        if ctx.scopes[scope].legacy_copies.remove(&f.span) {
+            // Annex B.3.2 copies the current block binding at the original
+            // declaration site, independently of ordinary name resolution.
+            let name = f.name.as_deref().expect("named block declaration");
+            let reg = parent.freereg();
+            let slot = ctx.declare_lexical(parent, name);
+            parent.e2(Opcode::LdaLocal, reg, slot);
+            parent.produced(reg);
+            if let Some(&var) = ctx.scopes[scope].locals.get(name) {
+                parent.e2(Opcode::StaLocal, var, reg);
+            } else if let Some(upvalue) = ctx.resolve_upvalue(name) {
+                parent.e2(Opcode::StaUpvalue, upvalue, reg);
+            } else {
+                let idx = ctx.constants.intern_str(name);
+                parent.e2(Opcode::SetGlobal, idx, reg);
+            }
+            parent.free_to(reg);
+        }
         return;
     }
     let id = compile_function_value(
@@ -899,32 +918,28 @@ pub(crate) fn compile_function_decl(
     }
 }
 
-pub(crate) fn is_lexical_block_function(function: &FunctionDecl, strict: bool) -> bool {
-    strict || function.is_async || function.is_generator
-}
-
-/// BlockDeclarationInstantiation for block-level function declarations. The
-/// lexical cells were preallocated and renewed by `enter_block_in_func`; this
-/// creates each closure before evaluating any statement in the block, so a
-/// textually earlier reference sees the initialized function binding.
+/// BlockDeclarationInstantiation creates mutable lexical functions even
+/// for sloppy ordinary declarations. In duplicate groups the last wins.
 pub(crate) fn compile_block_function_initializers(
     items: &[js_syntax::ast::ProgramItem],
     function: &mut FuncEmitter,
     ctx: &mut CompilerCtx,
 ) {
-    let strict = ctx.current_strict();
+    let mut initialized = std::collections::HashSet::new();
     for item in items {
         let declaration = match item {
-            js_syntax::ast::ProgramItem::Stmt(Stmt::Decl(declaration)) => declaration.as_ref(),
+            js_syntax::ast::ProgramItem::Stmt(statement) => {
+                let Stmt::Decl(declaration) = unlabelled(statement) else {
+                    continue;
+                };
+                declaration.as_ref()
+            }
             js_syntax::ast::ProgramItem::Decl(declaration) => declaration,
             _ => continue,
         };
         let Decl::Function(declaration) = declaration else {
             continue;
         };
-        if !is_lexical_block_function(declaration, strict) {
-            continue;
-        }
         let Some(name) = declaration.name.as_deref() else {
             continue;
         };
@@ -944,7 +959,8 @@ pub(crate) fn compile_block_function_initializers(
         let w = function.freereg();
         function.e2(Opcode::LdaFunction, w, id as u16);
         function.produced(w);
-        function.e2(Opcode::InitLocal, slot, w);
+        let store = if initialized.insert(slot) { Opcode::InitLocal } else { Opcode::StaLocal };
+        function.e2(store, slot, w);
         function.free_to(w);
         ctx.preinitialized_block_functions.insert(declaration.span);
     }
@@ -969,7 +985,7 @@ pub(crate) fn compile_function_stmt_list_body(
     let items: Vec<_> = body
         .iter()
         .filter(|statement| {
-            !matches!(statement, Stmt::Decl(declaration) if matches!(declaration.as_ref(), Decl::Function(_)))
+            !matches!(unlabelled(statement), Stmt::Decl(declaration) if matches!(declaration.as_ref(), Decl::Function(_)))
         })
         .map(|statement| js_syntax::ast::ProgramItem::Stmt(statement.clone()))
         .collect();
@@ -1099,6 +1115,7 @@ pub(crate) fn compile_try(
                 }
             }
             ctx.enter_block_in_func(func, &catch_param_lexical);
+            ctx.scopes.last_mut().unwrap().simple_catch = matches!(&h.param, Some(Pat::Ident { .. }));
             if finalizer.is_some() {
                 // Exception dispatch re-arms a finally-only handler while the
                 // catch body executes.
@@ -1567,6 +1584,22 @@ pub(crate) fn compile_for_in(
             }
         }
     }
+    // Annex B.3.7 permits one var binding identifier with an initializer.
+    // Assign it exactly once before the enumerable expression, even if the
+    // loop body never runs. The binding may be a global or an eval binding.
+    if let ForTarget::Var(decl) = left {
+        if let Decl::Var { declarations, .. } = decl.as_ref() {
+            for d in declarations {
+                if let (Pat::Ident { name, .. }, Some(init)) = (&d.name, &d.init) {
+                    let base = func.freereg();
+                    let target = prepare_identifier_target(name, func, ctx);
+                    compile_named_evaluation(init, name, func, ctx);
+                    put_prepared_assignment(target, func, ctx);
+                    func.free_to(base);
+                }
+            }
+        }
+    }
     // 先求枚举对象（值落 freereg 处），再钉住 [src..key] 区。
     let object_base = func.freereg();
     compile_expr(right, func, ctx); // 对象值@object_base
@@ -1576,28 +1609,7 @@ pub(crate) fn compile_for_in(
     let len = object + 2;
     let idx = object + 3;
     let key = object + 4;
-    // Annex B (B.3.7) sloppy `for (var a = init in obj)`: the initializer runs
-    // exactly once, BEFORE the enumerated expression is evaluated, assigning
-    // over the hoisted `var` binding (which each enumerated key then replaces).
-    if let ForTarget::Var(boxed) = left {
-        if let Decl::Var { declarations, .. } = boxed.as_ref() {
-            for d in declarations {
-                if let Some(init) = &d.init {
-                    let base = func.freereg();
-                    compile_expr(init, func, ctx);
-                    let w = func.freereg() - 1;
-                    let mut names = Vec::new();
-                    collect_pat_bindings(&d.name, &mut names);
-                    for name in names {
-                        let slot = ctx.declare_local(func, &name);
-                        func.e2(Opcode::StaLocal, slot, w);
-                    }
-                    func.free_to(w);
-                }
-            }
-        }
-    }
-    func.e2(Opcode::ObjectKeys, src, object); // key 快照数组@src（object 保留）
+    func.e2(Opcode::ObjectKeys, src, object); // 快照数组 @src，包装后的接收者保留在 object
     let len_k = ctx.constants.intern_str("length");
     func.e3(Opcode::GetNamedProp, len, src, len_k); // len = src.length
     let zero = ctx.constants.intern_int(0);

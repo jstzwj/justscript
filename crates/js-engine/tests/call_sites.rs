@@ -29,6 +29,29 @@ fn check(engine: &mut Engine, script: &str) {
 }
 
 #[test]
+fn nested_compact_methods_reload_receivers_and_abandon_both_frames_on_miss() {
+    let mut engine = jit(1);
+    check(&mut engine, r#"
+        function read(i) { return this.items[i].value; }
+        function forward(i) { return this.inner.read(i); }
+        let item = {value: 2};
+        let outer = {forward, inner: {read, items: [item]}};
+        let n = 0, hits = 0;
+        for (let i = 0; i < 800; ++i) n += outer.forward(0);
+        Object.defineProperty(item, 'value', {get() { hits++; return 8; }});
+        n += outer.forward(0);
+        outer.inner.read = function () { return 10; };
+        n += outer.forward(0);
+        let caught = false;
+        Object.defineProperty(outer.inner, 'read', {get() { ++hits; throw 42; }});
+        try { outer.forward(0); } catch (e) { caught = e === 42; }
+        caught && hits === 2 && n === 1618
+    "#);
+    assert!(stats(&engine, "<main>").call_ic.compact_methods > 0);
+    assert_eq!(stats(&engine, "read").calls, 801);
+}
+
+#[test]
 fn cold_target_warms_once_and_each_pc_has_its_own_feedback() {
     let mut engine = jit(3);
     check(
@@ -227,4 +250,275 @@ fn numeric_frame_guards_values_arity_and_coercion() {
     );
     assert_eq!(stats(&engine, "plus").numeric_slow_paths, 4);
     assert_eq!(stats(&engine, "<main>").call_ic.leaf_calls, 0);
+}
+
+#[test]
+fn conditional_numeric_targets_share_one_guard_and_read_the_live_callee() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function up(x){return x+1}
+        function down(x){return x-2}
+        function swapped(x){return x*2}
+        function mix(n){
+            let x=0;
+            for(let i=0;i<n;i++){
+                let f=i&1?up:down;
+                x=f(x);
+            }
+            return x;
+        }
+        if(mix(2000)!==-1000)throw 1;
+        let saved=up;
+        up=swapped;
+        if(mix(4)!==-12)throw 2;
+        up=saved.bind(null,42);
+        if(mix(4)!==43)throw 3;
+        let calls=0;
+        up=new Proxy(saved,{apply(){calls++;return 8}});
+        mix(6)===8 && calls===3
+        "#,
+    );
+    for name in ["up", "down"] {
+        assert!(stats(&engine, name).optimizations.inlined_calls > 800);
+    }
+    assert!(stats(&engine, "mix").optimizations.integer_branches >= 4000);
+}
+
+#[test]
+fn bit_tests_preserve_operand_effects_and_fresh_loop_bindings() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function test(a){
+            let out=[], count=0;
+            for(let i=0;i<20;i++){
+                let x=i===10?a:i;
+                if(x&1)count++;
+                if(x^1)count+=2;
+                if(x|0)count+=4;
+                out.push(()=>x);
+            }
+            return count===10+1+38+76 && out[0]()===0 && out[10]()===a && out[19]()===19;
+        }
+        let calls=0;
+        test({valueOf(){calls++;return 3}}) && calls===3
+    "#,
+    );
+}
+
+#[test]
+fn apply_forwarding_rechecks_method_and_intrinsic_before_allocating_arguments() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function pass(){return this.compute.apply(this,arguments)}
+        function make(k){return function compute(x,y){return this.n+x*y+k}}
+        let o={pass,compute:make(2),n:7};
+        for(let i=0;i<1500;i++)if(o.pass(i,2)!==9+i*2)throw i;
+        o.compute=make(10);
+        if(o.pass(4,3)!==29)throw 1;
+        let hits=0;
+        Object.defineProperty(o.compute,'apply',{configurable:true,get(){
+            hits++;return function(receiver,args){return receiver.n+args.length}
+        }});
+        if(o.pass(3,5,7)!==10||hits!==1)throw 2;
+        delete o.compute.apply;
+        let saved=Function.prototype.apply;
+        Function.prototype.apply=function(){return 55};
+        let changed=o.pass(9,5);
+        Function.prototype.apply=saved;
+        if(changed!==55||o.pass(2,3)!==23)throw 3;
+        Object.defineProperty(o,'compute',{get(){hits++;throw 41}});
+        try{o.pass(1,2);throw 4}catch(e){if(e!==41)throw e}
+        hits===2
+    "#,
+    );
+    let pass = stats(&engine, "pass");
+    assert!(
+        pass.forwarded_calls > 500 && pass.resident_calls > 500,
+        "{pass:?}"
+    );
+}
+
+#[test]
+fn constructed_wrapper_preserves_return_rule_and_inherited_setters() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function Point(){this.write.apply(this,arguments)}
+        function Other(){return this.write.apply(this,arguments)}
+        function write(x,y,r){this.x=x;this.y=y;return r}
+        let replacement={}, saved;
+        Point.prototype.write=Other.prototype.write=write;
+        for(let i=0;i<1700;i++){
+            let p=new Point(i,7,replacement);
+            if(p.x!==i || p.y!==7 || p===replacement)throw i;
+            if(new Other(i,3,replacement)!==replacement)throw i;
+        }
+        Point.prototype={write,set x(v){saved=v}};
+        let p=new Point(19,8,null);
+        if(saved!==19 || p.x!==undefined || p.y!==8)throw 1;
+        Point.prototype={get write(){throw 42}};
+        try{new Point(1,2);throw 2}catch(e){if(e!==42)throw e}
+        true
+    "#,
+    );
+    for name in ["Point", "Other"] {
+        let info = stats(&engine, name);
+        assert!(
+            info.forwarded_calls > 500 && info.resident_calls > 500,
+            "{info:?}"
+        );
+    }
+}
+
+#[test]
+fn fused_method_reloads_arguments_after_getters_and_resumes_at_the_call() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function add(n){return this.k+n}
+        let proto={add}, obj={k:4}, holder={obj};
+        Object.setPrototypeOf(obj,proto);
+        function exercise(h) {
+            let n=2, hits=0;
+            for(let i=0;i<1000;i++)if(h.obj.add(n)!==6)throw i;
+            Object.defineProperty(proto,'add',{configurable:true,get(){
+                hits++;n=9;return add
+            }});
+            if(h.obj.add(n)!==13||hits!==1)throw 1;
+            Object.defineProperty(proto,'add',{get(){hits++;throw 42}});
+            try{h.obj.add(n);throw 2}catch(e){if(e!==42)throw e}
+            try{h.obj.add(z);let z=4;throw 3}catch(e){if(e!==42)throw e}
+            try{({add}).add(z);let z=7;throw 4}catch(e){if(!(e instanceof ReferenceError))throw e}
+            return hits===3;
+        }
+        exercise(holder)
+    "#,
+    );
+    let s = stats(&engine, "exercise");
+    assert!(
+        s.method_calls > 400 && s.property_ic.prototype_hits > 800,
+        "{s:?}"
+    );
+}
+
+#[test]
+fn named_lookup_rejects_shadowing_and_dictionary_accessors() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function read(o){return o.method()}
+        function A(){}
+        A.prototype.method=function(){return this.x}
+        let o=new A();o.x=42;
+        for(let i=0;i<100;i++)if(read(o)!==42)throw i;
+        A.prototype.method=function(){return 8};
+        if(read(o)!==8)throw 1;
+        let k=0;
+        Object.defineProperty(A.prototype,'method',{get(){k++;return function(){return 9}},configurable:true});
+        if(read(o)!==9 || k!==1)throw 2;
+        o={x:42};Object.setPrototypeOf(o,{method(){return this.x+1}});
+        if(read(o)!==43)throw 3;
+        o.method=function(){return 7};
+        if(read(o)!==7)throw 4;
+        delete o.method;
+        read(o)===43 && k===1
+    "#,
+    );
+    assert!(stats(&engine, "read").property_ic.prototype_hits > 80);
+}
+
+#[test]
+fn null_comparisons_do_not_coerce_or_confuse_strict_equality() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function f(x){return (x==null?1:0)+(x===null?2:0)+(null!=x?4:0)}
+        let o={valueOf(){throw 1}};
+        f(undefined)===1 && f(null)===3 && f(0)===4 && f(o)===4 && f(0n)===4
+    "#,
+    );
+    assert_eq!(stats(&engine, "f").numeric_slow_paths, 0);
+}
+
+#[test]
+fn constructor_inline_rechecks_the_entire_prototype_path() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function Point(x,y){this.x=x;this.y=y}
+        let a=[], hits=0, received;
+        for(let i=0;i<640;i++) a.push(new Point(i,{i}));
+        if(a[0].x!==0 || a[88].y.i!==88 || a[1]===a[2]) throw 'alias';
+        let middle={};
+        Object.setPrototypeOf(Point.prototype, middle);
+        Object.defineProperty(middle,'y',{set(v){hits++;received=this.x+v}});
+        let b=new Point(4,5);
+        if(hits!==1||received!==9||Object.hasOwn(b,'y')) throw 'setter';
+        Point.prototype={get x(){return 42}};
+        let c=new Point(3,4);
+        c.x===42 && !Object.hasOwn(c,'x') && c.y===4
+    "#,
+    );
+    let point = stats(&engine, "Point");
+    assert!(point.optimizations.inlined_calls >= 90, "{point:?}");
+    assert_eq!(point.calls, 642);
+    assert_eq!(point.calls, point.native_entries + point.optimizations.inlined_calls);
+}
+
+#[test]
+fn forwarded_constructor_rechecks_the_method_and_its_apply() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function Wrapper(){this.init.apply(this,arguments)}
+        function init(a,b){if(!a)a=3;this.a=a;this.b=b?b:5}
+        Wrapper.prototype.init=init;
+        let list=[];
+        for(let i=0;i<640;i++)list.push(new Wrapper(i,i&1));
+        if(list[0].a!==3||list[2].b!==5||list[3].b!==1)throw 'default';
+        let calls=0;
+        init.apply=function(obj,args){calls++;obj.k=args[1]};
+        let a=new Wrapper(7,8);
+        delete init.apply;
+        Object.defineProperty(Wrapper.prototype,'init',{get(){calls++;return init}});
+        let b=new Wrapper(1,2);
+        a.k===8&&calls===2&&b.a===1&&b.b===2
+    "#,
+    );
+    for name in ["Wrapper", "init"] {
+        let function = stats(&engine, name);
+        assert!(function.optimizations.inlined_calls >= 90, "{function:?}");
+    }
+}
+
+#[test]
+fn literal_equality_handles_boolean_aliases_and_alternate_entries() {
+    let mut engine = jit(1);
+    check(
+        &mut engine,
+        r#"
+        function bits(x){return (x===false?1:0)+(x!==true?2:0)+(false===x?4:0)+(!x?8:0)}
+        function join(flag,x){return x===(flag?false:true)}
+        function effect(x){if(x==false)return 7;return 0}
+        let calls=0;
+        const object = { valueOf(){ ++calls; return 0 } };
+        let ok = bits(false)===15 && bits(true)===0 && bits(undefined)===10
+            && bits(0)===10 && bits(0n)===10 && bits("")===10 && bits(object)===2
+            && !join(false,false) && join(false,true) && join(true,false);
+        ok && calls===0 && effect(object)===7 && calls===1
+    "#,
+    );
+    assert_eq!(stats(&engine, "bits").numeric_slow_paths, 0);
 }

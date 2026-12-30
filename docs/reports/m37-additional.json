@@ -1,0 +1,1073 @@
+{
+  "source_sha256": "cb4ef9a05fa80bbba6dc0f4c9692c5b20b9f44ac2bcfb6ce138a6930786ecb7b",
+  "harness": {
+    "interpret": {
+      "revision": "f2d1435644797268dca1f7988cad5a4e89ccd8d2",
+      "stats": {
+        "executed": 232,
+        "fail": 0,
+        "files": 116,
+        "incomplete": 0,
+        "pass": 232,
+        "skip": 0,
+        "total": 232
+      },
+      "status_sha256": "6115012aa0f0d93c748139f2368da38fc4d820487bee107cbc03227d8a30aed6",
+      "exceptions": []
+    },
+    "jit": {
+      "revision": "f2d1435644797268dca1f7988cad5a4e89ccd8d2",
+      "stats": {
+        "executed": 232,
+        "fail": 0,
+        "files": 116,
+        "incomplete": 0,
+        "pass": 232,
+        "skip": 0,
+        "total": 232
+      },
+      "status_sha256": "6115012aa0f0d93c748139f2368da38fc4d820487bee107cbc03227d8a30aed6",
+      "exceptions": []
+    },
+    "aot": {
+      "revision": "f2d1435644797268dca1f7988cad5a4e89ccd8d2",
+      "stats": {
+        "executed": 232,
+        "fail": 0,
+        "files": 116,
+        "incomplete": 0,
+        "pass": 232,
+        "skip": 0,
+        "total": 232
+      },
+      "status_sha256": "6115012aa0f0d93c748139f2368da38fc4d820487bee107cbc03227d8a30aed6",
+      "exceptions": []
+    }
+  },
+  "staging": {
+    "interpret": {
+      "revision": "f2d1435644797268dca1f7988cad5a4e89ccd8d2",
+      "stats": {
+        "executed": 2774,
+        "fail": 33,
+        "files": 1482,
+        "incomplete": 4,
+        "pass": 2737,
+        "skip": 7,
+        "total": 2781
+      },
+      "status_sha256": "7c620d2e0c37ce5f481c7f4e4cdd733dfd565ad02ee7c21ff88b0a9233e52407",
+      "exceptions": [
+        {
+          "path": "staging/decorators/public-auto-accessor.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/decorators/public-auto-accessor.js",
+          "variant": "strict",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/Date/non-iso.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/non-iso.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/to-temporal-instant.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/to-temporal-instant.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Function/function-caller-restrictions.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/replace-trace.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/replace-trace.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/split-trace.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/split-trace.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/destructuring-pattern-parenthesized.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/destructuring-pattern-parenthesized.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/optional-chain.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/arguments-property-access-in-function.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/censor-strict-caller.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/function-caller-skips-eval-frames.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/function-properties.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/recursion.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/generators/syntax.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/lexical-environment/block-scoped-functions-annex-b-arguments.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/object/proto-property-change-writability-set.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-577648-1.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-577648-2.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-584355.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-584355.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-1.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-2.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-3.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-4.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-602621.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-699682.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-699682.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/syntax/keyword-unescaped-requirement.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/syntax/keyword-unescaped-requirement.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/source-phase-imports/import-source-source-text-module.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/source-phase-imports/import-source-source-text-module.js",
+          "variant": "strict",
+          "status": "fail"
+        }
+      ]
+    },
+    "jit": {
+      "revision": "f2d1435644797268dca1f7988cad5a4e89ccd8d2",
+      "stats": {
+        "executed": 2774,
+        "fail": 33,
+        "files": 1482,
+        "incomplete": 4,
+        "pass": 2737,
+        "skip": 7,
+        "total": 2781
+      },
+      "status_sha256": "7c620d2e0c37ce5f481c7f4e4cdd733dfd565ad02ee7c21ff88b0a9233e52407",
+      "exceptions": [
+        {
+          "path": "staging/decorators/public-auto-accessor.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/decorators/public-auto-accessor.js",
+          "variant": "strict",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/Date/non-iso.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/non-iso.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/to-temporal-instant.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/to-temporal-instant.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Function/function-caller-restrictions.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/replace-trace.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/replace-trace.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/split-trace.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/split-trace.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/destructuring-pattern-parenthesized.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/destructuring-pattern-parenthesized.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/optional-chain.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/arguments-property-access-in-function.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/censor-strict-caller.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/function-caller-skips-eval-frames.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/function-properties.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/recursion.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/generators/syntax.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/lexical-environment/block-scoped-functions-annex-b-arguments.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/object/proto-property-change-writability-set.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-577648-1.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-577648-2.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-584355.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-584355.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-1.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-2.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-3.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-4.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-602621.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-699682.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-699682.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/syntax/keyword-unescaped-requirement.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/syntax/keyword-unescaped-requirement.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/source-phase-imports/import-source-source-text-module.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/source-phase-imports/import-source-source-text-module.js",
+          "variant": "strict",
+          "status": "fail"
+        }
+      ]
+    },
+    "aot": {
+      "revision": "f2d1435644797268dca1f7988cad5a4e89ccd8d2",
+      "stats": {
+        "executed": 2774,
+        "fail": 33,
+        "files": 1482,
+        "incomplete": 4,
+        "pass": 2737,
+        "skip": 7,
+        "total": 2781
+      },
+      "status_sha256": "7c620d2e0c37ce5f481c7f4e4cdd733dfd565ad02ee7c21ff88b0a9233e52407",
+      "exceptions": [
+        {
+          "path": "staging/decorators/public-auto-accessor.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/decorators/public-auto-accessor.js",
+          "variant": "strict",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/Date/non-iso.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/non-iso.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/to-temporal-instant.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Date/to-temporal-instant.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/Function/function-caller-restrictions.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/replace-trace.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/replace-trace.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/split-trace.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/RegExp/split-trace.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/destructuring-pattern-parenthesized.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/destructuring-pattern-parenthesized.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/expressions/optional-chain.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/arguments-property-access-in-function.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/censor-strict-caller.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/function-caller-skips-eval-frames.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/function-properties.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/extensions/recursion.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/generators/syntax.js",
+          "variant": "sloppy",
+          "status": "incomplete"
+        },
+        {
+          "path": "staging/sm/lexical-environment/block-scoped-functions-annex-b-arguments.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/object/proto-property-change-writability-set.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-577648-1.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-577648-2.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-584355.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-584355.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-1.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-2.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-3.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-586482-4.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-602621.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-699682.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/regress/regress-699682.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/syntax/keyword-unescaped-requirement.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/sm/syntax/keyword-unescaped-requirement.js",
+          "variant": "strict",
+          "status": "fail"
+        },
+        {
+          "path": "staging/source-phase-imports/import-source-source-text-module.js",
+          "variant": "sloppy",
+          "status": "fail"
+        },
+        {
+          "path": "staging/source-phase-imports/import-source-source-text-module.js",
+          "variant": "strict",
+          "status": "fail"
+        }
+      ]
+    }
+  },
+  "original_pin": {
+    "revision": "64ff467c0c1d60c077995bb7c5f93a9d8cc8ade1",
+    "profiles": {
+      "language": {
+        "front_end": {
+          "fail": 0,
+          "false_accept": 0,
+          "false_reject": 0,
+          "files": 23711,
+          "incomplete": 0,
+          "pass": 44475,
+          "skip": 0,
+          "total": 44475,
+          "status_sha256": "77de54e8ca6e9fd696ebd2a7095c9742030f6899ebf1f60feb49d2b9ab937dc6"
+        },
+        "interpret": {
+          "executed": 36223,
+          "fail": 0,
+          "files": 23711,
+          "incomplete": 0,
+          "pass": 36223,
+          "skip": 8252,
+          "total": 44475,
+          "status_sha256": "cc7a355206ff5d16c9f20e84438d716ae5f20ecf6059cf245b1c6e17e28020b3",
+          "exceptions": []
+        },
+        "jit": {
+          "executed": 36223,
+          "fail": 0,
+          "files": 23711,
+          "incomplete": 0,
+          "pass": 36223,
+          "skip": 8252,
+          "total": 44475,
+          "jit": {
+            "native_entries": 5608738,
+            "test_native_entries": 3637202,
+            "test_root_entries": 36186,
+            "osr_entries": 0,
+            "deoptimizations": 35,
+            "interpreted_calls": 420639,
+            "numeric_slow_paths": 3601923,
+            "compilation_attempts": 904745,
+            "ic_load_hits": 538759,
+            "ic_store_hits": 229,
+            "ic_dense_hits": 538395,
+            "ic_misses": 4078500,
+            "ic_fills": 19217,
+            "call_ic_hits": 3062318,
+            "call_ic_misses": 11476,
+            "call_ic_fills": 111,
+            "leaf_calls": 0,
+            "compact_methods": 0,
+            "inlined_calls": 0,
+            "initializer_inlines": 0,
+            "loop_iterations": 0,
+            "integer_branches": 104028,
+            "field_updates": 0,
+            "element_adds": 0,
+            "field_adds": 0,
+            "elided_allocations": 1,
+            "variants_with_native_entry": 36183,
+            "variants_with_root_entry": 36183,
+            "variants_with_ic_hit": 280,
+            "variants_with_call_ic_hit": 41,
+            "before_root": {
+              "global_declaration": 2,
+              "resolution": 34,
+              "dependency_evaluation": 4
+            }
+          },
+          "status_sha256": "cc7a355206ff5d16c9f20e84438d716ae5f20ecf6059cf245b1c6e17e28020b3",
+          "exceptions": []
+        },
+        "aot": {
+          "executed": 36223,
+          "fail": 0,
+          "files": 23711,
+          "incomplete": 0,
+          "pass": 36223,
+          "skip": 8252,
+          "total": 44475,
+          "aot": {
+            "object_bytes": 745309608,
+            "compiled_bodies": 169327,
+            "native_entries": 3752270,
+            "root_entries": 36183,
+            "variants_with_native_entry": 36183,
+            "before_root": {
+              "global_declaration": 2,
+              "resolution": 34,
+              "dependency_evaluation": 4
+            }
+          },
+          "status_sha256": "cc7a355206ff5d16c9f20e84438d716ae5f20ecf6059cf245b1c6e17e28020b3",
+          "exceptions": []
+        }
+      },
+      "built-ins": {
+        "front_end": {
+          "fail": 0,
+          "false_accept": 0,
+          "false_reject": 0,
+          "files": 23668,
+          "incomplete": 0,
+          "pass": 47031,
+          "skip": 0,
+          "total": 47031,
+          "status_sha256": "a78a77b367db02a9e778fc5a027004a7a3ee8b87e9bfec5b3c7e46527da0fc91"
+        },
+        "interpret": {
+          "executed": 46647,
+          "fail": 4,
+          "files": 23668,
+          "incomplete": 0,
+          "pass": 46643,
+          "skip": 384,
+          "total": 47031,
+          "status_sha256": "b5ceb222efd2f70b75616bd522aaba5c593dd6d513c2cf05b31057152f6c6a8d",
+          "exceptions": [
+            {
+              "path": "built-ins/Promise/allSettledKeyed/result-property-descriptors.js",
+              "variant": "sloppy",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/Promise/allSettledKeyed/result-property-descriptors.js",
+              "variant": "strict",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/TypedArray/prototype/slice/speciesctor-return-same-buffer-with-offset.js",
+              "variant": "sloppy",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/TypedArray/prototype/slice/speciesctor-return-same-buffer-with-offset.js",
+              "variant": "strict",
+              "status": "fail"
+            }
+          ]
+        },
+        "jit": {
+          "executed": 46647,
+          "fail": 4,
+          "files": 23668,
+          "incomplete": 0,
+          "pass": 46643,
+          "skip": 384,
+          "total": 47031,
+          "jit": {
+            "native_entries": 16483610,
+            "test_native_entries": 1057564,
+            "test_root_entries": 46647,
+            "osr_entries": 1126,
+            "deoptimizations": 58,
+            "interpreted_calls": 1049484,
+            "numeric_slow_paths": 30351991,
+            "compilation_attempts": 192720,
+            "ic_load_hits": 7635975,
+            "ic_store_hits": 71774,
+            "ic_dense_hits": 6697725,
+            "ic_misses": 1050327298,
+            "ic_fills": 28325,
+            "call_ic_hits": 1195659,
+            "call_ic_misses": 16690,
+            "call_ic_fills": 6428,
+            "leaf_calls": 0,
+            "compact_methods": 0,
+            "inlined_calls": 0,
+            "initializer_inlines": 0,
+            "loop_iterations": 0,
+            "integer_branches": 955836958,
+            "field_updates": 0,
+            "element_adds": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "variants_with_native_entry": 46647,
+            "variants_with_root_entry": 46647,
+            "variants_with_ic_hit": 2990,
+            "variants_with_call_ic_hit": 1604,
+            "before_root": {}
+          },
+          "status_sha256": "b5ceb222efd2f70b75616bd522aaba5c593dd6d513c2cf05b31057152f6c6a8d",
+          "exceptions": [
+            {
+              "path": "built-ins/Promise/allSettledKeyed/result-property-descriptors.js",
+              "variant": "sloppy",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/Promise/allSettledKeyed/result-property-descriptors.js",
+              "variant": "strict",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/TypedArray/prototype/slice/speciesctor-return-same-buffer-with-offset.js",
+              "variant": "sloppy",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/TypedArray/prototype/slice/speciesctor-return-same-buffer-with-offset.js",
+              "variant": "strict",
+              "status": "fail"
+            }
+          ]
+        },
+        "aot": {
+          "executed": 46647,
+          "fail": 4,
+          "files": 23668,
+          "incomplete": 0,
+          "pass": 46643,
+          "skip": 384,
+          "total": 47031,
+          "aot": {
+            "object_bytes": 626570536,
+            "compiled_bodies": 115855,
+            "native_entries": 1272056,
+            "root_entries": 46647,
+            "variants_with_native_entry": 46647,
+            "before_root": {}
+          },
+          "status_sha256": "b5ceb222efd2f70b75616bd522aaba5c593dd6d513c2cf05b31057152f6c6a8d",
+          "exceptions": [
+            {
+              "path": "built-ins/Promise/allSettledKeyed/result-property-descriptors.js",
+              "variant": "sloppy",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/Promise/allSettledKeyed/result-property-descriptors.js",
+              "variant": "strict",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/TypedArray/prototype/slice/speciesctor-return-same-buffer-with-offset.js",
+              "variant": "sloppy",
+              "status": "fail"
+            },
+            {
+              "path": "built-ins/TypedArray/prototype/slice/speciesctor-return-same-buffer-with-offset.js",
+              "variant": "strict",
+              "status": "fail"
+            }
+          ]
+        }
+      },
+      "annexB": {
+        "front_end": {
+          "fail": 0,
+          "false_accept": 0,
+          "false_reject": 0,
+          "files": 1086,
+          "incomplete": 0,
+          "pass": 1377,
+          "skip": 0,
+          "total": 1377,
+          "status_sha256": "92f0c26e5537867cac0c1f3324ce266daf6fd1ac785719eb0627dfefc6b00a11"
+        },
+        "interpret": {
+          "executed": 1365,
+          "fail": 0,
+          "files": 1086,
+          "incomplete": 0,
+          "pass": 1365,
+          "skip": 12,
+          "total": 1377,
+          "status_sha256": "a4030c27e761d3116ee6e4a5944b5899aac978c5745222e788a643b797b6e858",
+          "exceptions": []
+        },
+        "jit": {
+          "executed": 1365,
+          "fail": 0,
+          "files": 1086,
+          "incomplete": 0,
+          "pass": 1365,
+          "skip": 12,
+          "total": 1377,
+          "jit": {
+            "native_entries": 961636,
+            "test_native_entries": 31879,
+            "test_root_entries": 1365,
+            "osr_entries": 0,
+            "deoptimizations": 0,
+            "interpreted_calls": 13540,
+            "numeric_slow_paths": 1119084,
+            "compilation_attempts": 267248,
+            "ic_load_hits": 190,
+            "ic_store_hits": 0,
+            "ic_dense_hits": 0,
+            "ic_misses": 1588595,
+            "ic_fills": 430,
+            "call_ic_hits": 29404,
+            "call_ic_misses": 533,
+            "call_ic_fills": 6,
+            "leaf_calls": 0,
+            "compact_methods": 0,
+            "inlined_calls": 0,
+            "initializer_inlines": 0,
+            "loop_iterations": 0,
+            "integer_branches": 80,
+            "field_updates": 0,
+            "element_adds": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "variants_with_native_entry": 1365,
+            "variants_with_root_entry": 1365,
+            "variants_with_ic_hit": 6,
+            "variants_with_call_ic_hit": 2,
+            "before_root": {}
+          },
+          "status_sha256": "a4030c27e761d3116ee6e4a5944b5899aac978c5745222e788a643b797b6e858",
+          "exceptions": []
+        },
+        "aot": {
+          "executed": 1365,
+          "fail": 0,
+          "files": 1086,
+          "incomplete": 0,
+          "pass": 1365,
+          "skip": 12,
+          "total": 1377,
+          "aot": {
+            "object_bytes": 13523280,
+            "compiled_bodies": 3118,
+            "native_entries": 33869,
+            "root_entries": 1365,
+            "variants_with_native_entry": 1365,
+            "before_root": {}
+          },
+          "status_sha256": "a4030c27e761d3116ee6e4a5944b5899aac978c5745222e788a643b797b6e858",
+          "exceptions": []
+        }
+      },
+      "intl402": {
+        "front_end": {
+          "fail": 0,
+          "false_accept": 0,
+          "false_reject": 0,
+          "files": 3341,
+          "incomplete": 0,
+          "pass": 6682,
+          "skip": 0,
+          "total": 6682,
+          "status_sha256": "db5bde762e80634f2c1e4d3a5ec05b5056e62aa13ec1d122854815b274eac2ca"
+        },
+        "interpret": {
+          "executed": 6682,
+          "fail": 0,
+          "files": 3341,
+          "incomplete": 0,
+          "pass": 6682,
+          "skip": 0,
+          "total": 6682,
+          "status_sha256": "db5bde762e80634f2c1e4d3a5ec05b5056e62aa13ec1d122854815b274eac2ca",
+          "exceptions": []
+        },
+        "jit": {
+          "executed": 6682,
+          "fail": 0,
+          "files": 3341,
+          "incomplete": 0,
+          "pass": 6682,
+          "skip": 0,
+          "total": 6682,
+          "jit": {
+            "native_entries": 3749076,
+            "test_native_entries": 638156,
+            "test_root_entries": 6682,
+            "osr_entries": 2,
+            "deoptimizations": 4,
+            "interpreted_calls": 271288,
+            "numeric_slow_paths": 4583090,
+            "compilation_attempts": 36588,
+            "ic_load_hits": 1047610,
+            "ic_store_hits": 580,
+            "ic_dense_hits": 162938,
+            "ic_misses": 6009720,
+            "ic_fills": 6968,
+            "call_ic_hits": 321878,
+            "call_ic_misses": 8608,
+            "call_ic_fills": 2336,
+            "leaf_calls": 0,
+            "compact_methods": 0,
+            "inlined_calls": 0,
+            "initializer_inlines": 0,
+            "loop_iterations": 0,
+            "integer_branches": 87150,
+            "field_updates": 0,
+            "element_adds": 0,
+            "field_adds": 0,
+            "elided_allocations": 0,
+            "variants_with_native_entry": 6682,
+            "variants_with_root_entry": 6682,
+            "variants_with_ic_hit": 1424,
+            "variants_with_call_ic_hit": 836,
+            "before_root": {}
+          },
+          "status_sha256": "db5bde762e80634f2c1e4d3a5ec05b5056e62aa13ec1d122854815b274eac2ca",
+          "exceptions": []
+        },
+        "aot": {
+          "executed": 6682,
+          "fail": 0,
+          "files": 3341,
+          "incomplete": 0,
+          "pass": 6682,
+          "skip": 0,
+          "total": 6682,
+          "aot": {
+            "object_bytes": 304682208,
+            "compiled_bodies": 16732,
+            "native_entries": 665036,
+            "root_entries": 6682,
+            "variants_with_native_entry": 6682,
+            "before_root": {}
+          },
+          "status_sha256": "db5bde762e80634f2c1e4d3a5ec05b5056e62aa13ec1d122854815b274eac2ca",
+          "exceptions": []
+        }
+      }
+    }
+  }
+}

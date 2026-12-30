@@ -2,7 +2,7 @@
 //! drive_until_idle、动态 import/deferred waiter 处理与图根同步。阶段 5 从原
 //! pipeline.rs 机械搬出。
 
-use crate::module::{DynamicDeferredWaiter, ModuleError, ModuleGraph, ModuleStatus, ModuleType};
+use crate::module::{DynamicDeferredWaiter, ModuleError, ModuleGraph, ModuleStatus};
 use crate::module_link::{
     link_module, materialize_namespaces_from, module_namespace, module_namespace_deferred,
     module_graph_gc_roots,
@@ -113,6 +113,9 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 }
             }
 
+            if !progressed && self.interpreter.wait_for_agent_job() {
+                continue;
+            }
             let entry_complete = entry
                 .map(|index| self.graph.status(index) == ModuleStatus::Evaluated)
                 .unwrap_or(true);
@@ -222,7 +225,13 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 }
                 js_syntax::ImportPhase::Eval => {}
             }
-            match self.graph.status(target) {
+            // Evaluate returns the cycle root's promise even when the
+            // requested member finished its own body before the root failed.
+            let mut root = target;
+            while let Some(parent) = self.graph.modules[root].cycle_root {
+                root = parent;
+            }
+            match self.graph.status(root) {
                 ModuleStatus::Evaluated => {
                     let namespace = self.graph.modules[target]
                         .namespace
@@ -238,7 +247,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                         .map_err(EngineError::from)?;
                 }
                 ModuleStatus::Errored => {
-                    let reason = self.graph.cached_error(target).unwrap_or_else(|| {
+                    let reason = self.graph.cached_error(root).unwrap_or_else(|| {
                         js_vm::builtins::error_ctor(
                             &Value::undefined(),
                             &[Value::string("dynamic module evaluation failed")],
@@ -249,16 +258,16 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                         .reject_host_promise(request.promise, reason);
                 }
                 _ => {
-                    self.graph.modules[target]
+                    self.graph.modules[root]
                         .dynamic_import_waiters
-                        .push(request.promise);
+                        .push((target, request.promise));
                     // Same as the defer arm: the freshly parked promise (and
                     // any namespace built by inner_evaluation's completion
                     // cascade) must be rooted before bytecode runs.
                     self.sync_graph_roots();
-                    if self.graph.status(target) == ModuleStatus::Linked {
-                        if let Err(error) = self.inner_evaluation(target) {
-                            self.fail_module(target, error)?;
+                    if self.graph.status(root) == ModuleStatus::Linked {
+                        if let Err(error) = self.inner_evaluation(root) {
+                            self.fail_module(root, error)?;
                         }
                     }
                 }
@@ -348,7 +357,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
                 .dynamic_deferred_waiters
                 .iter()
                 .any(|waiter| waiter.dependencies.contains(&index));
-        for promise in waiters {
+        for (_, promise) in waiters {
             self.interpreter
                 .reject_host_promise(promise, reason.clone());
         }
@@ -569,9 +578,7 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
     /// running bytecode (their default export is the host-parsed JSON value,
     /// pre-set into the `*default*` cell at load time).
     pub(crate) fn launch_module(&mut self, index: usize) -> Result<js_vm::ModuleExecution, EngineError> {
-        if self.graph.modules[index].module_type == ModuleType::Json
-            && self.graph.modules[index].default_export_value.is_some()
-        {
+        if self.graph.modules[index].default_export_value.is_some() {
             return Ok(js_vm::ModuleExecution::Completed(Value::undefined()));
         }
         // The last checkpoint before bytecode runs: every graph-held value
@@ -643,14 +650,14 @@ impl<'a, 'b> ModuleEvaluator<'a, 'b> {
         // runnable parents — both can execute bytecode.
         self.sync_graph_roots();
 
-        let namespace = self.graph.modules[index]
-            .namespace
-            .clone()
-            .unwrap_or_else(Value::undefined);
         let waiters = std::mem::take(&mut self.graph.modules[index].dynamic_import_waiters);
-        for promise in waiters {
+        for (target, promise) in waiters {
+            let namespace = self.graph.modules[target]
+                .namespace
+                .clone()
+                .unwrap_or_else(Value::undefined);
             self.interpreter
-                .resolve_host_promise_report(self.bytecodes, index, promise, namespace.clone())
+                .resolve_host_promise_report(self.bytecodes, target, promise, namespace)
                 .map_err(EngineError::from)?;
         }
 

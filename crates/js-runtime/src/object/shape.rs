@@ -216,3 +216,8 @@ pub(crate) fn transition_child(parent: &Gc<ShapeRef>, key: &str) -> Option<Gc<Sh
         .is_some_and(|last| last == key);
     if genuine { Some(child) } else { None }
 }
+
+pub(crate) fn clear_root() {
+    SHAPE_ROOT.with(|slot| *slot.borrow_mut() = None);
+    SHAPE_COUNT.set(0);
+}

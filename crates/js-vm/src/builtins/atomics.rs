@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// ValidateAtomicAccess's typed-array check: the first argument must be an
 /// integer-typed array (no float / uint8clamped) with a real backing store.
 /// Fails with TypeError otherwise.
@@ -81,7 +80,6 @@ pub enum AtomicValidate {
 pub struct AtomicAccess {
     data: js_runtime::object::TypedArrayData,
     index: usize,
-    length: usize,
     is_shared: bool,
 }
 
@@ -132,7 +130,6 @@ pub fn atomics_access(
     Ok(AtomicAccess {
         data,
         index,
-        length,
         is_shared,
     })
 }
@@ -167,160 +164,31 @@ pub fn atomics_to_integer(
     Ok(number.trunc())
 }
 
-/// Coerce a value to a BigInt and return its 64-bit two's-complement payload.
-pub fn atomics_to_bigint_u64(
+/// Convert before the critical section. A coercion may detach the buffer
+/// or re-enter the VM and change the current element.
+fn operand(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,
+    kind: TypedArrayKind,
     value: Value,
 ) -> Result<u64, InterpError> {
-    let primitive = interp.to_primitive(modules, value, crate::interp::ToPrimitiveHint::Number)?;
-    let bigint = match primitive.data() {
-        ValueData::BigInt(value) => js_runtime::value::bigint_ref(value).clone(),
-        ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
-        ValueData::Integer(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
-        ValueData::Number(value) if value.is_finite() && value.fract() == 0.0 => {
-            crate::interp::integer_f64_to_bigint(*value)
-        }
-        ValueData::String(value) => {
-            js_runtime::value::JsBigInt::parse(value.as_str()).ok_or_else(|| {
-                InterpError::Throw(error_ctor(
-                    &Value::undefined(),
-                    &[Value::string("invalid BigInt string")],
-                    "SyntaxError",
-                ))
-            })?
-        }
-        _ => {
-            return Err(InterpError::Throw(type_error_value(
-                "value cannot be converted to BigInt",
-            )))
-        }
-    };
-    Ok(bigint.low_u64())
+    if kind.is_bigint() {
+        return Ok(super::helpers::to_bigint(interp, modules, Some(value), false)?.low_u64());
+    }
+    let number = atomics_to_number(interp, modules, value)?;
+    let word = js_runtime::numeric::number_word(number);
+    Ok(u64::from(word) & ((1u64 << (kind.bytes_per_element() * 8)) - 1))
 }
 
-/// The signed 64-bit payload of a BigInt64 value read from a typed array.
-pub fn bigint_value_u64(value: &Value) -> u64 {
-    match value.data() {
-        ValueData::BigInt(value) => js_runtime::value::bigint_ref(value).low_u64(),
-        _ => 0,
-    }
-}
-
-/// Raw byte pattern of a number-family element as an unsigned integer of the
-/// view's element width (used to apply and/or/xor/exchange without signed
-/// wrangling — the setter re-interprets via modular reduction).
-pub fn number_to_bits(number: f64) -> u64 {
-    if number.is_nan() || !number.is_finite() {
-        return 0;
-    }
-    let integer = number.trunc();
-    let as_i128 = if integer >= 0.0 {
-        (integer as i128).min(i128::MAX)
-    } else {
-        (integer as i128).max(i128::MIN)
-    };
-    as_i128 as u64
-}
-
-/// Reduce a number to the raw-bit representation of a number-family element of
-/// the given kind, mirroring `set_number`'s modular reduction. Two numbers that
-/// store to identical bytes must compare equal (NumberToRawBytes in the spec).
-pub fn atomics_element_bits(number: f64, kind: js_runtime::object::TypedArrayKind) -> u64 {
-    let as_i128 = if number.is_finite() && !number.is_nan() {
-        (number.trunc() as i128).clamp(i128::MIN, i128::MAX)
-    } else {
-        0
-    };
-    match kind {
-        js_runtime::object::TypedArrayKind::Int8 | js_runtime::object::TypedArrayKind::Uint8 => {
-            as_i128.rem_euclid(1 << 8) as u64
-        }
-        js_runtime::object::TypedArrayKind::Uint8Clamped => {
-            if number.is_nan() || number <= 0.0 {
-                0
-            } else if number >= 255.0 {
-                255
-            } else {
-                number.trunc() as u64
-            }
-        }
-        js_runtime::object::TypedArrayKind::Int16 | js_runtime::object::TypedArrayKind::Uint16 => {
-            as_i128.rem_euclid(1 << 16) as u64
-        }
-        js_runtime::object::TypedArrayKind::Int32 | js_runtime::object::TypedArrayKind::Uint32 => {
-            as_i128.rem_euclid(1i128 << 32) as u64
-        }
-        _ => number_to_bits(number),
-    }
-}
-
-/// Read the current element at `index`, apply a pure function to its bits, and
-/// write it back, returning the ORIGINAL value. Handles both number and bigint
-/// families. `op` receives the old element as (number | bigint) and must
-/// produce the new element in the same family.
-pub fn atomics_read_modify_write(
-    interp: &mut Interpreter,
-    modules: &BytecodeGraph<'_>,
-    data: &js_runtime::object::TypedArrayData,
-    index: usize,
-    argument: Value,
-    op: AtomicsOp,
-) -> Result<Value, InterpError> {
-    let old = data
-        .get(index)
-        .ok_or_else(|| InterpError::Throw(type_error_value("atomic access failed")))?;
-    if data.kind.is_bigint() {
-        let arg = atomics_to_bigint_u64(interp, modules, argument)?;
-        let old_bits = bigint_value_u64(&old);
-        let result = match op {
-            AtomicsOp::Add => old_bits.wrapping_add(arg),
-            AtomicsOp::Sub => old_bits.wrapping_sub(arg),
-            AtomicsOp::And => old_bits & arg,
-            AtomicsOp::Or => old_bits | arg,
-            AtomicsOp::Xor => old_bits ^ arg,
-        };
-        if !data.set_bigint(index, &js_runtime::value::JsBigInt::from_i64(result as i64)) {
-            return Err(InterpError::Throw(type_error_value(
-                "atomic store failed (detached or immutable buffer)",
-            )));
-        }
-        return Ok(old);
-    }
-    let arg = atomics_to_number(interp, modules, argument)?;
-    let old_number = match old.data() {
-        ValueData::Integer(value) => *value as f64,
-        ValueData::Number(value) => *value,
-        _ => 0.0,
-    };
-    let old_bits = atomics_element_bits(old_number, data.kind);
-    let arg_bits = atomics_element_bits(arg, data.kind);
-    let result = match op {
-        AtomicsOp::Add => old_bits.wrapping_add(arg_bits),
-        AtomicsOp::Sub => old_bits.wrapping_sub(arg_bits),
-        AtomicsOp::And => old_bits & arg_bits,
-        AtomicsOp::Or => old_bits | arg_bits,
-        AtomicsOp::Xor => old_bits ^ arg_bits,
-    };
-    // Reinterpret the resulting bits as a floating number of the correct
-    // width. The bits are first reduced to the element's modular range so the
-    // f64 stays exactly representable (a u64 near 2^64 loses precision when
-    // cast to f64, which would corrupt the subsequent modular write).
-    let new_number = match data.kind {
-        js_runtime::object::TypedArrayKind::Uint8 => (result & 0xff) as f64,
-        js_runtime::object::TypedArrayKind::Uint16 => (result & 0xffff) as f64,
-        js_runtime::object::TypedArrayKind::Uint32 => (result & 0xffff_ffff) as f64,
-        js_runtime::object::TypedArrayKind::Int8 => (result as i8) as f64,
-        js_runtime::object::TypedArrayKind::Int16 => (result as i16) as f64,
-        js_runtime::object::TypedArrayKind::Int32 => (result as i32) as f64,
-        _ => (result as i64) as f64,
-    };
-    if !data.set_number(index, new_number) {
-        return Err(InterpError::Throw(type_error_value(
-            "atomic store failed (detached or immutable buffer)",
-        )));
-    }
-    Ok(old)
+fn update(
+    access: &AtomicAccess,
+    operation: impl FnOnce(u64) -> u64,
+) -> Result<NativeResult, InterpError> {
+    access
+        .data
+        .atomic_update(access.index, operation)
+        .map(NativeResult::Value)
+        .ok_or_else(|| InterpError::Throw(type_error_value("atomic access failed")))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -350,8 +218,14 @@ pub fn atomics_binary(
         AtomicValidate::Integer,
     )?;
     let argument = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let old = atomics_read_modify_write(interp, modules, &access.data, access.index, argument, op)?;
-    Ok(NativeResult::Value(old))
+    let arg = operand(interp, modules, access.data.kind, argument)?;
+    update(&access, |old| match op {
+        AtomicsOp::Add => old.wrapping_add(arg),
+        AtomicsOp::Sub => old.wrapping_sub(arg),
+        AtomicsOp::And => old & arg,
+        AtomicsOp::Or => old | arg,
+        AtomicsOp::Xor => old ^ arg,
+    })
 }
 
 pub fn atomics_add(
@@ -440,8 +314,7 @@ pub fn atomics_store(
     // Atomics.store returns the stored value, so coerce once and reuse it.
     let stored: Value;
     if data.kind.is_bigint() {
-        let value = atomics_to_bigint_u64(interp, modules, argument)?;
-        let bigint = js_runtime::value::JsBigInt::from_i64(value as i64);
+        let bigint = super::helpers::to_bigint(interp, modules, Some(argument), false)?;
         stored = Value::bigint(bigint.clone());
         if !data.set_bigint(index, &bigint) {
             return Err(InterpError::Throw(type_error_value(
@@ -476,25 +349,13 @@ pub fn atomics_exchange(
         AtomicAccessMode::Write,
         AtomicValidate::Integer,
     )?;
-    let data = &access.data;
-    let index = access.index;
-    let argument = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let old = data
-        .get(index)
-        .ok_or_else(|| InterpError::Throw(type_error_value("atomic exchange failed")))?;
-    let written = if data.kind.is_bigint() {
-        let value = atomics_to_bigint_u64(interp, modules, argument)?;
-        data.set_bigint(index, &js_runtime::value::JsBigInt::from_i64(value as i64))
-    } else {
-        let number = atomics_to_number(interp, modules, argument)?;
-        data.set_number(index, number)
-    };
-    if !written {
-        return Err(InterpError::Throw(type_error_value(
-            "atomic store failed (detached or immutable buffer)",
-        )));
-    }
-    Ok(NativeResult::Value(old))
+    let arg = operand(
+        interp,
+        modules,
+        access.data.kind,
+        args.get(2).cloned().unwrap_or_default(),
+    )?;
+    update(&access, |_| arg)
 }
 
 pub fn atomics_compare_exchange(
@@ -511,46 +372,20 @@ pub fn atomics_compare_exchange(
         AtomicAccessMode::Write,
         AtomicValidate::Integer,
     )?;
-    let data = &access.data;
-    let index = access.index;
-    let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let replacement = args.get(3).cloned().unwrap_or_else(Value::undefined);
-    let old = data
-        .get(index)
-        .ok_or_else(|| InterpError::Throw(type_error_value("atomic compare-exchange failed")))?;
-    // Compare in the element's own representation: exact bit equality after
-    // reducing both sides to the element's width (NumberToRawBytes). The stored
-    // value is already wrapped by set_number; wrap the expected value the same
-    // way so e.g. an Int16 element holding 123456789 % 2^16 matches an expected
-    // of 123456789.
-    let matches = if data.kind.is_bigint() {
-        let expected_bits = atomics_to_bigint_u64(interp, modules, expected)?;
-        bigint_value_u64(&old) == expected_bits
-    } else {
-        let expected_number = atomics_to_number(interp, modules, expected)?;
-        let old_number = match old.data() {
-            ValueData::Integer(value) => *value as f64,
-            ValueData::Number(value) => *value,
-            _ => 0.0,
-        };
-        atomics_element_bits(old_number, data.kind)
-            == atomics_element_bits(expected_number, data.kind)
-    };
-    if matches {
-        let written = if data.kind.is_bigint() {
-            let value = atomics_to_bigint_u64(interp, modules, replacement)?;
-            data.set_bigint(index, &js_runtime::value::JsBigInt::from_i64(value as i64))
-        } else {
-            let number = atomics_to_number(interp, modules, replacement)?;
-            data.set_number(index, number)
-        };
-        if !written {
-            return Err(InterpError::Throw(type_error_value(
-                "atomic store failed (detached or immutable buffer)",
-            )));
-        }
-    }
-    Ok(NativeResult::Value(old))
+    let kind = access.data.kind;
+    let expected = operand(
+        interp,
+        modules,
+        kind,
+        args.get(2).cloned().unwrap_or_default(),
+    )?;
+    let next = operand(
+        interp,
+        modules,
+        kind,
+        args.get(3).cloned().unwrap_or_default(),
+    )?;
+    update(&access, |old| if old == expected { next } else { old })
 }
 
 pub fn atomics_is_lock_free(
@@ -591,7 +426,7 @@ pub fn atomics_notify(
     // (Int32Array / BigInt64Array only), then ValidateAtomicAccess (length
     // captured before index coercion), then ToInteger(count). A non-shared or
     // immutable backing buffer still performs every coercion but returns 0 —
-    // there are no waiters to wake (single agent).
+    // ordinary buffers have no wait queue.
     let access = atomics_access(
         interp,
         modules,
@@ -623,24 +458,22 @@ pub fn atomics_notify(
     } else {
         c as usize
     };
-    let storage_ptr = std::rc::Rc::as_ptr(&access.data.storage) as usize;
     let byte_index = access.data.byte_offset + access.index * access.data.kind.bytes_per_element();
-    let key = (storage_ptr, byte_index);
-    let woken = interp.atomics_take_waiters(key);
-    let woken_count = woken.len().min(wake_limit);
-    for promise_value in woken.into_iter().take(woken_count) {
-        if let ValueData::Object(promise) = promise_value.data() {
-            fulfill_promise(interp, promise.clone(), Value::string("ok"));
-        }
-    }
-    Ok(NativeResult::Value(Value::integer(woken_count as i32)))
+    let woken = access
+        .data
+        .storage
+        .shared()
+        .unwrap()
+        .notify(byte_index, wake_limit);
+    interp.poll_atomic_waiters();
+    Ok(NativeResult::Value(Value::number(woken as f64)))
 }
 
 pub fn atomics_wait(
     interp: &mut Interpreter,
     modules: &BytecodeGraph<'_>,
-    this: &Value,
     args: Vec<Value>,
+    asynchronous: bool,
 ) -> Result<NativeResult, InterpError> {
     let access = atomics_access(
         interp,
@@ -651,173 +484,48 @@ pub fn atomics_wait(
         AtomicValidate::WaitableShared,
     )?;
     let data = &access.data;
-    let index = access.index;
-    let old = data
-        .get(index)
-        .ok_or_else(|| InterpError::Throw(type_error_value("atomic wait failed")))?;
-    let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let equal = if data.kind.is_bigint() {
-        bigint_value_u64(&old) == atomics_to_bigint_u64(interp, modules, expected)?
-    } else {
-        let expected_number = atomics_to_number(interp, modules, expected)?;
-        let old_number = match old.data() {
-            ValueData::Integer(value) => *value as f64,
-            ValueData::Number(value) => *value,
-            _ => 0.0,
-        };
-        atomics_element_bits(old_number, data.kind)
-            == atomics_element_bits(expected_number, data.kind)
-    };
-    if !equal {
-        return Ok(NativeResult::Value(Value::string("not-equal")));
-    }
-    // The timeout argument is still ToNumber'd (a Symbol or throwing valueOf
-    // surfaces here, before the suspension check).
-    let timeout = args.get(3).cloned().unwrap_or_else(Value::undefined);
-    let _timeout = atomics_to_number(interp, modules, timeout)?;
-    // AgentCanSuspend() is false for this single-agent host: a blocking wait
-    // throws TypeError (ECMA-262 Atomics.wait step 7).
-    return Err(InterpError::Throw(type_error_value(
-        "Atomics.wait cannot suspend the current agent",
-    )));
-}
-
-pub fn atomics_wait_async(
-    interp: &mut Interpreter,
-    modules: &BytecodeGraph<'_>,
-    this: &Value,
-    args: Vec<Value>,
-) -> Result<NativeResult, InterpError> {
-    let access = atomics_access(
+    let expected = operand(
         interp,
         modules,
-        args.first().cloned().unwrap_or_default(),
-        args.get(1).cloned().unwrap_or_default(),
-        AtomicAccessMode::Read,
-        AtomicValidate::WaitableShared,
+        data.kind,
+        args.get(2).cloned().unwrap_or_default(),
     )?;
-    let data = &access.data;
-    let index = access.index;
-    let old = data
-        .get(index)
-        .ok_or_else(|| InterpError::Throw(type_error_value("atomic waitAsync failed")))?;
-    let expected = args.get(2).cloned().unwrap_or_else(Value::undefined);
-    let equal = if data.kind.is_bigint() {
-        bigint_value_u64(&old) == atomics_to_bigint_u64(interp, modules, expected)?
-    } else {
-        let expected_number = atomics_to_number(interp, modules, expected)?;
-        let old_number = match old.data() {
-            ValueData::Integer(value) => *value as f64,
-            ValueData::Number(value) => *value,
-            _ => 0.0,
-        };
-        atomics_element_bits(old_number, data.kind)
-            == atomics_element_bits(expected_number, data.kind)
-    };
-    // The timeout is ToNumber'd (Symbol → TypeError, throwing valueOf
-    // propagates) even when the wait is immediately satisfiable.
-    let timeout = args.get(3).cloned().unwrap_or_else(Value::undefined);
-    let timeout_number = atomics_to_number(interp, modules, timeout)?;
-    // DoWait step 6-7: NaN → +∞, else t = max(q, 0). A zero (or sub-zero →
-    // clamped-to-zero) timeout with a matching value returns "timed-out"
-    // synchronously — `{ async: false, value: "timed-out" }`.
-    let t = if timeout_number.is_nan() {
-        f64::INFINITY
-    } else {
-        timeout_number.max(0.0)
-    };
-    if !equal {
-        return Ok(NativeResult::Value(AtomicsWaitAsyncResult::result_object(
-            interp,
-            modules,
-            false,
-            "not-equal",
-            None,
-        )?));
+    let timeout = atomics_to_number(interp, modules, args.get(3).cloned().unwrap_or_default())?;
+    if !asynchronous && !interp.can_block() {
+        return Err(InterpError::Throw(type_error_value(
+            "Atomics.wait cannot suspend the current agent",
+        )));
     }
-    if t == 0.0 {
-        return Ok(NativeResult::Value(AtomicsWaitAsyncResult::result_object(
-            interp,
-            modules,
-            false,
-            "timed-out",
-            None,
-        )?));
+
+    let size = data.kind.bytes_per_element();
+    let offset = data.byte_offset + access.index * size;
+    let result = data
+        .storage
+        .shared()
+        .expect("validated SharedArrayBuffer")
+        .enqueue(offset, size, expected, timeout);
+    if !asynchronous {
+        let status = result.map_or_else(|s| s, |waiter| waiter.wait(|| interp.agent_stopped()));
+        return Ok(NativeResult::Value(Value::string(status)));
     }
-    // Value matches and the timeout is positive/infinite: the wait suspends.
-    // Register a waiter on this (buffer, byte index) and return
-    // `{ async: true, value: <pending promise> }`. A later Atomics.notify
-    // fulfills it to "ok"; a finite positive timeout is not modeled (no timer
-    // thread), so such tests rely on notify or are skipped.
-    let promise = new_promise(interp);
-    let storage_ptr = std::rc::Rc::as_ptr(&data.storage) as usize;
-    let byte_index = data.byte_offset + index * data.kind.bytes_per_element();
-    interp.atomics_register_waiter((storage_ptr, byte_index), Value::object(promise.clone()));
-    Ok(NativeResult::Value(AtomicsWaitAsyncResult::result_object(
-        interp,
-        modules,
-        true,
-        "", // status unused in async branch; promise already pending
-        Some(promise),
-    )?))
-}
 
-/// `Atomics.waitAsync` result record: `{ async: bool, value: string }`.
-/// The async variant wraps a promise — either a pending waiter (registered for a
-/// later Atomics.notify) or an already-fulfilled promise. The sync variant
-/// returns the object directly.
-pub struct AtomicsWaitAsyncResult;
-
-impl AtomicsWaitAsyncResult {
-    fn result_object(
-        interp: &mut Interpreter,
-        modules: &BytecodeGraph<'_>,
-        is_async: bool,
-        status: &str,
-        waiter: Option<js_runtime::object::JsObject>,
-    ) -> Result<Value, InterpError> {
-        if is_async {
-            // The suspended-wait branch supplies a pending promise; the
-            // immediately-satisfiable branch (value never equals) uses a fresh
-            // fulfilled promise.
-            let promise = match waiter {
-                Some(p) => p,
-                None => {
-                    let p = new_promise(interp);
-                    p.borrow_mut().promise_slot_mut().unwrap().state =
-                        PromiseState::Fulfilled(Value::string(status));
-                    p
-                }
-            };
-            let obj = js_runtime::object::ObjectData::new_handle();
-            {
-                let mut object = obj.borrow_mut();
-                object.properties.insert(
-                    "async".to_string(),
-                    PropertyDescriptor::data(Value::boolean(true)),
-                );
-                object.properties.insert(
-                    "value".to_string(),
-                    PropertyDescriptor::data(Value::object(promise.clone())),
-                );
-            }
-            let _ = modules;
-            return Ok(Value::object(obj));
+    let (pending, value) = match result {
+        Ok(waiter) => {
+            let promise = Value::object(new_promise(interp));
+            interp.atomics_register_waiter(waiter, promise.clone());
+            (true, promise)
         }
-        let obj = js_runtime::object::ObjectData::new_handle();
-        {
-            let mut object = obj.borrow_mut();
-            object.properties.insert(
-                "async".to_string(),
-                PropertyDescriptor::data(Value::boolean(false)),
-            );
-            object.properties.insert(
-                "value".to_string(),
-                PropertyDescriptor::data(Value::string(status)),
-            );
-        }
-        Ok(Value::object(obj))
+        Err(status) => (false, Value::string(status)),
+    };
+    let object = js_runtime::object::ObjectData::new_handle();
+    {
+        let mut data = object.borrow_mut();
+        data.proto = interp.object_prototype();
+        data.insert_string_property(
+            "async".into(),
+            PropertyDescriptor::data(Value::boolean(pending)),
+        );
+        data.insert_string_property("value".into(), PropertyDescriptor::data(value));
     }
+    Ok(NativeResult::Value(Value::object(object)))
 }
-
-// ---- AsyncDisposableStack async disposal -----------------------------------

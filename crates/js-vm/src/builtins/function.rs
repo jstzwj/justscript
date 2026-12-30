@@ -61,7 +61,7 @@ pub fn wire_function_constructor(realm: &mut js_runtime::Realm) {
                     attr: Attribute {
                         writable: false,
                         enumerable: false,
-                        configurable: false,
+                        configurable: true,
                     },
                 },
             );
@@ -433,7 +433,7 @@ pub fn bind_function(
     this: &Value,
     mut args: Vec<Value>,
 ) -> Result<NativeResult, InterpError> {
-    let target = this.as_function().ok_or_else(|| {
+    let target = this.as_function().map(|function| function.clone()).ok_or_else(|| {
         InterpError::Throw(type_error_value(
             "Function.prototype.bind receiver is not callable",
         ))
@@ -444,11 +444,9 @@ pub fn bind_function(
         args.remove(0)
     };
     // Observable Get(Target, "name"); non-strings become the empty string.
-    let target_name = interp.get_property_value(module, this, &Value::string("name"), this)?;
-    let name = match target_name.data() {
-        ValueData::String(s) => format!("bound {s}"),
-        _ => "bound ".to_string(),
-    };
+    // BoundFunctionCreate observes [[GetPrototypeOf]] before the length
+    // and name properties. Either lookup can run a Proxy trap.
+    let prototype = interp.get_prototype_of_value(module, this)?;
     let bound_count = args.len() as f64;
     let length = if interp
         .get_own_property(module, this, &PropertyKey::from_str("length"))?
@@ -470,8 +468,14 @@ pub fn bind_function(
     } else {
         0.0
     };
-    let mut bound = target.clone();
-    let fresh = JsFunction::new_with_length(name.clone(), target.id, 0, 0);
+    let target_name = interp.get_property_value(module, this, &Value::string("name"), this)?;
+    let name = match target_name.data() {
+        ValueData::String(s) => format!("bound {s}"),
+        _ => "bound ".to_string(),
+    };
+    let mut bound = target;
+    bound.is_html_dda = false;
+    let fresh = JsFunction::new_with_length(name.clone(), bound.id, 0, 0);
     bound.object = fresh.object;
     bound
         .object
@@ -491,18 +495,15 @@ pub fn bind_function(
             },
         },
     );
-    bound.object.borrow_mut().proto = target.object.borrow().proto.clone();
+    bound.object.borrow_mut().proto = (!prototype.is_nullish()).then_some(prototype);
     bound.name = name;
     bound.bound_target = Some(Box::new(this.clone()));
     // Binding an already-bound function cannot replace its original receiver.
     // Bound arguments, however, are concatenated in binding order.
-    bound.bound_this = target
-        .bound_this
-        .clone()
-        .or_else(|| Some(Box::new(bound_this)));
-    let mut bound_args = target.bound_args.clone();
-    bound_args.extend(args);
-    bound.bound_args = bound_args;
+    // Each wrapper owns only its contribution. [[Call]] and [[Construct]]
+    // visit the target chain in order, including nested bound functions.
+    bound.bound_this = Some(Box::new(bound_this));
+    bound.bound_args = args;
     Ok(NativeResult::Value(Value::function(bound)))
 }
 
@@ -552,24 +553,36 @@ pub fn dynamic_function_kind(
     args: Vec<Value>,
     kind: DynamicFunctionKind,
 ) -> Result<Value, InterpError> {
-    let mut strings = Vec::with_capacity(args.len());
-    for value in args {
-        let primitive =
-            interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
-        strings.push(crate::interp::to_string_of_primitive(&primitive)?);
-    }
-    let body = strings.pop().unwrap_or_default();
-    let parameters = strings.join(",");
-    // CreateDynamicFunction parses the parameters and body as one function,
-    // but never closes over the caller. Indirect eval supplies exactly that
-    // global environment and registers the resulting bytecode in CodeStore,
-    // so the returned function remains callable across later executions.
+    // The source has the required spelling, but "anonymous" is only
+    // the display name. Keep the parameter boundary for the parser.
     let prefix = match kind {
         DynamicFunctionKind::Normal => "function",
         DynamicFunctionKind::Generator => "function*",
         DynamicFunctionKind::Async => "async function",
         DynamicFunctionKind::AsyncGenerator => "async function*",
     };
-    let source = format!("({prefix} anonymous({parameters}) {{\n{body}\n}})");
-    interp.eval_value(module, Value::string(source), false, None)
+    let mut source: Vec<u16> = format!("{prefix} anonymous(").encode_utf16().collect();
+    let mut args = args.into_iter();
+    let body = args.next_back();
+    let mut append = |source: &mut Vec<u16>, value: Value| -> Result<(), InterpError> {
+        let primitive =
+            interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::String)?;
+        let text = crate::interp::to_js_string_of_primitive(&primitive)?;
+        source.extend_from_slice(text.code_units());
+        Ok(())
+    };
+    for (i, value) in args.enumerate() {
+        if i != 0 {
+            source.push(u16::from(b','));
+        }
+        append(&mut source, value)?;
+    }
+    source.push(u16::from(b'\n'));
+    let params_close = String::from_utf16_lossy(&source).len();
+    source.extend(") {\n".encode_utf16());
+    if let Some(body) = body {
+        append(&mut source, body)?;
+    }
+    source.extend("\n}".encode_utf16());
+    interp.eval_dynamic_function(module, source, params_close)
 }

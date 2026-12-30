@@ -676,7 +676,10 @@ fn inherited_method_uses_the_receiver_and_observes_replacement() {
     );
     let f = stat(&engine, "call");
     assert_eq!(f.native_entries, 2);
-    assert_eq!((f.property_ic.load_hits, f.property_ic.misses), (0, 2));
+    // The prototype layout survives a value replacement. The cache
+    // reloads the current method rather than reusing the first closure.
+    assert_eq!((f.property_ic.load_hits, f.property_ic.misses), (1, 1));
+    assert_eq!(f.property_ic.prototype_hits, 1);
 }
 
 #[test]

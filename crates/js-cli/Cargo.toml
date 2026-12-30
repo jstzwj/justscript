@@ -23,4 +23,11 @@ js-parser.workspace = true
 js-runtime.workspace = true
 js-syntax.workspace = true
 clap.workspace = true
-mimalloc.workspace = true
+# Avoid explicit MADV_HUGEPAGE requests in short-lived CLI processes.
+# This does not change the host policy or the allocator used by embedders.
+mimalloc = { workspace = true, features = ["no_thp"] }
+
+[[example]]
+name = "bench_host"
+crate-type = ["staticlib"]
+required-features = ["aot"]

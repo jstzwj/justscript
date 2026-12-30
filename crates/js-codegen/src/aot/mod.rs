@@ -14,7 +14,7 @@ use js_bytecode::BytecodeModule;
 use target_lexicon::{Architecture, BinaryFormat, PointerWidth};
 
 pub const ENTRY_SYMBOL: &str = "justscript_entry";
-pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v8";
+pub const RUNTIME_SYMBOL: &str = "justscript_runtime_v10";
 
 /// Resolution uses the original loader's canonical module keys even when
 /// the linked host has no filesystem or uses a different working directory.
@@ -116,20 +116,6 @@ impl AotCompiler {
         table.set_align(stride as u64);
         table.define(vec![0; count * stride].into_boxed_slice());
         let mut ctx = object.make_context();
-        let mut define = |slot: usize, body: LoweredFunction| -> Result<(), AotError> {
-            let name = if slot == 0 {
-                "justscript_body".into()
-            } else {
-                format!("justscript_body_{slot}")
-            };
-            let id = object.declare_function(&name, Linkage::Local, &body.ir.signature)?;
-            ctx.func = body.ir;
-            object.define_function(id, &mut ctx)?;
-            object.clear_context(&mut ctx);
-            let entry = object.declare_func_in_data(id, &mut table);
-            table.write_function_addr((slot * stride) as u32, entry);
-            Ok(())
-        };
         // Verify every dependency before examining a cross-module body.
         let mut bases = Vec::with_capacity(modules.len());
         let mut slot = 0;
@@ -158,19 +144,83 @@ impl AotCompiler {
                 slot,
             });
         }
+        let mut traces = Vec::new();
         for (i, entry) in modules.iter().enumerate() {
-            for index in 0..=entry.bytecode.functions.len() {
-                let func = crate::lower::lower_verified(
-                    entry.bytecode,
+            let module = entry.bytecode;
+            for (index, func) in std::iter::once(&module.main)
+                .chain(&module.functions)
+                .enumerate()
+            {
+                let slot = bases[i] + index;
+                let mut heads = Vec::new();
+                let regions = js_bytecode::region::plans(module, func);
+                for head in 0..func.code.len() {
+                    if func.code[head].op != js_bytecode::Opcode::LdaLocal
+                        || regions.iter().any(|(p, _)| p.head == head)
+                    {
+                        continue;
+                    }
+                    let Some(plan) = crate::trace::Plan::new(module, index, head) else {
+                        continue;
+                    };
+                    let ir = crate::trace::lower(&plan, isa.as_ref());
+                    cranelift_codegen::verify_function(&ir, isa.as_ref())
+                        .map_err(|e| AotError::Codegen(e.to_string()))?;
+                    let name = format!("justscript_loop_{slot}_{head}");
+                    let id = object.declare_function(&name, Linkage::Local, &ir.signature)?;
+                    ctx.func = ir;
+                    object.define_function(id, &mut ctx)?;
+                    object.clear_context(&mut ctx);
+                    traces.push((slot as u32, head as u32, id));
+                    heads.push(head);
+                    if heads.len() == 8 {
+                        break;
+                    }
+                }
+                let body = crate::lower::lower_verified(
+                    module,
                     index,
                     isa.as_ref(),
                     &targets[i],
-                    None,
+                    crate::lower::Backend::Linked(&heads),
                 )
                 .map_err(|e| AotError::Lowering(Box::new(e)))?;
-                define(bases[i] + index, func)?;
+                let name = if slot == 0 {
+                    "justscript_body".into()
+                } else {
+                    format!("justscript_body_{slot}")
+                };
+                let id = object.declare_function(&name, Linkage::Local, &body.ir.signature)?;
+                ctx.func = body.ir;
+                object.define_function(id, &mut ctx)?;
+                object.clear_context(&mut ctx);
+                let entry = object.declare_func_in_data(id, &mut table);
+                table.write_function_addr((slot * stride) as u32, entry);
             }
         }
+
+        // LinkedTrace is two u32s followed by a relocated pointer on all
+        // supported 64-bit targets. Keep the table aligned even when empty.
+        let trace_count = traces.len();
+        let mut data = vec![0; 16 * trace_count.max(1)];
+        let bytes = match target.endianness() {
+            Ok(target_lexicon::Endianness::Little) => u32::to_le_bytes,
+            Ok(target_lexicon::Endianness::Big) => u32::to_be_bytes,
+            _ => return Err(AotError::Unsupported("unknown target endianness".into())),
+        };
+        for (chunk, &(slot, head, _)) in data.chunks_exact_mut(16).zip(&traces) {
+            chunk[..4].copy_from_slice(&bytes(slot));
+            chunk[4..8].copy_from_slice(&bytes(head));
+        }
+        let mut loops = DataDescription::new();
+        loops.set_align(8);
+        loops.define(data.into_boxed_slice());
+        for (n, (_, _, id)) in traces.into_iter().enumerate() {
+            let entry = object.declare_func_in_data(id, &mut loops);
+            loops.write_function_addr((16 * n + 8) as u32, entry);
+        }
+        let loops_id = object.declare_data("justscript_loops", Linkage::Local, false, false)?;
+        object.define_data(loops_id, &loops)?;
         let table_id = object.declare_data("justscript_entries", Linkage::Local, false, false)?;
         object.define_data(table_id, &table)?;
 
@@ -181,9 +231,9 @@ impl AotCompiler {
         desc.define(data.into_boxed_slice());
         object.define_data(image_id, &desc)?;
 
-        // uint32_t justscript_runtime_v8(host, data, size_t len, entries, size_t count)
+        // uint32_t justscript_runtime_v10(host, data, size_t len, entries, count, loops, loop_count)
         let mut runtime_sig = object.make_signature();
-        runtime_sig.params.extend([AbiParam::new(ptr); 5]);
+        runtime_sig.params.extend([AbiParam::new(ptr); 7]);
         runtime_sig.returns.push(AbiParam::new(I32));
         let runtime_id = object.declare_function(RUNTIME_SYMBOL, Linkage::Import, &runtime_sig)?;
         ctx.func.signature.params.push(AbiParam::new(ptr));
@@ -193,6 +243,7 @@ impl AotCompiler {
         let runtime = object.declare_func_in_func(runtime_id, &mut ctx.func);
         let table = object.declare_data_in_func(table_id, &mut ctx.func);
         let image = object.declare_data_in_func(image_id, &mut ctx.func);
+        let loops = object.declare_data_in_func(loops_id, &mut ctx.func);
         let mut builder_ctx = FunctionBuilderContext::new();
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
         let block = b.create_block();
@@ -203,7 +254,11 @@ impl AotCompiler {
         let size = b.ins().iconst(ptr, len as i64);
         let entries = b.ins().global_value(ptr, table);
         let count = b.ins().iconst(ptr, count as i64);
-        let call = b.ins().call(runtime, &[host, bytes, size, entries, count]);
+        let kernels = b.ins().global_value(ptr, loops);
+        let n = b.ins().iconst(ptr, trace_count as i64);
+        let call = b
+            .ins()
+            .call(runtime, &[host, bytes, size, entries, count, kernels, n]);
         let status = b.inst_results(call)[0];
         b.ins().return_(&[status]);
         b.seal_all_blocks();

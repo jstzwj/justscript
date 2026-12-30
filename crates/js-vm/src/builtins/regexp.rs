@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod ordinary;
+use ordinary::builtin_exec;
 
 pub fn regexp_symbol_replace(
     interp: &mut Interpreter,
@@ -33,6 +35,14 @@ pub fn regexp_symbol_replace(
     let full_unicode = flags.as_str().contains('u') || flags.as_str().contains('v');
     if global {
         set_regexp_last_index(interp, module, regexp, Value::integer(0))?;
+    }
+
+    if let Some(text) = &replacement_text {
+        if let Some(value) = ordinary::replace(
+            interp, module, regexp, &input, text, global, full_unicode,
+        )? {
+            return Ok(NativeResult::Value(Value::string(value)));
+        }
     }
 
     // RegExp.prototype[@@replace] first collects every result. Replacer calls
@@ -76,7 +86,9 @@ pub fn regexp_symbol_replace(
         let length =
             interp.get_property_value(module, &result, &Value::string("length"), &result)?;
         let capture_count = interp.to_length_value(module, length)?.saturating_sub(1);
-        let mut captures = Vec::with_capacity(capture_count);
+        let mut captures = Vec::new();
+        captures.try_reserve(capture_count)
+            .map_err(|_| InterpError::Throw(range_error_value("Too many captures")))?;
         for index in 1..=capture_count {
             let capture = interp.get_property_value(
                 module,
@@ -100,7 +112,7 @@ pub fn regexp_symbol_replace(
         if position < next_source_position {
             continue;
         }
-        output.extend_from_slice(&input.code_units()[next_source_position..position]);
+        append_string_units(&mut output, &input.code_units()[next_source_position..position])?;
         if replacement_is_function {
             let mut args = vec![Value::string(matched_text.clone())];
             args.extend(captures.iter().map(|capture| {
@@ -115,7 +127,7 @@ pub fn regexp_symbol_replace(
                 args.push(groups.clone());
             }
             let value = interp.call_value(module, replacement.clone(), args, Value::undefined())?;
-            output.extend_from_slice(string_value(interp, module, value)?.code_units());
+            append_string_units(&mut output, string_value(interp, module, value)?.code_units())?;
         } else {
             let substituted = substitute_replacement_values(
                 interp,
@@ -127,11 +139,11 @@ pub fn regexp_symbol_replace(
                 &captures,
                 &groups,
             )?;
-            output.extend_from_slice(substituted.code_units());
+            append_string_units(&mut output, substituted.code_units())?;
         }
         next_source_position = position.saturating_add(matched_text.len()).min(input.len());
     }
-    output.extend_from_slice(&input.code_units()[next_source_position..]);
+    append_string_units(&mut output, &input.code_units()[next_source_position..])?;
     Ok(NativeResult::Value(Value::string(
         JsString::from_code_units(output),
     )))
@@ -152,6 +164,9 @@ pub fn substitute_replacement_values(
     let mut output = Vec::new();
     let mut cursor = 0usize;
     while cursor < chars.len() {
+        if output.len() > MAX_STRING_CODE_UNITS {
+            return Err(InterpError::Throw(range_error_value("Invalid string length")));
+        }
         if chars[cursor] != b'$' as u16 || cursor + 1 == chars.len() {
             output.push(chars[cursor]);
             cursor += 1;
@@ -163,17 +178,18 @@ pub fn substitute_replacement_values(
                 cursor += 2;
             }
             Some('&') => {
-                output.extend_from_slice(matched.code_units());
+                append_string_units(&mut output, matched.code_units())?;
                 cursor += 2;
             }
             Some('`') => {
-                output.extend_from_slice(&input.code_units()[..position]);
+                append_string_units(&mut output, &input.code_units()[..position])?;
                 cursor += 2;
             }
             Some('\'') => {
-                output.extend_from_slice(
+                append_string_units(
+                    &mut output,
                     &input.code_units()[position.saturating_add(matched.len()).min(input.len())..],
-                );
+                )?;
                 cursor += 2;
             }
             Some('<') if !groups.is_undefined() => {
@@ -190,7 +206,7 @@ pub fn substitute_replacement_values(
                 let value =
                     interp.get_property_value(module, groups, &Value::string(name), groups)?;
                 if !value.is_undefined() {
-                    output.extend_from_slice(string_value(interp, module, value)?.code_units());
+                    append_string_units(&mut output, string_value(interp, module, value)?.code_units())?;
                 }
                 cursor = end + 1;
             }
@@ -217,11 +233,11 @@ pub fn substitute_replacement_values(
                 }
                 if (1..=captures.len()).contains(&group) {
                     if let Some(value) = &captures[group - 1] {
-                        output.extend_from_slice(value.code_units());
+                        append_string_units(&mut output, value.code_units())?;
                     }
                 } else {
                     output.push(b'$' as u16);
-                    output.extend_from_slice(&chars[cursor + 1..cursor + 1 + digit_count]);
+                    append_string_units(&mut output, &chars[cursor + 1..cursor + 1 + digit_count])?;
                 }
                 cursor += 1 + digit_count;
             }
@@ -230,6 +246,9 @@ pub fn substitute_replacement_values(
                 cursor += 1;
             }
         }
+    }
+    if output.len() > MAX_STRING_CODE_UNITS {
+        return Err(InterpError::Throw(range_error_value("Invalid string length")));
     }
     Ok(JsString::from_code_units(output))
 }
@@ -256,9 +275,32 @@ pub enum RegExpSlotField {
 /// Operates on UTF-16 code units (lone surrogates are copied verbatim).
 pub fn escape_regexp_pattern(pattern: &JsString) -> JsString {
     let mut out: Vec<u16> = Vec::with_capacity(pattern.len());
+    let mut escaped = false;
+    let mut in_class = false;
     for &cu in pattern.code_units() {
+        if escaped {
+            escaped = false;
+            if matches!(cu, 0x000a | 0x000d | 0x2028 | 0x2029) {
+                out.pop();
+            } else {
+                out.push(cu);
+                continue;
+            }
+        }
         match cu {
-            0x002F => out.extend_from_slice(&[0x005C, 0x002F]),
+            0x005c => {
+                out.push(cu);
+                escaped = true;
+            }
+            0x005b => {
+                out.push(cu);
+                in_class = true;
+            }
+            0x005d => {
+                out.push(cu);
+                in_class = false;
+            }
+            0x002F if !in_class => out.extend_from_slice(&[0x005C, 0x002F]),
             0x000A => out.extend_from_slice(&[0x005C, b'n' as u16]),
             0x000D => out.extend_from_slice(&[0x005C, b'r' as u16]),
             0x2028 => out.extend_from_slice(&[
@@ -480,17 +522,11 @@ pub fn regexp_flags_getter(
             "RegExp.prototype.flags getter requires an object receiver",
         )));
     }
+    if let Some(flags) = ordinary::flags(interp, this) {
+        return Ok(Value::string(flags));
+    }
     let mut result = String::new();
-    for (name, ch) in [
-        ("hasIndices", 'd'),
-        ("global", 'g'),
-        ("ignoreCase", 'i'),
-        ("multiline", 'm'),
-        ("dotAll", 's'),
-        ("unicode", 'u'),
-        ("unicodeSets", 'v'),
-        ("sticky", 'y'),
-    ] {
+    for (name, ch, _) in ordinary::FLAGS {
         let value = interp.get_property_value(module, this, &Value::string(name), this)?;
         if value.to_boolean() {
             result.push(ch);
@@ -658,15 +694,12 @@ pub fn regexp_constructor(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
     args: &[Value],
-    prototype: Option<Value>,
+    new_target: Option<&Value>,
     called_function: Option<&JsFunction>,
 ) -> Result<Value, InterpError> {
     let pattern_arg = args.first().cloned().unwrap_or_else(Value::undefined);
     let flags_arg = args.get(1).cloned().unwrap_or_else(Value::undefined);
-    // 21.2.3.1 RegExp(pattern, flags) step 1: `IsRegExp(pattern)` reads `@@match`
-    // and is observable even though the modern constructor keys the source/flags
-    // decision off the internal [[RegExpMatcher]] slot below. The result is not
-    // otherwise used, but the getter/proxy must run.
+    // IsRegExp reads @@match even if the internal matcher exists.
     let pattern_is_regexp = is_regexp(interp, module, &pattern_arg)?;
     if pattern_is_regexp && flags_arg.is_undefined() {
         if let Some(called_function) = called_function {
@@ -683,50 +716,99 @@ pub fn regexp_constructor(
             }
         }
     }
-    let (pattern, inherited_flags) = if pattern_is_regexp {
-        // 21.2.3.1 step 4: when `pattern` has a [[RegExpMatcher]] slot and
-        // `flags` is undefined, the new object copies `source`/`flags` via the
-        // observable `Get` (an own accessor over `source`/`flags` must run).
+    // Actual RegExp instances use their original source and flags. Only
+    // RegExp-like objects consult public properties, before RegExpAlloc.
+    let original = obj_as_object(&pattern_arg).and_then(|obj| {
+        obj.borrow().regexp().map(|re| (re.pattern.clone(), re.flags.clone()))
+    });
+    let (source, flags) = if let Some((pattern, flags)) = original {
+        let flags = if flags_arg.is_undefined() { Value::string(flags) } else { flags_arg };
+        (Value::string(pattern), flags)
+    } else if pattern_is_regexp {
         let source = interp.get_property_value(
-            module,
-            &pattern_arg,
-            &Value::string("source"),
-            &pattern_arg,
+            module, &pattern_arg, &Value::string("source"), &pattern_arg,
         )?;
-        let pattern = match source.data() {
-            ValueData::String(value) => value.clone(),
-            _ => js_runtime::value::JsString::from(to_string(&source)),
-        };
         let flags = if flags_arg.is_undefined() {
-            let flags = interp.get_property_value(
-                module,
-                &pattern_arg,
-                &Value::string("flags"),
-                &pattern_arg,
-            )?;
-            to_string(&flags)
+            interp.get_property_value(module, &pattern_arg, &Value::string("flags"), &pattern_arg)?
         } else {
-            String::new()
+            flags_arg
         };
-        (pattern, flags)
-    } else if pattern_arg.is_undefined() {
-        (js_runtime::value::JsString::default(), String::new())
+        (source, flags)
     } else {
-        // 21.2.3.1 step 5: an ordinary (non-RegExp) pattern is coerced with the
-        // observable `ToString` — a user `toString`/`@@toPrimitive` runs and its
-        // abrupt completion propagates.
-        let pattern = string_value(interp, module, pattern_arg.clone())?;
-        (pattern, String::new())
+        (pattern_arg, flags_arg)
     };
-    // 21.2.3.1 step 6: `flags` is coerced with the observable `ToString` too.
-    let flags = if flags_arg.is_undefined() {
-        inherited_flags
+    // An observable newTarget.prototype lookup precedes ToString in
+    // RegExpInitialize, including when that conversion throws.
+    let prototype = if let Some(target) = new_target {
+        let proto = interp.get_property_value(module, target, &Value::string("prototype"), target)?;
+        if proto.is_object() {
+            Some(proto)
+        } else {
+            interp.function_realm_regexp_prototype(target)?
+        }
     } else {
-        string_value(interp, module, flags_arg.clone())?
-            .as_str()
-            .to_string()
+        interp.regexp_prototype()
     };
-    regexp_object(pattern, flags, prototype)
+    let pattern = if source.is_undefined() {
+        JsString::default()
+    } else {
+        string_value(interp, module, source)?
+    };
+    let flags = if flags.is_undefined() {
+        String::new()
+    } else {
+        string_value(interp, module, flags)?.to_string()
+    };
+    let mut data = compile_regexp(pattern, flags)?;
+    data.legacy_realm = Some(interp.current_realm_id());
+    Ok(instantiate_regexp(data, prototype))
+}
+
+/// Annex B RegExp.prototype.compile replaces the internal matcher before
+/// performing the final, observable Set(lastIndex, 0, true).
+pub fn regexp_compile(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    this: &Value,
+    args: &[Value],
+) -> Result<NativeResult, InterpError> {
+    let invalid = || InterpError::Throw(type_error_value(
+        "RegExp.prototype.compile requires a local legacy RegExp",
+    ));
+    let realm = interp.current_realm_id();
+    let receiver = obj_as_object(this).ok_or_else(invalid)?;
+    if receiver.borrow().regexp().and_then(|data| data.legacy_realm) != Some(realm) {
+        return Err(invalid());
+    }
+    let pattern = args.first().cloned().unwrap_or_else(Value::undefined);
+    let flags = args.get(1).cloned().unwrap_or_else(Value::undefined);
+    // Read original slots without consulting @@match, source or flags,
+    // even for re.compile(re). No object borrow may span user coercion.
+    let original = obj_as_object(&pattern).and_then(|object| object.borrow().regexp().cloned());
+    let mut data = if let Some(original) = original {
+        if !flags.is_undefined() {
+            return Err(InterpError::Throw(type_error_value(
+                "flags must be undefined when compiling from a RegExp",
+            )));
+        }
+        original
+    } else {
+        let source = if pattern.is_undefined() {
+            JsString::default()
+        } else {
+            string_value(interp, module, pattern)?
+        };
+        let flags = if flags.is_undefined() {
+            String::new()
+        } else {
+            string_value(interp, module, flags)?.to_string()
+        };
+        compile_regexp(source, flags)?
+    };
+    data.legacy_realm = Some(realm);
+    receiver.borrow_mut().set_regexp(Some(data));
+    set_regexp_last_index(interp, module, this, Value::integer(0))?;
+    Ok(NativeResult::Value(this.clone()))
 }
 
 pub fn regexp_object(
@@ -768,6 +850,7 @@ fn compile_regexp(
     })?;
 
     Ok(js_runtime::object::RegExpData {
+        legacy_realm: None,
         pattern,
         flags,
         cached_program: Some(std::rc::Rc::new(program)),
@@ -789,22 +872,60 @@ impl RegExpLiteralCache {
         }
     }
 
+    /// Compute only the unobservable part of a test on a fresh literal.
+    /// No RegExp object exists yet. Both properties must be live data
+    /// descriptors in this realm and the argument must already be a string.
+    /// The caller publishes any legacy match record only at commit.
+    pub(crate) fn literal_test(
+        &self,
+        vm: &Interpreter,
+        pattern: &[u16],
+        flags: &[u16],
+        subject: &JsString,
+    ) -> Option<Option<crate::regex::RegexMatch>> {
+        let (key, data) = self.recent.as_ref()?;
+        if !vm.can_inline_call() || key != flags || data.pattern.code_units() != pattern {
+            return None;
+        }
+        let prototype = vm.regexp_prototype()?;
+        let parent = obj_as_object(&prototype)?.borrow();
+        if parent.proxy().is_some() {
+            return None;
+        }
+        for (key, native) in [("test", id::REGEX_TEST), ("exec", id::REGEX_EXEC)] {
+            let PropertyDescriptor::Data { value, .. } = parent.properties.get(key)? else {
+                return None;
+            };
+            if !ordinary::same_builtin(vm, value, native) {
+                return None;
+            }
+        }
+        let program = data.cached_program.as_ref()?.downcast_ref::<crate::regex::RegexProgram>()?;
+        let sticky = data.flags.contains('y');
+        Some(program.exec_cached(subject, 0, 0, sticky).filter(|m| {
+            !sticky || m.full_match_utf16().is_some_and(|(start, _)| start == 0)
+        }))
+    }
 
     pub(crate) fn instantiate(
         &mut self,
         pattern: &[u16],
         flags: &[u16],
         prototype: Option<Value>,
+        realm: js_runtime::code::RealmId,
     ) -> Result<Value, InterpError> {
         if let Some((key, data)) = &self.recent {
             if key == flags && data.pattern.code_units() == pattern {
-                return Ok(instantiate_regexp(data.clone(), prototype));
+                let mut data = data.clone();
+                data.legacy_realm = Some(realm);
+                return Ok(instantiate_regexp(data, prototype));
             }
         }
-        let data = compile_regexp(
+        let mut data = compile_regexp(
             js_runtime::value::JsString::from_code_units(pattern.to_vec()),
             String::from_utf16_lossy(flags),
         )?;
+        data.legacy_realm = Some(realm);
         self.recent = Some((flags.to_vec(), data.clone()));
         Ok(instantiate_regexp(data, prototype))
     }
@@ -876,16 +997,7 @@ pub fn regex_test(
     // same-realm builtin can discard the result array. RegExpBuiltinExec
     // still updates lastIndex, captures and the legacy match record.
     let exec = interp.get_property_value(module, this, &Value::string("exec"), this)?;
-    let builtin = exec.as_function().is_some_and(|f| {
-        if f.native != Some(id::REGEX_EXEC) || f.bound_target.is_some()
-            || f.bound_this.is_some() || !f.bound_args.is_empty()
-        {
-            return false;
-        }
-        let object = f.object.borrow();
-        object.proxy().is_none()
-            && object.function_realm().is_none_or(|id| *id == interp.current_realm_id())
-    });
+    let builtin = builtin_exec(interp, &exec);
     let matched = if builtin {
         regexp_builtin_exec(interp, module, this, input)?.is_some()
     } else {
@@ -907,17 +1019,36 @@ pub fn regexp_builtin_exec(
     )>,
     InterpError,
 > {
-    let has_matcher = obj_as_object(this).is_some_and(|object| object.borrow().regexp().is_some());
-    if !has_matcher {
-        return Err(InterpError::Throw(type_error_value(
-            "RegExp.prototype.exec requires a RegExp receiver",
-        )));
-    }
-    let global = regex_flag(this, "global");
-    let sticky = regex_flag(this, "sticky");
-    let stateful = global || sticky;
-    let raw = interp.get_property_value(module, this, &Value::string("lastIndex"), this)?;
-    let last_index = interp.to_length_value(module, raw)?;
+    let invalid = || InterpError::Throw(type_error_value(
+        "RegExp.prototype.exec requires a RegExp receiver",
+    ));
+    let object = obj_as_object(this).ok_or_else(invalid)?;
+    let raw = {
+        let data = object.borrow();
+        data.regexp().ok_or_else(invalid)?;
+        match data.properties.get("lastIndex") {
+            Some(PropertyDescriptor::Data { value, .. }) if data.proxy().is_none() => {
+                Some(value.clone())
+            }
+            _ => None,
+        }
+    };
+    let raw = match raw {
+        Some(value) => value,
+        None => interp.get_property_value(module, this, &Value::string("lastIndex"), this)?,
+    };
+    // ToLength can run script, even for a non-global matcher. Re-read the
+    // active matcher after coercion before choosing the start position.
+    let last_index = match raw.data() {
+        ValueData::Integer(i) => (*i).max(0) as usize,
+        _ => interp.to_length_value(module, raw)?,
+    };
+    let (stateful, sticky, cached) = {
+        let data = object.borrow();
+        let regexp = data.regexp().ok_or_else(invalid)?;
+        let sticky = regexp.flags.contains('y');
+        (sticky || regexp.flags.contains('g'), sticky, regexp.cached_program.clone())
+    };
     let start_utf16 = if stateful { last_index } else { 0 };
     if start_utf16 > input.len() {
         if stateful {
@@ -926,43 +1057,28 @@ pub fn regexp_builtin_exec(
         return Ok(None);
     }
 
-    // 阶段 6b(profile):编译产物缓存在 RegExpData 槽 —— 匹配是纯 Rust
-    // (不跑 JS、不再入对象借用),持普通借用跨 `run_js_string` 安全。
-    // 此前每次 exec 都 parse+compile 整个模式(百万次 exec 的循环 =
-    // 百万次全量编译)。借用分两段:先 borrow_mut 物化缓存,再 borrow 运行。
-    // `input.len()` 即 UTF-16 code-unit 数,免掉旧版每 exec 的
-    // `encode_utf16().count()` O(n) 扫描。
-    let (program, matched) = {
-        let object = obj_as_object(this).expect("checked above");
-        {
+    let cached = match cached {
+        Some(program) => program,
+        None => {
             let mut data = object.borrow_mut();
-            let regexp = data.regexp_mut().expect("checked above");
-            if regexp.cached_program.is_none() {
-                let program = crate::regex::compile_js_string(&regexp.pattern, &regexp.flags)
-                    .map_err(|message| {
-                        InterpError::Throw(error_ctor(
-                            &Value::undefined(),
-                            &[Value::string(message)],
-                            "SyntaxError",
-                        ))
-                    })?;
-                regexp.cached_program = Some(std::rc::Rc::new(program));
-            }
+            let regexp = data.regexp_mut().ok_or_else(invalid)?;
+            let program = crate::regex::compile_js_string(&regexp.pattern, &regexp.flags)
+                .map_err(|message| {
+                    InterpError::Throw(error_ctor(
+                        &Value::undefined(),
+                        &[Value::string(message)],
+                        "SyntaxError",
+                    ))
+                })?;
+            let program = std::rc::Rc::new(program);
+            regexp.cached_program = Some(program.clone());
+            program
         }
-        let data = object.borrow();
-        let regexp = data.regexp().expect("checked above");
-        let any: std::rc::Rc<dyn std::any::Any> =
-            regexp.cached_program.clone().expect("just populated");
-        let program = any
-            .downcast::<crate::regex::RegexProgram>()
-            .expect("cached program has the declared type");
-        // tape 缓存:同输入反复 exec 免 O(n) 重建(阶段 12b profile:
-        // tape 分配是 exec 路径 malloc 份额的实锤来源)。thread-local
-        // 单槽,键含本对象句柄地址(Gc non-moving 稳定)。
-        let re_addr = obj_as_object(this).expect("checked above") as *const _ as usize;
-        let matched = program.run_js_string_cached(&input, start_utf16, re_addr);
-        (program, matched)
     };
+    let program = cached
+        .downcast::<crate::regex::RegexProgram>()
+        .expect("cached program has the declared type");
+    let matched = program.exec_cached(&input, start_utf16, object.addr(), sticky);
     let matched = matched.filter(|result| {
         !sticky
             || result
@@ -981,38 +1097,35 @@ pub fn regexp_builtin_exec(
             .map_or(start_utf16, |(_, end)| end);
         set_regexp_last_index(interp, module, this, length_value(end))?;
     }
-    // Annex B §22.2.10: every successful RegExpBuiltinExec overwrites the
-    // current realm's legacy last-match record (the data behind `RegExp.$1`
-    // … `$9`, `input`, `lastMatch`, `lastParen`, `leftContext`,
-    // `rightContext`). Wiring it here — the single point every exec path
-    // funnels through — keeps the record in sync for exec/test/@@match and
-    // anything else built on RegExpExec.
-    {
-        let (start, end) = result
-            .full_match_utf16()
-            .unwrap_or((start_utf16, start_utf16));
-        let units = input.code_units();
-        let matched = JsString::from_code_units(units[start..end].to_vec());
-        let groups: Vec<Option<JsString>> = result
-            .captures_utf16
-            .iter()
-            .skip(1) // captures[0] is the full match
-            .map(|cap| {
-                cap.map(|(s, e)| JsString::from_code_units(units[s..e].to_vec()))
-            })
-            .collect();
-        interp.with_legacy_regexp_statics_mut(|statics| {
-            *statics = js_runtime::realm::LegacyRegExpStatics {
-                input: input.clone(),
-                match_record: Some(js_runtime::realm::LegacyRegExpMatch {
-                    index: start,
-                    matched,
-                    groups,
-                }),
-            };
-        });
-    }
+    // An abrupt lastIndex update must leave the previous match intact.
+    remember_match(interp, &input, &result);
     Ok(Some((input, program, result)))
+}
+
+pub(crate) fn remember_match(interp: &Interpreter, input: &JsString, result: &crate::regex::RegexMatch) {
+    let (index, end) = result.full_match_utf16().expect("successful match");
+    interp.with_legacy_regexp_statics_mut(|statics| {
+        statics.input = input.clone();
+        let mut groups = statics.match_record.take().map(|r| r.groups).unwrap_or_default();
+        groups.clear();
+        groups.extend_from_slice(&result.captures_utf16[1..]);
+        statics.match_record = Some(js_runtime::realm::LegacyRegExpMatch {
+            subject: input.clone(),
+            index,
+            end,
+            groups,
+        });
+    });
+}
+
+fn capture_string(input: &JsString, (start, end): (usize, usize)) -> JsString {
+    if start == 0 && end == input.len() {
+        input.clone()
+    } else if start == end {
+        JsString::default()
+    } else {
+        JsString::from_code_units(input.code_units()[start..end].to_vec())
+    }
 }
 
 /// The shared getter behind every legacy RegExp static accessor. The property
@@ -1023,7 +1136,7 @@ pub fn regexp_legacy_getter(
     this: &Value,
     f: &JsFunction,
 ) -> Result<NativeResult, InterpError> {
-    let property = f.name.strip_prefix("get ").unwrap_or("").to_string();
+    let property = f.name.strip_prefix("get ").unwrap_or("");
     // GetLegacyRegExpStaticProperty: only the current realm's %RegExp% is a
     // valid receiver (SameValue check); subclass and cross-realm constructors
     // throw TypeError.
@@ -1036,29 +1149,24 @@ pub fn regexp_legacy_getter(
         )));
     }
     let value = interp.with_legacy_regexp_statics(|statics| {
-        let record = statics.match_record.as_ref();
-        match property.as_str() {
-            "input" | "$_" => statics.input.clone(),
-            "lastMatch" | "$&" => record.map_or_else(JsString::default, |m| m.matched.clone()),
-            "lastParen" | "$+" => record
-                .and_then(|m| m.groups.iter().rev().find_map(|g| g.clone()))
-                .unwrap_or_default(),
-            "leftContext" | "$`" => {
-                let index = record.map_or(0, |m| m.index);
-                JsString::from_code_units(statics.input.code_units()[..index].to_vec())
-            }
-            "rightContext" | "$'" => {
-                let tail = record.map_or(0, |m| m.index + m.matched.len());
-                let tail = tail.min(statics.input.len());
-                JsString::from_code_units(statics.input.code_units()[tail..].to_vec())
-            }
+        if matches!(property, "input" | "$_") {
+            return statics.input.clone();
+        }
+        let Some(record) = &statics.match_record else {
+            return JsString::default();
+        };
+        let range = match property {
+            "lastMatch" | "$&" => Some((record.index, record.end)),
+            "lastParen" | "$+" => record.groups.last().copied().flatten(),
+            "leftContext" | "$`" => Some((0, record.index)),
+            "rightContext" | "$'" => Some((record.end, record.subject.len())),
             digits => digits
                 .strip_prefix('$')
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|n| (1..=9).contains(n))
-                .and_then(|n| record.and_then(|m| m.groups.get(n - 1)).cloned().flatten())
-                .unwrap_or_default(),
-        }
+                .and_then(|n| record.groups.get(n - 1).copied().flatten()),
+        };
+        range.map_or_else(JsString::default, |range| capture_string(&record.subject, range))
     });
     Ok(NativeResult::Value(Value::string(value)))
 }
@@ -1115,6 +1223,13 @@ fn exec_with_method(
     input: &JsString,
     exec: Value,
 ) -> Result<Value, InterpError> {
+    if interp.can_inline_call() && builtin_exec(interp, &exec) {
+        let prototype = interp.array_prototype();
+        return match regex_exec(interp, module, regexp, &[Value::string(input.clone())], prototype)? {
+            NativeResult::Value(result) => Ok(result),
+            _ => Err(InterpError::Internal("RegExpBuiltinExec unexpectedly suspended".into())),
+        };
+    }
     if interp.is_callable_value(&exec)? {
         let result = interp.call_value(
             module,
@@ -1267,12 +1382,10 @@ pub fn regex_exec(
     match regexp_builtin_exec(interp, module, this, input)? {
         Some((input, program, m)) => {
             // Build result array: [fullMatch, group1, group2, ...]
-            let mut items = Vec::new();
+            let mut items = Vec::with_capacity(m.captures_utf16.len());
             for cap in &m.captures_utf16 {
-                if let Some((s, e)) = cap {
-                    items.push(Value::string(JsString::from_code_units(
-                        input.code_units()[*s..*e].to_vec(),
-                    )));
+                if let Some(range) = cap {
+                    items.push(Value::string(capture_string(&input, *range)));
                 } else {
                     items.push(Value::undefined());
                 }
@@ -1629,6 +1742,10 @@ pub fn regexp_symbol_split(
         return Ok(NativeResult::Value(make_array(values, array_proto)));
     }
 
+    if let Some(values) = ordinary::split(interp, module, &splitter, &input, full_unicode, limit)? {
+        return Ok(NativeResult::Value(make_array(values, array_proto)));
+    }
+
     let mut values = Vec::new();
     let mut p = 0usize;
     let mut q = 0usize;
@@ -1728,6 +1845,7 @@ pub fn wire_regexp_constructor(realm: &mut js_runtime::Realm) {
             configurable: true,
         };
         for (name, native, length) in [
+            ("compile", id::REGEXP_COMPILE, 2),
             ("exec", id::REGEX_EXEC, 1),
             ("test", id::REGEX_TEST, 1),
             ("toString", id::REGEX_TO_STRING, 0),

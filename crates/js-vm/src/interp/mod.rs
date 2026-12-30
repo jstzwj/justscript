@@ -85,6 +85,9 @@ pub enum ModuleExecution {
 }
 
 pub struct DynamicImportRequest {
+    /// Explicit destination for ShadowRealm.importValue. Ordinary dynamic
+    /// imports inherit the referrer's realm.
+    pub target_realm: Option<js_runtime::code::RealmId>,
     /// `None` asks the host to resolve the runtime specifier. `Some` is a
     /// pre-resolved literal request (success or cached host failure).
     pub resolution: Option<Result<usize, DynamicImportError>>,
@@ -267,6 +270,8 @@ pub(crate) enum PromiseJob {
 }
 
 struct DeferredModuleGraph {
+    /// Synthetic records whose environment is already populated by the host.
+    preinitialized: std::collections::HashSet<usize>,
     locals: Vec<Vec<js_runtime::value::Cell>>,
     /// Per-module top-level-await flag (`metadata.has_top_level_await`), used by
     /// `ReadyForSyncExecution`: a deferred module with TLA can NEVER be
@@ -347,9 +352,7 @@ pub struct Interpreter {
     frames: Vec<CallFrame>,
     // Empty buffers only. No cells, GC handles or native continuations are
     // retained after a call returns. Suspended frames keep their own vectors.
-    spare_locals: Vec<js_runtime::value::Cell>,
-    spare_registers: Vec<Value>,
-    spare_arguments: Vec<Value>,
+    frame_buffers: buffers::FrameBuffers,
     /// 阶段7(step 热缓存):当前帧指针 + 帧结构键 `(frames.len(),
     /// frames 基址)` + 帧级常量(模块指针、code 基址/长度)。键是**自验证**
     /// 的:任何 push/pop/take 都改变 len 或基址(push 的 realloc 改基址,
@@ -381,6 +384,10 @@ pub struct Interpreter {
     step_module: *const BytecodeModule,
     step_code: *const js_bytecode::Instruction,
     step_code_len: usize,
+    loop_cache: counted::Cache,
+    field_cache: fields::Cache,
+    short_calls: RefCell<short_call::Cache>,
+    initializers: RefCell<new_call::Cache>,
     /// 缓存建立时解析的当前帧严格性（`func.is_strict || module.is_module`）。
     /// `StaLocal`/`StaUpvalue`/`SetProp` 慢路径用它替代每次
     /// `func_ref(module, func_index).is_strict` 的函数表查找。帧级常量,
@@ -396,6 +403,7 @@ pub struct Interpreter {
     /// Countdown to the next GC / deferred-request / finalization poll in the
     /// outermost dispatch loop (`POLL_INTERVAL` instructions between polls).
     poll_countdown: u32,
+    agent_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// (realm, interned-name-pointer) → binding-cell cache for the
     /// GlobalEnvironmentRecord's Declarative sub-record. A global lexical
     /// binding is stable per (realm, name) once created — redeclaration
@@ -424,6 +432,7 @@ pub struct Interpreter {
     /// Per-execution `ModuleInstanceId` ↔ graph-slot mapping (transient:
     /// rebuilt every `run_module`). `None` for Script/eval runs.
     module_instances: Option<ModuleInstanceMap>,
+    module_realms: Vec<Option<js_runtime::code::RealmId>>,
     /// 嵌套 dispatch 深度:自动 GC 只在最外层(depth == 1)的 opcode 边界触发。
     dispatch_depth: u32,
     /// Engine-owned, execution-spanning state (the code store, plus identity-
@@ -466,12 +475,24 @@ const POLL_INTERVAL: u32 = 64;
 /// Maximum nested call depth. JS recursion drives Rust recursion through
 /// `step → invoke → call_value → step`, so this bounds the native stack and
 /// prevents a stack-overflow abort on deep (or runaway) recursion.
-const MAX_FRAMES: usize = 2000;
+pub(crate) const MAX_FRAMES: usize = 2000;
 
 #[cfg(feature = "native")]
 mod native;
-#[cfg(feature = "jit")]
-pub(crate) use native::ordinary_target;
+mod counted;
+mod numeric;
+mod fields;
+mod short_call;
+mod new_call;
+mod forward;
+pub(crate) use forward::Forward;
+#[cfg(any(feature = "jit", feature = "aot"))]
+pub(crate) use short_call::compact_method;
+mod fold;
+mod recursion;
+#[cfg(feature="jit")]
+pub(crate) use fold::Call as LoopCall;
+pub(crate) use counted::ordinary_target;
 mod operators;
 mod dispatch;
 mod fusion;
@@ -486,6 +507,7 @@ mod generator;
 pub use generator::*;
 mod async_iter;
 pub use async_iter::*;
+mod buffers;
 mod call;
 pub use call::*;
 mod object_ops;
@@ -508,14 +530,14 @@ impl Interpreter {
         // borrowing the (shared, sometimes mutably borrowed) realm.
         let realm_id = ctx.realm.borrow().realm_id;
         persistent.borrow_mut().register_realm(ctx.clone());
+        let agent_stop = persistent.borrow().agent.as_ref().map(|agent| agent.borrow().stop_flag());
         let interp = Interpreter {
+            agent_stop,
             regexp_literals: Default::default(),
             ctx,
             realm_id,
             frames: Vec::new(),
-            spare_locals: Vec::new(),
-            spare_registers: Vec::new(),
-            spare_arguments: Vec::new(),
+            frame_buffers: buffers::FrameBuffers::default(),
             step_frame: std::ptr::null_mut(),
             #[cfg(feature = "jit")]
             jit_threshold: None,
@@ -531,6 +553,10 @@ impl Interpreter {
             step_module: std::ptr::null(),
             step_code: std::ptr::null(),
             step_code_len: 0,
+            loop_cache: Default::default(),
+            field_cache: Default::default(),
+            short_calls: Default::default(),
+            initializers: Default::default(),
             step_strict: false,
             natives: default_natives(),
             steps: 0,
@@ -545,6 +571,7 @@ impl Interpreter {
             dynamic_import_requests: VecDeque::new(),
             deferred_modules: None,
             module_instances: None,
+            module_realms: Vec::new(),
             dispatch_depth: 0,
             persistent,
             evaluation_status: None,
@@ -575,6 +602,7 @@ impl Interpreter {
             let mut realm = interp.ctx.realm.borrow_mut();
             if !realm.intrinsics_initialized {
                 crate::builtins::install_globals(&mut realm.globals);
+                realm.intrinsic_eval = realm.globals.get("eval").cloned();
                 // `%ThrowTypeError%` is minted once per realm BEFORE the
                 // function-prototype wiring (which shares it with
                 // Function.prototype's `caller`/`arguments` accessors); its
@@ -586,12 +614,14 @@ impl Interpreter {
                 // (§10.4.4.6). `interp.ctx.realm` is the same Rc shared by all
                 // interpreters on this realm, so the singleton survives across
                 // executes.
-                
-                // install_test262_harness surfaces `assert`/`Test262Error`/`$DONE`
-                // and the host `$262` object (with `.AbstractModuleSource`), so
-                // Engine.run paths (not just the test262 runner) can exercise
-                // `instanceof $262.AbstractModuleSource`.
-                crate::builtins::install_test262_harness(&mut realm);
+
+                // Respect embedders that installed just the host hooks before
+                // the first script. Reinstalling the native assertion library
+                // here would expose $DONE to synchronous tests and overwrite
+                // the caller's $262 object.
+                if !realm.globals.contains_key("$262") {
+                    crate::builtins::install_test262_harness(&mut realm);
+                }
                 let global_this = Value::object(realm.global_object.clone());
                 realm.globals.insert("globalThis".into(), global_this);
                 // ECMA-262 18.1.1: NaN/Infinity/undefined are own properties of
@@ -647,6 +677,9 @@ impl Interpreter {
                 // far: its graph walk assigns `%FunctionPrototype%` to every
                 // native method installed by those family-specific steps.
                 crate::builtins::wire_function_constructor(&mut realm);
+                if interp.persistent.borrow().agent.is_some() {
+                    crate::builtins::install_agent(&realm);
+                }
                 crate::builtins::wire_error_constructor_inheritance(&mut realm);
                 // `%ArrayPrototype%` is a fresh ordinary object whose
                 // `[[Prototype]]` is `%ObjectPrototype%`
@@ -692,7 +725,7 @@ impl Interpreter {
                 );
                 // `%ArrayPrototype%.toString` (join ",") — a real method so it
                 // shadows `%ObjectPrototype%.toString` under ToPrimitive.
-                crate::builtins::install_array_prototype_methods(&array_proto);
+                crate::builtins::install_array_prototype_methods(&array_proto, &realm);
                 // `%TypedArray%.prototype.toString` is the SAME function object
                 // as `%Array%.prototype.toString` (§22.2.3.28): its body calls
                 // the receiver's `join`, so a detached TypedArray still throws
@@ -797,6 +830,7 @@ impl Interpreter {
                 // Number/Boolean/Symbol constructors.
                 crate::builtins::install_wrapper_prototype_methods(&mut realm);
                 crate::builtins::install_temporal_intrinsics(&mut realm);
+                crate::builtins::intl::install(&mut realm);
                 // Explicit Resource Management + ShadowRealm globals. The realm
                 // guard below (`intrinsics_initialized`) means `$262.createRealm`
                 // / ShadowRealm child realms get these globals too.
@@ -826,6 +860,11 @@ impl Interpreter {
                         .cloned()
                     {
                         if let Some(ams_fn) = obj_as_object(&ams).cloned() {
+                            crate::builtins::wire_module_source_prototype(
+                                &module_source_proto,
+                                &ams,
+                                realm.function_proto.clone(),
+                            );
                             ams_fn.borrow_mut().properties.insert(
                                 "prototype".to_string(),
                                 js_runtime::object::PropertyDescriptor::Data {
@@ -879,6 +918,10 @@ impl Interpreter {
 
     pub fn set_max_steps(&mut self, max_steps: u64) {
         self.max_steps = max_steps;
+    }
+
+    pub(crate) fn can_inline_call(&self) -> bool {
+        self.frames.len() < MAX_FRAMES
     }
 
     /// The id of the currently active realm (for native builtins that must
@@ -1009,26 +1052,61 @@ impl Interpreter {
         self.persistent.borrow().is_registered_symbol(id)
     }
 
-    /// Register an `Atomics.waitAsync` waiter under `(buffer_ptr, byte_index)`.
-    /// `Atomics.notify` later wakes it. The key uses the backing-store
-    /// allocation pointer so views over the same buffer wake one another.
-    pub(crate) fn atomics_register_waiter(&self, key: (usize, usize), promise: Value) {
-        self.persistent
-            .borrow_mut()
-            .atomics_waiters
-            .entry(key)
-            .or_default()
-            .push(promise);
+    pub(crate) fn agent(&self) -> Option<Rc<RefCell<crate::agent::Agent>>> {
+        self.persistent.borrow().agent.clone()
     }
 
-    /// Remove and return every `Atomics.waitAsync` waiter parked at `key` so
-    /// `Atomics.notify` can fulfill them to "ok".
-    pub(crate) fn atomics_take_waiters(&self, key: (usize, usize)) -> Vec<Value> {
-        self.persistent
-            .borrow_mut()
-            .atomics_waiters
-            .remove(&key)
-            .unwrap_or_default()
+    #[inline]
+    pub(crate) fn agent_stopped(&self) -> bool {
+        self.agent_stop.as_ref().is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// An explicit host can keep a worker or async test alive until its next
+    /// signal. Embedders retain the default of returning with pending work.
+    pub fn wait_for_agent_job(&mut self) -> bool {
+        let delay = {
+            let state = self.persistent.borrow();
+            if state.atomics_waiters.is_empty() || self.ctx.realm.borrow().test262_done_called
+                || !state.agent.as_ref().is_some_and(|a| a.borrow().keep_alive && !a.borrow().stopped())
+            {
+                return false;
+            }
+            state.atomics_waiters.iter().filter_map(|(waiter, _)| waiter.deadline()).min()
+        };
+        if !self.has_promise_jobs() {
+            match delay {
+                Some(t) => std::thread::park_timeout(t.saturating_duration_since(std::time::Instant::now())),
+                None => std::thread::park(),
+            }
+        }
+        self.poll_atomic_waiters();
+        true
+    }
+
+    pub(crate) fn can_block(&self) -> bool {
+        self.persistent.borrow().can_block
+    }
+
+    pub(crate) fn atomics_register_waiter(
+        &self,
+        waiter: std::sync::Arc<js_runtime::object::Waiter>,
+        promise: Value,
+    ) {
+        self.persistent.borrow_mut().atomics_waiters.push((waiter, promise));
+    }
+
+    pub(crate) fn poll_atomic_waiters(&mut self) {
+        let mut ready = Vec::new();
+        self.persistent.borrow_mut().atomics_waiters.retain(|(waiter, promise)| {
+            let Some(status) = waiter.poll() else { return true };
+            ready.push((promise.clone(), status));
+            false
+        });
+        for (promise, status) in ready {
+            if let ValueData::Object(p) = promise.data() {
+                crate::builtins::fulfill_promise(self, p.clone(), Value::string(status));
+            }
+        }
     }
 
     /// Allocate a fresh `ModuleInstanceId` for a newly-instantiated Module
@@ -1158,11 +1236,18 @@ impl Interpreter {
         evaluation_deps: Vec<Vec<usize>>,
     ) {
         self.deferred_modules = Some(DeferredModuleGraph {
+            preinitialized: Default::default(),
             locals,
             has_tla,
             requested_deps,
             evaluation_deps,
         });
+    }
+
+    pub fn configure_preinitialized_modules(&mut self, entries: impl Iterator<Item = usize>) {
+        if let Some(graph) = self.deferred_modules.as_mut() {
+            graph.preinitialized = entries.collect();
+        }
     }
 
     pub fn configure_dynamic_imports(
@@ -1208,6 +1293,35 @@ impl Interpreter {
         self.host_cell_roots = cells;
     }
 
+    pub fn configure_module_realms(&mut self, realms: Vec<Option<js_runtime::code::RealmId>>) {
+        self.module_realms = realms;
+    }
+
+    pub(crate) fn request_shadow_import(
+        &mut self,
+        realm: js_runtime::code::RealmId,
+        specifier: String,
+        promise: js_runtime::object::JsObject,
+    ) {
+        if self.dynamic_imports.is_none() && self.script_dynamic_imports.is_none() {
+            crate::builtins::reject_promise(
+                self,
+                promise,
+                type_error("no module loader is available"),
+            );
+            return;
+        }
+        self.dynamic_import_requests.push_back(DynamicImportRequest {
+            target_realm: Some(realm),
+            referrer: self.frames.last().and_then(|frame| frame.graph_slot),
+            resolution: None,
+            specifier,
+            phase: js_syntax::ImportPhase::Eval,
+            attributes: Vec::new(),
+            promise,
+        });
+    }
+
     pub fn take_dynamic_import_requests(&mut self) -> Vec<DynamicImportRequest> {
         self.dynamic_import_requests.drain(..).collect()
     }
@@ -1230,7 +1344,8 @@ impl Interpreter {
     }
 
     pub fn has_promise_jobs(&self) -> bool {
-        !self.jobs.is_empty()
+        !self.jobs.is_empty() || self.persistent.borrow().atomics_waiters.iter()
+            .any(|(waiter, _)| waiter.poll().is_some())
     }
 
     /// The current realm's `%ArrayPrototype%`, for ordinary array construction.
@@ -1381,6 +1496,17 @@ impl Interpreter {
             .data_view_proto
             .as_ref()
             .map(|handle| Value::object(handle.clone()))
+    }
+
+    pub(crate) fn intl_fallback(&self) -> Value {
+        let realm = self.ctx.realm.borrow();
+        let symbol = realm.intl_fallback.get_or_init(||
+            js_runtime::value::JsSymbol::new(Some("IntlLegacyConstructedSymbol".into())));
+        Value::symbol(symbol.clone())
+    }
+
+    pub(crate) fn intl_prototype(&self, name: &str) -> Option<Value> {
+        self.ctx.realm.borrow().intl_prototypes.get(name).cloned().map(Value::object)
     }
 
     pub(crate) fn temporal_plain_date_prototype(&self) -> Option<Value> {
@@ -1691,8 +1817,10 @@ thread_local! {
 pub(crate) fn set_current_object_proto(proto: Option<Value>) {
     // The slot holds a live Gc handle across arbitrary code, so it MUST be a
     // GC root: register the tracer exactly once (the FIRST Interpreter::new).
-    static TRACER_ONCE: std::sync::Once = std::sync::Once::new();
-    TRACER_ONCE.call_once(|| {
+    thread_local! {
+        static ROOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !ROOTED.replace(true) {
         js_runtime::gc::heap::add_extra_root_tracer(|visitor| {
             CURRENT_OBJECT_PROTO.with(|slot| {
                 if let Some(value) = slot.borrow().as_ref() {
@@ -1700,7 +1828,7 @@ pub(crate) fn set_current_object_proto(proto: Option<Value>) {
                 }
             });
         });
-    });
+    }
     CURRENT_OBJECT_PROTO.with(|slot| *slot.borrow_mut() = proto);
 }
 
@@ -1757,6 +1885,7 @@ fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
         v.visit_cell(c);
     }
     v.visit_value_slice(&frame.arguments);
+    v.visit_opt_value(&frame.deferred_arguments);
     for c in frame.upvalues.iter() {
         v.visit_cell(c);
     }
@@ -1767,9 +1896,7 @@ fn trace_frame_roots(frame: &CallFrame, v: &mut dyn js_runtime::gc::Visitor) {
         v.visit_dynamic_env(e);
     }
     v.visit_value_slice(&frame.with_environments);
-    for r in frame.binding_references.values() {
-        r.trace(v);
-    }
+    frame.binding_references.trace(v);
     v.visit_opt_value(&frame.statement_completion);
     v.visit_value(&frame.this);
     v.visit_cell(&frame.this_binding);

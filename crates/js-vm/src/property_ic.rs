@@ -2,15 +2,19 @@
 //! table keyed by bytecode PC. Entries contain no JS values or GC handles.
 
 use crate::interp::{func_ref, key_as_array_index};
+pub(crate) use crate::prototype::Prototype;
+use crate::sites::Sites;
 use crate::CallFrame;
 use js_bytecode::Opcode;
 use js_runtime::object::PropertyDescriptor;
 use js_runtime::value::{Value, ValueData};
-use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PropertyIcStats {
     pub load_hits: u64,
+    /// Named loads served by a validated prototype path.
+    pub prototype_hits: u64,
     pub store_hits: u64,
     /// Subset of load_hits and store_hits served by dense elements.
     pub dense_hits: u64,
@@ -32,14 +36,15 @@ pub struct AotStats {
 #[derive(Default)]
 pub(crate) struct PropertyCache {
     pub stats: PropertyIcStats,
-    sites: FxHashMap<u32, Site>,
+    sites: Sites<Site>,
 }
 
 #[derive(Default)]
 struct Site {
     dense: bool,
     recent: usize,
-    shapes: Vec<OwnSlot>,
+    shapes: SmallVec<[OwnSlot; 1]>,
+    inherited: Vec<Prototype>,
 }
 
 struct OwnSlot {
@@ -52,6 +57,23 @@ struct OwnSlot {
 }
 
 impl Site {
+    // Keep independent prototype paths for receivers with the same
+    // shape but different prototype layouts. Never retain a JS value.
+    fn learn_prototype(
+        &mut self,
+        object: &js_runtime::object::ObjectData,
+        name: &str,
+        dst: u16,
+        stats: &mut PropertyIcStats,
+    ) -> Option<Hit> {
+        let (path, value) = Prototype::learn(object, name)?;
+        if self.inherited.len() < MAX_SHAPES {
+            self.inherited.push(path);
+            stats.fills += 1;
+        }
+        Some(Hit::Uncached(dst, value))
+    }
+
     // A stable run of one layout within a polymorphic site needs one probe.
     fn lookup(&mut self, shape: usize, key: Option<&str>) -> Option<usize> {
         let matches = |e: &OwnSlot| e.shape == shape && e.computed_key.as_deref() == key;
@@ -74,6 +96,123 @@ enum Hit {
 }
 
 impl PropertyCache {
+    /// Reuse a learned slot or prototype path directly. The key is
+    /// fixed at this PC and a miss must not update the destination.
+    #[inline]
+    pub fn named(&mut self, f: &mut CallFrame, pc: u32, src: usize, dst: usize) -> bool {
+        if let (Some(site), ValueData::Object(handle)) =
+            (self.sites.get(pc), f.registers[src].data())
+        {
+            let obj = handle.borrow();
+            if obj.plain_for_ic() {
+                if let Some(hit) = site.shapes.get(site.recent) {
+                    if obj.shape_addr() == Some(hit.shape) {
+                        if let Some(PropertyDescriptor::Data { value, .. }) =
+                            obj.properties.shape_slot(hit.slot)
+                        {
+                            let value = value.clone();
+                            drop(obj);
+                            f.registers[dst] = value;
+                            self.stats.load_hits += 1;
+                            return true;
+                        }
+                    }
+                }
+                if !site.inherited.is_empty() {
+                    let Some(module) = f.stored_module() else {
+                        return false;
+                    };
+                    let key = func_ref(module, f.func_index).code[pc as usize].c;
+                    if let ValueData::String(name) = module.constants.get(key).data() {
+                        if let Some(value) = site
+                            .inherited
+                            .iter()
+                            .find_map(|g| g.read(&obj, name.as_str()))
+                        {
+                            drop(obj);
+                            f.registers[dst] = value;
+                            self.stats.load_hits += 1;
+                            self.stats.prototype_hits += 1;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        self.access(f, pc)
+    }
+
+    #[inline]
+    pub fn indexed(
+        &mut self,
+        f: &mut CallFrame,
+        pc: u32,
+        base: usize,
+        index: usize,
+        reg: usize,
+        store: bool,
+    ) -> bool {
+        // The compiler also emits SetProp with a literal string key.
+        // Match its actual bytes before using a previously learned slot.
+        if store {
+            if let (ValueData::Object(handle), ValueData::String(key)) =
+                (f.registers[base].data(), f.registers[index].data())
+            {
+                if let Some(site) = self.sites.get(pc) {
+                    if let Some(hit) = site.shapes.get(site.recent) {
+                        let obj = handle.borrow();
+                        if obj.plain_for_ic()
+                            && obj.shape_addr() == Some(hit.shape)
+                            && hit.computed_key.as_deref() == Some(key.as_str())
+                            && matches!(obj.properties.shape_slot(hit.slot), Some(PropertyDescriptor::Data { attr, .. }) if attr.writable)
+                        {
+                            drop(obj);
+                            if handle
+                                .borrow_mut()
+                                .properties
+                                .shape_slot_store(hit.slot, f.registers[reg].clone())
+                            {
+                                self.stats.store_hits += 1;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let (ValueData::Object(handle), ValueData::Integer(i)) =
+            (f.registers[base].data(), f.registers[index].data())
+        {
+            if self.sites.get(pc).is_some_and(|site| site.dense) {
+                let obj = handle.borrow();
+                let i = *i as usize;
+                if obj.dense_for_ic() {
+                    if let Some(v) = obj
+                        .elements
+                        .as_ref()
+                        .and_then(|elements| elements.get(i))
+                        .filter(|v| !v.is_array_hole())
+                    {
+                        if store {
+                            drop(obj);
+                            handle.borrow_mut().elements.as_mut().unwrap()[i] =
+                                f.registers[reg].clone();
+                            self.stats.store_hits += 1;
+                        } else {
+                            let value = v.clone();
+                            drop(obj);
+                            f.registers[reg] = value;
+                            self.stats.load_hits += 1;
+                        }
+                        self.stats.dense_hits += 1;
+                        return true;
+                    }
+                }
+            }
+        }
+        self.access(f, pc)
+    }
+
     pub fn access(&mut self, frame: &mut CallFrame, pc: u32) -> bool {
         match self.probe(frame, pc) {
             Some(Hit::Load(dst, value)) => {
@@ -128,8 +267,8 @@ impl PropertyCache {
             if element.is_array_hole() {
                 return None;
             }
-            if !self.sites.get(&pc).is_some_and(|site| site.dense) {
-                self.sites.entry(pc).or_default().dense = true;
+            if !self.sites.get(pc).is_some_and(|site| site.dense) {
+                self.sites.install(pc).dense = true;
                 self.stats.fills += 1;
                 return None;
             }
@@ -154,8 +293,21 @@ impl PropertyCache {
             drop(object);
             return transition(handle, name.as_str(), &regs[ins.c as usize]);
         }
+        let site = self.sites.install(pc);
+        if ins.op == GetNamedProp {
+            if let Some(value) = site
+                .inherited
+                .iter()
+                .find_map(|g| g.read(&object, name.as_str()))
+            {
+                self.stats.prototype_hits += 1;
+                return Some(Hit::Load(ins.a, value));
+            }
+            if shape.is_none() && object.properties.is_empty() {
+                return site.learn_prototype(&object, name.as_str(), ins.a, &mut self.stats);
+            }
+        }
         let shape = shape?;
-        let site = self.sites.entry(pc).or_default();
         let named = matches!(ins.op, GetNamedProp | SetNamedProp | SetNamedPropStrict);
         let computed_key = (!named).then(|| name.as_str());
         let slot = match site.lookup(shape, computed_key) {
@@ -171,24 +323,15 @@ impl PropertyCache {
                             drop(object);
                             return transition(handle, name.as_str(), &regs[ins.c as usize]);
                         }
-                        // Check both objects on every read. The receiver's
-                        // shape only proves absence on the receiver.
                         if ins.op != GetNamedProp {
                             return None;
                         }
-                        let ValueData::Object(proto) = object.proto.as_ref()?.data() else {
-                            return None;
-                        };
-                        let parent = proto.borrow();
-                        if !parent.plain_for_ic() {
-                            return None;
-                        }
-                        let PropertyDescriptor::Data { value, .. } =
-                            parent.properties.get(name.as_str())?
-                        else {
-                            return None;
-                        };
-                        return Some(Hit::Uncached(ins.a, value.clone()));
+                        return site.learn_prototype(
+                            &object,
+                            name.as_str(),
+                            ins.a,
+                            &mut self.stats,
+                        );
                     };
                     site.recent = site.shapes.len();
                     site.shapes.push(OwnSlot {
@@ -251,11 +394,11 @@ impl PropertyCache {
             return None;
         }
         let shape = object.shape_addr()?;
-        let slot = self.sites.get_mut(&pc)?.lookup(shape, None)?;
+        let slot = self.sites.get_mut(pc)?.lookup(shape, None)?;
         // Both site keys are fixed by the bytecode or matched against the
         // current computed string. Equal slots on the same immutable shape
         // prove this is the same own data property.
-        if self.sites.get_mut(&(pc + 3))?.lookup(shape, key)? != slot {
+        if self.sites.get_mut(pc + 3)?.lookup(shape, key)? != slot {
             return None;
         }
         let PropertyDescriptor::Data { value, attr } = object.properties.shape_slot(slot)? else {
@@ -297,7 +440,7 @@ impl PropertyCache {
     pub fn element_add(&mut self, frame: &mut CallFrame, pc: u32, indexed: bool) -> Option<()> {
         // Keep the cache keyed by the original property PC in both forms.
         let offset = if indexed { 3 } else { 0 };
-        let site = self.sites.get_mut(&(pc + offset))?;
+        let site = self.sites.get_mut(pc + offset)?;
         let module = frame.stored_module()?;
         let prefix = &func_ref(module, frame.func_index).code[pc as usize..];
         let code = &prefix[offset as usize..];

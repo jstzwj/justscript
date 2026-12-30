@@ -51,6 +51,8 @@ pub struct JitStats {
     pub trace_compile_failures: u64,
     pub trace_entries: u64,
     pub trace_iterations: u64,
+    /// Dense array writes committed by numeric traces, excluding replays.
+    pub trace_stores: u64,
     pub trace_deopts: u64,
     pub trace_widenings: u64,
     /// Whole-function tier. Inlines count nested calls folded into the body.
@@ -59,7 +61,15 @@ pub struct JitStats {
     pub function_entries: u64,
     pub function_bailouts: u64,
     pub function_inlines: u64,
+    /// Subset of function_inlines selected by two-target guards.
+    pub polymorphic_inlines: u64,
+    /// Successful fused named method calls, counted on the caller.
+    pub method_calls: u64,
     pub frame_elisions: u64,
+    /// Subset of frame_elisions served without exiting the caller's native segment.
+    pub resident_calls: u64,
+    /// Wrappers that borrowed arguments and skipped Function.prototype.apply.
+    pub forwarded_calls: u64,
     pub shape_hits: u64,
     pub argument_compilations: u64,
     pub argument_entries: u64,
@@ -94,6 +104,7 @@ impl Function {
 #[derive(Default)]
 pub(crate) struct JitCache {
     compiler: Option<JitCompiler>,
+    verified: js_codegen::jit::Verification,
     indices: FxHashMap<(CodeId, usize), usize>,
     functions: Vec<Function>,
     // Exact immutable module identity. Neither the bytecode nor executable
@@ -181,6 +192,7 @@ impl JitCache {
                     trace_compile_failures: 0,
                     trace_entries: 0,
                     trace_iterations: 0,
+                    trace_stores: 0,
                     trace_deopts: 0,
                     trace_widenings: 0,
                     function_compilations: 0,
@@ -188,7 +200,11 @@ impl JitCache {
                     function_entries: 0,
                     function_bailouts: 0,
                     function_inlines: 0,
+                    polymorphic_inlines: 0,
+                    method_calls: 0,
                     frame_elisions: 0,
+                    resident_calls: 0,
+                    forwarded_calls: 0,
                     shape_hits: 0,
                     argument_compilations: 0,
                     argument_entries: 0,
@@ -231,7 +247,7 @@ impl JitCache {
             let started = std::time::Instant::now();
             let compiler = self.compiler.get_or_insert_with(JitCompiler::for_host);
             f.stats.compilation_attempts += 1;
-            let result = compiler.compile_function(module, index);
+            let result = compiler.compile_shared(module, index, &mut self.verified);
             f.stats.compilation_time += started.elapsed();
             f.compiled = Some(match result {
                 Ok(executable) => {
@@ -288,6 +304,84 @@ impl JitCache {
         Some((slot, Rc::clone(entry)))
     }
 
+    pub(crate) fn warmed_constructor(&self, code: CodeId, index: usize) -> bool {
+        // Let the optimizing compiler collect feedback and use its guarded
+        // constructor before a cheaper allocation plan takes over. Sampling
+        // only calls already inlined would starve function promotion.
+        self.indices.get(&(code, index))
+            .is_some_and(|&slot| self.functions[slot].stats.native_entries >= 512)
+    }
+
+    pub(crate) fn inline_constructor(&mut self, code: CodeId, index: usize) {
+        let slot = self.indices[&(code, index)];
+        let stats = &mut self.functions[slot].stats;
+        stats.calls += 1;
+        stats.heat += 1;
+        stats.optimizations.inlined_calls += 1;
+        stats.optimizations.initializer_inlines += 1;
+    }
+
+    pub(crate) fn inline_recursion(&mut self, slot: usize, calls: u64) {
+        let stats = &mut self.functions[slot].stats;
+        stats.calls += calls;
+        stats.heat += calls;
+        stats.optimizations.inlined_calls += calls;
+        stats.optimizations.integer_branches += calls;
+    }
+
+    pub(crate) fn enter_fold(
+        &mut self,
+        root: usize,
+        calls: &[(crate::interp::LoopCall, u64)],
+        trips: u64,
+        branches: u64,
+    ) -> Option<()> {
+        let code = self.functions[root].stats.code_id;
+        // Verify all arms before crediting even one inlined activation.
+        for (call, _) in calls {
+            let slot = *self.indices.get(&(code, call.caller))?;
+            // New uses the constructor protocol, without a Call IC.
+            // The live constructor and prototype were checked by the plan.
+            if call.construct {
+                self.indices.get(&(code, call.callee))?;
+                continue;
+            }
+            let target = self.functions[slot]
+                .sites
+                .installed(call.pc, code, call.callee)?;
+            if self.indices.get(&(code, call.callee)) != Some(&target) {
+                return None;
+            }
+            // A new receiver or argument shape is valuable to other, non-loop
+            // callers. Let the ordinary function tier observe it first.
+            let callee = &self.functions[target];
+            if call.reads_object
+                && callee.stats.shape_hits == 0
+                && callee.stats.native_entries < 512
+                && !matches!(callee.tier, function::Tier::Rejected)
+            {
+                return None;
+            }
+        }
+        for (call, count) in calls {
+            let slot = self.indices[&(code, call.caller)];
+            if call.construct {
+                self.functions[slot].stats.optimizations.elided_allocations += count;
+            } else {
+                self.functions[slot].sites.stats.hits += count;
+            }
+            let target = self.indices[&(code, call.callee)];
+            let stats = &mut self.functions[target].stats;
+            stats.calls += count;
+            stats.heat += count;
+            stats.optimizations.inlined_calls += count;
+        }
+        let optimizations = &mut self.functions[root].stats.optimizations;
+        optimizations.fold_iterations += trips;
+        optimizations.integer_branches += branches;
+        Some(())
+    }
+
     pub(crate) fn enter_region(
         &mut self,
         caller: usize,
@@ -340,6 +434,35 @@ impl JitCache {
         self.functions[slot].stats.deoptimizations += 1;
     }
 
+    pub(crate) fn record_compact_method(&mut self, slot: usize) {
+        self.functions[slot].sites.stats.compact_methods += 1;
+    }
+
+    pub(crate) fn compact_target(
+        &self,
+        caller: usize,
+        pc: u32,
+        code: CodeId,
+        index: usize,
+    ) -> Option<(usize, Rc<js_codegen::JitModule>)> {
+        let slot = self.functions[caller].sites.compact_slot(pc, code, index)?;
+        let f = &self.functions[slot];
+        // Match the compact adapter warmup in the ordinary call cache.
+        if f.stats.native_entries < 64 {
+            return None;
+        }
+        Some((slot, f.compiled.as_ref()?.as_ref().ok()?.clone()))
+    }
+
+    pub(crate) fn record_nested_method(&mut self, caller: usize, slot: usize) {
+        self.functions[caller].sites.stats.hits += 1;
+        self.record_compact_method(caller);
+        let stats = &mut self.functions[slot].stats;
+        stats.calls += 1;
+        stats.heat += 1;
+        stats.native_entries += 1;
+    }
+
     pub(crate) fn record_leaf(&mut self, slot: usize) {
         self.functions[slot].sites.stats.leaf_calls += 1;
     }
@@ -351,9 +474,11 @@ impl JitCache {
         code: CodeId,
         index: usize,
         module: &BytecodeModule,
+        hinted: bool,
     ) -> Option<(crate::frame::NativeAction, crate::call_ic::Target, bool)> {
         let sites = &mut self.functions[caller].sites;
-        let target = match sites.probe(pc, code, index) {
+        let cached = sites.probe(pc, code, index);
+        let mut target = match cached {
             Some(target) => target,
             None => {
                 // A cold or rejected callee must go through normal selection,
@@ -374,10 +499,18 @@ impl JitCache {
         function.stats.calls += 1;
         function.stats.heat += 1;
         function.stats.native_entries += 1;
+        target.compact_method &= function.stats.native_entries > 64;
+        let hot = target.leaf_steps == 0 && function.hot();
+        if hot && matches!(function.tier, function::Tier::Cold) {
+            Self::promote(function, module);
+        }
         Some((
             crate::frame::NativeAction::ResumeJit(target.slot, executable),
             target,
-            target.leaf_steps == 0 && function.hot(),
+            hot && matches!(
+                function.tier,
+                function::Tier::Ready(_) | function::Tier::Forward(_)
+            ) && (cached.is_none() || !hinted),
         ))
     }
 
@@ -388,6 +521,7 @@ impl JitCache {
     pub(crate) fn record_segment(&mut self, slot: usize, scratch: &js_codegen::abi::Scratch) {
         let stats = &mut self.functions[slot].stats;
         stats.numeric_slow_paths += scratch.numeric_slow_paths;
+        stats.method_calls += scratch.method_calls;
         stats.optimizations.record(scratch);
     }
 }

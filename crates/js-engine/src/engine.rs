@@ -5,7 +5,7 @@ use crate::module::{
     analyze_module, fresh_module_environment, synthetic_text_module_source, CompiledModule,
     DynamicDeferredWaiter, DynamicResolution, ExportEntry, ImportedName, ModuleError,
     ModuleEvaluationState, ModuleGraph, ModuleIdentity, ModuleLoadState, ModuleLoader,
-    ModuleStatus, ModuleType, RequestEntry, RuntimeModule, SYNTHETIC_JSON_MODULE_SOURCE,
+    ModuleStatus, ModuleType, RequestEntry, RuntimeModule, SYNTHETIC_DEFAULT_MODULE_SOURCE,
 };
 use js_diagnostics::DiagnosticReport;
 use js_runtime::context::RealmContext;
@@ -397,6 +397,11 @@ impl Engine {
     ) {
         for request in requests {
             if request.resolution.is_none() {
+                let realm = request.target_realm.or_else(|| {
+                    request.referrer
+                        .and_then(|slot| graph.modules.get(slot))
+                        .and_then(|m| m.realm)
+                });
                 let referrer = request
                     .referrer
                     .and_then(|slot| graph.modules.get(slot))
@@ -420,7 +425,7 @@ impl Engine {
                         .and_then(|(resolved, module_type)| {
                             self.load_module_graph(
                                 loader,
-                                &ModuleIdentity::new(resolved, module_type),
+                                &ModuleIdentity::new(resolved, module_type).in_realm(realm),
                                 graph,
                             )
                             .map_err(dynamic_import_error)
@@ -608,6 +613,9 @@ impl Engine {
                 .bind_module_instance(code, instance);
         }
         interpreter.configure_module_instances(module_instance_ids.clone());
+        interpreter.configure_module_realms(
+            graph.modules.iter().map(|module| module.realm).collect(),
+        );
         instantiate_module_functions_from(
             interpreter,
             graph,
@@ -673,6 +681,11 @@ impl Engine {
         );
         // Share the single source of truth for module status (Engine↔VM) so a
         // deferred-namespace [[Get]] during evaluation reads LIVE status.
+        interpreter.configure_preinitialized_modules(
+            graph.modules.iter().enumerate().filter_map(|(index, module)| {
+                module.default_export_value.as_ref().map(|_| index)
+            }),
+        );
         interpreter.configure_module_evaluation_state(graph.evaluation_status.clone());
         let dynamic_imports = graph
             .modules
@@ -709,20 +722,30 @@ impl Engine {
                 ModuleLoadState::Failed(error) => Err(EngineError::Module(error.clone())),
             };
         }
+        let context = match identity.realm {
+            Some(id) => self.persistent.borrow().resolve_realm(id).ok_or_else(|| {
+                EngineError::Module(ModuleError::Load {
+                    module: identity.canonical_url.clone(),
+                    message: "the target realm is no longer available".into(),
+                })
+            })?,
+            None => self.ctx_realm_clone(),
+        };
         let key = identity.canonical_url.as_str();
-        let source_text = loader.load(key).map_err(|message| {
+        let load_error = |message| {
             EngineError::Module(ModuleError::Load {
                 module: key.to_string(),
                 message,
             })
-        })?;
+        };
         // Select and validate the module type up-front (C2). An unsupported
         // `type` attribute becomes a structured link error rather than letting
         // the wrong parser goal run on the source.
         let mut default_export_value: Option<Value> = None;
         let module_text: String = match identity.module_type {
-            ModuleType::JavaScript => source_text.to_string(),
+            ModuleType::JavaScript => loader.load(key).map_err(load_error)?.to_string(),
             ModuleType::Json => {
+                let source_text = loader.load(key).map_err(load_error)?;
                 // `ParseJSONModule`: the default export is the value of parsing
                 // the source with the engine's intrinsic JSON parser at load
                 // time — never a realm-global `JSON.parse` lookup a dependency
@@ -732,7 +755,7 @@ impl Engine {
                 // `run_module` has already installed the per-realm prototypes on
                 // the shared realm, so read them straight off `ctx.realm`.
                 let (array_proto, object_proto) = {
-                    let realm = self.ctx.realm.borrow();
+                    let realm = context.realm.borrow();
                     (
                         realm.array_proto.as_ref().map(|h| Value::object(h.clone())),
                         realm
@@ -750,9 +773,16 @@ impl Engine {
                             })
                         })?;
                 default_export_value = Some(value);
-                SYNTHETIC_JSON_MODULE_SOURCE.to_string()
+                SYNTHETIC_DEFAULT_MODULE_SOURCE.to_string()
             }
-            ModuleType::Text => synthetic_text_module_source(&source_text),
+            ModuleType::Text => synthetic_text_module_source(&loader.load(key).map_err(load_error)?),
+            ModuleType::Bytes => {
+                let bytes = loader.load_bytes(key).map_err(load_error)?;
+                let value = js_vm::builtins::immutable_bytes_view(&context.realm.borrow(), bytes)
+                    .map_err(load_error)?;
+                default_export_value = Some(value);
+                SYNTHETIC_DEFAULT_MODULE_SOURCE.to_string()
+            }
         };
         // The linker needs the import/export declarations. For a packaged
         // module parse those declarations from its own source, and reuse its
@@ -790,7 +820,7 @@ impl Engine {
             BTreeMap::new(),
         ));
         let mut environment = fresh_module_environment(&compiled.bytecode, &metadata);
-        // Inject a synthetic JSON module's pre-parsed default export into the
+        // Inject each pre-initialized synthetic module's default export into the
         // `*default*` cell before the record is published, so import bindings
         // captured during instantiation resolve to this value. The module's own
         // bytecode is never evaluated (see `start_module`).
@@ -808,6 +838,7 @@ impl Engine {
             }
         }
         graph.modules.push(RuntimeModule {
+            realm: identity.realm,
             key: key.to_string(),
             environment,
             compiled,
@@ -822,7 +853,7 @@ impl Engine {
             // cell/value identity (C4).
             module_source_cell: js_runtime::value::Cell::initialized(
                 js_vm::builtins::new_module_source(
-                    self.ctx
+                    context
                         .realm
                         .borrow()
                         .abstract_module_source_proto
@@ -879,7 +910,8 @@ impl Engine {
                                 message,
                             })
                         })?;
-                let dep_identity = ModuleIdentity::new(resolved, dep_module_type);
+                let dep_identity = ModuleIdentity::new(resolved, dep_module_type)
+                    .in_realm(identity.realm);
                 let dependency = self.load_module_graph(loader, &dep_identity, graph)?;
                 graph.modules[index]
                     .dependencies
@@ -926,7 +958,8 @@ impl Engine {
                 };
             let resolution = match loader.resolve(Some(key), &request.specifier) {
                 Ok(resolved) => {
-                    let dyn_identity = ModuleIdentity::new(resolved, module_type);
+                    let dyn_identity = ModuleIdentity::new(resolved, module_type)
+                        .in_realm(identity.realm);
                     match self.load_module_graph(loader, &dyn_identity, graph) {
                         Ok(dependency) => DynamicResolution::Resolved(dependency),
                         Err(error) => DynamicResolution::Unresolved(dynamic_import_error(error)),
@@ -946,6 +979,18 @@ impl Engine {
         Ok(index)
     }
 
+    /// Install host hooks for a realm that evaluates the upstream Test262
+    /// JavaScript helpers itself.
+    pub fn install_test262_host(&mut self, async_test: bool) {
+        let mut realm = self.ctx.realm.borrow_mut();
+        realm.test262_done_called = false;
+        realm.test262_done_error = None;
+        js_vm::builtins::install_test262_host(&mut realm, async_test);
+        if self.persistent.borrow().agent.is_some() && realm.intrinsics_initialized {
+            js_vm::builtins::install_agent(&realm);
+        }
+    }
+
     /// Install the test262 harness globals (`assert`, `Test262Error`, `$DONE`)
     /// into this engine's realm. Persist for the life of the engine (the realm
     /// is shared across `execute` calls). Idempotent.
@@ -954,6 +999,31 @@ impl Engine {
         realm.test262_done_called = false;
         realm.test262_done_error = None;
         js_vm::builtins::install_test262_harness(&mut realm);
+        if self.persistent.borrow().agent.is_some() && realm.intrinsics_initialized {
+            js_vm::builtins::install_agent(&realm);
+        }
+    }
+
+    /// Opt into Test262's multi-agent host. The ordinary embedding API
+    /// starts no worker threads and disallows blocking waits by default.
+    pub fn install_test262_agents(&mut self, can_block: bool, async_test: bool) {
+        let config = self.config.clone();
+        let agent = js_vm::agent::Agent::new(async_test, move |source, agent| {
+            let mut child = Engine::new(config.clone());
+            child.install_test262_harness();
+            child.attach_agent(agent, true);
+            child.run(&source).map(|_| ()).map_err(|e| e.to_string())
+        });
+        self.attach_agent(agent, can_block);
+    }
+
+    fn attach_agent(&mut self, agent: js_vm::agent::Agent, can_block: bool) {
+        if self.ctx.realm.borrow().intrinsics_initialized {
+            js_vm::builtins::install_agent(&self.ctx.realm.borrow());
+        }
+        let mut state = self.persistent.borrow_mut();
+        state.can_block = can_block;
+        state.agent = Some(Rc::new(RefCell::new(agent)));
     }
 
     pub fn install_test262_regexp_utils(&mut self) {

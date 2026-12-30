@@ -2,18 +2,34 @@
 //!
 //! Usage:
 //!   js-test262 run <test262-root> [--dir test/language/asi] [--show-fails N]
-//!   js-test262 execute <test262-root> [--mode interpret|jit]
+//!   js-test262 execute <test262-root> [--mode interpret|jit|aot]
 //!   js-test262 false-accepts <test262-root>   # list only false-accept bugs
 
 use js_test262::{run, run_runtime_with_mode, Outcome, RuntimeMode, TestResult, Variant};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+/// Report the actual test checkout. An exported tree without Git metadata
+/// has no verifiable revision and must not be labelled as the pinned suite.
+fn test262_revision(root: &std::path::Path) -> Option<String> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    })
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage:\n  {} run <test262-root> [--dir <sub>] [--show-fails <N>] [--list-false-accepts] [--cluster] [--json <path>]\n  {} execute <test262-root> [--dir <sub>] [--jobs <N>] [--mode interpret|jit] [--show-fails <N>] [--cluster] [--json <path>]\n  {} false-accepts <test262-root>",
+            "usage:\n  {} run <test262-root> [--dir <sub>] [--show-fails <N>] [--list-false-accepts] [--cluster] [--json <path>]\n  {} execute <test262-root> [--dir <sub>] [--jobs <N>] [--mode interpret|jit|aot] [--show-fails <N>] [--cluster] [--json <path>]\n  {} false-accepts <test262-root>",
             args[0], args[0], args[0]
         );
         return ExitCode::from(2);
@@ -124,7 +140,7 @@ fn main() -> ExitCode {
         let report = serde_json::json!({
             "schema": 1,
             "mode": "parse",
-            "test262_revision": include_str!("../../../test262-revision.txt").trim(),
+            "test262_revision": test262_revision(&root),
             "stats": &stats,
             "results": &results,
         });
@@ -264,7 +280,7 @@ fn run_execute_mode(args: &[String], root: &std::path::Path, mode: RuntimeMode) 
             "schema": 1,
             "mode": "runtime",
             "backend": mode,
-            "test262_revision": include_str!("../../../test262-revision.txt").trim(),
+            "test262_revision": test262_revision(root),
             "stats": &stats,
             "results": &results,
         });
@@ -414,10 +430,22 @@ fn run_execute_one(args: &[String], mode: RuntimeMode) -> ExitCode {
     // INCOMPLETE (never silently dropped): the test cannot be judged if its
     // helpers are missing.
     let mut includes: Vec<String> = Vec::new();
+    let js_harness = js_test262::runner::use_js_harness(&root, &path);
+    if js_harness && variant != Variant::Raw {
+        for file in ["sta.js", "assert.js"] {
+            match std::fs::read_to_string(root.join("harness").join(file)) {
+                Ok(text) => includes.push(text),
+                Err(e) => {
+                    println!("INCOMPLETE\tharness file unreadable: {file} ({e})");
+                    return ExitCode::SUCCESS;
+                }
+            }
+        }
+    }
     let mut native_regexp_utils = false;
     if let Some(inc_names) = fm.as_ref().map(|metadata| &metadata.includes) {
         for inc in inc_names {
-            native_regexp_utils |= inc == "regExpUtils.js";
+            native_regexp_utils |= !js_harness && inc == "regExpUtils.js";
             if js_test262::is_preamble_include(inc) {
                 let helper_path = root.join("harness").join(inc);
                 match std::fs::read_to_string(&helper_path) {
@@ -434,6 +462,7 @@ fn run_execute_one(args: &[String], mode: RuntimeMode) -> ExitCode {
         &path,
         &src,
         &includes,
+        js_harness,
         native_regexp_utils,
         &expect,
         variant,
@@ -446,7 +475,10 @@ fn run_execute_one(args: &[String], mode: RuntimeMode) -> ExitCode {
         js_test262::RuntimeOutcome::Skip(r) => println!("SKIP\t{}", r),
     }
     if let Some(counts) = counts {
-        println!("JIT\t{}", serde_json::to_string(&counts).unwrap());
+        match counts {
+            js_test262::NativeCounts::Jit(c) => println!("JIT\t{}", serde_json::to_string(&c).unwrap()),
+            js_test262::NativeCounts::Aot(c) => println!("AOT\t{}", serde_json::to_string(&c).unwrap()),
+        }
     }
     ExitCode::SUCCESS
 }

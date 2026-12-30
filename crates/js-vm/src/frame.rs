@@ -14,12 +14,11 @@ use js_bytecode::BytecodeModule;
 use js_runtime::code::{CodeId, ModuleInstanceId, RealmId};
 use js_runtime::gc::Gc;
 use js_runtime::value::{
-    new_dynamic_environment, BindingReference, Cell, Completion, DisposableScope,
+    new_dynamic_environment, PreparedBindings, Cell, Completion, DisposableScope,
     DisposeContinuation, DynamicEnvironment, GeneratorResumeKind, PendingControl, Value,
 };
 use js_syntax::Span;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Only a normal return performs the continuation. An exception drops it
@@ -113,17 +112,22 @@ pub struct CallFrame {
     /// (0 = top-level `<main>`).
     pub func_index: usize,
     pub pc: usize,
+    /// Last interpreter back edge and saturating heat. Scan the body only
+    /// once per run of consecutive trips, including unsupported loops.
+    pub(crate) loop_heat: u32,
     #[cfg(any(feature = "jit", feature = "aot"))]
     pub(crate) native_action: Option<NativeAction>,
     /// Zero disables sampling. One signals a pending transfer at a loop header.
     #[cfg(feature = "jit")]
     pub(crate) osr_budget: u32,
-    /// A cold call site or a pending GC poll deferred this JIT loop header.
-    #[cfg(feature = "jit")]
+    /// A cold call site or a pending GC poll deferred this native loop header.
+    #[cfg(any(feature = "jit", feature = "aot"))]
     pub(crate) retry_header: u32,
     pub locals: Vec<Cell>,
     /// Original arguments supplied to this invocation.
     pub arguments: Vec<Value>,
+    /// Callee needed if a forwarding call must expose its arguments object.
+    pub(crate) deferred_arguments: Option<Value>,
     /// Cells captured from the enclosing environment (closures).
     /// `Rc` 共享自 `JsFunction.upvalues`(阶段 13:每闭包调用一次 Vec 深拷贝
     /// 占调用路径 ~0.5% 画像;Cell 内部自带共享语义,多帧共享同一数组安全)。
@@ -141,7 +145,7 @@ pub struct CallFrame {
     /// Prepared identifier References, keyed by compiler-allocated ref id
     ///（函数级计数器，与 [`Self::member_keys`] 共享 id 空间）. These are kept
     /// outside the register file so they cannot escape into observable values.
-    pub binding_references: HashMap<u16, BindingReference>,
+    pub binding_references: PreparedBindings,
     /// PrepareMemberRef 的转换后属性 key（复合成员赋值：ToPropertyKey 恰
     /// 一次跨 get+set）。索引 = ref id（与 binding_references 同一计数器
     /// 空间，两表互不重叠）。GC 精确根之一。
@@ -198,9 +202,9 @@ pub struct CallFrame {
     /// Active method [[HomeObject]]. Arrow functions inherit this slot.
     pub home_object: Option<Value>,
     /// Private environments captured by the executing function.
-    pub private_brands: HashMap<u32, u64>,
+    pub private_brands: rustc_hash::FxHashMap<u32, u64>,
     /// Saved private environments for nested class definition evaluation.
-    pub private_environment_stack: Vec<HashMap<u32, u64>>,
+    pub private_environment_stack: Vec<rustc_hash::FxHashMap<u32, u64>>,
     /// Whether direct eval inherits a class-field ContainsArguments ban.
     pub reject_eval_arguments: bool,
     /// Definition-time computed keys shared with the active class initializer.
@@ -219,7 +223,7 @@ pub struct CallFrame {
     /// continuation. Set only while a `DisposeResources` sequence is suspended
     /// across an async await; `dispose_scope` consumes it instead of starting a
     /// fresh disposal. `None` on a fresh scope entry.
-    pub dispose_continuation: Option<DisposeContinuation>,
+    pub dispose_continuation: Option<Box<DisposeContinuation>>,
     /// Whether this frame's VariableEnvironment IS the realm's
     /// GlobalEnvironmentRecord. True ONLY for a top-level frame running classic
     /// Script code or a sloppy eval body whose declarations leak to the global
@@ -253,6 +257,7 @@ impl CallFrame {
         Self::with_upvalues(graph_slot, func_index, span, Rc::new(Vec::new()))
     }
 
+    #[inline]
     pub(crate) fn with_upvalues(
         graph_slot: Option<usize>,
         func_index: usize,
@@ -266,19 +271,21 @@ impl CallFrame {
             code_source: FrameCodeSource::ModuleGraph,
             func_index,
             pc: 0,
+            loop_heat: 0,
             #[cfg(any(feature = "jit", feature = "aot"))]
             native_action: None,
             #[cfg(feature = "jit")]
             osr_budget: 0,
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", feature = "aot"))]
             retry_header: u32::MAX,
             locals: Vec::new(),
             arguments: Vec::new(),
+            deferred_arguments: None,
             upvalues,
             dynamic_environment: None,
             outer_dynamic_environments: Vec::new(),
             with_environments: Vec::new(),
-            binding_references: HashMap::new(),
+            binding_references: Default::default(),
             member_keys: Vec::new(),
             statement_completion: None,
             this: Value::undefined(),
@@ -302,7 +309,7 @@ impl CallFrame {
             throw_pc: None,
             superclass: None,
             home_object: None,
-            private_brands: HashMap::new(),
+            private_brands: Default::default(),
             private_environment_stack: Vec::new(),
             reject_eval_arguments: false,
             class_field_keys: None,
@@ -322,6 +329,15 @@ impl CallFrame {
         let mut frame = Self::for_module(graph_slot, func_index, span);
         frame.locals = locals;
         frame
+    }
+
+    /// A regular function invoked without `new` still provides a valid
+    /// new.target binding with value undefined. Arrows and direct eval
+    /// inherit the binding, including the absence of one at script scope.
+    pub(crate) fn lexical_new_target(&self) -> Option<Value> {
+        self.new_target.clone().or_else(|| {
+            (self.func_index != 0 && self.captured_this.is_none()).then(Value::undefined)
+        })
     }
 
     /// The `CodeId` under which this frame's bytecode is registered, or

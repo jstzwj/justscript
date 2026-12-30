@@ -35,3 +35,36 @@ fn test262_error_prototype_constructor_identity() {
          $DONE();"
     ));
 }
+
+#[test]
+fn host_hooks_preserve_async_flag_through_first_script() {
+    for asynchronous in [false, true] {
+        let mut engine = Engine::default_interpreter();
+        engine.install_test262_host(asynchronous);
+        let expected = if asynchronous { "function" } else { "undefined" };
+        engine.run(&format!(r#"
+            if (typeof $262 !== "object" || typeof assert !== "undefined" ||
+                typeof Test262Error !== "undefined" || typeof $DONE !== "{expected}") {{
+                throw new Error("host hooks overwritten during initialization");
+            }}
+        "#)).unwrap();
+    }
+}
+
+#[test]
+fn assert_throws_checks_constructor_identity_across_realms() {
+    assert!(async_pass(r#"
+        const other = $262.createRealm().global;
+        assert.throws(Test262Error, () => {
+            assert.throws(TypeError, () => { throw new other.TypeError(); });
+        });
+        assert.throws(other.TypeError, () => { throw new other.TypeError(); });
+        const noCtor = other.eval("() => {}");
+        assert.throws(TypeError, () => new noCtor());
+        const badReturn = other.eval("(class extends Object { constructor() { return 1; } })");
+        const noThis = other.eval("(class extends Object { constructor() {} })");
+        assert.throws(TypeError, () => new badReturn());
+        assert.throws(ReferenceError, () => new noThis());
+        $DONE();
+    "#));
+}

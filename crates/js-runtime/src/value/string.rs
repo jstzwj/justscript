@@ -450,3 +450,8 @@ mod gc_tests {
         assert_eq!(intern_str("gc-survivor-probe").as_str(), "gc-survivor-probe");
     }
 }
+
+pub(super) fn clear_intern_tables() {
+    INTERN.with(|values| values.borrow_mut().clear());
+    SMALL_INTERN.with(|values| values.borrow_mut().clear());
+}

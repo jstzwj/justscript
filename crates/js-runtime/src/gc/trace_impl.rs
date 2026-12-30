@@ -71,6 +71,13 @@ impl Trace for ObjectData {
         v.visit_opt_value(&self.proto);
         // 冷槽整体 absent(普通对象的主形态)时一步跳过全部 exotic 边。
         let Some(cold) = &self.cold else { return };
+        v.visit_opt_value(&cold.intl_bound);
+        if let Some(target) = &cold.wrapped_target {
+            v.visit_value(target);
+        }
+        if let Some(segments) = cold.intl.as_ref().and_then(|data| data.segments.as_ref()) {
+            v.visit_value(&segments.input);
+        }
         if let Some(ns) = &cold.module_namespace {
             for c in ns.values() {
                 v.visit_cell(c);
@@ -160,16 +167,10 @@ impl Trace for ObjectData {
         if self.weak_ref_target().is_some_and(is_dead) {
             self.set_weak_ref_target(None);
         }
-        // WeakMap:key 死亡删除整条条目(value 一并放弃,spec 语义)。
-        // WeakSet:element 死亡删除条目。tombstone(None)保留。
         if let Some(c) = self.cold.as_mut().and_then(|cold| cold.collection.as_mut()) {
             match c {
-                CollectionData::WeakMap(entries) => {
-                    entries.retain(|e| !matches!(e, Some((k, _)) if is_dead(k)));
-                }
-                CollectionData::WeakSet(entries) => {
-                    entries.retain(|e| !matches!(e, Some(v) if is_dead(v)));
-                }
+                CollectionData::WeakMap(entries) => entries.sweep(is_dead),
+                CollectionData::WeakSet(entries) => entries.sweep(is_dead),
                 _ => {}
             }
         }
@@ -281,8 +282,6 @@ impl Trace for PrimitiveSlot {
 impl Trace for CollectionData {
     fn trace(&self, v: &mut dyn Visitor) {
         match self {
-            // WeakMap 的 key / WeakSet 的 element 是弱边,不保活目标
-            // (`process_weak` 在目标死亡时删除整条条目);value 是强持有。
             CollectionData::Map(entries) => {
                 for e in entries.iter().flatten() {
                     v.visit_value(&e.0);
@@ -290,8 +289,8 @@ impl Trace for CollectionData {
                 }
             }
             CollectionData::WeakMap(entries) => {
-                for e in entries.iter().flatten() {
-                    v.visit_value(&e.1);
+                for (key, value) in entries.iter() {
+                    v.visit_ephemeron(key, value);
                 }
             }
             CollectionData::Set(entries) => {
@@ -498,9 +497,7 @@ impl Trace for GeneratorState {
             v.visit_dynamic_env(e);
         }
         v.visit_value_slice(&self.with_environments);
-        for r in self.binding_references.values() {
-            r.trace(v);
-        }
+        self.binding_references.trace(v);
         v.visit_value_slice(&self.member_keys);
         v.visit_opt_value(&self.statement_completion);
         v.visit_value(&self.this);
@@ -625,16 +622,13 @@ impl Trace for crate::realm::Realm {
         for val in self.globals.values() {
             v.visit_value(val);
         }
-        // 阶段 4:Annex B legacy RegExp 静态记录持有裸 GC 字符串
-        //（input / matched / groups),需标记。
+        // RegExp.input and the subject of the last successful match may
+        // differ after a legacy input setter. Both are strong roots.
         {
             let statics = self.legacy_regexp_statics.borrow();
             v.visit_js_string(&statics.input);
             if let Some(record) = &statics.match_record {
-                v.visit_js_string(&record.matched);
-                for group in record.groups.iter().flatten() {
-                    v.visit_js_string(group);
-                }
+                v.visit_js_string(&record.subject);
             }
         }
         for (_name, cell) in self.global_lexical.borrow().iter() {
@@ -645,6 +639,8 @@ impl Trace for crate::realm::Realm {
         }
         v.visit_opt_object(&self.object_proto);
         v.visit_opt_value(&self.function_proto);
+        v.visit_opt_value(&self.intrinsic_eval);
+        v.visit_opt_value(&self.abstract_module_source);
         v.visit_opt_object(&self.generator_function_proto);
         v.visit_opt_object(&self.generator_proto);
         v.visit_opt_object(&self.async_function_proto);
@@ -653,6 +649,9 @@ impl Trace for crate::realm::Realm {
         v.visit_opt_object(&self.array_proto);
         v.visit_opt_object(&self.regexp_proto);
         v.visit_opt_object(&self.date_proto);
+        for prototype in self.intl_prototypes.values() {
+            v.visit_object(prototype);
+        }
         v.visit_opt_object(&self.temporal_plain_date_proto);
         v.visit_opt_object(&self.temporal_plain_month_day_proto);
         v.visit_opt_object(&self.temporal_plain_year_month_proto);

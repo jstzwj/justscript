@@ -73,6 +73,30 @@ pub use binding::*;
 mod generator;
 pub use generator::*;
 
+/// Decimal spelling shared by computed keys, static property names
+/// and the VM's Number::toString operation.
+pub fn number_to_string(n: f64) -> String {
+    if n == 0.0 {
+        "0".to_owned()
+    } else if n.is_nan() {
+        "NaN".to_owned()
+    } else if n == f64::INFINITY {
+        "Infinity".to_owned()
+    } else if n == f64::NEG_INFINITY {
+        "-Infinity".to_owned()
+    } else if !(1e-6..1e21).contains(&n.abs()) {
+        let scientific = format!("{n:e}");
+        if let Some((mantissa, exponent)) = scientific.split_once('e') {
+            if !exponent.starts_with('-') {
+                return format!("{mantissa}e+{exponent}");
+            }
+        }
+        scientific
+    } else {
+        n.to_string()
+    }
+}
+
 /// An opaque, cheaply-clonable JavaScript value.
 ///
 /// `Value` is intentionally a thin wrapper: it clones in O(1) (object handles
@@ -169,6 +193,12 @@ impl Value {
             ValueData::Object(_) | ValueData::Function(..) | ValueData::Generator(..)
         )
     }
+    /// Only the host callable carrying [[IsHTMLDDA]] emulates undefined.
+    /// It remains an object for strict comparison, GetMethod and nullish tests.
+    pub fn is_html_dda(&self) -> bool {
+        matches!(&self.data, ValueData::Function(f) if f.borrow().is_html_dda)
+    }
+
     /// ECMAScript `ToBoolean`. This conversion never invokes user code.
     pub fn to_boolean(&self) -> bool {
         match &self.data {
@@ -178,10 +208,8 @@ impl Value {
             ValueData::Number(value) => *value != 0.0 && !value.is_nan(),
             ValueData::String(value) => !value.is_empty(),
             ValueData::BigInt(value) => unsafe { value.as_immutable() }.0 != "0",
-            ValueData::Symbol(_)
-            | ValueData::Object(_)
-            | ValueData::Function(..)
-            | ValueData::Generator(..) => true,
+            ValueData::Function(f) => !f.borrow().is_html_dda,
+            ValueData::Symbol(_) | ValueData::Object(_) | ValueData::Generator(..) => true,
         }
     }
     pub fn is_function(&self) -> bool {
@@ -214,6 +242,24 @@ impl Value {
         }
     }
 
+    /// Read a diagnostic string without invoking accessors, proxies or
+    /// coercion hooks on a thrown value.
+    pub fn error_message(&self) -> Option<String> {
+        let ValueData::Object(object) = self.data() else {
+            return None;
+        };
+        let data = object.borrow();
+        let crate::object::PropertyDescriptor::Data { value, .. } =
+            data.properties.get("message")?
+        else {
+            return None;
+        };
+        let ValueData::String(message) = value.data() else {
+            return None;
+        };
+        Some(message.as_str().to_owned())
+    }
+
     /// Return the standard Error brand, or a legacy/user object's own string
     /// `.name`. Used by the runtime conformance runner to classify
     /// `negative: { type: <Name> }` expectations without requiring standard
@@ -227,13 +273,24 @@ impl Value {
         if b.class.ends_with("Error") {
             return Some(b.class.to_string());
         }
-        match b.properties.get("name")? {
-            crate::object::PropertyDescriptor::Data { value, .. } => match &value.data {
-                ValueData::String(s) => Some(s.as_str().to_string()),
-                _ => None,
-            },
-            _ => None,
+        use crate::object::PropertyDescriptor;
+        if let Some(PropertyDescriptor::Data { value, .. }) = b.properties.get("name") {
+            if let ValueData::String(name) = value.data() {
+                return Some(name.as_str().to_owned());
+            }
         }
+        // JavaScript error constructors such as the upstream Test262Error
+        // need not set a name on each instance. Inspect the prototype's
+        // data property only, without calling any user code.
+        let ValueData::Object(proto) = b.proto.as_ref()?.data() else {
+            return None;
+        };
+        let proto = proto.borrow();
+        let PropertyDescriptor::Data { value, .. } = proto.properties.get("constructor")? else {
+            return None;
+        };
+        let ctor = value.as_function()?;
+        ctor.name.ends_with("Error").then(|| ctor.name.clone())
     }
 }
 
@@ -283,6 +340,7 @@ pub mod register {
     pub const BOOLEAN: u8 = 2;
     pub const INTEGER: u8 = 3;
     pub const NUMBER: u8 = 4;
+    pub const FUNCTION: u8 = 9;
 }
 
 /// The concrete payload of a [`Value`].
@@ -313,7 +371,7 @@ pub enum ValueData {
     /// `as_immutable()` 逃逸读取 object 字段 —— 契约(阶段 4 起成立):
     /// `JsFunction.object` 仅在 `Value::function` 包装**之前**可能被改写
     /// (proxy / bind 路径),包装后该字段句柄冻结。
-    Function(Gc<JsFunction>),
+    Function(Gc<JsFunction>) = register::FUNCTION,
     /// A generator object: its suspended execution state. The ordinary
     /// object identity lives on `GeneratorState.object`(初始化时写入,
     /// 之后冻结),拥有属性与 `[[Prototype]]`,独立于可恢复帧。
@@ -415,7 +473,7 @@ pub struct JsFunction {
     pub class_field_keys: Rc<RefCell<Vec<Value>>>,
     /// Runtime private environments captured by this closure, keyed by the
     /// class constructor's bytecode id in this function's module.
-    pub private_brands: HashMap<u32, u64>,
+    pub private_brands: rustc_hash::FxHashMap<u32, u64>,
     /// `true` for `function*` — calling it produces a generator object.
     pub is_generator: bool,
     /// Realm intrinsic used by GetPrototypeFromConstructor when this generator
@@ -427,6 +485,8 @@ pub struct JsFunction {
     /// Callability and constructability are independent (arrows, methods,
     /// generators and most native functions are callable but not constructors).
     pub is_constructor: bool,
+    /// The Annex B [[IsHTMLDDA]] host marker. Wrappers do not inherit it.
+    pub is_html_dda: bool,
 }
 
 impl JsFunction {
@@ -511,10 +571,11 @@ impl JsFunction {
             reject_eval_arguments: false,
             instance_initializer: None,
             class_field_keys: Rc::new(RefCell::new(Vec::new())),
-            private_brands: HashMap::new(),
+            private_brands: Default::default(),
             is_generator: false,
             generator_default_proto: None,
             is_constructor: false,
+            is_html_dda: false,
         }
     }
 }
@@ -908,4 +969,9 @@ mod tests {
             }
         }
     }
+}
+
+pub(crate) fn clear_intern_tables() {
+    string::clear_intern_tables();
+    BIGINT_CONSTS.with(|values| values.borrow_mut().clear());
 }

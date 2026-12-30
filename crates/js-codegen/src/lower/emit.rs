@@ -23,6 +23,39 @@ const REMAINING: i32 = offset_of!(Scratch, remaining) as i32;
 const RESULT: i32 = offset_of!(Scratch, result) as i32;
 const PREDICATE: i32 = offset_of!(Scratch, predicate) as i32;
 
+/// Recognize r = receiver[.field], r+1 = r.method, [r+2 = local],
+/// CallMethod r. Branches into the sequence still get independent blocks.
+fn method_run(code: &[Instruction]) -> Option<(usize, u32)> {
+    use crate::abi::{LOCAL_ARG, THROUGH_FIELD};
+    use Opcode::*;
+    let base = code[0].a;
+    let mut pos = 1;
+    let mut flags = 0;
+    let first = code.get(pos)?;
+    if first.op != GetNamedProp || first.b != base {
+        return None;
+    }
+    if first.a == base {
+        flags |= THROUGH_FIELD;
+        pos += 1;
+    }
+    let get = code.get(pos)?;
+    if get.op != GetNamedProp || get.b != base || get.a != base.checked_add(1)? {
+        return None;
+    }
+    pos += 1;
+    let arg = code.get(pos)?;
+    let arity = if arg.op == LdaLocal && arg.a == base.checked_add(2)? {
+        flags |= LOCAL_ARG | (u32::from(arg.b) << 16);
+        pos += 1;
+        1
+    } else {
+        0
+    };
+    let call = code.get(pos)?;
+    (call.op == CallMethod && call.b == base && call.c == arity).then_some((pos + 1, flags))
+}
+
 fn dispatch_call(op: Opcode) -> bool {
     use Opcode::*;
     matches!(
@@ -57,6 +90,7 @@ fn allocates(op: Opcode) -> bool {
             | NewRegex
             | GetTemplateObject
             | NewArray
+            | AppendArrayLiteral
             | LdaFunction
             | GetIterator
             | IterNext
@@ -80,7 +114,10 @@ fn literal_runs(func: &BytecodeFunction) -> Vec<LiteralRun> {
     let code = &func.code;
     use Opcode::*;
     let mut runs = vec![LiteralRun::default(); code.len()];
-    if !code.iter().any(|i| allocates(i.op)) {
+    // Field initializers can be long even when the function never
+    // allocates an object. Keep small non-allocating bodies on the usual
+    // path, where individual constant loads can be lowered directly.
+    if code.len() < 64 && !code.iter().any(|i| allocates(i.op)) {
         return runs;
     }
     let mut target = vec![false; code.len() + 1];
@@ -101,6 +138,15 @@ fn literal_runs(func: &BytecodeFunction) -> Vec<LiteralRun> {
             if offset != 0 && target[pc + offset] {
                 break;
             }
+            // A segment already batches up to 64 values. Keep its poll
+            // boundary even when adjacent segments share the same target.
+            if ins.op == AppendArrayLiteral {
+                if offset == 0 {
+                    run.len = 1;
+                    run.allocations = 1;
+                }
+                break;
+            }
             match ins.op {
                 op if allocates(op) => run.allocations += 1,
                 LdaConst
@@ -109,6 +155,10 @@ fn literal_runs(func: &BytecodeFunction) -> Vec<LiteralRun> {
                 | LdaTrue
                 | LdaFalse
                 | Mov
+                | LdaThis
+                | DefinePrivate
+                | LoadClassFieldKey
+                | ArrayPush
                 | DefineDataProperty
                 | DefineObjectPropertyNamed => {}
                 _ => break,
@@ -140,7 +190,7 @@ pub(super) fn translate(
     index: usize,
     isa: &dyn TargetIsa,
     imports: &[super::Imported<'_>],
-    regions: Option<&mut Vec<crate::region::Region>>,
+    backend: super::Backend<'_>,
 ) -> Function {
     let ptr = isa.pointer_type();
     let signature = |params: &[cranelift_codegen::ir::Type]| {
@@ -164,6 +214,7 @@ pub(super) fn translate(
     let exit = b.create_block();
     b.append_block_param(exit, I32);
     let mut emitter = Emitter {
+        config: isa.frontend_config(),
         b,
         host,
         scratch,
@@ -205,8 +256,26 @@ pub(super) fn translate(
         }
         loops[pc] = pc >= first_header;
     }
-    let jit = regions.is_some();
-    let plans = region::plans(module, func, regions);
+    let mut plans = Vec::new();
+    let (jit, static_traces) = match backend {
+        super::Backend::Plain => (false, &[][..]),
+        #[cfg(feature = "jit")]
+        super::Backend::Jit(guards) => {
+            for (plan, guard) in js_bytecode::region::plans(module, func) {
+                plans.push(plan);
+                guards.push(guard);
+            }
+            (true, &[][..])
+        }
+        super::Backend::Linked(traces) => {
+            plans.extend(
+                js_bytecode::region::plans(module, func)
+                    .into_iter()
+                    .map(|(plan, _)| plan),
+            );
+            (false, traces)
+        }
+    };
     let inline_sites = inline::candidates(module, &func.code, &loops);
     let linked = inline::imports(module, func, imports, &loops, 8 - inline_sites.len());
     // A call continuation and an unwind target can be the same PC.
@@ -294,11 +363,11 @@ pub(super) fn translate(
             }
             // Larger or branching numeric loops get an adaptive second tier.
             // Preserve both established reduction paths and all original PCs.
-            if jit
+            if (jit || static_traces.contains(&pc))
                 && loops[pc]
                 && ins.op == Opcode::LdaLocal
                 && !plans.iter().any(|p| p.head == pc)
-                && crate::trace::candidate(&func.code, pc)
+                && crate::trace::exit_test(&func.code, pc).is_some()
             {
                 let next = emitter.b.create_block();
                 emitter.execute(Request::Trace, next);
@@ -306,7 +375,7 @@ pub(super) fn translate(
             }
             match ins.op {
                 Opcode::LdaLocal
-                    if loops[pc] && js_bytecode::fusion::local_branch(&func.code[pc..]) =>
+                    if loops[pc] && js_bytecode::fusion::local_test(&func.code[pc..], true) =>
                 {
                     if let Some(plan) = plans.iter().find(|p| p.head == pc) {
                         emitter.emit_region(module, plan);
@@ -338,8 +407,17 @@ pub(super) fn translate(
                     emitter.fused_request(kind, pc + 3);
                 }
                 Opcode::Call => {
-                    for &(_, index, steps) in inline_sites.iter().filter(|site| site.0 == pc) {
-                        emitter.inline_call(module, pc, index, steps, None);
+                    let mut sites = inline_sites.iter().filter(|site| site.0 == pc);
+                    if let Some(&(_, index, steps)) = sites.next() {
+                        let other = sites.next().map(|&(_, id, cost)| (id, cost));
+                        if let Some(second) = other.filter(|&(id, _)| (id | index) <= 0xff_ffff) {
+                            emitter.inline_call(module, pc, index, steps, None, Some(second));
+                        } else {
+                            emitter.inline_call(module, pc, index, steps, None, None);
+                            if let Some((id, cost)) = other {
+                                emitter.inline_call(module, pc, id, cost, None, None);
+                            }
+                        }
                     }
                     for &(site, target, steps) in &linked {
                         if pc == site {
@@ -349,12 +427,34 @@ pub(super) fn translate(
                                 target.index,
                                 steps,
                                 Some(target.slot),
+                                None,
                             );
                         }
                     }
                 }
                 Opcode::Jump => emitter.reduction(pc, ins.a as usize),
                 _ => {}
+            }
+            if jit && matches!(ins.op, Opcode::Call | Opcode::CallMethod | Opcode::New) {
+                // Cold calls go to the dispatcher without a host probe.
+                // Success continues at the next PC on this native stack.
+                let mask = emitter.b.ins().load(
+                    I32,
+                    MemFlags::new(),
+                    scratch,
+                    offset_of!(Scratch, hot_calls) as i32,
+                );
+                let hot = emitter
+                    .b
+                    .ins()
+                    .band_imm(mask, 1u32.rotate_left(pc as u32) as i32 as i64);
+                let probe = emitter.b.create_block();
+                let status = emitter.constant(Status::Call as u32);
+                emitter.b.ins().brif(hot, probe, &[], exit, &[status]);
+                emitter.b.switch_to_block(probe);
+                let next = emitter.block(pc + 1);
+                emitter.execute(Request::HotCall, next);
+                continue;
             }
             if matches!(ins.op, Opcode::NewObject | Opcode::NewArray) {
                 if let Some(len) = js_bytecode::fusion::projection(module, &func.code[pc..]) {
@@ -376,37 +476,47 @@ pub(super) fn translate(
                 emitter.b.ins().jump(next, &[]);
                 emitter.b.switch_to_block(slow);
                 emitter.emit(module, pc, *ins);
-            } else if jit
-                && matches!(
-                    ins.op,
-                    Opcode::LdaLocal | Opcode::LdaThis | Opcode::LdaUpvalue
-                )
-                && func
-                    .code
-                    .get(pc + 1)
-                    .is_some_and(|get| get.op == Opcode::GetNamedProp && get.b == ins.a)
+            } else if matches!(
+                ins.op,
+                Opcode::LdaLocal | Opcode::LdaThis | Opcode::LdaUpvalue
+            ) && func
+                .code
+                .get(pc + 1)
+                .is_some_and(|get| get.op == Opcode::GetNamedProp && get.b == ins.a)
                 && !(loops[pc + 1]
                     && (js_bytecode::fusion::field_update(&func.code[pc + 1..])
                         || js_bytecode::fusion::element_add(&func.code[pc + 1..])))
             {
                 // Keep the property PC available for independent entries and
                 // for exceptions raised by the lookup itself.
-                let local = emitter.constant(u32::from(ins.op == Opcode::LdaLocal));
+                let kind = match ins.op {
+                    Opcode::LdaThis => 0,
+                    Opcode::LdaLocal => 1,
+                    _ => 2,
+                };
                 let pair = u32::from(ins.a) | (u32::from(ins.b) << 16);
-                let status = emitter.call_packed(Request::LoadNamed, pair, local);
-                let next = emitter.block(pc + 2);
+                let (request, len, flags) = match method_run(&func.code[pc..]) {
+                    Some((len, flags)) => (Request::Method, len, flags),
+                    None => (Request::LoadNamed, 2, u32::from(func.code[pc + 1].a) << 16),
+                };
+                let local = emitter.constant(kind | flags);
+                let status = emitter.call_packed(request, pair, local);
+                let next = emitter.block(pc + len);
                 emitter.check(status, next);
-            } else if ins.op == Opcode::LdaLocal
-                && func
-                    .code
-                    .get(pc + 1)
-                    .is_some_and(|i| i.op == Opcode::LdaLocal)
-            {
-                // Other incoming edges still get their own block at pc + 1.
-                let pack = |i: Instruction| u32::from(i.a) | (u32::from(i.b) << 16);
-                let second = emitter.constant(pack(func.code[pc + 1]));
-                let status = emitter.call_packed(Request::LoadPair, pack(*ins), second);
-                let next = emitter.block(pc + 2);
+            } else if matches!(
+                ins.op,
+                Opcode::GetProp | Opcode::SetProp | Opcode::SetPropStrict
+            ) {
+                let store = ins.op != Opcode::GetProp;
+                let (base, index, reg) = if store {
+                    (ins.a, ins.b, ins.c)
+                } else {
+                    (ins.b, ins.c, ins.a)
+                };
+                let regs = u32::from(base) | (u32::from(index) << 16);
+                let operand = emitter.constant(u32::from(reg) | (u32::from(store) << 16));
+                let status = emitter.call_packed(Request::Indexed, regs, operand);
+                let next = emitter.block(pc + 1);
                 emitter.check(status, next);
             } else if run.len != 0 {
                 let next = emitter.block(pc + usize::from(run.len));
@@ -431,6 +541,7 @@ pub(super) fn translate(
 }
 
 struct Emitter<'a> {
+    config: cranelift_codegen::isa::TargetFrontendConfig,
     b: FunctionBuilder<'a>,
     host: Value,
     scratch: Value,
@@ -536,16 +647,7 @@ impl Emitter<'_> {
             Nop => {
                 self.b.ins().jump(next, &[]);
             }
-            LdaLocal | StaLocal => {
-                let request = if ins.op == LdaLocal {
-                    Request::LoadLocal
-                } else {
-                    Request::StoreLocal
-                };
-                let source = self.constant(ins.b.into());
-                let status = self.call(request, ins.a, source);
-                self.check(status, next);
-            }
+            LdaLocal | StaLocal | InitLocal => self.local(ins, next),
             LdaConst => {
                 if let Some(n) = number(module.constants.get(ins.b)) {
                     self.load_constant(ins.a, n, next);
@@ -555,7 +657,9 @@ impl Emitter<'_> {
             }
             LdaTrue | LdaFalse | LdaUndefined | LdaNull => self.literal(ins, next),
             JumpIfTrue | JumpIfFalse | JumpIfNullish => self.branch(ins, next),
-            Mov | ToNumeric | Pos => self.copy_number(ins, next),
+            Not => self.logical_not(ins, next),
+            Mov => self.move_value(ins, next),
+            ToNumeric | Pos => self.copy_number(ins, next),
             BitAnd | BitOr | BitXor | BitNot | Shl | Shr | Ushr => self.bitwise(ins, next),
             op if support(op) == Support::Cached => self.execute(Request::Property, next),
             op if support(op) == Support::Runtime => self.execute(Request::Execute, next),

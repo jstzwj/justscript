@@ -11,13 +11,15 @@
 //! rejected — pure correctness bugs) from **false rejects** (gaps + bugs in
 //! constructs we don't yet support).
 
+#[cfg(all(feature = "aot", target_os = "linux"))]
+mod aot;
 pub mod frontmatter;
 pub mod runner;
 
 pub use frontmatter::{FrontMatter, NegativePhase};
 pub use runner::{
     classify_runtime, execute_test_file, execute_test_source, is_preamble_include, run,
-    run_runtime, run_runtime_with_jobs, run_runtime_with_mode, Expect, JitCounts, Outcome,
+    run_runtime, run_runtime_with_jobs, run_runtime_with_mode, AotCounts, Expect, JitCounts, NativeCounts, Outcome,
     RuntimeExpect, RuntimeMode, RuntimeOutcome, RuntimeResult, RuntimeStats, Stats, TestResult,
     Variant,
 };

@@ -71,36 +71,17 @@ pub fn from_async_await(
         let mut st = state.borrow_mut();
         st.step = step;
     }
-    let promise_ctor = interp
-        .promise_constructor()
-        .ok_or_else(|| InterpError::Internal("%Promise% not wired".into()))?;
-    // PromiseResolve(%Promise%, value): Get(%Promise%, "resolve") then Call.
-    let resolve = interp.get_property_value(
-        module,
-        &promise_ctor,
-        &Value::string("resolve"),
-        &promise_ctor,
-    )?;
-    let awaited = interp.call_value(module, resolve, vec![value], promise_ctor.clone())?;
-    let then = interp.get_property_value(
-        module,
-        &awaited,
-        &Value::string("then"),
-        &awaited,
-    )?;
-    if !interp.is_callable_value(&then)? {
-        return Err(InterpError::Throw(type_error_value(
-            "awaited value then is not callable",
-        )));
-    }
+    let awaited = match promise_resolved(interp, module, value) {
+        Ok(promise) => promise,
+        Err(InterpError::Throw(reason)) => {
+            from_async_fail(interp, module, &state.borrow(), reason, step == FROM_ASYNC_STEP_MAPPED);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let on_fulfilled = make_from_async_element(interp, state, false);
     let on_rejected = make_from_async_element(interp, state, true);
-    interp.call_value(
-        module,
-        then,
-        vec![on_fulfilled, on_rejected],
-        awaited,
-    )?;
+    perform_promise_then_internal(interp, &awaited, vec![on_fulfilled, on_rejected])?;
     Ok(())
 }
 
@@ -236,14 +217,9 @@ pub fn from_async_resume(
         .ok_or_else(|| InterpError::Internal("Array.fromAsync resume lost its state".into()))?;
     let state = element.state;
     if rejected {
-        // Await rejection: IfAbruptCloseAsyncIterator → close in iterator
-        // mode, then reject.
-        from_async_fail_with(
-            interp,
-            module,
-            &state,
-            args.into_iter().next().unwrap_or_else(Value::undefined),
-        );
+        let st = state.borrow();
+        from_async_fail(interp, module, &st, args.into_iter().next().unwrap_or_default(),
+            st.step == FROM_ASYNC_STEP_MAPPED);
         return Ok(NativeResult::Value(Value::undefined()));
     }
     let value = args.into_iter().next().unwrap_or_else(Value::undefined);
@@ -287,20 +263,9 @@ pub fn from_async_resume(
                     }
                     Err(error) => return Err(error),
                 };
-            // §23.1.2.2.1.1 step 6.p: a SYNC-iterable's value is awaited even
-            // without a mapper (the async-from-sync continuation contract —
-            // awaits-once counts exactly one `then` call); a NATIVE async
-            // iterator's value is already settled and is defined verbatim
-            // (async-iterable-input-does-not-await-input).
-            let (mapping, native_async) = {
-                let st = state.borrow();
-                (st.mapping, st.native_async)
-            };
-            if !native_async && !mapping {
-                from_async_await(interp, module, &state, next_value, FROM_ASYNC_STEP_MAPPED)
-            } else {
-                from_async_map_or_define(interp, module, &state, next_value)
-            }
+            // The async-from-sync wrapper unwraps each input before the
+            // mapper. A user-defined async iterator delivers its value verbatim.
+            from_async_map_or_define(interp, module, &state, next_value)
         }
         FROM_ASYNC_STEP_ARRAY_VALUE => {
             // Awaited array-like kValue: map-or-define directly.
@@ -415,7 +380,6 @@ pub fn array_from_async(
     let state = Rc::new(std::cell::RefCell::new(
         js_runtime::object::FromAsyncState {
             async_iter: false,
-            native_async: false,
             iterator: Value::undefined(),
             next_method: Value::undefined(),
             items: async_items.clone(),
@@ -447,55 +411,42 @@ pub fn array_from_async(
         bail!(type_error_value("Array.fromAsync mapfn is not callable"));
     }
     let is_constructor = c.as_function().is_some_and(|function| function.is_constructor);
-    // Method 1: @@asyncIterator. Method 2: @@iterator (the engine's
-    // GetIteratorRecord wraps a sync iterator as async-from-sync when asked
-    // for an async record). Method 3: fall through to the array-like path.
-    let mut iterator_record: Option<Value> = None;
-    let async_method = match interp.get_property_value(
+    // A nullish method falls through to the next protocol, while a
+    // non-callable method rejects. Perform each GetMethod at most once.
+    let async_method = match interp.get_optional_method(
         module,
         &async_items,
-        &Value::symbol(js_runtime::value::JsSymbol::async_iterator()),
-        &async_items,
+        Value::symbol(js_runtime::value::JsSymbol::async_iterator()),
     ) {
         Ok(method) => method,
         Err(InterpError::Throw(reason)) => bail!(reason),
         Err(error) => return Err(error),
     };
-    // GetMethod semantics: a NULLISH method (null OR undefined) counts as
-    // absent — `items[Symbol.iterator] = null` still falls through to the
-    // array-like path (asyncitems-iterator-null).
-    if async_method.is_nullish() {
-        let sync_method = match interp.get_property_value(
+    let native_async = async_method.is_some();
+    let method = if native_async {
+        async_method
+    } else {
+        match interp.get_optional_method(
             module,
             &async_items,
-            &Value::symbol(js_runtime::value::JsSymbol::iterator()),
-            &async_items,
+            Value::symbol(js_runtime::value::JsSymbol::iterator()),
         ) {
             Ok(method) => method,
             Err(InterpError::Throw(reason)) => bail!(reason),
             Err(error) => return Err(error),
-        };
-        if !sync_method.is_nullish() {
-            iterator_record = Some(match interp.get_iterator_record(
-                module,
-                async_items.clone(),
-                false,
-            ) {
-                Ok(record) => crate::interp::iterator_record_value(record),
-                Err(InterpError::Throw(reason)) => bail!(reason),
-                Err(error) => return Err(error),
-            });
         }
-    } else {
-        iterator_record = Some(
-            match interp.get_iterator_record(module, async_items.clone(), true) {
-                Ok(record) => crate::interp::iterator_record_value(record),
-                Err(InterpError::Throw(reason)) => bail!(reason),
-                Err(error) => return Err(error),
-            },
-        );
-    }
-    if let Some(record) = iterator_record {
+    };
+    if let Some(method) = method {
+        let record = match interp.iterator_from_method(module, async_items, method, !native_async) {
+            Ok(record) => record,
+            Err(InterpError::Throw(reason)) => bail!(reason),
+            Err(error) => return Err(error),
+        };
+        let record = if native_async {
+            record
+        } else {
+            interp.wrap_async_from_sync(module, record)?
+        };
         // Iterator paths: Construct(C) with no arguments (or ArrayCreate(0)).
         let a = if is_constructor {
             match interp.construct_value(module, c.clone(), Vec::new(), c.clone()) {
@@ -506,20 +457,13 @@ pub fn array_from_async(
         } else {
             array_create_with_length(interp, 0)?
         };
-        let (iterator, next_method) = match interp.iter_record_snapshot(&record) {
-            Ok(snapshot) => (snapshot.iterator, snapshot.next_method),
-            Err(InterpError::Throw(reason)) => bail!(reason),
-            Err(error) => return Err(error),
-        };
-        // @@asyncIterator: native async — its values are settled verbatim;
-        // a @@iterator record awaits each value (async-from-sync contract).
-        let native_async = !async_method.is_nullish();
+        // Async iterators yield settled values. Sync iterators also await
+        // each value as required by the async-from-sync protocol.
         {
             let mut st = state.borrow_mut();
             st.async_iter = true;
-            st.native_async = native_async;
-            st.iterator = iterator;
-            st.next_method = next_method;
+            st.iterator = record.iterator;
+            st.next_method = record.next_method;
             st.a = a;
         }
     } else {

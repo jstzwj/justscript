@@ -209,28 +209,46 @@ fn freeze_active_page() {
 /// (Splay 画像 `clear_page_erms` 6.2%)。正确性:重用页的旧对象尸体
 /// (含 DEAD 墓碑 header)无害 —— bump 分配顺序覆盖,`for_each` 只走
 /// `[base, used)` 且 DEAD 槽本来就跳过;析构在页释放前已完成。
+struct PagePool(Vec<NonNull<u8>>);
+
+impl Drop for PagePool {
+    fn drop(&mut self) {
+        // TLS teardown drops the vector but cannot reclaim allocations
+        // represented only by NonNull handles. Every cached page is empty.
+        for page in self.0.drain(..) {
+            release_page(page);
+        }
+    }
+}
+
 thread_local! {
-    static PAGE_POOL: RefCell<Vec<NonNull<u8>>> = const { RefCell::new(Vec::new()) };
+    static PAGE_POOL: RefCell<PagePool> = const { RefCell::new(PagePool(Vec::new())) };
 }
 const PAGE_POOL_CAP: usize = 32;
 
 fn page_from_pool() -> Option<usize> {
-    PAGE_POOL.with(|pool| pool.borrow_mut().pop()).map(|p| p.as_ptr() as usize)
+    PAGE_POOL.with(|pool| pool.borrow_mut().0.pop()).map(|p| p.as_ptr() as usize)
+}
+
+fn release_page(base: NonNull<u8>) {
+    // SAFETY: only full-size pages allocated with this layout enter the pool.
+    // Transferring a page to the active heap removes it from the pool.
+    unsafe {
+        std::alloc::dealloc(
+            base.as_ptr(),
+            Layout::from_size_align(PAGE_SIZE, GC_ALIGN).unwrap(),
+        );
+    }
 }
 
 fn page_to_pool(base: NonNull<u8>) {
     PAGE_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
-        if pool.len() < PAGE_POOL_CAP {
-            pool.push(base);
+        if pool.0.len() < PAGE_POOL_CAP {
+            pool.0.push(base);
         } else {
             drop(pool);
-            unsafe {
-                std::alloc::dealloc(
-                    base.as_ptr(),
-                    Layout::from_size_align(PAGE_SIZE, GC_ALIGN).unwrap(),
-                );
-            }
+            release_page(base);
         }
     });
 }
@@ -444,14 +462,46 @@ pub fn take_minor_request() -> bool {
 /// `mark_value` 区分标记来源:1 = 精确根(强可达),3 = 仅栈扫描保留。
 /// `minor` 模式下 old 对象仅当 dirty(remembered)时被穿透,其余跳过
 /// —— 老年代不参与 young 的可达性闭包。
+// A key can be shared by any number of weak maps. Store a linked list
+// per key in a single arena to avoid allocating a Vec per entry. Neither
+// an unmarked key nor its waiting values are GC roots.
+#[derive(Default)]
+struct Ephemerons {
+    heads: rustc_hash::FxHashMap<NonNull<GcHeader>, usize>,
+    waiting: Vec<(crate::value::Value, Option<usize>)>,
+}
+
 struct MarkingVisitor<'a> {
     queue: &'a mut Vec<NonNull<GcHeader>>,
     mark_value: u8,
     minor: bool,
     stats: Option<&'a mut MarkStats>,
+    pending: Option<&'a mut Ephemerons>,
 }
 
 impl Visitor for MarkingVisitor<'_> {
+    fn visit_ephemeron(&mut self, key: &crate::value::Value, value: &crate::value::Value) {
+        // Minor collections retain old objects and may find young keys in
+        // the later conservative scan. Preserve values across both phases.
+        // Symbols are non-GC identities in this runtime.
+        if !self.minor {
+            if let Some(header) = weak_target_header(key) {
+                if !unsafe { header.as_ref() }.is_strongly_marked() {
+                    // Major weak cleanup discards even stack-only keys.
+                    if self.mark_value == 3 {
+                        return;
+                    }
+                    if let Some(pending) = self.pending.as_deref_mut() {
+                        let previous = pending.heads.insert(header, pending.waiting.len());
+                        pending.waiting.push((value.clone(), previous));
+                        return;
+                    }
+                }
+            }
+        }
+        self.visit_value(value);
+    }
+
     fn visit_gc(&mut self, header: NonNull<GcHeader>) {
         let h = unsafe { header.as_ref() };
         if self.minor && h.is_old() && !h.is_dirty() {
@@ -479,15 +529,30 @@ fn drain_mark_queue_stats(
     minor: bool,
     mut stats: Option<&mut MarkStats>,
 ) {
+    let mut pending = Ephemerons::default();
     while let Some(h) = queue.pop() {
-        unsafe {
-            h.as_ref().trace(&mut MarkingVisitor {
-                queue,
-                mark_value,
-                minor,
-                stats: stats.as_deref_mut(),
-            })
+        // Marking a value can in turn make another key reachable. Process
+        // the resulting graph on the existing worklist without recursion
+        // or repeated scans of every map.
+        let mut wake = if pending.heads.is_empty() {
+            None
+        } else {
+            pending.heads.remove(&h)
         };
+        let mut visitor = MarkingVisitor {
+            queue,
+            mark_value,
+            minor,
+            stats: stats.as_deref_mut(),
+            pending: None,
+        };
+        while let Some(index) = wake {
+            let (value, previous) = &pending.waiting[index];
+            visitor.visit_value(value);
+            wake = *previous;
+        }
+        visitor.pending = Some(&mut pending);
+        unsafe { h.as_ref().trace(&mut visitor) };
     }
 }
 
@@ -597,7 +662,13 @@ fn visit_precise_roots_stats(
     minor: bool,
     mut stats: Option<&mut MarkStats>,
 ) {
-    let mut visitor = MarkingVisitor { queue, mark_value: 1, minor, stats: stats.as_deref_mut() };
+    let mut visitor = MarkingVisitor {
+        queue,
+        mark_value: 1,
+        minor,
+        stats: stats.as_deref_mut(),
+        pending: None,
+    };
     crate::gc::root::trace_host_roots(&mut visitor);
     crate::gc::root::with_roots(|roots| {
         for v in roots {
@@ -653,6 +724,9 @@ pub struct GcHeap {
     /// (`RawVec::grow_one`,2026-08-22 profile)。queue 与 stack_queue
     /// 串行使用,共用一槽。
     pub(crate) mark_scratch: Vec<NonNull<GcHeader>>,
+    // A host root tracer may unwind. In that case the next collection
+    // must discard partial marks and trace even clean old objects.
+    marking: bool,
     /// Phase 3 画像:最近一轮 minor/major 的画像与累计 GC 暂停。
     pub(crate) last_minor: Option<GcPassStats>,
     pub(crate) last_major: Option<GcPassStats>,
@@ -693,6 +767,7 @@ impl GcHeap {
             total_gc_time: std::time::Duration::ZERO,
             page_promoted_count: 0,
             mark_scratch: Vec::new(),
+            marking: false,
         }
     }
 
@@ -761,6 +836,10 @@ impl GcHeap {
 
     /// 年轻代回收:只标 young(remembered old 穿透),页结算 + 晋升。
     pub fn collect_minor(&mut self) {
+        if self.marking {
+            return self.collect_major();
+        }
+        self.marking = true;
         let started = std::time::Instant::now();
         let mut phase_clear = std::time::Duration::ZERO;
         let mut phase_mark = std::time::Duration::ZERO;
@@ -797,6 +876,7 @@ impl GcHeap {
                     mark_value: 1,
                     minor: true,
                     stats: Some(&mut stats),
+                    pending: None,
                 };
                 v.visit_gc(hdr);
             }
@@ -811,6 +891,7 @@ impl GcHeap {
                 mark_value: 3,
                 minor: true,
                 stats: None,
+                pending: None,
             };
             conservative_stack_scan(self, &mut visitor, true);
         }
@@ -869,6 +950,7 @@ impl GcHeap {
             }
             *r.borrow_mut() = keep;
         });
+        self.marking = false;
         phase_settle = t.elapsed();
         // 6. 统计:trace 输出(对标 V8 --trace-gc)+ 轮次统计入账。
         let elapsed = started.elapsed();
@@ -1038,21 +1120,34 @@ impl GcHeap {
         let allocated = self.allocated_since_minor;
         let remembered_len = REMEMBERED.with(|r| r.borrow().len());
         freeze_active_page();
-        // 0. major 全堆扫描,无需 remembered set —— 先消费掉并复位 dirty,
-        // 防止 sweep 释放对象后对悬垂指针 clear_dirty。
+        // Every completed sweep leaves its survivors white. Minor GC only
+        // marks old objects in the remembered set, which is reset during
+        // settlement. Fresh slots start white and tombstones stay dead.
+        // Reset dirty flags before any old pointer can be swept.
+        let t = std::time::Instant::now();
         REMEMBERED.with(|r| {
             for hdr in r.borrow().iter() {
                 unsafe { hdr.as_ref() }.clear_dirty();
             }
             r.borrow_mut().clear();
         });
-        // 1. clear:全堆复位白。
-        let t = std::time::Instant::now();
-        for p in self.pages.iter().chain(self.old_pages.iter()) {
-            p.for_each(|h| h.mark_white());
+        if std::mem::replace(&mut self.marking, true) {
+            // The previous visitor unwound before the sweep reset its marks.
+            for page in self.pages.iter().chain(self.old_pages.iter()) {
+                page.for_each(GcHeader::mark_white);
+            }
+            for header in &self.old_allocations {
+                unsafe { header.as_ref() }.mark_white();
+            }
         }
-        for h in &self.old_allocations {
-            unsafe { h.as_ref() }.mark_white();
+        #[cfg(debug_assertions)]
+        {
+            for page in self.pages.iter().chain(self.old_pages.iter()) {
+                page.for_each(|h| debug_assert!(!h.is_marked(), "stale page mark"));
+            }
+            for header in &self.old_allocations {
+                debug_assert!(!unsafe { header.as_ref() }.is_marked(), "stale old mark");
+            }
         }
         let phase_clear = t.elapsed();
         // 2. mark(两遍):精确根标 1 → 栈扫描标 STACK_ONLY(3)。
@@ -1070,6 +1165,7 @@ impl GcHeap {
                 mark_value: 3,
                 minor: false,
                 stats: None,
+                pending: None,
             };
             conservative_stack_scan(self, &mut visitor, false);
         }
@@ -1209,6 +1305,7 @@ impl GcHeap {
             .max(DEFAULT_MAJOR_THRESHOLD);
         // 6. 统计入账 + trace。
         let elapsed = started.elapsed();
+        self.marking = false;
         self.last_major = Some(GcPassStats {
             kind: GcKind::Major,
             pause: elapsed,
@@ -1432,6 +1529,19 @@ thread_local! {
     static HEAP: RefCell<GcHeap> = RefCell::new(GcHeap::new());
 }
 
+/// Check whether an outermost poll could do work without consuming any
+/// request. A callback-free loop which does not allocate GC objects may
+/// skip empty polls only. All state checked here is local to this thread.
+pub fn poll_pending() -> bool {
+    GC_REQUESTED.with(StdCell::get)
+        || MINOR_REQUESTED.with(StdCell::get)
+        || pending_finalization_count() != 0
+        || HEAP.with(|heap| {
+            let h = heap.borrow();
+            h.nursery_allocated() >= NURSERY_LIMIT || h.old_bytes >= h.major_threshold
+        })
+}
+
 /// 安全点 GC 检查:仅在**最外层**字节码 dispatch 的 opcode 边界调用
 /// (上一个 opcode 已完成、下一个未开始 —— 任何 native 持值链都已返回,
 /// Interpreter 的 frames/persistent/realm 是完备的精确根)。
@@ -1470,6 +1580,15 @@ pub fn collect_between_runs(force: bool) {
             heap.collect_major();
         }
     });
+}
+
+/// Release process-independent interning and shape caches when a dedicated
+/// worker has dropped its engine and is about to exit. The thread-local
+/// tracers remain installed until TLS teardown.
+pub fn collect_worker_heap() {
+    crate::value::clear_intern_tables();
+    crate::object::shape::clear_root();
+    collect_between_runs(true);
 }
 
 fn collect_major_now() {

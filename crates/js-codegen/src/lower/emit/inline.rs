@@ -3,7 +3,7 @@
 //! and its warmed cache entry every time, including after argument effects.
 use super::*;
 use js_bytecode::fusion::{numeric_leaf, LEAF_REGISTERS};
-use js_runtime::value::ValueData;
+use js_bytecode::region::target_index;
 
 /// A direct load, possibly forwarded through a local, can be the join of
 /// two simple conditional arms. This only suggests which bodies to emit.
@@ -37,25 +37,6 @@ fn producers(code: &[Instruction], pc: usize) -> Option<[Option<Instruction>; 2]
         _ => None,
     };
     Some([Some(load), other])
-}
-
-pub(super) fn target_index(module: &BytecodeModule, load: Instruction) -> Option<u32> {
-    match load.op {
-        Opcode::LdaFunction => Some(u32::from(load.b)),
-        Opcode::GetGlobal | Opcode::GetGlobalObject => {
-            let ValueData::String(name) = module.constants.get(load.b).data() else {
-                return None;
-            };
-            module
-                .global_declarations
-                .functions
-                .iter()
-                .rev()
-                .find(|(n, _)| n == name.as_str())
-                .map(|(_, id)| *id)
-        }
-        _ => None,
-    }
 }
 
 pub(super) fn candidates(
@@ -168,6 +149,7 @@ impl Emitter<'_> {
         index: u32,
         steps: u8,
         imported: Option<u32>,
+        second: Option<(u32, u8)>,
     ) {
         let call = self.code[pc];
         let miss = self.b.create_block();
@@ -177,7 +159,10 @@ impl Emitter<'_> {
             args.push(self.read_number(base, call.b + 1 + offset, miss));
         }
         let cost = self.constant(u32::from(steps));
-        let status = if let Some(slot) = imported {
+        let status = if let Some((id, len)) = second {
+            let arm = self.constant(id << 8 | u32::from(len));
+            self.call_packed(Request::InlinePair, index << 8 | u32::from(steps), arm)
+        } else if let Some(slot) = imported {
             self.call_packed(Request::InlineImport, slot, cost)
         } else {
             self.call_packed(Request::InlineCall, index, cost)
@@ -195,10 +180,36 @@ impl Emitter<'_> {
 
         // Only scalar SSA values cross the guard. numeric_leaf verifies
         // every read, including aliases. The helper may move the caller.
-        let value = self.numeric_leaf(module, index, steps, &args);
-        let base = self.registers();
         let next = self.block(pc + 1);
-        self.write_number(base, call.a, value, next);
+        let done = if second.is_some() {
+            self.b.create_block()
+        } else {
+            next
+        };
+        let base = self.registers();
+        let poll = second.map(|(id, len)| {
+            let flags = self
+                .b
+                .ins()
+                .load(I32, MemFlags::new(), self.scratch, PREDICATE);
+            let test = self.b.ins().band_imm(flags, 1);
+            let poll = self.b.ins().band_imm(flags, 2);
+            let first = self.b.create_block();
+            let other = self.b.create_block();
+            self.b.ins().brif(test, other, &[], first, &[]);
+            self.b.switch_to_block(other);
+            let value = self.numeric_leaf(module, id, len, &args);
+            self.write_number(base, call.a, value, done);
+            self.b.switch_to_block(first);
+            poll
+        });
+        let value = self.numeric_leaf(module, index, steps, &args);
+        self.write_number(base, call.a, value, done);
+        if let Some(poll) = poll {
+            self.b.switch_to_block(done);
+            let status = self.constant(Status::Poll as u32);
+            self.b.ins().brif(poll, self.exit, &[status], next, &[]);
+        }
         self.b.switch_to_block(miss);
     }
 

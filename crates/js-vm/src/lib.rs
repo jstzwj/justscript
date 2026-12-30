@@ -4,6 +4,7 @@
 //! frames, built-ins, generators and Promise jobs. It is the current execution
 //! backend and the semantic reference for future native compilation.
 
+pub mod agent;
 pub mod builtins;
 pub mod dispose;
 pub mod error;
@@ -16,9 +17,13 @@ pub use jit::{JitFallback, JitStats};
 #[cfg(any(feature = "jit", feature = "aot"))]
 mod call_ic;
 #[cfg(any(feature = "jit", feature = "aot"))]
+mod sites;
+#[cfg(any(feature = "jit", feature = "aot"))]
 pub use call_ic::{CallIcStats, OptimizationStats};
 #[cfg(any(feature = "jit", feature = "aot"))]
 mod property_ic;
+mod prototype;
+mod trace;
 #[cfg(any(feature = "jit", feature = "aot"))]
 pub use property_ic::PropertyIcStats;
 #[cfg(feature = "aot")]

@@ -159,8 +159,12 @@ for (var name of ['caller', 'arguments']) {
   var descriptor = Object.getOwnPropertyDescriptor(Function.prototype, name);
   assert.sameValue(descriptor.get, descriptor.set);
   assert.sameValue(descriptor.enumerable, false);
-  assert.sameValue(descriptor.configurable, false);
+  assert.sameValue(descriptor.configurable, true);
   assert.throws(TypeError, () => Function.prototype[name]);
+  assert.throws(TypeError, () => { Function.prototype[name] = 1; });
+  assert.sameValue(Reflect.deleteProperty(Function.prototype, name), true);
+  assert.sameValue(Object.hasOwn(Function.prototype, name), false);
+  Object.defineProperty(Function.prototype, name, descriptor);
 }
 "#,
     ));
@@ -182,6 +186,28 @@ assert.sameValue(fn(3), 45);
 var DynamicConstructor = new Function('this.value = 7');
 assert.sameValue((new DynamicConstructor()).value, 7);
 assert.throws(SyntaxError, () => Function('a = 1', 'a', 'return a'));
+"#,
+    ));
+}
+
+#[test]
+fn dynamic_function_display_name_is_not_a_binding_and_sources_cannot_cross_boundaries() {
+    assert!(sync_pass(
+        r#"
+var fn = Function("return () => { eval(''); return typeof anonymous }");
+assert.sameValue(fn.name, "anonymous");
+assert.sameValue(fn()(), "undefined");
+globalThis.anonymous = 42;
+assert.sameValue(Function("return anonymous")(), 42);
+assert.sameValue(Function("anonymous", "return anonymous")(37), 37);
+assert.sameValue(Function("π", "return π")(23), 23);
+assert.sameValue(Function("return '\uD800'")().charCodeAt(0), 0xD800);
+for (let C of [Function, (function*(){}).constructor,
+               (async function(){}).constructor, (async function*(){}).constructor]) {
+    assert.throws(SyntaxError, () => C("/*", "*/) {"));
+    assert.throws(SyntaxError, () => C("x = function (", "}) {"));
+    assert.throws(SyntaxError, () => C("} ; function other() {"));
+}
 "#,
     ));
 }

@@ -506,9 +506,9 @@ impl<'a> Lexer<'a> {
     /// after an opening backtick, or just after a substitution's closing `}`).
     /// Stops at a closing backtick (→ `tail` true) or at `${` (→ pushes a
     /// substitution frame, `tail` false). Returns `(raw, cooked, tail)`.
-    fn scan_template_chunk(&mut self) -> Option<(String, Option<String>, bool)> {
-        let mut raw = String::new();
-        let mut cooked = String::new();
+    fn scan_template_chunk(&mut self) -> Option<(js_syntax::Utf16String, Option<js_syntax::Utf16String>, bool)> {
+        let mut raw = Vec::new();
+        let mut cooked = Vec::new();
         let mut cooked_ok = true;
         loop {
             if self.cursor.is_eof() {
@@ -517,16 +517,24 @@ impl<'a> Lexer<'a> {
             let c = self.cursor.first();
             if c == '`' {
                 self.cursor.bump();
-                return Some((raw, if cooked_ok { Some(cooked) } else { None }, true));
+                return Some((
+                    js_syntax::Utf16String::from_code_units(raw),
+                    cooked_ok.then(|| js_syntax::Utf16String::from_code_units(cooked)),
+                    true,
+                ));
             }
             if c == '$' && self.cursor.second() == '{' {
                 self.cursor.bump();
                 self.cursor.bump();
                 self.tmpl_stack.push(0);
-                return Some((raw, if cooked_ok { Some(cooked) } else { None }, false));
+                return Some((
+                    js_syntax::Utf16String::from_code_units(raw),
+                    cooked_ok.then(|| js_syntax::Utf16String::from_code_units(cooked)),
+                    false,
+                ));
             }
             if c == '\\' {
-                raw.push('\\');
+                raw.push('\\' as u16);
                 self.cursor.bump();
                 let e = self.cursor.first();
                 if self.cursor.is_eof() {
@@ -536,20 +544,25 @@ impl<'a> Lexer<'a> {
                 // cooked Template Values. The leading backslash remains part
                 // of TRV for a LineContinuation; only its terminator spelling
                 // is normalized.
-                raw.push(if e == '\r' { '\n' } else { e });
+                let escaped_at = raw.len();
+                if e == '\r' {
+                    raw.push(b'\n' as u16);
+                } else {
+                    raw.extend(self.current_utf16());
+                }
                 self.cursor.bump();
                 match e {
-                    'n' => cooked.push('\n'),
-                    't' => cooked.push('\t'),
-                    'r' => cooked.push('\r'),
-                    'b' => cooked.push('\u{0008}'),
-                    'f' => cooked.push('\u{000C}'),
-                    'v' => cooked.push('\u{000B}'),
+                    'n' => cooked.push('\n' as u16),
+                    't' => cooked.push('\t' as u16),
+                    'r' => cooked.push('\r' as u16),
+                    'b' => cooked.push('\u{0008}' as u16),
+                    'f' => cooked.push('\u{000C}' as u16),
+                    'v' => cooked.push('\u{000B}' as u16),
                     '0' => {
                         if self.cursor.first().is_ascii_digit() {
                             cooked_ok = false;
                         } else {
-                            cooked.push('\0');
+                            cooked.push('\0' as u16);
                         }
                     }
                     '1'..='9' => cooked_ok = false,
@@ -562,24 +575,24 @@ impl<'a> Lexer<'a> {
                                 valid = false;
                                 break;
                             };
-                            raw.push(character);
+                            raw.push(character as u16);
                             self.cursor.bump();
                             value = value * 16 + digit;
                         }
                         if valid {
-                            cooked.push(char::from_u32(value).unwrap());
+                            cooked.push(value as u16);
                         } else {
                             cooked_ok = false;
                         }
                     }
                     'u' => {
                         let value = if self.cursor.first() == '{' {
-                            raw.push('{');
+                            raw.push('{' as u16);
                             self.cursor.bump();
                             let mut value = 0u32;
                             let mut count = 0;
                             while let Some(digit) = self.cursor.first().to_digit(16) {
-                                raw.push(self.cursor.first());
+                                raw.push(self.cursor.first() as u16);
                                 self.cursor.bump();
                                 value = value
                                     .checked_mul(16)
@@ -588,7 +601,7 @@ impl<'a> Lexer<'a> {
                                 count += 1;
                             }
                             if self.cursor.first() == '}' {
-                                raw.push('}');
+                                raw.push('}' as u16);
                                 self.cursor.bump();
                                 (count > 0 && value <= 0x10ffff).then_some(value)
                             } else {
@@ -603,41 +616,52 @@ impl<'a> Lexer<'a> {
                                     valid = false;
                                     break;
                                 };
-                                raw.push(character);
+                                raw.push(character as u16);
                                 self.cursor.bump();
                                 value = value * 16 + digit;
                             }
                             valid.then_some(value)
                         };
                         if let Some(value) = value {
-                            cooked.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+                            if value <= u16::MAX as u32 {
+                                cooked.push(value as u16);
+                            } else if let Some(scalar) = char::from_u32(value) {
+                                cooked.extend_from_slice(scalar.encode_utf16(&mut [0; 2]));
+                            } else {
+                                cooked_ok = false;
+                            }
                         } else {
                             cooked_ok = false;
                         }
                     }
-                    '`' | '\\' | '$' => cooked.push(e),
+                    '`' | '\\' | '$' => cooked.push(e as u16),
                     // LineContinuation: `\` + line terminator → nothing in cooked.
                     lc if is_line_terminator(lc) => {
                         if lc == '\r' && self.cursor.first() == '\n' {
                             self.cursor.bump();
                         }
                     }
-                    other => cooked.push(other),
+                    _ => cooked.extend_from_slice(&raw[escaped_at..]),
                 }
                 continue;
             }
             // CR/LF normalization in cooked (per spec, <CR><LF> and <CR> → <LF>).
             if c == '\r' {
-                raw.push('\n');
-                cooked.push('\n');
+                raw.push('\n' as u16);
+                cooked.push('\n' as u16);
                 self.cursor.bump();
                 if self.cursor.first() == '\n' {
                     self.cursor.bump();
                 }
                 continue;
             }
-            raw.push(c);
-            cooked.push(c);
+            let at = raw.len();
+            if self.lone_surrogates.is_empty() {
+                raw.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+            } else {
+                raw.extend(self.current_utf16());
+            }
+            cooked.extend_from_slice(&raw[at..]);
             self.cursor.bump();
         }
     }

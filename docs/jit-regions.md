@@ -4,8 +4,9 @@ A hot loop can spend much of its time crossing the boundary between
 generated code and the VM. In M29, a cached method call could enter
 native code on almost every iteration and still build a new call frame
 every time. M30 can prove a subset of these loops safe to run as a single
-numeric calculation. The interpreter and linked AOT retain their existing
-loop lowering. Both native backends also benefit from faster frame access.
+numeric calculation. The interpreter and linked AOT retained their existing
+loop lowering in M30. Both native backends also benefited from faster frame
+access. See [M37](execution-performance.md) for the current loop paths.
 
 ## Inspect a loop
 

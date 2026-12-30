@@ -1,5 +1,7 @@
 //! Execution: dispatch, Pike VM thread runner, and shared character helpers.
 
+mod ordered;
+
 use super::*;
 use super::parser::*;
 
@@ -11,14 +13,14 @@ impl RegexProgram {
     pub fn run(&self, input: &str, start: usize) -> Option<RegexMatch> {
         let tape = regex_tape(input, self.unicode);
         let start_idx = tape.start_index_byte(start);
-        self.run_from_tape(input, &tape, start_idx)
+        self.run_from_tape(input, &tape, start_idx, false)
     }
 
     /// Run starting at an ECMAScript string index (UTF-16 code units).
     pub fn run_utf16(&self, input: &str, start: usize) -> Option<RegexMatch> {
         let tape = regex_tape(input, self.unicode);
         let start_idx = tape.start_index_utf16(start);
-        self.run_from_tape(input, &tape, start_idx)
+        self.run_from_tape(input, &tape, start_idx, false)
     }
 
     /// Run against an ECMAScript UTF-16 string without conflating lone
@@ -26,33 +28,44 @@ impl RegexProgram {
     pub fn run_js_string(&self, input: &JsString, start: usize) -> Option<RegexMatch> {
         let tape = regex_tape_js_string(input, self.unicode);
         let start_idx = tape.start_index_utf16(start);
-        self.run_from_tape(input.as_str(), &tape, start_idx)
+        self.run_from_tape(input.as_str(), &tape, start_idx, false)
     }
 
-    /// [`Self::run_js_string`] 的带 tape 缓存变体:同输入反复 exec(bench/
-    /// split/replace 的常态)免 O(n) tape 重建。缓存为 thread-local 单槽
-    /// (键含正则对象身份 + 输入身份 + unicode)——**刻意不放 RegExpData**:
-    /// ExoticSlots 是函数对象(function_realm)的冷槽,任何尺寸增长都会
-    /// 撑大全部函数对象的分配(实测内嵌 32B 使 Encrypt -8%)。bench 形态
-    /// (少量正则对同串反复 exec)命中率极高;多正则/多输入场景 miss 时
-    /// 退化为无缓存的现状,零伤害。
+    /// Like [`Self::run_js_string`] with a single per-thread decoded input.
+    /// Invalidate after reclamation before a recycled allocation can alias
+    /// the old buffer. Neither the compiled program nor GC handles are kept.
     pub fn run_js_string_cached(
         &self,
         input: &JsString,
         start: usize,
         re_obj_addr: usize,
     ) -> Option<RegexMatch> {
+        self.exec_cached(input, start, re_obj_addr, false)
+    }
+
+    pub(crate) fn exec_cached(
+        &self,
+        input: &JsString,
+        start: usize,
+        _re_obj_addr: usize,
+        sticky: bool,
+    ) -> Option<RegexMatch> {
+        if let Some(result) = self.filter.check(input, start, sticky) {
+            return result;
+        }
+        // Decoding depends only on the immutable input and Unicode mode.
+        // Two different RegExps may share a tape. Invalidate the address
+        // when collection can make it available for reuse.
         thread_local! {
             static TAPE_CACHE: std::cell::RefCell<
-                Option<((usize, usize, usize, bool), std::rc::Rc<RegexTape>)>,
+                Option<((usize, usize, bool, usize), std::rc::Rc<RegexTape>)>,
             > = const { std::cell::RefCell::new(None) };
         }
-        let units = input.code_units();
         let key = (
-            re_obj_addr,
-            units.as_ptr() as usize,
-            units.len(),
+            input.gc_addr(),
+            input.len(),
             self.unicode,
+            js_runtime::gc::heap::GcHeap::collected_total(),
         );
         let hit = TAPE_CACHE.with(|slot| {
             slot.borrow()
@@ -62,20 +75,26 @@ impl RegexProgram {
         });
         if let Some(tape) = hit {
             let start_idx = tape.start_index_utf16(start);
-            return self.run_from_tape(input.as_str(), &tape, start_idx);
+            return self.run_from_tape(input.as_str(), &tape, start_idx, sticky);
         }
         let tape = std::rc::Rc::new(regex_tape_js_string(input, self.unicode));
         let start_idx = tape.start_index_utf16(start);
-        let result = self.run_from_tape(input.as_str(), &tape, start_idx);
+        let result = self.run_from_tape(input.as_str(), &tape, start_idx, sticky);
         TAPE_CACHE.with(|slot| *slot.borrow_mut() = Some((key, tape)));
         result
     }
 
-    fn run_from_tape(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
+    fn run_from_tape(
+        &self,
+        input: &str,
+        tape: &RegexTape,
+        start: usize,
+        sticky: bool,
+    ) -> Option<RegexMatch> {
         if self.needs_backtrack {
-            self.run_backtrack(input, tape, start)
+            self.run_backtrack(input, tape, start, sticky)
         } else {
-            self.run_pike(input, tape, start)
+            self.run_pike(input, tape, start, sticky)
         }
     }
 
@@ -88,7 +107,7 @@ impl RegexProgram {
         let mut prev = usize::MAX;
         while cur <= tape.chars.len() && cur != prev {
             prev = cur;
-            match self.run_from_tape(input, &tape, cur) {
+            match self.run_from_tape(input, &tape, cur, false) {
                 None => break,
                 Some(m) => {
                     let (s, e) = m.full_match().unwrap_or((cur, cur));
@@ -110,131 +129,118 @@ impl RegexProgram {
 
     // ---- Pike VM (linear path) ---------------------------------------------
 
-    fn run_pike(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
-        for s in start..=tape.chars.len() {
-            // 懒捕获:主循环只跑纯 pc 线程定端点,捕获由 match_at 贪心
-            // 重放恢复(与 Pike 同一 leftmost-greedy 语义;V8 irregexp
-            // 同构——匹配成功后才有捕获)。端点校验不符(两引擎语义分歧
-            // 的兜底)则回退全 caps Pike 老路径,以现状语义为准。
-            if let Some(end) = self.pike_lazy_end(tape, s) {
-                if self.num_groups == 0 {
-                    let mut caps = vec![None; 2];
-                    caps[0] = Some(s);
-                    caps[1] = Some(end);
-                    return Some(build_match(input, tape, &caps));
-                }
-                if let Some(caps) = self.replay_captures(&tape.chars, s) {
-                    if caps.first() == Some(&Some(s)) && caps.get(1) == Some(&Some(end)) {
-                        return Some(build_match(input, tape, &caps));
-                    }
-                }
-                if let Some(m) = self.pike_chars_capturing(tape, s, input) {
-                    return Some(m);
-                }
-                continue;
+    fn run_pike(
+        &self,
+        input: &str,
+        tape: &RegexTape,
+        start: usize,
+        sticky: bool,
+    ) -> Option<RegexMatch> {
+        let whole_group = self.num_groups == 1 && matches!(self.ast, Ast::Group(_, 1));
+        if self.num_groups != 0 && !whole_group {
+            if let Some(result) = self.ordered_captures(tape, start, input) {
+                return Some(result);
             }
         }
-        None
+        let (s, end) = self.pike_search(&tape.chars, start, sticky)?;
+        if self.num_groups == 0 {
+            return Some(build_match(input, tape, &[Some(s), Some(end)]));
+        }
+        // A group enclosing the complete pattern has exactly the interval
+        // already found. Otherwise recover captures with ordered Pike
+        // threads. Replaying a regular pattern through the recursive
+        // backtracker used one stack frame per repeated input character.
+        if whole_group {
+            let bounds = [Some(s), Some(end), Some(s), Some(end)];
+            return Some(build_match(input, tape, &bounds));
+        }
+        self.pike_chars_capturing(tape, s, input)
     }
 
-    /// 无捕获线程的 Pike 主循环:clist/nlist 是纯 pc 列表(Save/
-    /// ClearCaptures 直通,不携带 caps),每字符步进零拷贝。返回匹配
-    /// 终点(tape 索引);优先级截断语义与 pike_chars_capturing 同构
-    /// (Match 后杀低优先级线程,高优先级线程继续贪心延伸)。
-    fn pike_lazy_end(&self, tape: &RegexTape, start: usize) -> Option<usize> {
-        let chars = &tape.chars[..];
-        let n = chars.len();
+    /// Search all candidate starts in one ordered Pike simulation. At the
+    /// same position two threads at the same PC have identical futures:
+    /// backreferences and lookarounds never enter this path. Keep the
+    /// earlier thread and its origin. Once a match is found, only threads
+    /// already ahead of it may extend or replace that match.
+    fn pike_search(
+        &self,
+        chars: &[RegexChar],
+        start: usize,
+        sticky: bool,
+    ) -> Option<(usize, usize)> {
         let vm = VmCtx {
             insns: &self.insns,
             chars,
-            n,
+            n: chars.len(),
             unicode: self.unicode,
         };
-        let mut cvisited = take_visited(true, self.insns.len());
-        let mut nvisited = take_visited(false, self.insns.len());
-        let mut clist: Vec<usize> = Vec::new();
-        let mut nlist: Vec<usize> = Vec::new();
-        let mut accepted: Option<usize> = None;
-        let mut initial_match = false;
-        vm.add_lazy(0, &mut clist, &mut cvisited, start, &mut initial_match);
-        if initial_match {
-            accepted = Some(start);
+        let first = self
+            .insns
+            .iter()
+            .position(|op| !matches!(op, Insn::Save(_) | Insn::ClearCaptures(_)))?;
+        let consuming = matches!(
+            self.insns[first],
+            Insn::Char(..) | Insn::Class(..) | Insn::Dot(_) | Insn::UnicodeProperty(..)
+        );
+        let anchored = matches!(self.insns[first], Insn::Start(false));
+        if anchored && start != 0 {
+            return None;
         }
-        for pos in start..n {
-            let c = chars[pos];
-            let mut next_match = false;
-            for &pc in &clist {
-                let target = match &self.insns[pc] {
-                    Insn::Char(ch, ignore_case)
-                        if char_eq(c, *ch, *ignore_case, self.unicode) =>
-                    {
-                        Some(pc + 1)
-                    }
-                    Insn::Class(ranges, neg, ignore_case, bitmap) => {
-                        if class_insn_matches(
-                            c,
-                            ranges,
-                            *neg,
-                            *ignore_case,
-                            *bitmap,
-                            self.unicode,
-                        ) {
-                            Some(pc + 1)
-                        } else {
-                            None
-                        }
-                    }
-                    Insn::Dot(dotall) if *dotall || !is_regex_line_terminator(c) => Some(pc + 1),
-                    Insn::UnicodeProperty(ranges, negated, ignore_case, unicode_sets)
-                        if unicode_property_matches(
-                            c,
-                            ranges,
-                            *negated,
-                            *ignore_case,
-                            *unicode_sets,
-                        ) =>
-                    {
-                        Some(pc + 1)
-                    }
-                    _ => None,
-                };
-                if let Some(t) = target {
-                    vm.add_lazy(t, &mut nlist, &mut nvisited, pos + 1, &mut next_match);
-                }
-                if next_match {
-                    break;
-                }
-            }
-            if next_match {
-                accepted = Some(pos + 1);
-            }
-            std::mem::swap(&mut clist, &mut nlist);
-            nlist.clear();
-            std::mem::swap(&mut cvisited, &mut nvisited);
-            nvisited.fill(false);
-            if clist.is_empty() {
+        // This phase runs only the Rust matcher. No JavaScript callback
+        // can hold the borrowed scratch. Retain a bounded high-water mark.
+        #[derive(Default)]
+        struct Scratch {
+            current: Vec<(usize, usize)>,
+            next: Vec<(usize, usize)>,
+            seen: Vec<usize>,
+        }
+        thread_local! {
+            static SCRATCH: std::cell::Cell<Scratch> = std::cell::Cell::default();
+        }
+        let Scratch { mut current, mut next, mut seen } = SCRATCH.take();
+        // Expand each PC at most once per input position.
+        current.clear();
+        next.clear();
+        seen.clear();
+        seen.resize(self.insns.len(), usize::MAX);
+        let mut best = None;
+        for pos in start..=chars.len() {
+            // Sticky execution allows a single origin, but active threads
+            // must still be allowed to consume an arbitrary suffix.
+            let may_start = (!sticky || pos == start) && (!anchored || pos == 0);
+            if !may_start && current.is_empty() {
                 break;
             }
+            if may_start && !consuming && best.is_none() {
+                vm.add_lazy(first, pos, &mut current, &mut seen, pos, &mut best);
+            }
+            let Some(&ch) = chars.get(pos) else { break };
+            let mut found = None;
+            for &(pc, origin) in &current {
+                if vm.consumes(pc, ch) {
+                    vm.add_lazy(pc + 1, origin, &mut next, &mut seen, pos + 1, &mut found);
+                    if found.is_some() {
+                        break;
+                    }
+                }
+            }
+            // A required first atom can be tested without creating a thread.
+            // Its start has lower priority than all existing threads.
+            if may_start && consuming && best.is_none() && found.is_none() && vm.consumes(first, ch)
+            {
+                vm.add_lazy(first + 1, pos, &mut next, &mut seen, pos + 1, &mut found);
+            }
+            best = found.or(best);
+            if best.is_some() && next.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut current, &mut next);
+            next.clear();
         }
-        return_visited(cvisited, true);
-        return_visited(nvisited, false);
-        accepted
-    }
-
-    /// 懒捕获重放:从匹配起点用 CPS 回溯模拟器(与 lookaround/backref
-    /// 路径共用)按 leftmost-greedy 优先序恢复完整捕获向量。端点由
-    /// 调用方与 Pike 端点比对校验。
-    fn replay_captures(&self, chars: &[RegexChar], start: usize) -> Option<Vec<Option<usize>>> {
-        let num_slots = (self.num_groups + 1) * 2;
-        let mut caps: Vec<Option<usize>> = vec![None; num_slots];
-        let origin = start;
-        let done = |p: usize, c: &mut Vec<Option<usize>>| -> Option<usize> {
-            c[0] = Some(origin);
-            c[1] = Some(p);
-            Some(p)
-        };
-        self.match_at(&self.ast, chars, start, &mut caps, &done)
-            .map(|_| caps)
+        if current.capacity().max(next.capacity()) <= 256 && seen.capacity() <= 4096 {
+            SCRATCH.set(Scratch { current, next, seen });
+        }
+        best
     }
 
     /// Pike VM 快路径。阶段 6b(profile)分配优化:
@@ -244,7 +250,6 @@ impl RegexProgram {
     ///   池借用跨 `run` 安全。
     /// - 输入 ASCII / 非 unicode JsString 时 byte_of/utf16_of 退化为恒等映射
     ///   (`None`),省两条 O(n) Vec。
-    /// 全 caps Pike 老路径(懒捕获端点校验分歧时的回退,语义基准)。
     fn pike_chars_capturing(&self, tape: &RegexTape, start: usize, input: &str) -> Option<RegexMatch> {
         let chars = &tape.chars[..];
         let n = chars.len();
@@ -301,41 +306,8 @@ impl RegexProgram {
                         );
                     }};
                 }
-                match &self.insns[pc] {
-                    Insn::Char(ch, ignore_case) => {
-                        if char_eq(c, *ch, *ignore_case, self.unicode) {
-                            transition!(pc + 1);
-                        }
-                    }
-                    Insn::Class(ranges, neg, ignore_case, bitmap) => {
-                        if class_insn_matches(
-                            c,
-                            ranges,
-                            *neg,
-                            *ignore_case,
-                            *bitmap,
-                            self.unicode,
-                        ) {
-                            transition!(pc + 1);
-                        }
-                    }
-                    Insn::Dot(dotall) => {
-                        if *dotall || !is_regex_line_terminator(c) {
-                            transition!(pc + 1);
-                        }
-                    }
-                    Insn::UnicodeProperty(ranges, negated, ignore_case, unicode_sets) => {
-                        if unicode_property_matches(
-                            c,
-                            ranges,
-                            *negated,
-                            *ignore_case,
-                            *unicode_sets,
-                        ) {
-                            transition!(pc + 1);
-                        }
-                    }
-                    _ => {}
+                if vm.consumes(pc, c) {
+                    transition!(pc + 1);
                 }
                 if next_match.is_some() {
                     break;
@@ -369,10 +341,17 @@ impl RegexProgram {
 
     // ---- Backtracking simulator (lookaround + backrefs) --------------------
 
-    fn run_backtrack(&self, input: &str, tape: &RegexTape, start: usize) -> Option<RegexMatch> {
+    fn run_backtrack(
+        &self,
+        input: &str,
+        tape: &RegexTape,
+        start: usize,
+        sticky: bool,
+    ) -> Option<RegexMatch> {
         let chars = &tape.chars[..];
         let num_slots = (self.num_groups + 1) * 2;
-        for s in start..=chars.len() {
+        let last = if sticky { start } else { chars.len() };
+        for s in start..=last {
             let mut caps: Vec<Option<usize>> = vec![None; num_slots];
             let origin = s;
             // The top continuation records group 0 (whole match) and accepts.
@@ -429,14 +408,14 @@ impl RegexProgram {
                 }
             }
             Ast::Start(multiline) => {
-                if pos == 0 || (*multiline && pos > 0 && chars[pos - 1].is('\n')) {
+                if pos == 0 || (*multiline && pos > 0 && is_regex_line_terminator(chars[pos - 1])) {
                     cont(pos, caps)
                 } else {
                     None
                 }
             }
             Ast::End(multiline) => {
-                if pos == chars.len() || (*multiline && pos < chars.len() && chars[pos].is('\n')) {
+                if pos == chars.len() || (*multiline && pos < chars.len() && is_regex_line_terminator(chars[pos])) {
                     cont(pos, caps)
                 } else {
                     None
@@ -989,43 +968,55 @@ struct VmCtx<'a> {
 }
 
 impl<'a> VmCtx<'a> {
-    /// 无捕获线程的 epsilon 展开(懒捕获主循环用):Save/ClearCaptures
-    /// 直通(捕获延迟到重放),Split 的 a 分支递归、b 分支转循环免栈。
+    #[inline]
+    fn consumes(&self, pc: usize, ch: RegexChar) -> bool {
+        match &self.insns[pc] {
+            Insn::Char(c, fold) => char_eq(ch, *c, *fold, self.unicode),
+            Insn::Class(ranges, neg, fold, map) => {
+                class_insn_matches(ch, ranges, *neg, *fold, *map, self.unicode)
+            }
+            Insn::Dot(all) => *all || !is_regex_line_terminator(ch),
+            Insn::UnicodeProperty(ranges, neg, fold, sets) => {
+                unicode_property_matches(ch, ranges, *neg, *fold, *sets)
+            }
+            _ => false,
+        }
+    }
+
     fn add_lazy(
         &self,
         mut pc: usize,
-        list: &mut Vec<usize>,
-        visited: &mut [bool],
+        origin: usize,
+        list: &mut Vec<(usize, usize)>,
+        visited: &mut [usize],
         pos: usize,
-        matched: &mut bool,
+        matched: &mut Option<(usize, usize)>,
     ) {
         loop {
-            if *matched || pc >= self.insns.len() || visited[pc] {
+            if matched.is_some() || pc >= self.insns.len() || visited[pc] == pos {
                 return;
             }
-            visited[pc] = true;
+            visited[pc] = pos;
             match &self.insns[pc] {
                 Insn::Jmp(x) => pc = *x,
                 Insn::Split(a, b) => {
-                    self.add_lazy(*a, list, visited, pos, matched);
+                    self.add_lazy(*a, origin, list, visited, pos, matched);
                     pc = *b;
                 }
                 Insn::Save(_) | Insn::ClearCaptures(_) => pc += 1,
                 Insn::Match => {
-                    *matched = true;
+                    *matched = Some((origin, pos));
                     return;
                 }
                 Insn::Start(multiline) => {
-                    if pos == 0 || (*multiline && pos > 0 && self.chars[pos - 1].is('\n')) {
+                    if pos == 0 || (*multiline && pos > 0 && is_regex_line_terminator(self.chars[pos - 1])) {
                         pc += 1;
                     } else {
                         return;
                     }
                 }
                 Insn::End(multiline) => {
-                    if pos == self.n
-                        || (*multiline && pos < self.n && self.chars[pos].is('\n'))
-                    {
+                    if pos == self.n || (*multiline && pos < self.n && is_regex_line_terminator(self.chars[pos])) {
                         pc += 1;
                     } else {
                         return;
@@ -1046,7 +1037,7 @@ impl<'a> VmCtx<'a> {
                     }
                 }
                 _ => {
-                    list.push(pc);
+                    list.push((pc, origin));
                     return;
                 }
             }
@@ -1101,14 +1092,14 @@ impl<'a> VmCtx<'a> {
                     return;
                 }
                 Insn::Start(multiline) => {
-                    if pos == 0 || (*multiline && pos > 0 && self.chars[pos - 1].is('\n')) {
+                    if pos == 0 || (*multiline && pos > 0 && is_regex_line_terminator(self.chars[pos - 1])) {
                         pc += 1;
                     } else {
                         return;
                     }
                 }
                 Insn::End(multiline) => {
-                    if pos == self.n || (*multiline && pos < self.n && self.chars[pos].is('\n')) {
+                    if pos == self.n || (*multiline && pos < self.n && is_regex_line_terminator(self.chars[pos])) {
                         pc += 1;
                     } else {
                         return;
@@ -1358,142 +1349,38 @@ fn unicode_property_matches(
             .get(index)
             .is_some_and(|(start, end)| *start <= candidate && candidate <= *end)
     };
-    let case_closed_match = if ignore_case {
-        match c {
-            RegexChar::Scalar(c) => {
-                base_matches(c as u32)
-                    || c.to_lowercase()
-                        .any(|candidate| base_matches(candidate as u32))
-                    || c.to_uppercase()
-                        .any(|candidate| base_matches(candidate as u32))
-            }
-            RegexChar::Surrogate(unit) => base_matches(u32::from(unit)),
-        }
-    } else {
-        base_matches(c.code_point())
-    };
+    // In /u mode complement the property before case closure. In /v
+    // mode complement the closed set. Simple folds never expand strings.
     if negated && ignore_case && !unicode_sets {
-        match c {
-            RegexChar::Scalar(character) => {
-                !base_matches(character as u32)
-                    || character
-                        .to_lowercase()
-                        .any(|candidate| !base_matches(candidate as u32))
-                    || character
-                        .to_uppercase()
-                        .any(|candidate| !base_matches(candidate as u32))
-            }
-            RegexChar::Surrogate(unit) => !base_matches(u32::from(unit)),
-        }
+        case_contains(c, true, true, |cp| !base_matches(cp))
     } else {
-        case_closed_match != negated
+        case_contains(c, ignore_case, true, base_matches) != negated
     }
 }
 
 pub(super) fn unicode_property_ranges(property: &str) -> Option<Vec<(u32, u32)>> {
-    use regex_syntax::hir::{Class, HirKind};
-
-    fn parse_property(property: &str) -> Option<regex_syntax::hir::Hir> {
-        let pattern = format!(r"\p{{{property}}}");
-        regex_syntax::ParserBuilder::new()
-            .unicode(true)
-            .build()
-            .parse(&pattern)
-            .ok()
-    }
-
-    if let Some((name, value)) = property.split_once('=') {
-        if matches!(name, "Script" | "sc") {
-            return icu_script_ranges(value, false);
-        }
-        if matches!(name, "Script_Extensions" | "scx") {
-            return icu_script_ranges(value, true);
-        }
-        if matches!(name, "General_Category" | "gc") {
-            return icu_general_category_ranges(value);
-        }
-        return None;
-    }
-
-    if property == "Any" {
-        return Some(vec![(0, 0x10ffff)]);
-    }
-    if property == "ASCII" {
-        return Some(vec![(0, 0x7f)]);
-    }
-    if property == "Assigned" {
-        return icu_general_category_ranges("Unassigned")
-            .map(|ranges| complement_code_point_ranges(&ranges));
-    }
-    let binary_property = match property {
-        "IDSB" | "IDS_Binary_Operator" => "Ids_Binary_Operator",
-        "IDST" | "IDS_Trinary_Operator" => "Ids_Trinary_Operator",
-        "IDC" | "ID_Continue" => "Id_Continue",
-        "IDS" | "ID_Start" => "Id_Start",
-        _ => property,
-    };
-    if let Some(set) = icu_properties::CodePointSetData::new_for_ecma262(binary_property.as_bytes())
-    {
-        return Some(
-            set.iter_ranges()
-                .map(|range| (*range.start(), *range.end()))
-                .collect(),
-        );
-    }
-    if let Some(ranges) = icu_general_category_ranges(property) {
-        return Some(ranges);
-    }
-
-    let hir = parse_property(property)?;
-    let HirKind::Class(Class::Unicode(class)) = hir.kind() else {
-        return None;
-    };
-    Some(
-        class
-            .iter()
-            .map(|range| (range.start() as u32, range.end() as u32))
-            .collect(),
-    )
-}
-
-fn icu_general_category_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
-    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
-    use icu_properties::{CodePointMapData, PropertyParser};
-
-    let map = CodePointMapData::<GeneralCategory>::new();
-    let group = match value {
-        "C" | "Other" => Some(GeneralCategoryGroup::Other),
-        "LC" | "Cased_Letter" => Some(GeneralCategoryGroup::CasedLetter),
-        "L" | "Letter" => Some(GeneralCategoryGroup::Letter),
-        "M" | "Mark" | "Combining_Mark" => Some(GeneralCategoryGroup::Mark),
-        "N" | "Number" => Some(GeneralCategoryGroup::Number),
-        "P" | "Punctuation" | "punct" => Some(GeneralCategoryGroup::Punctuation),
-        "S" | "Symbol" => Some(GeneralCategoryGroup::Symbol),
-        "Z" | "Separator" => Some(GeneralCategoryGroup::Separator),
-        _ => None,
-    };
-    let ranges: Box<dyn Iterator<Item = std::ops::RangeInclusive<u32>>> = if let Some(group) = group
-    {
-        Box::new(map.iter_ranges_for_group(group))
-    } else {
-        let category = PropertyParser::<GeneralCategory>::new().get_strict(value)?;
-        Box::new(map.iter_ranges_for_value(category))
-    };
-    Some(ranges.map(|range| (*range.start(), *range.end())).collect())
-}
-
-fn icu_script_ranges(value: &str, extensions: bool) -> Option<Vec<(u32, u32)>> {
-    use icu_properties::props::Script;
+    use icu_properties::props::{GeneralCategory, Script};
     use icu_properties::script::ScriptWithExtensions;
-    use icu_properties::{CodePointMapData, PropertyParser};
-
-    let script = PropertyParser::<Script>::new().get_strict(value)?;
-    let ranges: Box<dyn Iterator<Item = std::ops::RangeInclusive<u32>>> = if extensions {
-        Box::new(ScriptWithExtensions::new().get_script_extensions_ranges(script))
-    } else {
-        Box::new(CodePointMapData::<Script>::new().iter_ranges_for_value(script))
-    };
-    Some(ranges.map(|range| (*range.start(), *range.end())).collect())
+    use icu_properties::CodePointMapData;
+    use js_parser::RegExpProperty;
+    let ranges = |range: std::ops::RangeInclusive<u32>| (*range.start(), *range.end());
+    Some(match RegExpProperty::parse(property)? {
+        RegExpProperty::Any => vec![(0, 0x10ffff)],
+        RegExpProperty::Ascii => vec![(0, 0x7f)],
+        RegExpProperty::Assigned => {
+            let unassigned = CodePointMapData::<GeneralCategory>::new()
+                .iter_ranges_for_value(GeneralCategory::Unassigned).map(ranges).collect::<Vec<_>>();
+            complement_code_point_ranges(&unassigned)
+        }
+        RegExpProperty::Category(group) => CodePointMapData::<GeneralCategory>::new()
+            .iter_ranges_for_group(group).map(ranges).collect(),
+        RegExpProperty::Binary(set) => set.iter_ranges().map(ranges).collect(),
+        RegExpProperty::Script(script, false) => CodePointMapData::<Script>::new()
+            .iter_ranges_for_value(script).map(ranges).collect(),
+        RegExpProperty::Script(script, true) => ScriptWithExtensions::new()
+            .get_script_extensions_ranges(script).map(ranges).collect(),
+        RegExpProperty::Strings => return None,
+    })
 }
 
 pub(super) fn pattern_code_point(character: char) -> u32 {
@@ -1567,12 +1454,7 @@ fn char_eq(a: RegexChar, b: char, ignore_case: bool, unicode: bool) -> bool {
     if tape_surrogate_unit(b).is_some() {
         return false;
     }
-    ignore_case
-        && if unicode {
-            unicode_case_equivalent(a, b)
-        } else {
-            a.to_ascii_lowercase() == b.to_ascii_lowercase()
-        }
+    ignore_case && canonical(a, unicode) == canonical(b, unicode)
 }
 
 fn regex_char_eq(a: RegexChar, b: RegexChar, ignore_case: bool, unicode: bool) -> bool {
@@ -1602,6 +1484,16 @@ fn class_insn_matches(
             if !hit && ignore_case && ch.is_ascii_alphabetic() {
                 hit = bitmap & (1u128 << (cp ^ 0x20)) != 0;
             }
+            // Two non-ASCII characters simple-fold into ASCII. A class
+            // containing only one of those characters has an empty bit here.
+            if !hit && unicode && ignore_case {
+                let alternate = match ch.to_ascii_lowercase() {
+                    's' => 0x017f,
+                    'k' => 0x212a,
+                    _ => return negated,
+                };
+                hit = ranges.iter().any(|&(lo, hi)| lo <= alternate && alternate <= hi);
+            }
             return hit != negated;
         }
     }
@@ -1615,45 +1507,77 @@ fn class_matches(
     ignore_case: bool,
     unicode: bool,
 ) -> bool {
-    let code_point = c.code_point();
-    let mut found = false;
-    for &(lo, hi) in ranges {
-        if code_point >= lo && code_point <= hi {
-            found = true;
-            break;
-        }
-        if ignore_case {
-            if let RegexChar::Scalar(c) = c {
-                let cl = if unicode {
-                    c.to_lowercase().next().unwrap_or(c)
-                } else {
-                    c.to_ascii_lowercase()
-                };
-                let cu = if unicode {
-                    c.to_uppercase().next().unwrap_or(c)
-                } else {
-                    c.to_ascii_uppercase()
-                };
-                if ((cl as u32) >= lo && (cl as u32) <= hi)
-                    || ((cu as u32) >= lo && (cu as u32) <= hi)
-                    || (unicode
-                        && lo == hi
-                        && char::from_u32(lo)
-                            .is_some_and(|target| unicode_case_equivalent(c, target)))
-                {
-                    found = true;
-                    break;
-                }
-            }
-        }
-    }
-    found != negated
+    case_contains(c, ignore_case, unicode, |cp| {
+        ranges.iter().any(|&(lo, hi)| lo <= cp && cp <= hi)
+    }) != negated
 }
 
+#[inline]
 fn unicode_case_equivalent(left: char, right: char) -> bool {
-    left == right
-        || left.to_lowercase().eq(right.to_lowercase())
-        || left.to_uppercase().eq(right.to_uppercase())
+    left == right || canonical(left, true) == canonical(right, true)
+}
+
+/// ECMA-262 Canonicalize. Legacy matching uppercases one UTF-16 unit
+/// and rejects expansions and mappings from non-ASCII to ASCII.
+#[inline]
+fn canonical(c: char, unicode: bool) -> char {
+    if c.is_ascii() {
+        return if unicode { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() };
+    }
+    let mapper = icu_casemap::CaseMapper::new();
+    if unicode {
+        return mapper.simple_fold(c);
+    }
+    let mut buf = [0; 4];
+    let upper = mapper.uppercase_to_string(c.encode_utf8(&mut buf), &icu_locale::LanguageIdentifier::UNKNOWN);
+    let mut chars = upper.chars();
+    match chars.next() {
+        Some(mapped) if !mapped.is_ascii() && mapped.len_utf16() == 1 && chars.next().is_none() => mapped,
+        _ => c,
+    }
+}
+
+fn case_contains(c: RegexChar, ignore: bool, unicode: bool, contains: impl Fn(u32) -> bool) -> bool {
+    if contains(c.code_point()) {
+        return true;
+    }
+    let RegexChar::Scalar(c) = c else { return false };
+    if !ignore {
+        return false;
+    }
+    if c.is_ascii() {
+        if !c.is_ascii_alphabetic() {
+            return false;
+        }
+        return contains((c as u32) ^ 0x20)
+            || (unicode && match c.to_ascii_lowercase() {
+                's' => contains(0x017f),
+                'k' => contains(0x212a),
+                _ => false,
+            });
+    }
+    // ICU also reports full folding strings. Filter those and any simple
+    // mappings whose canonical values differ under the requested JS flags.
+    struct Membership<F> {
+        contains: F,
+        canonical: char,
+        unicode: bool,
+        hit: bool,
+    }
+    impl<F: Fn(u32) -> bool> icu_casemap::ClosureSink for Membership<F> {
+        fn add_char(&mut self, c: char) {
+            self.hit |= (self.contains)(c as u32) && canonical(c, self.unicode) == self.canonical;
+        }
+        fn add_string(&mut self, _: &str) {}
+    }
+    let mut check = Membership {
+        contains,
+        canonical: canonical(c, unicode),
+        unicode,
+        hit: false,
+    };
+    icu_casemap::CaseMapper::new().add_case_closure_to(c, &mut check);
+    check.hit
 }
 
 pub(super) fn regexp_whitespace_ranges() -> Vec<(u32, u32)> {
@@ -1688,3 +1612,6 @@ pub(super) fn complement_code_point_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u
     result
 }
 
+
+#[cfg(test)]
+mod tests;

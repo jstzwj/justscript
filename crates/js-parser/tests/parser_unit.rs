@@ -148,7 +148,31 @@ fn static_binding_identifier_respects_strictness() {
 }
 
 #[test]
+fn strict_labels_and_parenthesized_updates_check_identifier_spelling() {
+    for source in [
+        "let: 42;",
+        r"l\u0065t: 42;",
+        r"if (true) st\u0061tic: 42;",
+        "(eval)++;",
+        "++((arguments));",
+        "--((eval));",
+        "(arguments)--;",
+    ] {
+        parse_script(source).unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
+        for directive in ["'use strict';", "'use strict'\n;"] {
+            assert!(parse_script(&format!("{directive}{source}")).is_err(), "{source}");
+        }
+        assert!(parse_module(source).is_err(), "{source}");
+    }
+    parse_script("'use strict'; ((o.arguments))++; --o.eval;").unwrap();
+}
+
+#[test]
 fn conditional_in_parameter_propagation() {
+    for kind in ["var", "let", "const"] {
+        assert!(parse_script(&format!("for ({kind} a=1, b=1 in {{}}; ; ) break;")).is_err());
+        parse_script(&format!("for ({kind} a=1, b=(1 in {{}}); ; ) break;")).unwrap();
+    }
     parse("for (true ? '' in {} : false; false; ) ;")
         .expect("the consequent of a conditional expression always permits `in`");
     assert!(parse("for (false ? true : '' in {}; false; ) ;").is_err());
@@ -430,7 +454,7 @@ fn for_in_of_heads_must_convert_to_assignment_patterns() {
         "[...x,];",
         "for (\\u0061sync of []) {}",
         "for ((async) of []) {}",
-        "for await (async of []) {}",
+        "async function f() { for await (async of []) {} }",
     ] {
         parse(src).unwrap_or_else(|errors| panic!("{src}: {errors:?}"));
     }
@@ -797,4 +821,26 @@ fn let_disambiguation_parses() {
     ] {
         parse(src).unwrap_or_else(|e| panic!("`{src}` should parse: {}", e[0].message));
     }
+}
+
+#[test]
+fn await_grammar_is_local_to_the_function_or_module() {
+    for src in [
+        "for await (let x of []) {}",
+        "for await (async of []) {}",
+        "async function f(){for await (;;) {}}",
+        "async function* f(){for await (var x in null) {}}",
+        "async function f(){for aw\\u0061it (x of []) {}}",
+        "async function f(){function g(){for await (x of []) {}}}",
+        "async await => 0",
+        r"async aw\u0061it => 0",
+        "async () => class { x = await 1 }",
+        "async () => class { [await] = 1 }",
+    ] {
+        assert!(parse_script(src).is_err(), "{src}");
+    }
+    parse_script("var await=1; async function f(){return class { x = await }}").unwrap();
+    parse_script("async function f(){for await (let x of []) {}}").unwrap();
+    parse_module("for await (const x of []) {}").unwrap();
+    parse_module("for await (async of []) {}").unwrap();
 }

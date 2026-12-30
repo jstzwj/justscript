@@ -59,8 +59,7 @@ pub(crate) fn parse_expression_inner(
     }
     let mut exprs = vec![first];
     loop {
-        // After the first comma we're in a sequence — `in` is always allowed.
-        exprs.push(parse_assignment(tokens)?);
+        exprs.push(parse_assignment_inner(tokens, in_ok)?);
         if !tokens.eat_punctuator(Punctuator::Comma) {
             break;
         }
@@ -99,7 +98,7 @@ fn parse_assignment_inner(
     {
         return parse_yield(tokens, in_ok);
     }
-    if let Some(arrow) = try_parse_arrow(tokens)? {
+    if let Some(arrow) = try_parse_arrow(tokens, in_ok)? {
         return Ok(arrow);
     }
     let lhs = parse_conditional_inner(tokens, in_ok)?;
@@ -178,7 +177,10 @@ fn parse_assignment_inner(
 
 /// Speculatively parse an arrow function; on any mismatch restore the stream and
 /// return `Ok(None)` so the caller falls back to a normal assignment/paren expr.
-fn try_parse_arrow(tokens: &mut ParserTokenStream) -> Result<Option<Expr>, Vec<Diagnostic>> {
+fn try_parse_arrow(
+    tokens: &mut ParserTokenStream,
+    in_ok: bool,
+) -> Result<Option<Expr>, Vec<Diagnostic>> {
     // `Identifier =>` (also a contextual keyword like `yield`/`await` as a name).
     if let Some(name) = peek_binding_name(tokens) {
         if matches!(
@@ -194,11 +196,11 @@ fn try_parse_arrow(tokens: &mut ParserTokenStream) -> Result<Option<Expr>, Vec<D
             // A non-async arrow establishes a return target but inherits the
             // enclosing await/yield grammar parameters lexically.
             tokens.push_ctx(tokens.current_ctx());
-            let body = parse_arrow_body(tokens, start);
+            let body = parse_arrow_body(tokens, in_ok);
             tokens.pop_ctx();
             return match body {
                 Ok(body) => Ok(Some(Expr::Arrow(Box::new(ArrowExpr {
-                    span: arrow_span(start, &body),
+                    span: Span::new(start.start, tokens.previous_span().end),
                     params: vec![Pat::Ident { span: start, name }],
                     body,
                     is_async: false,
@@ -216,23 +218,20 @@ fn try_parse_arrow(tokens: &mut ParserTokenStream) -> Result<Option<Expr>, Vec<D
         TokenKind::Punctuator(Punctuator::LParen)
     ) {
         let snap = tokens.snapshot();
+        let real_start = tokens.span();
         match parse_arrow_params(tokens) {
             Ok(params) => {
                 if matches!(tokens.peek_kind(), TokenKind::Punctuator(Punctuator::Arrow))
                     && !tokens.preceded_by_newline()
                 {
-                    let start = tokens.span();
-                    let lparen_start = start.start; // overwritten below via snap
-                    let _ = lparen_start;
                     tokens.bump(); // `=>`
-                    let real_start = first_span_after(snap, tokens);
                     tokens.push_ctx(tokens.current_ctx());
-                    let body = parse_arrow_body(tokens, real_start);
+                    let body = parse_arrow_body(tokens, in_ok);
                     tokens.pop_ctx();
                     match body {
                         Ok(body) => {
                             return Ok(Some(Expr::Arrow(Box::new(ArrowExpr {
-                                span: arrow_span(real_start, &body),
+                                span: Span::new(real_start.start, tokens.previous_span().end),
                                 params,
                                 body,
                                 is_async: false,
@@ -249,6 +248,17 @@ fn try_parse_arrow(tokens: &mut ParserTokenStream) -> Result<Option<Expr>, Vec<D
         }
         tokens.restore(snap);
     }
+    // AsyncArrowFunction occupies the same AssignmentExpression grammar
+    // position. Its concise body inherits [In] from the surrounding head.
+    if tokens.is_unescaped_keyword_at(0, Keyword::Async) {
+        let snap = tokens.snapshot();
+        let start = tokens.span();
+        tokens.bump();
+        if let arrow @ Expr::Arrow(_) = try_parse_async_arrow(tokens, start, in_ok)? {
+            return Ok(Some(arrow));
+        }
+        tokens.restore(snap);
+    }
     Ok(None)
 }
 
@@ -258,6 +268,7 @@ fn try_parse_arrow(tokens: &mut ParserTokenStream) -> Result<Option<Expr>, Vec<D
 fn try_parse_async_arrow(
     tokens: &mut ParserTokenStream,
     start: Span,
+    in_ok: bool,
 ) -> Result<Expr, Vec<Diagnostic>> {
     // An escaped `async` is an IdentifierReference, never the grammar terminal
     // introducing an async arrow. A line terminator after `async` likewise
@@ -278,16 +289,22 @@ fn try_parse_async_arrow(
     ) && !tokens.preceded_by_newline_at(1)
         && peek_binding_name(tokens).is_some()
     {
-        let name = binding_identifier(tokens).unwrap_or_default();
+        let span = tokens.span();
+        let name = binding_identifier(tokens).expect("checked binding name");
+        if name == "await" {
+            return Err(vec![Diagnostic::error(
+                span,
+                "`await` cannot be an async arrow parameter",
+            )]);
+        }
         tokens.bump(); // `=>`
-                       // Async-arrow body is an async context (`await` reserved).
         tokens.enter_fn(true, false);
-        let body = parse_arrow_body(tokens, start);
+        let body = parse_arrow_body(tokens, in_ok);
         tokens.pop_ctx();
         return match body {
             Ok(body) => Ok(Expr::Arrow(Box::new(ArrowExpr {
-                span: arrow_span(start, &body),
-                params: vec![Pat::Ident { span: start, name }],
+                span: Span::new(start.start, tokens.previous_span().end),
+                params: vec![Pat::Ident { span, name }],
                 body,
                 is_async: true,
             }))),
@@ -310,11 +327,11 @@ fn try_parse_async_arrow(
         if is_arrow {
             let params = parsed.unwrap();
             tokens.bump(); // `=>`
-            let body = parse_arrow_body(tokens, start);
+            let body = parse_arrow_body(tokens, in_ok);
             tokens.pop_ctx();
             return match body {
                 Ok(body) => Ok(Expr::Arrow(Box::new(ArrowExpr {
-                    span: arrow_span(start, &body),
+                    span: Span::new(start.start, tokens.previous_span().end),
                     params,
                     body,
                     is_async: true,
@@ -335,24 +352,11 @@ fn try_parse_async_arrow(
     })
 }
 
-/// Best-effort span for the arrow start.
-fn first_span_after(_snap: usize, _tokens: &ParserTokenStream) -> Span {
-    Span::DUMMY
-}
-
-fn arrow_span(start: Span, body: &ArrowBody) -> Span {
-    let end = match body {
-        ArrowBody::Block(_) => start.end,
-        ArrowBody::Expr(_) => start.end,
-    };
-    Span::new(start.start, end)
-}
-
 /// Parse the body of an arrow function: either a `{ ... }` block or a concise
 /// assignment expression.
 fn parse_arrow_body(
     tokens: &mut ParserTokenStream,
-    _start: Span,
+    in_ok: bool,
 ) -> Result<ArrowBody, Vec<Diagnostic>> {
     if matches!(
         tokens.peek_kind(),
@@ -361,7 +365,7 @@ fn parse_arrow_body(
         let (body, _) = parse_block(tokens)?;
         Ok(ArrowBody::Block(body))
     } else {
-        let e = parse_assignment(tokens)?;
+        let e = parse_assignment_inner(tokens, in_ok)?;
         Ok(ArrowBody::Expr(Box::new(e)))
     }
 }
@@ -1166,12 +1170,10 @@ fn parse_primary(tokens: &mut ParserTokenStream) -> Result<Expr, Vec<Diagnostic>
             tokens.bump(); // `function`
             parse_function_expr(tokens, span, true)
         }
-        TokenKind::Keyword(Keyword::Async) => {
-            // `async` arrow: `async x => ...` / `async (a, b) => ...`.
-            // Fall through to arrow detection, which handles `async`-prefixed
-            // params by first consuming `async`.
-            try_parse_async_arrow(tokens, span)
-        }
+        TokenKind::Keyword(Keyword::Async) => Ok(Expr::Ident {
+            span,
+            name: "async".to_owned(),
+        }),
         TokenKind::Keyword(Keyword::Class) => {
             crate::class::parse_class_expr(tokens, span, Vec::new())
         }
@@ -1823,8 +1825,8 @@ pub(crate) fn propkey_span(_key: &PropKey) -> Span {
 fn parse_template(
     tokens: &mut ParserTokenStream,
     start: Span,
-    raw0: String,
-    cooked0: Option<String>,
+    raw0: js_syntax::Utf16String,
+    cooked0: Option<js_syntax::Utf16String>,
     tail0: bool,
     tagged: bool,
 ) -> Result<Expr, Vec<Diagnostic>> {
@@ -2051,7 +2053,7 @@ pub(crate) fn expect_punctuator(
     p: Punctuator,
 ) -> Result<Span, Vec<Diagnostic>> {
     if tokens.eat_punctuator(p) {
-        Ok(tokens.span())
+        Ok(tokens.previous_span())
     } else {
         let span = tokens.span();
         Err(vec![Diagnostic::error(

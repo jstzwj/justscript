@@ -158,6 +158,7 @@ pub fn support(op: Opcode) -> Support {
         | DefineObjectSetter
         | SetObjectPrototype
         | NewArray
+        | AppendArrayLiteral
         | ArrayPush
         | ArrayExtend
         | CopyDataProperties
@@ -305,7 +306,7 @@ pub fn lower_function(
     isa: &dyn TargetIsa,
 ) -> Result<LoweredFunction, LowerError> {
     verify(module)?;
-    lower_verified(module, index, isa, &[], None)
+    lower_verified(module, index, isa, &[], Backend::Plain)
 }
 
 #[derive(Clone, Copy)]
@@ -325,12 +326,19 @@ pub(crate) fn verify(module: &BytecodeModule) -> Result<(), LowerError> {
 
 /// AOT compiles every body of the same immutable module after the first
 /// lowering has verified all operand indices and source maps.
+pub(crate) enum Backend<'a> {
+    Plain,
+    #[cfg(feature = "jit")]
+    Jit(&'a mut Vec<crate::region::Region>),
+    Linked(&'a [usize]),
+}
+
 pub(crate) fn lower_verified(
     module: &BytecodeModule,
     index: usize,
     isa: &dyn TargetIsa,
     imports: &[Imported<'_>],
-    regions: Option<&mut Vec<crate::region::Region>>,
+    backend: Backend<'_>,
 ) -> Result<LoweredFunction, LowerError> {
     let func = function(module, index).ok_or(LowerError::MissingFunction(index))?;
     for (pc, ins) in func.code.iter().enumerate() {
@@ -341,7 +349,7 @@ pub(crate) fn lower_verified(
             });
         }
     }
-    let ir = emit::translate(module, func, index, isa, imports, regions);
+    let ir = emit::translate(module, func, index, isa, imports, backend);
     verify_function(&ir, isa).map_err(|errors| LowerError::InvalidIr {
         site: site(module, index, None),
         message: errors.to_string(),

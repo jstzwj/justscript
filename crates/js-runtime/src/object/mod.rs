@@ -15,8 +15,12 @@ mod promise;
 pub use promise::*;
 mod iterator;
 pub use iterator::*;
+mod storage;
+pub use storage::*;
 mod typed_array;
 pub use typed_array::*;
+mod weak;
+pub use weak::WeakEntries;
 
 use crate::gc::Gc;
 use crate::value::Value;
@@ -139,11 +143,8 @@ pub struct PrimitiveSlot {
 pub enum CollectionData {
     Map(Vec<Option<(Value, Value)>>),
     Set(Vec<Option<Value>>),
-    /// Weak collection slots use strong `Value` handles until the runtime's
-    /// tracing GC can expose weak edges. They remain distinct, non-iterable
-    /// brands now; no JavaScript operation can enumerate their contents.
-    WeakMap(Vec<Option<(Value, Value)>>),
-    WeakSet(Vec<Option<Value>>),
+    WeakMap(WeakEntries<Value>),
+    WeakSet(WeakEntries<()>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,6 +247,9 @@ pub enum TemporalValue {
 /// matcher input here prevents them from appearing as instance own properties.
 #[derive(Clone, Debug)]
 pub struct RegExpData {
+    /// RegExp.prototype.compile requires a legacy-enabled RegExp created
+    /// in its own realm. A changed prototype cannot change this identity.
+    pub legacy_realm: Option<crate::code::RealmId>,
     pub pattern: crate::value::JsString,
     pub flags: String,
     /// 编译产物缓存(`Rc<js-vm RegexProgram>` 经 `Any` 擦除;js-runtime 不能
@@ -316,6 +320,12 @@ pub struct ExoticSlots {
     /// `temporal_rs` algorithms. Brand checks inspect this slot so reflection
     /// cannot forge or observe Temporal state.
     pub temporal: Option<TemporalValue>,
+    /// Native state, never exposed as ordinary JavaScript properties.
+    pub intl: Option<Rc<IntlData>>,
+    /// The cached format/compare function, or its original receiver.
+    pub intl_bound: Option<Value>,
+    /// ShadowRealm [[WrappedTargetFunction]] must survive ordinary bind chains.
+    pub wrapped_target: Option<Box<Value>>,
     /// `[[WeakRefTarget]]`. `None` after the tracing GC clears the weak edge
     /// (target died) — `deref()` then returns `undefined`. Non-reflectable.
     pub weak_ref_target: Option<Value>,
@@ -427,6 +437,9 @@ impl ObjectData {
     cold_slot!(primitive_slot, primitive_slot_mut, set_primitive_slot, primitive_slot, PrimitiveSlot);
     cold_slot!(date_value, date_value_mut, set_date_value, date_value, f64);
     cold_slot!(regexp, regexp_mut, set_regexp, regexp, RegExpData);
+    cold_slot!(intl_bound, intl_bound_mut, set_intl_bound, intl_bound, Value);
+    cold_slot!(wrapped_target, wrapped_target_mut, set_wrapped_target, wrapped_target, Box<Value>);
+    cold_slot!(intl, intl_mut, set_intl, intl, Rc<IntlData>);
     cold_slot!(temporal, temporal_mut, set_temporal, temporal, TemporalValue);
     cold_slot!(weak_ref_target, weak_ref_target_mut, set_weak_ref_target, weak_ref_target, Value);
     cold_slot!(finalization_registry, finalization_registry_mut, set_finalization_registry, finalization_registry, FinalizationRegistryData);
@@ -479,8 +492,8 @@ impl ObjectData {
             // "恒默认属性"假设不再成立。此处统一降级字典（物化插入序），
             // 也为 StoreIC 的 extensibility 快速判定兜底。
             if self.properties.is_shape() {
-                self.properties.to_dict();
                 self.materialize_property_order();
+                self.properties.to_dict();
             }
         } else {
             self.flags.0 &= !ObjectFlags::NON_EXTENSIBLE
@@ -641,14 +654,15 @@ impl ObjectData {
         // form skips the mirror entirely (order is the shared shape's
         // entries); a shape→dict degrade inside `insert` materializes the
         // insertion order back into the vector below.
-        let was_shape = self.properties.is_shape();
-        if !was_shape && !self.properties.contains_key(&name) {
+        self.insert_ordered_property(name, descriptor);
+    }
+
+    fn insert_ordered_property(&mut self, name: String, descriptor: PropertyDescriptor) {
+        if !self.properties.is_shape() && !self.properties.contains_key(&name) {
             self.property_order.push(name.clone());
         }
-        self.properties.insert(name, descriptor);
-        if was_shape && !self.properties.is_shape() {
-            self.materialize_property_order();
-        }
+        self.properties
+            .insert_ordered(name, descriptor, Some(&mut self.property_order));
     }
 
     /// 快形态降级为字典后，把插入序（降级物化保留的顺序）填回
@@ -717,8 +731,7 @@ impl ObjectData {
             if value.is_array_hole() {
                 continue;
             }
-            self.properties
-                .insert(index.to_string(), PropertyDescriptor::data(value));
+            self.insert_ordered_property(index.to_string(), PropertyDescriptor::data(value));
         }
     }
 
@@ -728,13 +741,11 @@ impl ObjectData {
     /// `length` is untouched) while a concurrently-present dictionary key at
     /// the same index is also dropped.
     pub fn remove_string_property(&mut self, name: &str) -> Option<PropertyDescriptor> {
-        // 快形态的命中删除会在 `properties.remove` 内降级字典：物化插入
-        // 序（已不含被删键）保住后续枚举顺序。
-        let was_shape = self.properties.is_shape();
-        let mut previous = self.properties.remove(name);
-        if was_shape {
+        if self.properties.is_shape() && self.properties.contains_key(name) {
             self.materialize_property_order();
-        } else if previous.is_some() {
+        }
+        let mut previous = self.properties.remove(name);
+        if previous.is_some() {
             self.property_order.retain(|candidate| candidate != name);
         }
         if self.is_exotic_array() {
@@ -1070,4 +1081,41 @@ mod tests {
             Some(30)
         );
     }
+}
+
+
+/// Internal slots of an Intl object. Shared state can be held across
+/// reentrant coercions. The collector traces the original segment input.
+#[derive(Clone, Debug)]
+pub struct IntlData {
+    pub kind: &'static str,
+    pub locale: String,
+    pub options: Vec<(&'static str, String)>,
+    pub segments: Option<Rc<SegmentData>>,
+    pub position: std::cell::Cell<usize>,
+}
+
+impl IntlData {
+    pub fn new(kind: &'static str, locale: String) -> Self {
+        Self {
+            kind,
+            locale,
+            options: Vec::new(),
+            segments: None,
+            position: std::cell::Cell::new(0),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> &str {
+        self.options.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str()).unwrap_or_default()
+    }
+}
+
+/// Boundaries are UTF-16 code unit indices. Each flag describes the word
+/// ending at that boundary. All iterators over a Segments object share it.
+#[derive(Clone, Debug)]
+pub struct SegmentData {
+    pub input: Value,
+    pub ends: Vec<(usize, bool)>,
+    pub word: bool,
 }

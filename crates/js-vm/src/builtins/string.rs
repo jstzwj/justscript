@@ -13,7 +13,7 @@ pub fn string_raw(
 ) -> Result<NativeResult, InterpError> {
     let _ = this;
     let substitutions_count = args.len().saturating_sub(1);
-    let cooked = interp.to_object_value(&args[0])?;
+    let cooked = interp.to_object_value(args.first().unwrap_or(&Value::undefined()))?;
     let raw_value = interp.get_property_value(module, &cooked, &Value::string("raw"), &cooked)?;
     let raw = interp.to_object_value(&raw_value)?;
     let literal_count = interp
@@ -22,14 +22,15 @@ pub fn string_raw(
     let mut units: Vec<u16> = Vec::new();
     for k in 0..literal_count {
         let segment = interp.get_property_value(module, &raw, &array_index_value(k), &raw)?;
-        units.extend_from_slice(string_value(interp, module, segment)?.code_units());
+        append_string_units(&mut units, string_value(interp, module, segment)?.code_units())?;
         if k + 1 == literal_count {
             break;
         }
         if k < substitutions_count {
-            units.extend_from_slice(
+            append_string_units(
+                &mut units,
                 string_value(interp, module, args[k + 1].clone())?.code_units(),
-            );
+            )?;
         }
     }
     Ok(NativeResult::Value(Value::string(JsString::from_code_units(
@@ -191,8 +192,6 @@ pub fn str_normalize(
     this: &Value,
     args: &[Value],
 ) -> Result<NativeResult, InterpError> {
-    use unicode_normalization::UnicodeNormalization;
-
     let string = string_this_value(interp, module, this, "normalize")?;
     let form = match args.first() {
         None => "NFC".to_string(),
@@ -205,10 +204,19 @@ pub fn str_normalize(
         )));
     }
 
+    Ok(NativeResult::Value(Value::string(JsString::from_code_units(
+        normalize_units(&string, &form),
+    ))))
+}
+
+/// Normalize scalar runs independently, preserving unpaired UTF-16 surrogates.
+pub(super) fn normalize_units(string: &JsString, form: &str) -> Vec<u16> {
+    use unicode_normalization::UnicodeNormalization;
+
     let mut result = Vec::with_capacity(string.len());
     let mut scalar_run = String::new();
     let flush_run = |run: &mut String, output: &mut Vec<u16>| {
-        let normalized: String = match form.as_str() {
+        let normalized: String = match form {
             "NFC" => run.nfc().collect(),
             "NFD" => run.nfd().collect(),
             "NFKC" => run.nfkc().collect(),
@@ -228,9 +236,7 @@ pub fn str_normalize(
         }
     }
     flush_run(&mut scalar_run, &mut result);
-    Ok(NativeResult::Value(Value::string(
-        JsString::from_code_units(result),
-    )))
+    result
 }
 
 pub fn str_change_case(
@@ -245,71 +251,47 @@ pub fn str_change_case(
         this,
         if upper { "toUpperCase" } else { "toLowerCase" },
     )?;
-    let characters: Vec<Result<char, u16>> =
-        std::char::decode_utf16(string.code_units().iter().copied())
-            .map(|decoded| decoded.map_err(|error| error.unpaired_surrogate()))
-            .collect();
-    let mut units = Vec::new();
-    for (index, decoded) in characters.iter().enumerate() {
-        match decoded {
-            Ok('\u{03a3}') if !upper && final_sigma_context(&characters, index) => {
-                units.push(0x03c2);
-            }
-            Ok(character) => {
-                let mapped: String = if upper {
-                    character.to_uppercase().collect()
-                } else {
-                    character.to_lowercase().collect()
-                };
-                units.extend(mapped.encode_utf16());
-            }
-            Err(surrogate) => units.push(*surrogate),
+    if string.code_units().iter().all(|&unit| unit <= 0x7f) {
+        let mut units = string.code_units().to_vec();
+        for unit in &mut units {
+            let byte = *unit as u8;
+            *unit = if upper { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() } as u16;
         }
+        return Ok(NativeResult::Value(Value::string(JsString::from_code_units(units))));
     }
-    Ok(NativeResult::Value(Value::string(
-        JsString::from_code_units(units),
+    Ok(NativeResult::Value(map_case(
+        &string,
+        &icu_locale::LanguageIdentifier::UNKNOWN,
+        upper,
     )))
 }
 
-pub fn final_sigma_context(characters: &[Result<char, u16>], index: usize) -> bool {
-    let preceded_by_cased = characters[..index]
-        .iter()
-        .rev()
-        .filter_map(|character| character.as_ref().ok().copied())
-        .find(|character| !is_case_ignorable(*character))
-        .is_some_and(is_cased);
-    let followed_by_cased = characters[index + 1..]
-        .iter()
-        .filter_map(|character| character.as_ref().ok().copied())
-        .find(|character| !is_case_ignorable(*character))
-        .is_some_and(is_cased);
-    preceded_by_cased && !followed_by_cased
-}
-
-pub fn is_cased(character: char) -> bool {
-    character.is_lowercase() || character.is_uppercase()
-}
-
-pub fn is_case_ignorable(character: char) -> bool {
-    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
-    matches!(
-        character.general_category(),
-        GeneralCategory::NonspacingMark
-            | GeneralCategory::EnclosingMark
-            | GeneralCategory::Format
-            | GeneralCategory::ModifierLetter
-            | GeneralCategory::ModifierSymbol
-    ) || matches!(
-        character,
-        '\u{0027}'
-            | '\u{002e}'
-            | '\u{003a}'
-            | '\u{00b7}'
-            | '\u{02bc}'
-            | '\u{05f4}'
-            | '\u{2019}'
-            | '\u{2027}'
-    )
+// Use the same Unicode version and contextual mappings for default and
+// locale-sensitive operations. Unpaired UTF-16 surrogates delimit scalar runs.
+pub(super) fn map_case(input: &JsString, lang: &icu_locale::LanguageIdentifier, upper: bool) -> Value {
+    let mapper = icu_casemap::CaseMapper::new();
+    let mut out = Vec::with_capacity(input.code_units().len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut Vec<u16>| {
+        let mapped = if upper {
+            mapper.uppercase_to_string(run, lang)
+        } else {
+            mapper.lowercase_to_string(run, lang)
+        };
+        out.extend(mapped.encode_utf16());
+        run.clear();
+    };
+    for ch in std::char::decode_utf16(input.code_units().iter().copied()) {
+        match ch {
+            Ok(c) => run.push(c),
+            Err(err) => {
+                flush(&mut run, &mut out);
+                out.push(err.unpaired_surrogate());
+            }
+        }
+    }
+    flush(&mut run, &mut out);
+    Value::string(JsString::from_code_units(out))
 }
 
 pub fn str_trim(
@@ -553,6 +535,17 @@ pub fn str_index_of(
 
 pub const MAX_STRING_CODE_UNITS: usize = 1 << 24;
 
+/// Check growth before copying large captures, prefix or suffix substitutions.
+pub(super) fn append_string_units(output: &mut Vec<u16>, units: &[u16]) -> Result<(), InterpError> {
+    if units.len() > MAX_STRING_CODE_UNITS.saturating_sub(output.len())
+        || output.try_reserve(units.len()).is_err()
+    {
+        return Err(InterpError::Throw(range_error_value("Invalid string length")));
+    }
+    output.extend_from_slice(units);
+    Ok(())
+}
+
 pub fn str_repeat(
     interp: &mut Interpreter,
     module: &BytecodeGraph<'_>,
@@ -570,6 +563,14 @@ pub fn str_repeat(
             "String repeat count must be finite and non-negative",
         )));
     }
+    // Validate the count even when the result is empty. A finite count
+    // can exceed usize::MAX without requiring any storage for an empty string.
+    if string.len() == 0 || count == 1.0 {
+        return Ok(NativeResult::Value(Value::string(string)));
+    }
+    if count == 0.0 {
+        return Ok(NativeResult::Value(Value::string("")));
+    }
     let count = count as usize;
     let length = string
         .len()
@@ -580,8 +581,10 @@ pub fn str_repeat(
     units
         .try_reserve_exact(length)
         .map_err(|_| InterpError::Throw(range_error_value("repeated string is too large")))?;
-    for _ in 0..count {
-        units.extend_from_slice(string.code_units());
+    units.extend_from_slice(string.code_units());
+    while units.len() < length {
+        let n = (length - units.len()).min(units.len());
+        units.extend_from_within(..n);
     }
     Ok(NativeResult::Value(Value::string(
         JsString::from_code_units(units),

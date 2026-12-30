@@ -23,21 +23,7 @@ pub fn object_from_entries(
         object.borrow_mut().proto = Some(proto);
     }
     let result = Value::object(object);
-    loop {
-        let entry_value = match interp.iterator_step(module, &iterator) {
-            Ok(Some(step)) => match interp.iterator_value(module, &step) {
-                Ok(value) => value,
-                Err(error) => {
-                    interp.iterator_close_on_abrupt(module, &iterator);
-                    return Err(error);
-                }
-            },
-            Ok(None) => break,
-            Err(error) => {
-                interp.iterator_close_on_abrupt(module, &iterator);
-                return Err(error);
-            }
-        };
+    while let Some(entry_value) = interp.iterator_step_value(module, &iterator)? {
         // §20.4.1.9 step 5.c: an entry that is not an Object is a TypeError
         // (NOT ToObject — a primitive string must not be indexed), and the
         // iterator is closed first (IfAbruptCloseIterator).
@@ -287,38 +273,29 @@ pub fn object_has_own(
 
 pub fn object_proto_is_prototype_of(
     interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
     this: &Value,
     value: Option<&Value>,
 ) -> Result<bool, InterpError> {
     // ES2022+ order: a non-Object argument returns false BEFORE the
     // ToObject(this) coercion (so `isPrototypeOf.call(null, undefined)` is
     // false, not a TypeError).
-    let Some(mut current) = value.and_then(crate::interp::obj_as_object).cloned() else {
+    let Some(mut current) = value.filter(|v| v.is_object()).cloned() else {
         return Ok(false);
     };
     let receiver = interp.to_object(this)?;
-    let prototype = crate::interp::obj_as_object(&receiver)
-        .expect("ToObject must return an object")
-        .clone();
     let mut seen = HashSet::new();
     loop {
-        let Some(parent) = current
-            .borrow()
-            .proto
-            .as_ref()
-            .and_then(crate::interp::obj_as_object)
-            .cloned()
-        else {
-            return Ok(false);
-        };
-        if Gc::ptr_eq(&parent, &prototype) {
+        current = interp.get_prototype_of_value(module, &current)?;
+        if same_value(&current, &receiver) {
             return Ok(true);
         }
-        let address = parent.addr();
-        if !seen.insert(address) {
+        let Some(parent) = obj_as_object(&current) else {
+            return Ok(false);
+        };
+        if !seen.insert(parent.addr()) {
             return Ok(false);
         }
-        current = parent;
     }
 }
 
@@ -821,17 +798,7 @@ pub fn array_define_own_property(
                 return ordinary_define_own_property(object, key, record);
             }
         };
-        let primitive =
-            interp.to_primitive(module, raw_value, crate::interp::ToPrimitiveHint::Number)?;
-        let number = crate::interp::to_number_of_primitive(&primitive)?;
-        let number = array_length_number(&number)?;
-        if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > u32::MAX as f64
-        {
-            return Err(InterpError::Throw(range_error_value(
-                "invalid array length",
-            )));
-        }
-        let new_length = number as u32;
+        let new_length = interp.coerce_array_length(module, raw_value)?;
         if let PropertyDescriptor::Data { value, .. } = &mut record.descriptor {
             *value = Value::number(f64::from(new_length));
         }
@@ -1279,7 +1246,9 @@ pub fn set_integrity_level(
         };
         // [[DefineOwnProperty]] with the partial record — a Proxy's
         // defineProperty trap observes each key in order.
-        object_define_property_record(interp, module, target.clone(), key_value, record, true)?;
+        // SetIntegrityLevel uses DefinePropertyOrThrow, including for
+        // non-configurable changes rejected by integer-indexed objects.
+        object_define_property_record(interp, module, target.clone(), key_value, record, false)?;
     }
     Ok(true)
 }
@@ -1620,10 +1589,7 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
         } else {
             0
         };
-        let mut value_of = JsFunction::new("valueOf", 0, 0);
-        value_of.native = Some(value_of_id);
-        let mut to_string_fn = JsFunction::new("toString", 0, to_string_length);
-        to_string_fn.native = Some(to_string_id);
+        let method = |name, native, length| native_method(realm, name, native, length);
         {
             let mut b = proto.borrow_mut();
             // The prototype's builtin `[[Class]]` name: `%ObjectPrototype%.toString`
@@ -1633,14 +1599,14 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
             b.properties.insert(
                 "valueOf".into(),
                 PropertyDescriptor::Data {
-                    value: Value::function(value_of),
+                    value: method("valueOf", value_of_id, 0),
                     attr: method_attr,
                 },
             );
             b.properties.insert(
                 "toString".into(),
                 PropertyDescriptor::Data {
-                    value: Value::function(to_string_fn),
+                    value: method("toString", to_string_id, to_string_length),
                     attr: method_attr,
                 },
             );
@@ -1648,12 +1614,14 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                 brand,
                 PrimitiveBrand::Number | PrimitiveBrand::String | PrimitiveBrand::BigInt
             ) {
-                let mut to_locale_string = JsFunction::new("toLocaleString", 0, 0);
-                to_locale_string.native = Some(to_string_id);
                 b.properties.insert(
                     "toLocaleString".into(),
                     PropertyDescriptor::Data {
-                        value: Value::function(to_locale_string),
+                        value: method("toLocaleString", match brand {
+                            PrimitiveBrand::Number => INTL_NUMBER_LOCAL_NUMBER,
+                            PrimitiveBrand::BigInt => INTL_NUMBER_LOCAL_BIGINT,
+                            _ => to_string_id,
+                        }, 0),
                         attr: method_attr,
                     },
                 );
@@ -1691,14 +1659,14 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                     b.insert_string_property(
                         "toFixed".into(),
                         PropertyDescriptor::Data {
-                            value: native_fn_with_length("toFixed", NUM_TO_FIXED, 1),
+                            value: method("toFixed", NUM_TO_FIXED, 1),
                             attr: method_attr,
                         },
                     );
                     b.insert_string_property(
                         "toExponential".into(),
                         PropertyDescriptor::Data {
-                            value: native_fn_with_length(
+                            value: method(
                                 "toExponential",
                                 NUMBER_PROTO_TO_EXPONENTIAL,
                                 1,
@@ -1709,7 +1677,7 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                     b.insert_string_property(
                         "toPrecision".into(),
                         PropertyDescriptor::Data {
-                            value: native_fn_with_length(
+                            value: method(
                                 "toPrecision",
                                 NUMBER_PROTO_TO_PRECISION,
                                 1,
@@ -1744,8 +1712,8 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                         ("startsWith", STR_STARTS_WITH, 1),
                         ("substring", STR_SUBSTRING, 2),
                         ("toLowerCase", STR_LOWER, 0),
-                        ("toLocaleLowerCase", STR_LOWER, 0),
-                        ("toLocaleUpperCase", STR_UPPER, 0),
+                        ("toLocaleLowerCase", INTL_COLLATOR_LOWER, 0),
+                        ("toLocaleUpperCase", INTL_COLLATOR_UPPER, 0),
                         ("localeCompare", STR_LOCALE_COMPARE, 1),
                         ("toWellFormed", STR_TO_WELL_FORMED, 0),
                         ("toUpperCase", STR_UPPER, 0),
@@ -1771,7 +1739,7 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
                         b.insert_string_property(
                             name.into(),
                             PropertyDescriptor::Data {
-                                value: native_fn_with_length(name, native, length),
+                                value: method(name, native, length),
                                 attr: method_attr,
                             },
                         );
@@ -1877,12 +1845,10 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
     // `ToString(symbol)` — not here. Installed length 1 (the `hint`),
     // non-writable, non-enumerable, CONFIGURABLE.
     if let Some(symbol_proto) = realm.symbol_proto.clone() {
-        let mut to_prim = JsFunction::new("[Symbol.toPrimitive]", 0, 1);
-        to_prim.native = Some(SYMBOL_TO_PRIMITIVE);
         symbol_proto.borrow_mut().insert_symbol_property(
             js_runtime::value::JsSymbol::to_primitive().id,
             PropertyDescriptor::Data {
-                value: Value::function(to_prim),
+                value: native_method(realm, "[Symbol.toPrimitive]", SYMBOL_TO_PRIMITIVE, 1),
                 attr: Attribute {
                     writable: false,
                     enumerable: false,
@@ -1892,15 +1858,10 @@ pub fn install_wrapper_prototype_methods(realm: &mut js_runtime::realm::Realm) {
         );
         // `%SymbolPrototype%.description` — an own accessor whose getter's
         // `.name` is "get description" (prop-desc assertions check it).
-        let mut getter = JsFunction::new("get description", 0, 0);
-        getter.native = Some(SYMBOL_PROTO_DESCRIPTION);
-        if let Some(function_proto) = realm.function_proto.clone() {
-            getter.object.borrow_mut().proto = Some(function_proto);
-        }
         symbol_proto.borrow_mut().insert_string_property(
             "description".into(),
             PropertyDescriptor::Accessor {
-                get: Some(Value::function(getter)),
+                get: Some(native_method(realm, "get description", SYMBOL_PROTO_DESCRIPTION, 0)),
                 set: None,
                 attr: Attribute {
                     writable: false,

@@ -26,6 +26,61 @@ impl Parser {
         }
     }
 
+    /// Parse the source assembled by CreateDynamicFunction. Neither half
+    /// may supply tokens that close a construct opened in the other half.
+    /// The synthetic display name is not a FunctionExpression binding.
+    pub fn parse_dynamic_function(
+        mut self,
+        params_close: usize,
+        source_end: usize,
+    ) -> DiagResult<Program> {
+        use js_syntax::ast::expr::{Expr, FunctionExpr};
+        use js_syntax::ast::stmt::Stmt;
+        use js_syntax::ast::ProgramItem;
+        use js_syntax::{Keyword, Punctuator};
+
+        let tokens = &mut self.tokens;
+        let start = tokens.span().start;
+        let invalid = |span| {
+            vec![js_diagnostics::Diagnostic::error(
+                span,
+                "invalid dynamic function parameters or body",
+            )]
+        };
+        let is_async = tokens.eat_keyword(Keyword::Async);
+        if !tokens.eat_keyword(Keyword::Function) {
+            return Err(invalid(tokens.span()));
+        }
+        let is_generator = tokens.eat_punctuator(Punctuator::Mul);
+        if !tokens.is_unescaped_ident_at(0, "anonymous") {
+            return Err(invalid(tokens.span()));
+        }
+        tokens.bump();
+        tokens.enter_fn(is_async, is_generator);
+        let params = crate::expr::parse_params(tokens)?;
+        if tokens.previous_span().start.to_usize() != params_close {
+            return Err(invalid(tokens.previous_span()));
+        }
+        let (body, close) = crate::expr::parse_block(tokens)?;
+        if close.end.to_usize() != source_end {
+            return Err(invalid(close));
+        }
+        let span = Span::new(start, close.end);
+        let expr = Expr::Function(Box::new(FunctionExpr {
+            span,
+            name: None,
+            params,
+            body,
+            is_async,
+            is_generator,
+        }));
+        Ok(Program::new(
+            span,
+            ProgramKind::Script,
+            vec![ProgramItem::Stmt(Stmt::Expr { span, expr: Box::new(expr) })],
+        ))
+    }
+
     /// Parse a full program (script or module).
     pub fn parse(self, kind: ProgramKind) -> DiagResult<Program> {
         let program = self.parse_syntax(kind)?;

@@ -139,6 +139,11 @@ pub(crate) fn compile_expr(expr: &Expr, func: &mut FuncEmitter, ctx: &mut Compil
                 .flatten()
                 .any(|e| matches!(e, ArrayExprElement::Spread(_)));
             let has_hole = elements.iter().any(|e| e.is_none());
+            if !has_spread && !has_hole && elements.len() >= 256 {
+                super::array::compile_dense_array(elements, func, ctx);
+                func.annotate_since(start_pc, expr.span());
+                return;
+            }
             if !has_spread && !has_hole {
                 // Fast path: elements staged in [base..base+count), NewArray
                 // overwrites the first element slot with the array.
@@ -932,15 +937,15 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut FuncEmitter, ctx: &
         Expr::Ident { name, .. } if name != "eval" => {
             let reference = ctx.resolve_var(name);
             ctx.uses_object_environment_name(&reference)
-                .then_some(name.as_str())
+                .then_some((name.as_str(), reference.fallback_local(), reference.outside()))
         }
         _ => None,
     };
     let base = func.freereg();
-    if let Some(name) = dynamic_name {
+    if let Some((name, fallback, outside)) = dynamic_name {
         let k = ctx.constants.intern_str(name);
         // GetNameForCall 双写 [this, callee] = [base, base+1]。
-        func.e2(Opcode::GetNameForCall, base, k);
+        func.e4(Opcode::GetNameForCall, base, k, fallback, outside);
         func.produced(base + 1);
     } else {
         compile_expr(&call.callee, func, ctx); // callee@base
@@ -955,10 +960,7 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut FuncEmitter, ctx: &
         let list = func.freereg() - 1;
         let opcode = if dynamic_name.is_some() {
             Opcode::CallMethodWithArgumentList
-        } else if matches!(
-            call.callee.as_ref(),
-            Expr::Ident { name, .. } if name == "eval"
-        ) {
+        } else if is_direct_eval(call) {
             Opcode::CallDirectEvalWithArgumentList
         } else {
             Opcode::CallWithArgumentList
@@ -999,10 +1001,7 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut FuncEmitter, ctx: &
     }
     let opcode = if dynamic_name.is_some() {
         Opcode::CallMethod
-    } else if matches!(
-        call.callee.as_ref(),
-        Expr::Ident { name, .. } if name == "eval"
-    ) {
+    } else if is_direct_eval(call) {
         Opcode::CallDirectEval
     } else {
         Opcode::Call
@@ -1014,6 +1013,12 @@ pub(crate) fn compile_value_call(call: &CallExpr, func: &mut FuncEmitter, ctx: &
     func.free_to(base + 1);
 }
 
+/// Grouping preserves an Identifier Reference. Optional calls and operators
+/// such as comma or conditional expressions perform an indirect eval.
+pub(super) fn is_direct_eval(call: &CallExpr) -> bool {
+    !call.optional
+        && matches!(transparent_callee(&call.callee), Expr::Ident { name, .. } if name == "eval")
+}
 pub(crate) fn transparent_callee(expression: &Expr) -> &Expr {
     match expression {
         Expr::Paren { expr, .. } => transparent_callee(expr),
@@ -1186,9 +1191,7 @@ pub(crate) fn compile_optional_chain_node(
                 let list = func.freereg() - 1;
                 let opcode = if method_form {
                     Opcode::CallMethodWithArgumentList
-                } else if !call.optional
-                    && matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
-                {
+                } else if is_direct_eval(call) {
                     record_direct_eval_environment(func, ctx);
                     Opcode::CallDirectEvalWithArgumentList
                 } else {
@@ -1223,9 +1226,7 @@ pub(crate) fn compile_optional_chain_node(
             }
             let opcode = if method_form {
                 Opcode::CallMethod
-            } else if !call.optional
-                && matches!(call.callee.as_ref(), Expr::Ident { name, .. } if name == "eval")
-            {
+            } else if is_direct_eval(call) {
                 record_direct_eval_environment(func, ctx);
                 Opcode::CallDirectEval
             } else {
@@ -1347,7 +1348,7 @@ pub(crate) fn compile_typeof(arg: &Expr, func: &mut FuncEmitter, ctx: &mut Compi
         if ctx.uses_dynamic_name(&reference) {
             let w = func.freereg();
             let k = ctx.constants.intern_str(name);
-            func.e2(Opcode::TypeofName, w, k);
+            func.e4(Opcode::TypeofName, w, k, reference.fallback_local(), reference.outside());
             func.produced(w);
             return;
         }
@@ -1627,17 +1628,12 @@ pub(crate) fn compile_delete(arg: &Expr, func: &mut FuncEmitter, ctx: &mut Compi
             }
         }
         Expr::Ident { name, .. } => match ctx.resolve_var(name) {
-            _ if ctx.var_target_is_eval_outer() && ctx.eval_outer_var_names.contains(name) => {
-                let k = ctx.constants.intern_str(name);
-                func.e2(Opcode::DeleteGlobal, w, k);
-                func.produced(w);
-            }
             reference if ctx.uses_dynamic_name(&reference) => {
                 let k = ctx.constants.intern_str(name);
-                func.e2(Opcode::DeleteName, w, k);
+                func.e4(Opcode::DeleteName, w, k, reference.fallback_local(), reference.outside());
                 func.produced(w);
             }
-            VarRef::Local { .. } | VarRef::Upvalue(_) | VarRef::GlobalLexical => {
+            VarRef::Local { .. } | VarRef::Upvalue(..) | VarRef::GlobalLexical => {
                 func.e1(Opcode::LdaFalse, w);
                 func.produced(w);
             }
@@ -1857,7 +1853,7 @@ pub(crate) fn prepare_identifier_target(
     }
     let ref_id = func.alloc_ref();
     let k = ctx.constants.intern_str(name);
-    func.e2(
+    func.e4(
         if ctx.current_strict() {
             Opcode::PrepareNameRefStrict
         } else {
@@ -1865,20 +1861,10 @@ pub(crate) fn prepare_identifier_target(
         },
         ref_id,
         k,
+        resolved.fallback_local(),
+        resolved.outside(),
     );
     PreparedAssignmentTarget::DynamicIdent { reference: ref_id }
-}
-
-pub(crate) fn assignment_target_name(target: &AssignTarget) -> Option<String> {
-    match target {
-        AssignTarget::Ident { name, .. } => Some(name.clone()),
-        AssignTarget::Member(member) => match &member.property {
-            MemberProp::Ident(name) => Some(name.clone()),
-            MemberProp::Private(name) => Some(format!("#{name}")),
-            MemberProp::Computed(_) => None,
-        },
-        AssignTarget::Pat(_) | AssignTarget::Call(_) => None,
-    }
 }
 
 /// `&&=`/`||=`/`??=`：lhs@w 载入 → 短路检查（读 w）→ rhs 覆写 w → put。
@@ -1921,8 +1907,9 @@ pub(crate) fn compile_logical_assignment(
         patch(func, jump, rhs_start);
     }
     func.free_to(w); // rhs 覆写 w
-    if let Some(name) = assignment_target_name(left) {
-        compile_named_evaluation(right, &name, func, ctx);
+    // NamedEvaluation applies only to an unparenthesized IdentifierRef.
+    if let AssignTarget::Ident { name, parenthesized: false, .. } = left {
+        compile_named_evaluation(right, name, func, ctx);
     } else {
         compile_expr(right, func, ctx);
     }

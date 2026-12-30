@@ -3,19 +3,20 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: scripts/test262-matrix.sh <profile|runtime|all> [test262-root] [output-dir] [interpret|jit]
+usage: scripts/test262-matrix.sh <profile|runtime|all> [test262-root] [output-dir] [interpret|jit|aot]
 
 profiles:
   language-front-end  parse + Early Errors for test/language
   language-runtime    execution semantics for test/language
+  built-ins-front-end parse + Early Errors for test/built-ins
   built-ins-runtime   execution semantics for test/built-ins
   annexB              separate front-end and runtime Annex B reports
-  intl402             ECMA-402 runtime report
+  intl402             separate front-end and runtime ECMA-402 reports
   runtime             all four runtime reports without re-running the parser
 
 Defaults:
   test262-root: test262/test262
-  output-dir:  target/test262-results (target/test262-jit for jit)
+  output-dir:  target/test262-results (target/test262-jit or target/test262-aot for native modes)
   backend:     interpret
 EOF
 }
@@ -26,6 +27,14 @@ mode=${4:-interpret}
 features=()
 case "$mode" in
   interpret) output_root=${3:-target/test262-results} ;;
+  aot)
+    if [[ $(uname -s) != Linux ]] || ! command -v ld.lld >/dev/null; then
+      echo "error: AOT tests require Linux and ld.lld" >&2
+      exit 2
+    fi
+    output_root=${3:-target/test262-aot}
+    features=(--features aot)
+    ;;
   jit) output_root=${3:-target/test262-jit}; features=(--features jit) ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -38,10 +47,12 @@ if [[ ! -d "$test262_root/test" ]]; then
   echo "error: full Test262 checkout not found at $test262_root" >&2
   exit 2
 fi
-revision=$(<test262-revision.txt)
-if [[ $(git -C "$test262_root" rev-parse HEAD) != "$revision" ]] ||
+revision=$(git -C "$test262_root" rev-parse HEAD)
+pinned=$(<test262-revision.txt)
+fixes=$(<scripts/test262-fixes-revision.txt)
+if [[ "$revision" != "$pinned" && "$revision" != "$fixes" ]] ||
    [[ -n $(git -C "$test262_root" status --porcelain -- test harness) ]]; then
-  echo "error: use an unmodified Test262 checkout at $revision" >&2
+  echo "error: use an unmodified Test262 checkout at $pinned or $fixes" >&2
   exit 2
 fi
 
@@ -81,6 +92,9 @@ run_profile() {
     language-runtime)
       runtime language-runtime test/language
       ;;
+    built-ins-front-end)
+      front_end built-ins-front-end test/built-ins
+      ;;
     built-ins-runtime)
       runtime built-ins-runtime test/built-ins
       ;;
@@ -89,6 +103,7 @@ run_profile() {
       runtime annexB test/annexB
       ;;
     intl402)
+      front_end intl402 test/intl402
       runtime intl402 test/intl402
       ;;
     *)
@@ -107,6 +122,7 @@ if [[ "$profile" == runtime ]]; then
 elif [[ "$profile" == all ]]; then
   run_profile language-front-end
   run_profile language-runtime
+  run_profile built-ins-front-end
   run_profile built-ins-runtime
   run_profile annexB
   run_profile intl402

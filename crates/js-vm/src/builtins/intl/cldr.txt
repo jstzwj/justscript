@@ -1,0 +1,2306 @@
+ca/ethiopic-amete-alem	ethioaa
+ca/islamicc	islamic-civil
+calendars/001	gregory
+calendars/AE	gregory islamic-umalqura islamic-civil islamic-tbla
+calendars/AF	persian gregory islamic-civil islamic-tbla
+calendars/AL	gregory islamic-civil islamic-tbla
+calendars/AZ	gregory islamic-civil islamic-tbla
+calendars/BD	gregory islamic-civil islamic-tbla
+calendars/BH	gregory islamic-umalqura islamic-civil islamic-tbla
+calendars/CN	gregory chinese
+calendars/CX	gregory chinese
+calendars/DJ	gregory islamic-civil islamic-tbla
+calendars/DZ	gregory islamic-civil islamic-tbla
+calendars/EG	gregory coptic islamic-civil islamic-tbla
+calendars/EH	gregory islamic-civil islamic-tbla
+calendars/ER	gregory islamic-civil islamic-tbla
+calendars/ET	gregory ethiopic
+calendars/HK	gregory chinese
+calendars/ID	gregory islamic-civil islamic-tbla
+calendars/IL	gregory hebrew islamic-civil islamic-tbla
+calendars/IN	gregory indian
+calendars/IQ	gregory islamic-civil islamic-tbla
+calendars/IR	persian gregory islamic-civil islamic-tbla
+calendars/JO	gregory islamic-civil islamic-tbla
+calendars/JP	gregory japanese
+calendars/KM	gregory islamic-civil islamic-tbla
+calendars/KR	gregory dangi
+calendars/KW	gregory islamic-umalqura islamic-civil islamic-tbla
+calendars/LB	gregory islamic-civil islamic-tbla
+calendars/LY	gregory islamic-civil islamic-tbla
+calendars/MA	gregory islamic-civil islamic-tbla
+calendars/MO	gregory chinese
+calendars/MR	gregory islamic-civil islamic-tbla
+calendars/MV	gregory islamic-civil islamic-tbla
+calendars/MY	gregory islamic-civil islamic-tbla
+calendars/NE	gregory islamic-civil islamic-tbla
+calendars/OM	gregory islamic-civil islamic-tbla
+calendars/PK	gregory islamic-civil islamic-tbla
+calendars/PS	gregory islamic-civil islamic-tbla
+calendars/QA	gregory islamic-umalqura islamic-civil islamic-tbla
+calendars/SA	gregory islamic-umalqura islamic-rgsa
+calendars/SD	gregory islamic-civil islamic-tbla
+calendars/SG	gregory chinese
+calendars/SY	gregory islamic-civil islamic-tbla
+calendars/TD	gregory islamic-civil islamic-tbla
+calendars/TH	buddhist gregory
+calendars/TJ	gregory islamic-civil islamic-tbla
+calendars/TM	gregory islamic-civil islamic-tbla
+calendars/TN	gregory islamic-civil islamic-tbla
+calendars/TR	gregory islamic-civil islamic-tbla
+calendars/TW	gregory roc chinese
+calendars/UZ	gregory islamic-civil islamic-tbla
+calendars/XK	gregory islamic-civil islamic-tbla
+calendars/YE	gregory islamic-civil islamic-tbla
+cardinal/af	one:n = 1
+cardinal/ak	one:n = 0..1
+cardinal/am	one:i = 0 or n = 1
+cardinal/an	one:n = 1
+cardinal/ar	zero:n = 0|one:n = 1|two:n = 2|few:n % 100 = 3..10|many:n % 100 = 11..99
+cardinal/ars	zero:n = 0|one:n = 1|two:n = 2|few:n % 100 = 3..10|many:n % 100 = 11..99
+cardinal/as	one:i = 0 or n = 1
+cardinal/asa	one:n = 1
+cardinal/ast	one:i = 1 and v = 0
+cardinal/az	one:n = 1
+cardinal/bal	one:n = 1
+cardinal/be	one:n % 10 = 1 and n % 100 != 11|few:n % 10 = 2..4 and n % 100 != 12..14|many:n % 10 = 0 or n % 10 = 5..9 or n % 100 = 11..14
+cardinal/bem	one:n = 1
+cardinal/bez	one:n = 1
+cardinal/bg	one:n = 1
+cardinal/bho	one:n = 0..1
+cardinal/blo	zero:n = 0|one:n = 1
+cardinal/bm	
+cardinal/bn	one:i = 0 or n = 1
+cardinal/bo	
+cardinal/br	one:n % 10 = 1 and n % 100 != 11,71,91|two:n % 10 = 2 and n % 100 != 12,72,92|few:n % 10 = 3..4,9 and n % 100 != 10..19,70..79,90..99|many:n != 0 and n % 1000000 = 0
+cardinal/brx	one:n = 1
+cardinal/bs	one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11|few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+cardinal/ca	one:i = 1 and v = 0|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/ce	one:n = 1
+cardinal/ceb	one:v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+cardinal/cgg	one:n = 1
+cardinal/chr	one:n = 1
+cardinal/ckb	one:n = 1
+cardinal/cs	one:i = 1 and v = 0|few:i = 2..4 and v = 0|many:v != 0
+cardinal/csw	one:n = 0..1
+cardinal/cv	zero:n = 0|one:n = 1
+cardinal/cy	zero:n = 0|one:n = 1|two:n = 2|few:n = 3|many:n = 6
+cardinal/da	one:n = 1 or t != 0 and i = 0,1
+cardinal/de	one:i = 1 and v = 0
+cardinal/doi	one:i = 0 or n = 1
+cardinal/dsb	one:v = 0 and i % 100 = 1 or f % 100 = 1|two:v = 0 and i % 100 = 2 or f % 100 = 2|few:v = 0 and i % 100 = 3..4 or f % 100 = 3..4
+cardinal/dv	one:n = 1
+cardinal/dz	
+cardinal/ee	one:n = 1
+cardinal/el	one:n = 1
+cardinal/en	one:i = 1 and v = 0
+cardinal/eo	one:n = 1
+cardinal/es	one:n = 1|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/et	one:i = 1 and v = 0
+cardinal/eu	one:n = 1
+cardinal/fa	one:i = 0 or n = 1
+cardinal/ff	one:i = 0,1
+cardinal/fi	one:i = 1 and v = 0
+cardinal/fil	one:v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+cardinal/fo	one:n = 1
+cardinal/fr	one:i = 0,1|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/fur	one:n = 1
+cardinal/fy	one:i = 1 and v = 0
+cardinal/ga	one:n = 1|two:n = 2|few:n = 3..6|many:n = 7..10
+cardinal/gd	one:n = 1,11|two:n = 2,12|few:n = 3..10,13..19
+cardinal/gl	one:i = 1 and v = 0
+cardinal/gsw	one:n = 1
+cardinal/gu	one:i = 0 or n = 1
+cardinal/guw	one:n = 0..1
+cardinal/gv	one:v = 0 and i % 10 = 1|two:v = 0 and i % 10 = 2|few:v = 0 and i % 100 = 0,20,40,60,80|many:v != 0
+cardinal/ha	one:n = 1
+cardinal/haw	one:n = 1
+cardinal/he	one:i = 1 and v = 0 or i = 0 and v != 0|two:i = 2 and v = 0
+cardinal/hi	one:i = 0 or n = 1
+cardinal/hnj	
+cardinal/hr	one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11|few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+cardinal/hsb	one:v = 0 and i % 100 = 1 or f % 100 = 1|two:v = 0 and i % 100 = 2 or f % 100 = 2|few:v = 0 and i % 100 = 3..4 or f % 100 = 3..4
+cardinal/hu	one:n = 1
+cardinal/hy	one:i = 0,1
+cardinal/ia	one:i = 1 and v = 0
+cardinal/id	
+cardinal/ie	one:i = 1 and v = 0
+cardinal/ig	
+cardinal/ii	
+cardinal/io	one:i = 1 and v = 0
+cardinal/is	one:t = 0 and i % 10 = 1 and i % 100 != 11 or t % 10 = 1 and t % 100 != 11
+cardinal/it	one:i = 1 and v = 0|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/iu	one:n = 1|two:n = 2
+cardinal/ja	
+cardinal/jbo	
+cardinal/jgo	one:n = 1
+cardinal/jmc	one:n = 1
+cardinal/jv	
+cardinal/jw	
+cardinal/ka	one:n = 1
+cardinal/kab	one:i = 0,1
+cardinal/kaj	one:n = 1
+cardinal/kcg	one:n = 1
+cardinal/kde	
+cardinal/kea	
+cardinal/kk	one:n = 1
+cardinal/kkj	one:n = 1
+cardinal/kl	one:n = 1
+cardinal/km	
+cardinal/kn	one:i = 0 or n = 1
+cardinal/ko	
+cardinal/kok	one:i = 0 or n = 1
+cardinal/kok-Latn	one:i = 0 or n = 1
+cardinal/ks	one:n = 1
+cardinal/ksb	one:n = 1
+cardinal/ksh	zero:n = 0|one:n = 1
+cardinal/ku	one:n = 1
+cardinal/kw	zero:n = 0|one:n = 1|two:n % 100 = 2,22,42,62,82 or n % 1000 = 0 and n % 100000 = 1000..20000,40000,60000,80000 or n != 0 and n % 1000000 = 100000|few:n % 100 = 3,23,43,63,83|many:n != 1 and n % 100 = 1,21,41,61,81
+cardinal/ky	one:n = 1
+cardinal/lag	zero:n = 0|one:i = 0,1 and n != 0
+cardinal/lb	one:n = 1
+cardinal/lg	one:n = 1
+cardinal/lij	one:i = 1 and v = 0
+cardinal/lkt	
+cardinal/lld	one:i = 1 and v = 0|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/ln	one:n = 0..1
+cardinal/lo	
+cardinal/lt	one:n % 10 = 1 and n % 100 != 11..19|few:n % 10 = 2..9 and n % 100 != 11..19|many:f != 0
+cardinal/lv	zero:n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19|one:n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1
+cardinal/mas	one:n = 1
+cardinal/mg	one:n = 0..1
+cardinal/mgo	one:n = 1
+cardinal/mk	one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+cardinal/ml	one:n = 1
+cardinal/mn	one:n = 1
+cardinal/mo	one:i = 1 and v = 0|few:v != 0 or n = 0 or n != 1 and n % 100 = 1..19
+cardinal/mr	one:n = 1
+cardinal/ms	
+cardinal/mt	one:n = 1|two:n = 2|few:n = 0 or n % 100 = 3..10|many:n % 100 = 11..19
+cardinal/my	
+cardinal/nah	one:n = 1
+cardinal/naq	one:n = 1|two:n = 2
+cardinal/nb	one:n = 1
+cardinal/nd	one:n = 1
+cardinal/ne	one:n = 1
+cardinal/nl	one:i = 1 and v = 0
+cardinal/nn	one:n = 1
+cardinal/nnh	one:n = 1
+cardinal/no	one:n = 1
+cardinal/nqo	
+cardinal/nr	one:n = 1
+cardinal/nso	one:n = 0..1
+cardinal/ny	one:n = 1
+cardinal/nyn	one:n = 1
+cardinal/om	one:n = 1
+cardinal/or	one:n = 1
+cardinal/os	one:n = 1
+cardinal/osa	
+cardinal/pa	one:n = 0..1
+cardinal/pap	one:n = 1
+cardinal/pcm	one:i = 0 or n = 1
+cardinal/pl	one:i = 1 and v = 0|few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14|many:v = 0 and i != 1 and i % 10 = 0..1 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 12..14
+cardinal/prg	zero:n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19|one:n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1
+cardinal/ps	one:n = 1
+cardinal/pt	one:i = 0..1|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/pt-PT	one:i = 1 and v = 0|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/rm	one:n = 1
+cardinal/ro	one:i = 1 and v = 0|few:v != 0 or n = 0 or n != 1 and n % 100 = 1..19
+cardinal/rof	one:n = 1
+cardinal/ru	one:v = 0 and i % 10 = 1 and i % 100 != 11|few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14|many:v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14
+cardinal/rwk	one:n = 1
+cardinal/sah	
+cardinal/saq	one:n = 1
+cardinal/sat	one:n = 1|two:n = 2
+cardinal/sc	one:i = 1 and v = 0
+cardinal/scn	one:i = 1 and v = 0|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/sd	one:n = 1
+cardinal/sdh	one:n = 1
+cardinal/se	one:n = 1|two:n = 2
+cardinal/seh	one:n = 1
+cardinal/ses	
+cardinal/sg	
+cardinal/sgs	one:n % 10 = 1 and n % 100 != 11|two:n = 2|few:n != 2 and n % 10 = 2..9 and n % 100 != 11..19|many:f != 0
+cardinal/sh	one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11|few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+cardinal/shi	one:i = 0 or n = 1|few:n = 2..10
+cardinal/si	one:n = 0,1 or i = 0 and f = 1
+cardinal/sk	one:i = 1 and v = 0|few:i = 2..4 and v = 0|many:v != 0
+cardinal/sl	one:v = 0 and i % 100 = 1|two:v = 0 and i % 100 = 2|few:v = 0 and i % 100 = 3..4 or v != 0
+cardinal/sma	one:n = 1|two:n = 2
+cardinal/smi	one:n = 1|two:n = 2
+cardinal/smj	one:n = 1|two:n = 2
+cardinal/smn	one:n = 1|two:n = 2
+cardinal/sms	one:n = 1|two:n = 2
+cardinal/sn	one:n = 1
+cardinal/so	one:n = 1
+cardinal/sq	one:n = 1
+cardinal/sr	one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11|few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+cardinal/ss	one:n = 1
+cardinal/ssy	one:n = 1
+cardinal/st	one:n = 1
+cardinal/su	
+cardinal/sv	one:i = 1 and v = 0
+cardinal/sw	one:i = 1 and v = 0
+cardinal/syr	one:n = 1
+cardinal/ta	one:n = 1
+cardinal/te	one:n = 1
+cardinal/teo	one:n = 1
+cardinal/th	
+cardinal/ti	one:n = 0..1
+cardinal/tig	one:n = 1
+cardinal/tk	one:n = 1
+cardinal/tl	one:v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+cardinal/tn	one:n = 1
+cardinal/to	
+cardinal/tpi	
+cardinal/tr	one:n = 1
+cardinal/ts	one:n = 1
+cardinal/tzm	one:n = 0..1 or n = 11..99
+cardinal/ug	one:n = 1
+cardinal/uk	one:v = 0 and i % 10 = 1 and i % 100 != 11|few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14|many:v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14
+cardinal/und	
+cardinal/ur	one:i = 1 and v = 0
+cardinal/uz	one:n = 1
+cardinal/ve	one:n = 1
+cardinal/vec	one:i = 1 and v = 0|many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+cardinal/vi	
+cardinal/vo	one:n = 1
+cardinal/vun	one:n = 1
+cardinal/wa	one:n = 0..1
+cardinal/wae	one:n = 1
+cardinal/wo	
+cardinal/xh	one:n = 1
+cardinal/xog	one:n = 1
+cardinal/yi	one:i = 1 and v = 0
+cardinal/yo	
+cardinal/yue	
+cardinal/zh	
+cardinal/zu	one:i = 0 or n = 1
+currencies	ADP AED AFA AFN ALK ALL AMD ANG AOA AOK AON AOR ARA ARL ARM ARP ARS ATS AUD AWG AZM AZN BAD BAM BAN BBD BDT BEC BEF BEL BGL BGM BGN BGO BHD BIF BMD BND BOB BOL BOP BOV BRB BRC BRE BRL BRN BRR BRZ BSD BTN BUK BWP BYB BYN BYR BZD CAD CDF CHE CHF CHW CLE CLF CLP CNH CNX CNY COP COU CRC CSD CSK CUC CUP CVE CYP CZK DDM DEM DJF DKK DOP DZD ECS ECV EEK EGP ERN ESA ESB ESP ETB EUR FIM FJD FKP FRF GBP GEK GEL GHC GHS GIP GMD GNF GNS GQE GRD GTQ GWE GWP GYD HKD HNL HRD HRK HTG HUF IDR IEP ILP ILR ILS INR IQD IRR ISJ ISK ITL JMD JOD JPY KES KGS KHR KMF KPW KRH KRO KRW KWD KYD KZT LAK LBP LKR LRD LSL LTL LTT LUC LUF LUL LVL LVR LYD MAD MAF MCF MDC MDL MGA MGF MKD MKN MLF MMK MNT MOP MRO MRU MTL MTP MUR MVP MVR MWK MXN MXP MXV MYR MZE MZM MZN NAD NGN NIC NIO NLG NOK NPR NZD OMR PAB PEI PEN PES PGK PHP PKR PLN PLZ PTE PYG QAR RHD ROL RON RSD RUB RUR RWF SAR SBD SCR SDD SDG SDP SEK SGD SHP SIT SKK SLE SLL SOS SRD SRG SSP STD STN SUR SVC SYP SZL THB TJR TJS TMM TMT TND TOP TPE TRL TRY TTD TWD TZS UAH UAK UGS UGX USD USN USS UYI UYP UYU UYW UZS VEB VED VEF VES VND VNN VUV WST XAF XAG XAU XBA XBB XBC XBD XCD XCG XDR XEU XFO XFU XOF XPD XPF XPT XRE XSU XTS XUA XXX YDD YER YUD YUM YUN YUR ZAL ZAR ZMK ZMW ZRN ZRZ ZWD ZWG ZWL ZWR
+d0/name	charname
+digits/ADP	0
+digits/AFN	0
+digits/ALL	0
+digits/BHD	3
+digits/BIF	0
+digits/BYR	0
+digits/CLF	4
+digits/CLP	0
+digits/COP	0
+digits/DJF	0
+digits/ESP	0
+digits/GNF	0
+digits/HUF	0
+digits/IDR	0
+digits/IQD	0
+digits/IRR	0
+digits/ISK	0
+digits/ITL	0
+digits/JOD	3
+digits/JPY	0
+digits/KMF	0
+digits/KPW	0
+digits/KRW	0
+digits/KWD	3
+digits/LAK	0
+digits/LBP	0
+digits/LUF	0
+digits/LYD	3
+digits/MGA	0
+digits/MGF	0
+digits/MMK	0
+digits/MRO	0
+digits/OMR	3
+digits/PKR	0
+digits/PYG	0
+digits/RWF	0
+digits/SLL	0
+digits/SOS	0
+digits/STD	0
+digits/SYP	0
+digits/TMM	0
+digits/TND	3
+digits/TRL	0
+digits/UGX	0
+digits/UYI	0
+digits/UYW	4
+digits/VND	0
+digits/VUV	0
+digits/XAF	0
+digits/XOF	0
+digits/XPF	0
+digits/YER	0
+digits/ZMK	0
+digits/ZWD	0
+firstDay/001	mon
+firstDay/AD	mon
+firstDay/AE	mon
+firstDay/AF	sat
+firstDay/AG	sun
+firstDay/AI	mon
+firstDay/AL	mon
+firstDay/AM	mon
+firstDay/AN	mon
+firstDay/AR	mon
+firstDay/AS	sun
+firstDay/AT	mon
+firstDay/AU	mon
+firstDay/AX	mon
+firstDay/AZ	mon
+firstDay/BA	mon
+firstDay/BD	sun
+firstDay/BE	mon
+firstDay/BG	mon
+firstDay/BH	sat
+firstDay/BM	mon
+firstDay/BN	mon
+firstDay/BR	sun
+firstDay/BS	sun
+firstDay/BT	sun
+firstDay/BW	sun
+firstDay/BY	mon
+firstDay/BZ	sun
+firstDay/CA	sun
+firstDay/CH	mon
+firstDay/CL	mon
+firstDay/CM	mon
+firstDay/CN	mon
+firstDay/CO	sun
+firstDay/CR	mon
+firstDay/CY	mon
+firstDay/CZ	mon
+firstDay/DE	mon
+firstDay/DJ	sat
+firstDay/DK	mon
+firstDay/DM	sun
+firstDay/DO	sun
+firstDay/DZ	sat
+firstDay/EC	mon
+firstDay/EE	mon
+firstDay/EG	sat
+firstDay/ES	mon
+firstDay/ET	sun
+firstDay/FI	mon
+firstDay/FJ	mon
+firstDay/FO	mon
+firstDay/FR	mon
+firstDay/GB	mon
+firstDay/GB-alt-variant	sun
+firstDay/GE	mon
+firstDay/GF	mon
+firstDay/GP	mon
+firstDay/GR	mon
+firstDay/GT	sun
+firstDay/GU	sun
+firstDay/HK	sun
+firstDay/HN	sun
+firstDay/HR	mon
+firstDay/HU	mon
+firstDay/ID	sun
+firstDay/IE	mon
+firstDay/IL	sun
+firstDay/IN	sun
+firstDay/IQ	sat
+firstDay/IR	sat
+firstDay/IS	sun
+firstDay/IT	mon
+firstDay/JM	sun
+firstDay/JO	sat
+firstDay/JP	sun
+firstDay/KE	sun
+firstDay/KG	mon
+firstDay/KH	sun
+firstDay/KR	sun
+firstDay/KW	sat
+firstDay/KZ	mon
+firstDay/LA	sun
+firstDay/LB	mon
+firstDay/LI	mon
+firstDay/LK	mon
+firstDay/LT	mon
+firstDay/LU	mon
+firstDay/LV	mon
+firstDay/LY	sat
+firstDay/MC	mon
+firstDay/MD	mon
+firstDay/ME	mon
+firstDay/MH	sun
+firstDay/MK	mon
+firstDay/MM	sun
+firstDay/MN	mon
+firstDay/MO	sun
+firstDay/MQ	mon
+firstDay/MT	sun
+firstDay/MV	fri
+firstDay/MX	sun
+firstDay/MY	mon
+firstDay/MZ	sun
+firstDay/NI	sun
+firstDay/NL	mon
+firstDay/NO	mon
+firstDay/NP	sun
+firstDay/NZ	mon
+firstDay/OM	sat
+firstDay/PA	sun
+firstDay/PE	sun
+firstDay/PH	sun
+firstDay/PK	sun
+firstDay/PL	mon
+firstDay/PR	sun
+firstDay/PT	sun
+firstDay/PY	sun
+firstDay/QA	sat
+firstDay/RE	mon
+firstDay/RO	mon
+firstDay/RS	mon
+firstDay/RU	mon
+firstDay/SA	sun
+firstDay/SD	sat
+firstDay/SE	mon
+firstDay/SG	sun
+firstDay/SI	mon
+firstDay/SK	mon
+firstDay/SM	mon
+firstDay/SV	sun
+firstDay/SY	sat
+firstDay/TH	sun
+firstDay/TJ	mon
+firstDay/TM	mon
+firstDay/TR	mon
+firstDay/TT	sun
+firstDay/TW	sun
+firstDay/UA	mon
+firstDay/UM	sun
+firstDay/US	sun
+firstDay/UY	mon
+firstDay/UZ	mon
+firstDay/VA	mon
+firstDay/VE	sun
+firstDay/VI	sun
+firstDay/VN	mon
+firstDay/WS	sun
+firstDay/XK	mon
+firstDay/YE	sun
+firstDay/ZA	sun
+firstDay/ZW	sun
+hours/001	h23
+hours/419	h12
+hours/AC	h23
+hours/AD	h23
+hours/AE	h12
+hours/AF	h23
+hours/AG	h12
+hours/AI	h23
+hours/AL	h12
+hours/AM	h23
+hours/AO	h23
+hours/AR	h12
+hours/AS	h12
+hours/AT	h23
+hours/AU	h12
+hours/AW	h23
+hours/AX	h23
+hours/AZ	h23
+hours/BA	h23
+hours/BB	h12
+hours/BD	h12
+hours/BE	h23
+hours/BF	h23
+hours/BG	h23
+hours/BH	h12
+hours/BI	h23
+hours/BJ	h23
+hours/BL	h23
+hours/BM	h12
+hours/BN	h12
+hours/BO	h12
+hours/BQ	h23
+hours/BR	h23
+hours/BS	h12
+hours/BT	h12
+hours/BW	h23
+hours/BY	h23
+hours/BZ	h23
+hours/CA	h12
+hours/CC	h23
+hours/CD	h23
+hours/CF	h23
+hours/CG	h23
+hours/CH	h23
+hours/CI	h23
+hours/CK	h23
+hours/CL	h12
+hours/CM	h23
+hours/CN	h23
+hours/CO	h12
+hours/CP	h23
+hours/CR	h12
+hours/CU	h12
+hours/CV	h23
+hours/CW	h23
+hours/CX	h23
+hours/CY	h12
+hours/CZ	h23
+hours/DE	h23
+hours/DG	h23
+hours/DJ	h12
+hours/DK	h23
+hours/DM	h12
+hours/DO	h12
+hours/DZ	h12
+hours/EA	h23
+hours/EC	h12
+hours/EE	h23
+hours/EG	h12
+hours/EH	h12
+hours/ER	h12
+hours/ES	h23
+hours/ET	h12
+hours/FI	h23
+hours/FJ	h12
+hours/FK	h23
+hours/FM	h12
+hours/FO	h23
+hours/FR	h23
+hours/GA	h23
+hours/GB	h23
+hours/GD	h12
+hours/GE	h23
+hours/GF	h23
+hours/GG	h23
+hours/GH	h12
+hours/GI	h23
+hours/GL	h23
+hours/GM	h12
+hours/GN	h23
+hours/GP	h23
+hours/GQ	h23
+hours/GR	h12
+hours/GS	h23
+hours/GT	h12
+hours/GU	h12
+hours/GW	h23
+hours/GY	h12
+hours/HK	h12
+hours/HN	h12
+hours/HR	h23
+hours/HU	h23
+hours/IC	h23
+hours/ID	h23
+hours/IE	h23
+hours/IL	h23
+hours/IM	h23
+hours/IN	h12
+hours/IO	h23
+hours/IQ	h12
+hours/IR	h23
+hours/IS	h23
+hours/IT	h23
+hours/JE	h23
+hours/JM	h12
+hours/JO	h12
+hours/JP	h23
+hours/KE	h23
+hours/KG	h23
+hours/KH	h12
+hours/KI	h12
+hours/KM	h23
+hours/KN	h12
+hours/KP	h12
+hours/KR	h12
+hours/KW	h12
+hours/KY	h12
+hours/KZ	h23
+hours/LA	h23
+hours/LB	h12
+hours/LC	h12
+hours/LI	h23
+hours/LK	h23
+hours/LR	h12
+hours/LS	h12
+hours/LT	h23
+hours/LU	h23
+hours/LV	h23
+hours/LY	h12
+hours/MA	h23
+hours/MC	h23
+hours/MD	h23
+hours/ME	h23
+hours/MF	h23
+hours/MG	h23
+hours/MH	h12
+hours/MK	h23
+hours/ML	h23
+hours/MM	h23
+hours/MN	h23
+hours/MO	h12
+hours/MP	h12
+hours/MQ	h23
+hours/MR	h12
+hours/MS	h23
+hours/MT	h23
+hours/MU	h23
+hours/MV	h23
+hours/MW	h12
+hours/MX	h12
+hours/MY	h12
+hours/MZ	h23
+hours/NA	h12
+hours/NC	h23
+hours/NE	h23
+hours/NF	h23
+hours/NG	h23
+hours/NI	h12
+hours/NL	h23
+hours/NO	h23
+hours/NP	h23
+hours/NR	h23
+hours/NU	h23
+hours/NZ	h12
+hours/OM	h12
+hours/PA	h12
+hours/PE	h12
+hours/PF	h23
+hours/PG	h12
+hours/PH	h12
+hours/PK	h12
+hours/PL	h23
+hours/PM	h23
+hours/PN	h23
+hours/PR	h12
+hours/PS	h12
+hours/PT	h23
+hours/PW	h12
+hours/PY	h12
+hours/QA	h12
+hours/RE	h23
+hours/RO	h23
+hours/RS	h23
+hours/RU	h23
+hours/RW	h23
+hours/SA	h12
+hours/SB	h12
+hours/SC	h23
+hours/SD	h12
+hours/SE	h23
+hours/SG	h12
+hours/SH	h23
+hours/SI	h23
+hours/SJ	h23
+hours/SK	h23
+hours/SL	h12
+hours/SM	h23
+hours/SN	h23
+hours/SO	h12
+hours/SR	h23
+hours/SS	h12
+hours/ST	h23
+hours/SV	h12
+hours/SX	h23
+hours/SY	h12
+hours/SZ	h12
+hours/TA	h23
+hours/TC	h12
+hours/TD	h12
+hours/TF	h23
+hours/TG	h23
+hours/TH	h23
+hours/TJ	h23
+hours/TL	h23
+hours/TM	h23
+hours/TN	h12
+hours/TO	h12
+hours/TR	h23
+hours/TT	h12
+hours/TW	h12
+hours/TZ	h23
+hours/UA	h23
+hours/UG	h23
+hours/UM	h12
+hours/US	h12
+hours/UY	h12
+hours/UZ	h23
+hours/VA	h23
+hours/VC	h12
+hours/VE	h12
+hours/VG	h12
+hours/VI	h12
+hours/VN	h23
+hours/VU	h12
+hours/WF	h23
+hours/WS	h12
+hours/XK	h23
+hours/YE	h12
+hours/YT	h23
+hours/ZA	h23
+hours/ZM	h12
+hours/ZW	h23
+hours/af-ZA	h23
+hours/ar-001	h12
+hours/ca-ES	h23
+hours/en-001	h12
+hours/en-HK	h12
+hours/en-IL	h23
+hours/en-MY	h12
+hours/es-BR	h23
+hours/es-ES	h23
+hours/es-GQ	h23
+hours/fr-CA	h23
+hours/gl-ES	h23
+hours/gu-IN	h12
+hours/hi-IN	h12
+hours/it-CH	h23
+hours/it-IT	h23
+hours/kn-IN	h12
+hours/ku-SY	h23
+hours/ml-IN	h12
+hours/mr-IN	h12
+hours/pa-IN	h12
+hours/ta-IN	h12
+hours/te-IN	h12
+hours/zu-ZA	h23
+kb/yes	true
+kc/yes	true
+kh/yes	true
+kk/yes	true
+kn/yes	true
+ks/primary	level1
+ks/tertiary	level3
+locales	aa aa-DJ aa-ER aa-ET ab ab-GE af af-NA af-ZA agq agq-CM ak ak-GH am am-ET an an-ES ann ann-NG apc apc-SY ar ar-001 ar-AE ar-BH ar-DJ ar-DZ ar-EG ar-EH ar-ER ar-IL ar-IQ ar-JO ar-KM ar-KW ar-LB ar-LY ar-MA ar-MR ar-OM ar-PS ar-QA ar-SA ar-SD ar-SO ar-SS ar-SY ar-TD ar-TN ar-YE arn arn-CL as as-IN asa asa-TZ ast ast-ES az az-Arab az-Arab-IQ az-Arab-IR az-Arab-TR az-Cyrl az-Cyrl-AZ az-Latn az-Latn-AZ ba ba-RU bal bal-Arab bal-Arab-PK bal-Latn bal-Latn-PK bas bas-CM be be-BY be-tarask bem bem-ZM bew bew-ID bez bez-TZ bg bg-BG bgc bgc-IN bgn bgn-AE bgn-AF bgn-IR bgn-OM bgn-PK bho bho-IN blo blo-BJ blt blt-VN bm bm-ML bm-Nkoo bm-Nkoo-ML bn bn-BD bn-IN bo bo-CN bo-IN bqi bqi-IR br br-FR brx brx-IN bs bs-Cyrl bs-Cyrl-BA bs-Latn bs-Latn-BA bss bss-CM bua bua-RU byn byn-ER ca ca-AD ca-ES ca-ES-valencia ca-FR ca-IT cad cad-US cch cch-NG ccp ccp-BD ccp-IN ce ce-RU ceb ceb-PH cgg cgg-UG cho cho-US chr chr-US cic cic-US ckb ckb-IQ ckb-IR co co-FR cop cop-EG cs cs-CZ csw csw-CA cu cu-RU cv cv-RU cy cy-GB da da-DK da-GL dav dav-KE de de-AT de-BE de-CH de-DE de-IT de-LI de-LU dje dje-NE doi doi-IN dsb dsb-DE dua dua-CM dv dv-MV dyo dyo-SN dz dz-BT ebu ebu-KE ee ee-GH ee-TG el el-CY el-GR el-polyton en en-001 en-150 en-AE en-AG en-AI en-AS en-AT en-AU en-BB en-BE en-BI en-BM en-BS en-BW en-BZ en-CA en-CC en-CH en-CK en-CM en-CX en-CY en-CZ en-DE en-DG en-DK en-DM en-Dsrt en-Dsrt-US en-EE en-ER en-ES en-FI en-FJ en-FK en-FM en-FR en-GB en-GD en-GE en-GG en-GH en-GI en-GM en-GS en-GU en-GY en-HK en-HU en-ID en-IE en-IL en-IM en-IN en-IO en-IT en-JE en-JM en-JP en-KE en-KI en-KN en-KY en-LC en-LR en-LS en-LT en-LV en-MG en-MH en-MO en-MP en-MS en-MT en-MU en-MV en-MW en-MY en-NA en-NF en-NG en-NL en-NO en-NR en-NU en-NZ en-PG en-PH en-PK en-PL en-PN en-PR en-PT en-PW en-RO en-RW en-SB en-SC en-SD en-SE en-SG en-SH en-SI en-SK en-SL en-SS en-SX en-SZ en-Shaw en-Shaw-GB en-TC en-TK en-TO en-TT en-TV en-TZ en-UA en-UG en-UM en-US en-VC en-VG en-VI en-VU en-WS en-ZA en-ZM en-ZW eo eo-001 es es-419 es-AR es-BO es-BR es-BZ es-CL es-CO es-CR es-CU es-DO es-EA es-EC es-ES es-GQ es-GT es-HN es-IC es-MX es-NI es-PA es-PE es-PH es-PR es-PY es-SV es-US es-UY es-VE et et-EE eu eu-ES ewo ewo-CM fa fa-AF fa-IR ff ff-Adlm ff-Adlm-BF ff-Adlm-CM ff-Adlm-GH ff-Adlm-GM ff-Adlm-GN ff-Adlm-GW ff-Adlm-LR ff-Adlm-MR ff-Adlm-NE ff-Adlm-NG ff-Adlm-SL ff-Adlm-SN ff-Latn ff-Latn-BF ff-Latn-CM ff-Latn-GH ff-Latn-GM ff-Latn-GN ff-Latn-GW ff-Latn-LR ff-Latn-MR ff-Latn-NE ff-Latn-NG ff-Latn-SL ff-Latn-SN fi fi-FI fil fil-PH fo fo-DK fo-FO fr fr-BE fr-BF fr-BI fr-BJ fr-BL fr-CA fr-CD fr-CF fr-CG fr-CH fr-CI fr-CM fr-DJ fr-DZ fr-FR fr-GA fr-GF fr-GN fr-GP fr-GQ fr-HT fr-KM fr-LU fr-MA fr-MC fr-MF fr-MG fr-ML fr-MQ fr-MR fr-MU fr-NC fr-NE fr-PF fr-PM fr-RE fr-RW fr-SC fr-SN fr-SY fr-TD fr-TG fr-TN fr-VU fr-WF fr-YT frr frr-DE fur fur-IT fy fy-NL ga ga-GB ga-IE gaa gaa-GH gd gd-GB gez gez-ER gez-ET gl gl-ES gn gn-PY gsw gsw-CH gsw-FR gsw-LI gu gu-IN guz guz-KE gv gv-IM ha ha-Arab ha-Arab-NG ha-Arab-SD ha-GH ha-NE ha-NG haw haw-US he he-IL hi hi-IN hi-Latn hi-Latn-IN hnj hnj-Hmnp hnj-Hmnp-US hr hr-BA hr-HR hsb hsb-DE ht ht-HT hu hu-HU hy hy-AM ia ia-001 id id-ID ie ie-EE ig ig-NG ii ii-CN io io-001 is is-IS it it-CH it-IT it-SM it-VA iu iu-CA iu-Latn iu-Latn-CA ja ja-JP jbo jbo-001 jgo jgo-CM jmc jmc-TZ jv jv-ID ka ka-GE kaa kaa-Cyrl kaa-Cyrl-UZ kaa-Latn kaa-Latn-UZ kab kab-DZ kaj kaj-NG kam kam-KE kcg kcg-NG kde kde-TZ kea kea-CV kek kek-GT ken ken-CM kgp kgp-BR khq khq-ML ki ki-KE kk kk-Arab kk-Arab-CN kk-Cyrl kk-Cyrl-KZ kk-KZ kkj kkj-CM kl kl-GL kln kln-KE km km-KH kn kn-IN ko ko-CN ko-KP ko-KR kok kok-Deva kok-Deva-IN kok-Latn kok-Latn-IN kpe kpe-GN kpe-LR ks ks-Arab ks-Arab-IN ks-Deva ks-Deva-IN ksb ksb-TZ ksf ksf-CM ksh ksh-DE ku ku-Arab ku-Arab-IQ ku-Arab-IR ku-Latn ku-Latn-IQ ku-Latn-SY ku-Latn-TR ku-TR kw kw-GB kxv kxv-Deva kxv-Deva-IN kxv-Latn kxv-Latn-IN kxv-Orya kxv-Orya-IN kxv-Telu kxv-Telu-IN ky ky-KG la la-VA lag lag-TZ lb lb-LU lg lg-UG lij lij-IT lkt lkt-US lld lld-IT lmo lmo-IT ln ln-AO ln-CD ln-CF ln-CG lo lo-LA lrc lrc-IQ lrc-IR lt lt-LT ltg ltg-LV lu lu-CD luo luo-KE luy luy-KE lv lv-LV lzz lzz-TR mai mai-IN mas mas-KE mas-TZ mdf mdf-RU mer mer-KE mfe mfe-MU mg mg-MG mgh mgh-MZ mgo mgo-CM mhn mhn-IT mi mi-NZ mic mic-CA mk mk-MK ml ml-IN mn mn-MN mn-Mong mn-Mong-CN mn-Mong-MN mni mni-Beng mni-Beng-IN mni-Mtei mni-Mtei-IN moh moh-CA mr mr-IN ms ms-Arab ms-Arab-BN ms-Arab-MY ms-BN ms-ID ms-MY ms-SG mt mt-MT mua mua-CM mus mus-US mww mww-Hmnp mww-Hmnp-US my my-MM myv myv-RU mzn mzn-IR naq naq-NA nb nb-NO nb-SJ nd nd-ZW nds nds-DE nds-NL ne ne-IN ne-NP nl nl-AW nl-BE nl-BQ nl-CW nl-NL nl-SR nl-SX nmg nmg-CM nn nn-NO nnh nnh-CM no nqo nqo-GN nr nr-ZA nso nso-ZA nus nus-SS nv nv-US ny ny-MW nyn nyn-UG oc oc-ES oc-FR oka oka-CA oka-US om om-ET om-KE or or-IN os os-GE os-RU osa osa-US pa pa-Arab pa-Arab-PK pa-Guru pa-Guru-IN pap pap-AW pap-CW pcm pcm-NG pi pi-Latn pi-Latn-GB pis pis-SB pl pl-PL pms pms-IT prg prg-PL ps ps-AF ps-PK pt pt-AO pt-BR pt-CH pt-CV pt-GQ pt-GW pt-LU pt-MO pt-MZ pt-PT pt-ST pt-TL qu qu-BO qu-EC qu-PE quc quc-GT raj raj-IN rhg rhg-Rohg rhg-Rohg-BD rhg-Rohg-MM rif rif-MA rm rm-CH rn rn-BI ro ro-MD ro-RO rof rof-TZ ru ru-BY ru-KG ru-KZ ru-MD ru-RU ru-UA rw rw-RW rwk rwk-TZ sa sa-IN sah sah-RU saq saq-KE sat sat-Deva sat-Deva-IN sat-Olck sat-Olck-IN sbp sbp-TZ sc sc-IT scn scn-IT sd sd-Arab sd-Arab-PK sd-Deva sd-Deva-IN sdh sdh-IQ sdh-IR se se-FI se-NO se-SE seh seh-MZ ses ses-ML sg sg-CF sgs sgs-LT shi shi-Latn shi-Latn-MA shi-Tfng shi-Tfng-MA shn shn-MM shn-TH si si-LK sid sid-ET sk sk-SK skr skr-PK sl sl-SI sma sma-NO sma-SE smj smj-NO smj-SE smn smn-FI sms sms-FI sn sn-ZW so so-DJ so-ET so-KE so-SO sq sq-AL sq-MK sq-XK sr sr-Cyrl sr-Cyrl-BA sr-Cyrl-ME sr-Cyrl-RS sr-Cyrl-XK sr-Latn sr-Latn-BA sr-Latn-ME sr-Latn-RS sr-Latn-XK ss ss-SZ ss-ZA ssy ssy-ER st st-LS st-ZA su su-Latn su-Latn-ID suz suz-Deva suz-Deva-NP suz-Sunu suz-Sunu-NP sv sv-AX sv-FI sv-SE sw sw-CD sw-KE sw-TZ sw-UG syr syr-IQ syr-SY szl szl-PL ta ta-IN ta-LK ta-MY ta-SG te te-IN teo teo-KE teo-UG tg tg-TJ th th-TH ti ti-ER ti-ET tig tig-ER tk tk-TM tn tn-BW tn-ZA to to-TO tok tok-001 tpi tpi-PG tr tr-CY tr-TR trv trv-TW trw trw-PK ts ts-ZA tt tt-RU twq twq-NE tyv tyv-RU tzm tzm-MA ug ug-CN uk uk-UA und ur ur-IN ur-PK uz uz-Arab uz-Arab-AF uz-Cyrl uz-Cyrl-UZ uz-Latn uz-Latn-UZ vai vai-Latn vai-Latn-LR vai-Vaii vai-Vaii-LR ve ve-ZA vec vec-IT vi vi-VN vmw vmw-MZ vo vo-001 vun vun-TZ wa wa-BE wae wae-CH wal wal-ET wbp wbp-AU wo wo-SN xh xh-ZA xnr xnr-IN xog xog-UG yav yav-CM yi yi-UA yo yo-BJ yo-NG yrl yrl-BR yrl-CO yrl-VE yue yue-Hans yue-Hans-CN yue-Hant yue-Hant-CN yue-Hant-HK yue-Hant-MO za za-CN zgh zgh-MA zh zh-Hans zh-Hans-CN zh-Hans-HK zh-Hans-MO zh-Hans-MY zh-Hans-SG zh-Hant zh-Hant-HK zh-Hant-MO zh-Hant-MY zh-Hant-TW zh-Latn zh-Latn-CN zu zu-ZA
+m0/beta-metsehaf	betamets
+m0/ies-jes	iesjes
+m0/names	prprname
+m0/tekie-alibekit	tekieali
+meta/Africa/Abidjan	GMT
+meta/Africa/Accra	GMT
+meta/Africa/Addis_Ababa	Africa_Eastern
+meta/Africa/Algiers	Europe_Central
+meta/Africa/Asmera	Africa_Eastern
+meta/Africa/Bamako	GMT
+meta/Africa/Bangui	Africa_Western
+meta/Africa/Banjul	GMT
+meta/Africa/Bissau	GMT
+meta/Africa/Blantyre	Africa_Central
+meta/Africa/Brazzaville	Africa_Western
+meta/Africa/Bujumbura	Africa_Central
+meta/Africa/Cairo	Europe_Eastern
+meta/Africa/Ceuta	Europe_Central
+meta/Africa/Conakry	GMT
+meta/Africa/Dakar	GMT
+meta/Africa/Dar_es_Salaam	Africa_Eastern
+meta/Africa/Djibouti	Africa_Eastern
+meta/Africa/Douala	Africa_Western
+meta/Africa/Freetown	GMT
+meta/Africa/Gaborone	Africa_Central
+meta/Africa/Harare	Africa_Central
+meta/Africa/Johannesburg	Africa_Southern
+meta/Africa/Juba	Africa_Central
+meta/Africa/Kampala	Africa_Eastern
+meta/Africa/Khartoum	Africa_Central
+meta/Africa/Kigali	Africa_Central
+meta/Africa/Kinshasa	Africa_Western
+meta/Africa/Lagos	Africa_Western
+meta/Africa/Libreville	Africa_Western
+meta/Africa/Lome	GMT
+meta/Africa/Luanda	Africa_Western
+meta/Africa/Lubumbashi	Africa_Central
+meta/Africa/Lusaka	Africa_Central
+meta/Africa/Malabo	Africa_Western
+meta/Africa/Maputo	Africa_Central
+meta/Africa/Maseru	Africa_Southern
+meta/Africa/Mbabane	Africa_Southern
+meta/Africa/Mogadishu	Africa_Eastern
+meta/Africa/Monrovia	GMT
+meta/Africa/Nairobi	Africa_Eastern
+meta/Africa/Ndjamena	Africa_Western
+meta/Africa/Niamey	Africa_Western
+meta/Africa/Nouakchott	GMT
+meta/Africa/Ouagadougou	GMT
+meta/Africa/Porto-Novo	Africa_Western
+meta/Africa/Sao_Tome	GMT
+meta/Africa/Tripoli	Europe_Eastern
+meta/Africa/Tunis	Europe_Central
+meta/Africa/Windhoek	Africa_Central
+meta/America/Adak	Hawaii_Aleutian
+meta/America/Anchorage	Alaska
+meta/America/Anguilla	Atlantic
+meta/America/Antigua	Atlantic
+meta/America/Araguaina	Brasilia
+meta/America/Argentina/La_Rioja	Argentina
+meta/America/Argentina/Rio_Gallegos	Argentina
+meta/America/Argentina/Salta	Argentina
+meta/America/Argentina/San_Juan	Argentina
+meta/America/Argentina/San_Luis	Argentina
+meta/America/Argentina/Tucuman	Argentina
+meta/America/Argentina/Ushuaia	Argentina
+meta/America/Aruba	Atlantic
+meta/America/Asuncion	Paraguay
+meta/America/Bahia	Brasilia
+meta/America/Bahia_Banderas	America_Central
+meta/America/Barbados	Atlantic
+meta/America/Belem	Brasilia
+meta/America/Belize	America_Central
+meta/America/Blanc-Sablon	Atlantic
+meta/America/Boa_Vista	Amazon
+meta/America/Bogota	Colombia
+meta/America/Boise	America_Mountain
+meta/America/Buenos_Aires	Argentina
+meta/America/Cambridge_Bay	America_Mountain
+meta/America/Campo_Grande	Amazon
+meta/America/Cancun	America_Eastern
+meta/America/Caracas	Venezuela
+meta/America/Catamarca	Argentina
+meta/America/Cayenne	French_Guiana
+meta/America/Cayman	America_Eastern
+meta/America/Chicago	America_Central
+meta/America/Chihuahua	America_Central
+meta/America/Ciudad_Juarez	America_Mountain
+meta/America/Coral_Harbour	America_Eastern
+meta/America/Cordoba	Argentina
+meta/America/Costa_Rica	America_Central
+meta/America/Creston	America_Mountain
+meta/America/Cuiaba	Amazon
+meta/America/Curacao	Atlantic
+meta/America/Danmarkshavn	GMT
+meta/America/Dawson	Yukon
+meta/America/Dawson_Creek	America_Mountain
+meta/America/Denver	America_Mountain
+meta/America/Detroit	America_Eastern
+meta/America/Dominica	Atlantic
+meta/America/Edmonton	America_Mountain
+meta/America/Eirunepe	Acre
+meta/America/El_Salvador	America_Central
+meta/America/Fort_Nelson	America_Mountain
+meta/America/Fortaleza	Brasilia
+meta/America/Glace_Bay	Atlantic
+meta/America/Godthab	Greenland
+meta/America/Goose_Bay	Atlantic
+meta/America/Grand_Turk	America_Eastern
+meta/America/Grenada	Atlantic
+meta/America/Guadeloupe	Atlantic
+meta/America/Guatemala	America_Central
+meta/America/Guayaquil	Ecuador
+meta/America/Guyana	Guyana
+meta/America/Halifax	Atlantic
+meta/America/Havana	Cuba
+meta/America/Hermosillo	Mexico_Pacific
+meta/America/Indiana/Knox	America_Central
+meta/America/Indiana/Marengo	America_Eastern
+meta/America/Indiana/Petersburg	America_Eastern
+meta/America/Indiana/Tell_City	America_Central
+meta/America/Indiana/Vevay	America_Eastern
+meta/America/Indiana/Vincennes	America_Eastern
+meta/America/Indiana/Winamac	America_Eastern
+meta/America/Indianapolis	America_Eastern
+meta/America/Inuvik	America_Mountain
+meta/America/Iqaluit	America_Eastern
+meta/America/Jamaica	America_Eastern
+meta/America/Jujuy	Argentina
+meta/America/Juneau	Alaska
+meta/America/Kentucky/Monticello	America_Eastern
+meta/America/Kralendijk	Atlantic
+meta/America/La_Paz	Bolivia
+meta/America/Lima	Peru
+meta/America/Los_Angeles	America_Pacific
+meta/America/Louisville	America_Eastern
+meta/America/Lower_Princes	Atlantic
+meta/America/Maceio	Brasilia
+meta/America/Managua	America_Central
+meta/America/Manaus	Amazon
+meta/America/Marigot	Atlantic
+meta/America/Martinique	Atlantic
+meta/America/Matamoros	America_Central
+meta/America/Mazatlan	Mexico_Pacific
+meta/America/Mendoza	Argentina
+meta/America/Menominee	America_Central
+meta/America/Merida	America_Central
+meta/America/Metlakatla	Alaska
+meta/America/Mexico_City	America_Central
+meta/America/Miquelon	Pierre_Miquelon
+meta/America/Moncton	Atlantic
+meta/America/Monterrey	America_Central
+meta/America/Montevideo	Uruguay
+meta/America/Montserrat	Atlantic
+meta/America/Nassau	America_Eastern
+meta/America/New_York	America_Eastern
+meta/America/Nome	Alaska
+meta/America/Noronha	Noronha
+meta/America/North_Dakota/Beulah	America_Central
+meta/America/North_Dakota/Center	America_Central
+meta/America/North_Dakota/New_Salem	America_Central
+meta/America/Ojinaga	America_Central
+meta/America/Panama	America_Eastern
+meta/America/Paramaribo	Suriname
+meta/America/Phoenix	America_Mountain
+meta/America/Port-au-Prince	America_Eastern
+meta/America/Port_of_Spain	Atlantic
+meta/America/Porto_Velho	Amazon
+meta/America/Puerto_Rico	Atlantic
+meta/America/Rankin_Inlet	America_Central
+meta/America/Recife	Brasilia
+meta/America/Regina	America_Central
+meta/America/Resolute	America_Central
+meta/America/Rio_Branco	Acre
+meta/America/Santarem	Brasilia
+meta/America/Santiago	Chile
+meta/America/Santo_Domingo	Atlantic
+meta/America/Sao_Paulo	Brasilia
+meta/America/Scoresbysund	Greenland
+meta/America/Sitka	Alaska
+meta/America/St_Barthelemy	Atlantic
+meta/America/St_Johns	Newfoundland
+meta/America/St_Kitts	Atlantic
+meta/America/St_Lucia	Atlantic
+meta/America/St_Thomas	Atlantic
+meta/America/St_Vincent	Atlantic
+meta/America/Swift_Current	America_Central
+meta/America/Tegucigalpa	America_Central
+meta/America/Thule	Atlantic
+meta/America/Tijuana	America_Pacific
+meta/America/Toronto	America_Eastern
+meta/America/Tortola	Atlantic
+meta/America/Vancouver	America_Pacific
+meta/America/Whitehorse	Yukon
+meta/America/Winnipeg	America_Central
+meta/America/Yakutat	Alaska
+meta/Antarctica/Casey	Australia_Western
+meta/Antarctica/Davis	Davis
+meta/Antarctica/DumontDUrville	DumontDUrville
+meta/Antarctica/Macquarie	Australia_Eastern
+meta/Antarctica/Mawson	Mawson
+meta/Antarctica/McMurdo	New_Zealand
+meta/Antarctica/Rothera	Rothera
+meta/Antarctica/Syowa	Syowa
+meta/Antarctica/Troll	GMT
+meta/Antarctica/Vostok	Vostok
+meta/Arctic/Longyearbyen	Europe_Central
+meta/Asia/Aden	Arabian
+meta/Asia/Almaty	Kazakhstan
+meta/Asia/Anadyr	Kamchatka
+meta/Asia/Aqtau	Kazakhstan
+meta/Asia/Aqtobe	Kazakhstan
+meta/Asia/Ashgabat	Turkmenistan
+meta/Asia/Atyrau	Kazakhstan
+meta/Asia/Baghdad	Arabian
+meta/Asia/Bahrain	Arabian
+meta/Asia/Baku	Azerbaijan
+meta/Asia/Bangkok	Indochina
+meta/Asia/Barnaul	Krasnoyarsk
+meta/Asia/Beirut	Europe_Eastern
+meta/Asia/Bishkek	Kyrgystan
+meta/Asia/Brunei	Brunei
+meta/Asia/Calcutta	India
+meta/Asia/Chita	Yakutsk
+meta/Asia/Colombo	India
+meta/Asia/Dhaka	Bangladesh
+meta/Asia/Dili	East_Timor
+meta/Asia/Dubai	Gulf
+meta/Asia/Dushanbe	Tajikistan
+meta/Asia/Famagusta	Europe_Eastern
+meta/Asia/Gaza	Europe_Eastern
+meta/Asia/Hebron	Europe_Eastern
+meta/Asia/Hong_Kong	Hong_Kong
+meta/Asia/Hovd	Hovd
+meta/Asia/Irkutsk	Irkutsk
+meta/Asia/Jakarta	Indonesia_Western
+meta/Asia/Jayapura	Indonesia_Eastern
+meta/Asia/Jerusalem	Israel
+meta/Asia/Kabul	Afghanistan
+meta/Asia/Kamchatka	Kamchatka
+meta/Asia/Karachi	Pakistan
+meta/Asia/Katmandu	Nepal
+meta/Asia/Khandyga	Yakutsk
+meta/Asia/Krasnoyarsk	Krasnoyarsk
+meta/Asia/Kuala_Lumpur	Malaysia
+meta/Asia/Kuching	Malaysia
+meta/Asia/Kuwait	Arabian
+meta/Asia/Macau	China
+meta/Asia/Magadan	Magadan
+meta/Asia/Makassar	Indonesia_Central
+meta/Asia/Manila	Philippines
+meta/Asia/Muscat	Gulf
+meta/Asia/Nicosia	Europe_Eastern
+meta/Asia/Novokuznetsk	Krasnoyarsk
+meta/Asia/Novosibirsk	Krasnoyarsk
+meta/Asia/Omsk	Omsk
+meta/Asia/Oral	Kazakhstan
+meta/Asia/Phnom_Penh	Indochina
+meta/Asia/Pontianak	Indonesia_Western
+meta/Asia/Pyongyang	Korea
+meta/Asia/Qatar	Arabian
+meta/Asia/Qostanay	Kazakhstan
+meta/Asia/Qyzylorda	Kazakhstan
+meta/Asia/Rangoon	Myanmar
+meta/Asia/Riyadh	Arabian
+meta/Asia/Saigon	Indochina
+meta/Asia/Sakhalin	Magadan
+meta/Asia/Samarkand	Uzbekistan
+meta/Asia/Seoul	Korea
+meta/Asia/Shanghai	China
+meta/Asia/Singapore	Singapore
+meta/Asia/Srednekolymsk	Magadan
+meta/Asia/Taipei	Taipei
+meta/Asia/Tashkent	Uzbekistan
+meta/Asia/Tbilisi	Georgia
+meta/Asia/Tehran	Iran
+meta/Asia/Thimphu	Bhutan
+meta/Asia/Tokyo	Japan
+meta/Asia/Tomsk	Krasnoyarsk
+meta/Asia/Ulaanbaatar	Mongolia
+meta/Asia/Urumqi	Urumqi
+meta/Asia/Ust-Nera	Vladivostok
+meta/Asia/Vientiane	Indochina
+meta/Asia/Vladivostok	Vladivostok
+meta/Asia/Yakutsk	Yakutsk
+meta/Asia/Yekaterinburg	Yekaterinburg
+meta/Asia/Yerevan	Armenia
+meta/Atlantic/Azores	Azores
+meta/Atlantic/Bermuda	Atlantic
+meta/Atlantic/Canary	Europe_Western
+meta/Atlantic/Cape_Verde	Cape_Verde
+meta/Atlantic/Faeroe	Europe_Western
+meta/Atlantic/Madeira	Europe_Western
+meta/Atlantic/Reykjavik	GMT
+meta/Atlantic/South_Georgia	South_Georgia
+meta/Atlantic/St_Helena	GMT
+meta/Atlantic/Stanley	Falkland
+meta/Australia/Adelaide	Australia_Central
+meta/Australia/Brisbane	Australia_Eastern
+meta/Australia/Broken_Hill	Australia_Central
+meta/Australia/Darwin	Australia_Central
+meta/Australia/Eucla	Australia_CentralWestern
+meta/Australia/Hobart	Australia_Eastern
+meta/Australia/Lindeman	Australia_Eastern
+meta/Australia/Lord_Howe	Lord_Howe
+meta/Australia/Melbourne	Australia_Eastern
+meta/Australia/Perth	Australia_Western
+meta/Australia/Sydney	Australia_Eastern
+meta/Etc/GMT	GMT
+meta/Europe/Amsterdam	Europe_Central
+meta/Europe/Andorra	Europe_Central
+meta/Europe/Astrakhan	Samara
+meta/Europe/Athens	Europe_Eastern
+meta/Europe/Belgrade	Europe_Central
+meta/Europe/Berlin	Europe_Central
+meta/Europe/Bratislava	Europe_Central
+meta/Europe/Brussels	Europe_Central
+meta/Europe/Bucharest	Europe_Eastern
+meta/Europe/Budapest	Europe_Central
+meta/Europe/Busingen	Europe_Central
+meta/Europe/Chisinau	Europe_Eastern
+meta/Europe/Copenhagen	Europe_Central
+meta/Europe/Dublin	GMT
+meta/Europe/Gibraltar	Europe_Central
+meta/Europe/Guernsey	GMT
+meta/Europe/Helsinki	Europe_Eastern
+meta/Europe/Isle_of_Man	GMT
+meta/Europe/Istanbul	Turkey
+meta/Europe/Jersey	GMT
+meta/Europe/Kaliningrad	Europe_Eastern
+meta/Europe/Kiev	Europe_Eastern
+meta/Europe/Kirov	Moscow
+meta/Europe/Lisbon	Europe_Western
+meta/Europe/Ljubljana	Europe_Central
+meta/Europe/London	GMT
+meta/Europe/Luxembourg	Europe_Central
+meta/Europe/Madrid	Europe_Central
+meta/Europe/Malta	Europe_Central
+meta/Europe/Mariehamn	Europe_Eastern
+meta/Europe/Minsk	Moscow
+meta/Europe/Monaco	Europe_Central
+meta/Europe/Moscow	Moscow
+meta/Europe/Oslo	Europe_Central
+meta/Europe/Paris	Europe_Central
+meta/Europe/Podgorica	Europe_Central
+meta/Europe/Prague	Europe_Central
+meta/Europe/Riga	Europe_Eastern
+meta/Europe/Rome	Europe_Central
+meta/Europe/Samara	Samara
+meta/Europe/San_Marino	Europe_Central
+meta/Europe/Sarajevo	Europe_Central
+meta/Europe/Saratov	Samara
+meta/Europe/Simferopol	Moscow
+meta/Europe/Skopje	Europe_Central
+meta/Europe/Sofia	Europe_Eastern
+meta/Europe/Stockholm	Europe_Central
+meta/Europe/Tallinn	Europe_Eastern
+meta/Europe/Tirane	Europe_Central
+meta/Europe/Ulyanovsk	Samara
+meta/Europe/Vaduz	Europe_Central
+meta/Europe/Vatican	Europe_Central
+meta/Europe/Vienna	Europe_Central
+meta/Europe/Vilnius	Europe_Eastern
+meta/Europe/Volgograd	Moscow
+meta/Europe/Warsaw	Europe_Central
+meta/Europe/Zagreb	Europe_Central
+meta/Europe/Zurich	Europe_Central
+meta/Indian/Antananarivo	Africa_Eastern
+meta/Indian/Chagos	Indian_Ocean
+meta/Indian/Christmas	Christmas
+meta/Indian/Cocos	Cocos
+meta/Indian/Comoro	Africa_Eastern
+meta/Indian/Kerguelen	French_Southern
+meta/Indian/Mahe	Seychelles
+meta/Indian/Maldives	Maldives
+meta/Indian/Mauritius	Mauritius
+meta/Indian/Mayotte	Africa_Eastern
+meta/Indian/Reunion	Reunion
+meta/Pacific/Apia	Apia
+meta/Pacific/Auckland	New_Zealand
+meta/Pacific/Chatham	Chatham
+meta/Pacific/Easter	Easter
+meta/Pacific/Efate	Vanuatu
+meta/Pacific/Enderbury	Phoenix_Islands
+meta/Pacific/Fakaofo	Tokelau
+meta/Pacific/Fiji	Fiji
+meta/Pacific/Funafuti	Tuvalu
+meta/Pacific/Galapagos	Galapagos
+meta/Pacific/Gambier	Gambier
+meta/Pacific/Guadalcanal	Solomon
+meta/Pacific/Guam	Chamorro
+meta/Pacific/Honolulu	Hawaii
+meta/Pacific/Kiritimati	Line_Islands
+meta/Pacific/Kosrae	Kosrae
+meta/Pacific/Kwajalein	Marshall_Islands
+meta/Pacific/Majuro	Marshall_Islands
+meta/Pacific/Marquesas	Marquesas
+meta/Pacific/Midway	Samoa
+meta/Pacific/Nauru	Nauru
+meta/Pacific/Niue	Niue
+meta/Pacific/Norfolk	Norfolk
+meta/Pacific/Noumea	New_Caledonia
+meta/Pacific/Pago_Pago	Samoa
+meta/Pacific/Palau	Palau
+meta/Pacific/Pitcairn	Pitcairn
+meta/Pacific/Ponape	Ponape
+meta/Pacific/Port_Moresby	Papua_New_Guinea
+meta/Pacific/Rarotonga	Cook
+meta/Pacific/Saipan	Chamorro
+meta/Pacific/Tahiti	Tahiti
+meta/Pacific/Tarawa	Gilbert_Islands
+meta/Pacific/Tongatapu	Tonga
+meta/Pacific/Truk	Truk
+meta/Pacific/Wake	Wake
+meta/Pacific/Wallis	Wallis
+ms/imperial	uksystem
+numbering/ar-BH	arab
+numbering/ar-DJ	arab
+numbering/ar-EG	arab
+numbering/ar-ER	arab
+numbering/ar-IL	arab
+numbering/ar-IQ	arab
+numbering/ar-JO	arab
+numbering/ar-KM	arab
+numbering/ar-KW	arab
+numbering/ar-LB	arab
+numbering/ar-MR	arab
+numbering/ar-OM	arab
+numbering/ar-PS	arab
+numbering/ar-QA	arab
+numbering/ar-SA	arab
+numbering/ar-SD	arab
+numbering/ar-SO	arab
+numbering/ar-SS	arab
+numbering/ar-SY	arab
+numbering/ar-TD	arab
+numbering/ar-YE	arab
+numbering/as	beng
+numbering/az-Arab	arabext
+numbering/az-Arab-IQ	arabext
+numbering/az-Arab-TR	arabext
+numbering/bgc	deva
+numbering/bgn	arabext
+numbering/bgn-AE	arabext
+numbering/bgn-AF	arabext
+numbering/bgn-IR	arabext
+numbering/bgn-OM	arabext
+numbering/bho	deva
+numbering/bn	beng
+numbering/bn-IN	beng
+numbering/ccp	cakm
+numbering/ccp-IN	cakm
+numbering/ckb	arab
+numbering/ckb-IR	arab
+numbering/dz	tibt
+numbering/fa	arabext
+numbering/fa-AF	arabext
+numbering/ff-Adlm	adlm
+numbering/ff-Adlm-BF	adlm
+numbering/ff-Adlm-CM	adlm
+numbering/ff-Adlm-GH	adlm
+numbering/ff-Adlm-GM	adlm
+numbering/ff-Adlm-GW	adlm
+numbering/ff-Adlm-LR	adlm
+numbering/ff-Adlm-MR	adlm
+numbering/ff-Adlm-NE	adlm
+numbering/ff-Adlm-NG	adlm
+numbering/ff-Adlm-SL	adlm
+numbering/ff-Adlm-SN	adlm
+numbering/hnj	hmnp
+numbering/hnj-Hmnp	hmnp
+numbering/ks	arabext
+numbering/ks-Arab	arabext
+numbering/lrc	arabext
+numbering/lrc-IQ	arabext
+numbering/mni	beng
+numbering/mni-Beng	beng
+numbering/mni-Mtei	mtei
+numbering/mr	deva
+numbering/mww	hmnp
+numbering/mww-Hmnp	hmnp
+numbering/my	mymr
+numbering/mzn	arabext
+numbering/ne	deva
+numbering/ne-IN	deva
+numbering/nqo	nkoo
+numbering/pa-Arab	arabext
+numbering/ps	arabext
+numbering/ps-PK	arabext
+numbering/raj	deva
+numbering/sa	deva
+numbering/sat	olck
+numbering/sat-Deva	deva
+numbering/sat-Olck	olck
+numbering/sd	arab
+numbering/sd-Arab	arab
+numbering/sdh	arab
+numbering/sdh-IQ	arab
+numbering/ur-IN	arabext
+numbering/uz-Arab	arabext
+numbers	adlm ahom arab arabext bali beng bhks brah cakm cham deva diak fullwide gara gong gonm gujr gukh guru hanidec hmng hmnp java kali kawi khmr knda krai lana lanatham laoo latn lepc limb mathbold mathdbl mathmono mathsanb mathsans mlym modi mong mroo mtei mymr mymrepka mymrpao mymrshan mymrtlng nagm newa nkoo olck onao orya osma outlined rohg saur segment shrd sind sinh sora sund sunu takr talu tamldec telu thai tibt tirh tnsa tols vaii wara wcho
+numbers/adlm	𞥐𞥑𞥒𞥓𞥔𞥕𞥖𞥗𞥘𞥙
+numbers/ahom	𑜰𑜱𑜲𑜳𑜴𑜵𑜶𑜷𑜸𑜹
+numbers/arab	٠١٢٣٤٥٦٧٨٩
+numbers/arabext	۰۱۲۳۴۵۶۷۸۹
+numbers/bali	᭐᭑᭒᭓᭔᭕᭖᭗᭘᭙
+numbers/beng	০১২৩৪৫৬৭৮৯
+numbers/bhks	𑱐𑱑𑱒𑱓𑱔𑱕𑱖𑱗𑱘𑱙
+numbers/brah	𑁦𑁧𑁨𑁩𑁪𑁫𑁬𑁭𑁮𑁯
+numbers/cakm	𑄶𑄷𑄸𑄹𑄺𑄻𑄼𑄽𑄾𑄿
+numbers/cham	꩐꩑꩒꩓꩔꩕꩖꩗꩘꩙
+numbers/deva	०१२३४५६७८९
+numbers/diak	𑥐𑥑𑥒𑥓𑥔𑥕𑥖𑥗𑥘𑥙
+numbers/fullwide	０１２３４５６７８９
+numbers/gara	𐵀𐵁𐵂𐵃𐵄𐵅𐵆𐵇𐵈𐵉
+numbers/gong	𑶠𑶡𑶢𑶣𑶤𑶥𑶦𑶧𑶨𑶩
+numbers/gonm	𑵐𑵑𑵒𑵓𑵔𑵕𑵖𑵗𑵘𑵙
+numbers/gujr	૦૧૨૩૪૫૬૭૮૯
+numbers/gukh	𖄰𖄱𖄲𖄳𖄴𖄵𖄶𖄷𖄸𖄹
+numbers/guru	੦੧੨੩੪੫੬੭੮੯
+numbers/hanidec	〇一二三四五六七八九
+numbers/hmng	𖭐𖭑𖭒𖭓𖭔𖭕𖭖𖭗𖭘𖭙
+numbers/hmnp	𞅀𞅁𞅂𞅃𞅄𞅅𞅆𞅇𞅈𞅉
+numbers/java	꧐꧑꧒꧓꧔꧕꧖꧗꧘꧙
+numbers/kali	꤀꤁꤂꤃꤄꤅꤆꤇꤈꤉
+numbers/kawi	𑽐𑽑𑽒𑽓𑽔𑽕𑽖𑽗𑽘𑽙
+numbers/khmr	០១២៣៤៥៦៧៨៩
+numbers/knda	೦೧೨೩೪೫೬೭೮೯
+numbers/krai	𖵰𖵱𖵲𖵳𖵴𖵵𖵶𖵷𖵸𖵹
+numbers/lana	᪀᪁᪂᪃᪄᪅᪆᪇᪈᪉
+numbers/lanatham	᪐᪑᪒᪓᪔᪕᪖᪗᪘᪙
+numbers/laoo	໐໑໒໓໔໕໖໗໘໙
+numbers/latn	0123456789
+numbers/lepc	᱀᱁᱂᱃᱄᱅᱆᱇᱈᱉
+numbers/limb	᥆᥇᥈᥉᥊᥋᥌᥍᥎᥏
+numbers/mathbold	𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗
+numbers/mathdbl	𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡
+numbers/mathmono	𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿
+numbers/mathsanb	𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵
+numbers/mathsans	𝟢𝟣𝟤𝟥𝟦𝟧𝟨𝟩𝟪𝟫
+numbers/mlym	൦൧൨൩൪൫൬൭൮൯
+numbers/modi	𑙐𑙑𑙒𑙓𑙔𑙕𑙖𑙗𑙘𑙙
+numbers/mong	᠐᠑᠒᠓᠔᠕᠖᠗᠘᠙
+numbers/mroo	𖩠𖩡𖩢𖩣𖩤𖩥𖩦𖩧𖩨𖩩
+numbers/mtei	꯰꯱꯲꯳꯴꯵꯶꯷꯸꯹
+numbers/mymr	၀၁၂၃၄၅၆၇၈၉
+numbers/mymrepka	𑛚𑛛𑛜𑛝𑛞𑛟𑛠𑛡𑛢𑛣
+numbers/mymrpao	𑛐𑛑𑛒𑛓𑛔𑛕𑛖𑛗𑛘𑛙
+numbers/mymrshan	႐႑႒႓႔႕႖႗႘႙
+numbers/mymrtlng	꧰꧱꧲꧳꧴꧵꧶꧷꧸꧹
+numbers/nagm	𞓰𞓱𞓲𞓳𞓴𞓵𞓶𞓷𞓸𞓹
+numbers/newa	𑑐𑑑𑑒𑑓𑑔𑑕𑑖𑑗𑑘𑑙
+numbers/nkoo	߀߁߂߃߄߅߆߇߈߉
+numbers/olck	᱐᱑᱒᱓᱔᱕᱖᱗᱘᱙
+numbers/onao	𞗱𞗲𞗳𞗴𞗵𞗶𞗷𞗸𞗹𞗺
+numbers/orya	୦୧୨୩୪୫୬୭୮୯
+numbers/osma	𐒠𐒡𐒢𐒣𐒤𐒥𐒦𐒧𐒨𐒩
+numbers/outlined	𜳰𜳱𜳲𜳳𜳴𜳵𜳶𜳷𜳸𜳹
+numbers/rohg	𐴰𐴱𐴲𐴳𐴴𐴵𐴶𐴷𐴸𐴹
+numbers/saur	꣐꣑꣒꣓꣔꣕꣖꣗꣘꣙
+numbers/segment	🯰🯱🯲🯳🯴🯵🯶🯷🯸🯹
+numbers/shrd	𑇐𑇑𑇒𑇓𑇔𑇕𑇖𑇗𑇘𑇙
+numbers/sind	𑋰𑋱𑋲𑋳𑋴𑋵𑋶𑋷𑋸𑋹
+numbers/sinh	෦෧෨෩෪෫෬෭෮෯
+numbers/sora	𑃰𑃱𑃲𑃳𑃴𑃵𑃶𑃷𑃸𑃹
+numbers/sund	᮰᮱᮲᮳᮴᮵᮶᮷᮸᮹
+numbers/sunu	𑯰𑯱𑯲𑯳𑯴𑯵𑯶𑯷𑯸𑯹
+numbers/takr	𑛀𑛁𑛂𑛃𑛄𑛅𑛆𑛇𑛈𑛉
+numbers/talu	᧐᧑᧒᧓᧔᧕᧖᧗᧘᧙
+numbers/tamldec	௦௧௨௩௪௫௬௭௮௯
+numbers/telu	౦౧౨౩౪౫౬౭౮౯
+numbers/thai	๐๑๒๓๔๕๖๗๘๙
+numbers/tibt	༠༡༢༣༤༥༦༧༨༩
+numbers/tirh	𑓐𑓑𑓒𑓓𑓔𑓕𑓖𑓗𑓘𑓙
+numbers/tnsa	𖫀𖫁𖫂𖫃𖫄𖫅𖫆𖫇𖫈𖫉
+numbers/tols	𑷠𑷡𑷢𑷣𑷤𑷥𑷦𑷧𑷨𑷩
+numbers/vaii	꘠꘡꘢꘣꘤꘥꘦꘧꘨꘩
+numbers/wara	𑣠𑣡𑣢𑣣𑣤𑣥𑣦𑣧𑣨𑣩
+numbers/wcho	𞋰𞋱𞋲𞋳𞋴𞋵𞋶𞋷𞋸𞋹
+ordinal/af	
+ordinal/am	
+ordinal/an	
+ordinal/ar	
+ordinal/as	one:n = 1,5,7,8,9,10|two:n = 2,3|few:n = 4|many:n = 6
+ordinal/ast	
+ordinal/az	one:i % 10 = 1,2,5,7,8 or i % 100 = 20,50,70,80|few:i % 10 = 3,4 or i % 1000 = 100,200,300,400,500,600,700,800,900|many:i = 0 or i % 10 = 6 or i % 100 = 40,60,90
+ordinal/bal	one:n = 1
+ordinal/be	few:n % 10 = 2,3 and n % 100 != 12,13
+ordinal/bg	
+ordinal/blo	zero:i = 0|one:i = 1|few:i = 2,3,4,5,6
+ordinal/bn	one:n = 1,5,7,8,9,10|two:n = 2,3|few:n = 4|many:n = 6
+ordinal/bs	
+ordinal/ca	one:n = 1,3|two:n = 2|few:n = 4
+ordinal/ce	
+ordinal/cs	
+ordinal/cv	
+ordinal/cy	zero:n = 0,7,8,9|one:n = 1|two:n = 2|few:n = 3,4|many:n = 5,6
+ordinal/da	
+ordinal/de	
+ordinal/dsb	
+ordinal/el	
+ordinal/en	one:n % 10 = 1 and n % 100 != 11|two:n % 10 = 2 and n % 100 != 12|few:n % 10 = 3 and n % 100 != 13
+ordinal/es	
+ordinal/et	
+ordinal/eu	
+ordinal/fa	
+ordinal/fi	
+ordinal/fil	one:n = 1
+ordinal/fr	one:n = 1
+ordinal/fy	
+ordinal/ga	one:n = 1
+ordinal/gd	one:n = 1,11|two:n = 2,12|few:n = 3,13
+ordinal/gl	
+ordinal/gsw	
+ordinal/gu	one:n = 1|two:n = 2,3|few:n = 4|many:n = 6
+ordinal/he	
+ordinal/hi	one:n = 1|two:n = 2,3|few:n = 4|many:n = 6
+ordinal/hr	
+ordinal/hsb	
+ordinal/hu	one:n = 1,5
+ordinal/hy	one:n = 1
+ordinal/ia	
+ordinal/id	
+ordinal/ie	
+ordinal/is	
+ordinal/it	many:n = 11,8,80,800
+ordinal/ja	
+ordinal/ka	one:i = 1|many:i = 0 or i % 100 = 2..20,40,60,80
+ordinal/kk	many:n % 10 = 6 or n % 10 = 9 or n % 10 = 0 and n != 0
+ordinal/km	
+ordinal/kn	
+ordinal/ko	
+ordinal/kok	one:n = 1|two:n = 2,3|few:n = 4
+ordinal/kok-Latn	one:n = 1|two:n = 2,3|few:n = 4
+ordinal/kw	one:n = 1..4 or n % 100 = 1..4,21..24,41..44,61..64,81..84|many:n = 5 or n % 100 = 5
+ordinal/ky	
+ordinal/lij	many:n = 11,8,80..89,800..899
+ordinal/lld	many:n = 11,8,80,800
+ordinal/lo	one:n = 1
+ordinal/lt	
+ordinal/lv	
+ordinal/mk	one:i % 10 = 1 and i % 100 != 11|two:i % 10 = 2 and i % 100 != 12|many:i % 10 = 7,8 and i % 100 != 17,18
+ordinal/ml	
+ordinal/mn	
+ordinal/mo	one:n = 1
+ordinal/mr	one:n = 1|two:n = 2,3|few:n = 4
+ordinal/ms	one:n = 1
+ordinal/my	
+ordinal/nb	
+ordinal/ne	one:n = 1..4
+ordinal/nl	
+ordinal/no	
+ordinal/or	one:n = 1,5,7..9|two:n = 2,3|few:n = 4|many:n = 6
+ordinal/pa	
+ordinal/pl	
+ordinal/prg	
+ordinal/ps	
+ordinal/pt	
+ordinal/ro	one:n = 1
+ordinal/ru	
+ordinal/sc	many:n = 11,8,80,800
+ordinal/scn	many:n = 11,8,80..89,800..899
+ordinal/sd	
+ordinal/sh	
+ordinal/si	
+ordinal/sk	
+ordinal/sl	
+ordinal/sq	one:n = 1|many:n % 10 = 4 and n % 100 != 14
+ordinal/sr	
+ordinal/sv	one:n % 10 = 1,2 and n % 100 != 11,12
+ordinal/sw	
+ordinal/ta	
+ordinal/te	
+ordinal/th	
+ordinal/tk	few:n % 10 = 6,9 or n = 10
+ordinal/tl	one:n = 1
+ordinal/tpi	
+ordinal/tr	
+ordinal/uk	few:n % 10 = 3 and n % 100 != 13
+ordinal/und	
+ordinal/ur	
+ordinal/uz	
+ordinal/vec	many:n = 11,8,80,800
+ordinal/vi	one:n = 1
+ordinal/yue	
+ordinal/zh	
+ordinal/zu	
+periods/af	0,0,midnight 720,1080,afternoon1 1080,1440,evening1 300,720,morning1 0,300,night1
+periods/am	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,720,morning1 0,360,night1
+periods/ar	720,780,afternoon1 780,1080,afternoon2 1080,1440,evening1 180,360,morning1 360,720,morning2 0,60,night1 60,180,night2
+periods/az	720,720,noon 0,0,midnight 720,1020,afternoon1 1020,1140,evening1 240,360,morning1 360,720,morning2 1140,1440,night1 0,240,night2
+periods/bg	0,0,midnight 840,1080,afternoon1 1080,1320,evening1 240,660,morning1 660,840,morning2 1320,240,night1
+periods/blo	720,960,afternoon1 960,1200,afternoon2 1200,1440,evening1 240,420,morning1 420,720,morning2 0,240,night1
+periods/bn	720,960,afternoon1 960,1080,afternoon2 1080,1200,evening1 240,360,morning1 360,720,morning2 1200,240,night1
+periods/bs	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 240,720,morning1 1260,240,night1
+periods/ca	0,0,midnight 720,780,afternoon1 780,1140,afternoon2 1140,1260,evening1 0,360,morning1 360,720,morning2 1260,1440,night1
+periods/ccp	720,960,afternoon1 960,1080,afternoon2 1080,1200,evening1 240,360,morning1 360,720,morning2 1200,240,night1
+periods/chr	720,720,noon 720,1440,afternoon1 0,720,morning1
+periods/cs	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1320,evening1 240,540,morning1 540,720,morning2 1320,240,night1
+periods/cy	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 0,720,morning1
+periods/da	0,0,midnight 720,1080,afternoon1 1080,1440,evening1 300,600,morning1 600,720,morning2 0,300,night1
+periods/de	0,0,midnight 720,780,afternoon1 780,1080,afternoon2 1080,1440,evening1 300,600,morning1 600,720,morning2 0,300,night1
+periods/ee	720,840,afternoon1 840,1080,afternoon2 1080,1260,evening1 240,300,morning1 300,720,morning2 1260,240,night1
+periods/el	720,1020,afternoon1 1020,1200,evening1 240,720,morning1 1200,240,night1
+periods/en	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 0,720,morning1 1260,1440,night1
+periods/es	720,720,noon 720,1200,evening1 0,360,morning1 360,720,morning2 1200,1440,night1
+periods/es-CO	720,720,noon 720,1200,evening1 0,720,morning2 1200,1440,night1
+periods/et	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1380,evening1 300,720,morning1 1380,300,night1
+periods/eu	0,0,midnight 720,840,afternoon1 840,1140,afternoon2 1140,1260,evening1 0,360,morning1 360,720,morning2 1260,1440,night1
+periods/fa	720,780,afternoon1 780,1140,afternoon2 60,240,morning1 240,720,morning2 1140,1440,night1 0,60,night2
+periods/fi	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1380,evening1 300,600,morning1 600,720,morning2 1380,300,night1
+periods/fil	720,720,noon 0,0,midnight 720,960,afternoon1 960,1080,evening1 0,360,morning1 360,720,morning2 1080,1440,night1
+periods/fr	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 240,720,morning1 0,240,night1
+periods/gl	0,0,midnight 720,780,afternoon1 780,1260,evening1 0,360,morning1 360,720,morning2 1260,1440,night1
+periods/gsw	0,0,midnight 720,840,afternoon1 840,1080,afternoon2 1080,1440,evening1 300,720,morning1 0,300,night1
+periods/gu	0,0,midnight 720,960,afternoon1 960,1200,evening1 240,720,morning1 1200,240,night1
+periods/he	0,0,midnight 720,960,afternoon1 960,1080,afternoon2 1080,1320,evening1 360,720,morning1 1320,180,night1 180,360,night2
+periods/hi	0,0,midnight 720,960,afternoon1 960,1200,evening1 240,720,morning1 1200,240,night1
+periods/hi-Latn	720,720,noon 0,0,midnight 720,960,afternoon1 960,1200,evening1 240,720,morning1 1200,240,night1
+periods/hr	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 240,720,morning1 1260,240,night1
+periods/hu	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 360,540,morning1 540,720,morning2 1260,240,night1 240,360,night2
+periods/hy	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,720,morning1 0,360,night1
+periods/id	720,720,noon 0,0,midnight 600,900,afternoon1 900,1080,evening1 0,600,morning1 1080,1440,night1
+periods/is	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,720,morning1 0,360,night1
+periods/it	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,720,morning1 0,360,night1
+periods/ja	720,720,noon 0,0,midnight 720,960,afternoon1 960,1140,evening1 240,720,morning1 1140,1380,night1 1380,240,night2
+periods/ka	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 300,720,morning1 1260,300,night1
+periods/kgp	720,720,noon 0,0,midnight 720,1140,afternoon1 1140,1440,evening1 360,720,morning1 0,360,night1
+periods/kk	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 360,720,morning1 1260,360,night1
+periods/km	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 0,720,morning1 1260,1440,night1
+periods/kn	0,0,midnight 720,1080,afternoon1 1080,1260,evening1 360,720,morning1 1260,360,night1
+periods/ko	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 180,360,morning1 360,720,morning2 1260,180,night1
+periods/kok	0,0,midnight 720,960,afternoon1 960,1200,evening1 240,720,morning1 1200,240,night1
+periods/kok-Latn	0,0,midnight 720,960,afternoon1 960,1200,evening1 240,720,morning1 1200,240,night1
+periods/ky	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 360,720,morning1 1260,360,night1
+periods/lij	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1320,evening1 360,720,morning1 1320,360,night1
+periods/lo	720,720,noon 0,0,midnight 720,960,afternoon1 960,1200,evening1 300,720,morning1 1200,300,night1
+periods/lt	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,720,morning1 0,360,night1
+periods/lv	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1380,evening1 360,720,morning1 1380,360,night1
+periods/mk	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 240,600,morning1 600,720,morning2 0,240,night1
+periods/ml	720,720,noon 0,0,midnight 720,840,afternoon1 840,900,afternoon2 900,1080,evening1 1080,1140,evening2 180,360,morning1 360,720,morning2 1140,180,night1
+periods/mn	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 360,720,morning1 1260,360,night1
+periods/mr	720,720,noon 0,0,midnight 720,960,afternoon1 960,1260,evening1 240,360,morning1 360,720,morning2 1260,240,night1
+periods/ms	720,840,afternoon1 840,1140,evening1 0,60,morning1 60,720,morning2 1140,1440,night1
+periods/my	720,720,noon 0,0,midnight 720,960,afternoon1 960,1140,evening1 0,720,morning1 1140,1440,night1
+periods/nb	0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,600,morning1 600,720,morning2 0,360,night1
+periods/ne	720,720,noon 0,0,midnight 720,960,afternoon1 960,1140,afternoon2 1140,1320,evening1 240,720,morning1 1320,240,night1
+periods/nl	0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,720,morning1 0,360,night1
+periods/nn	0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,600,morning1 600,720,morning2 0,360,night1
+periods/no	0,0,midnight 720,1080,afternoon1 1080,1440,evening1 360,600,morning1 600,720,morning2 0,360,night1
+periods/pa	0,0,midnight 720,960,afternoon1 960,1260,evening1 240,720,morning1 1260,240,night1
+periods/pl	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 360,600,morning1 600,720,morning2 1260,360,night1
+periods/pt	720,720,noon 0,0,midnight 720,1140,afternoon1 1140,1440,evening1 360,720,morning1 0,360,night1
+periods/ro	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1320,evening1 300,720,morning1 1320,300,night1
+periods/ru	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1320,evening1 240,720,morning1 1320,240,night1
+periods/scn	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 240,720,morning1 0,240,night1
+periods/si	720,720,noon 0,0,midnight 720,840,afternoon1 840,1080,evening1 60,360,morning1 360,720,morning2 1080,1440,night1 0,60,night2
+periods/sk	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1320,evening1 240,540,morning1 540,720,morning2 1320,240,night1
+periods/sl	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1320,evening1 360,600,morning1 600,720,morning2 1320,360,night1
+periods/sq	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 240,540,morning1 540,720,morning2 0,240,night1
+periods/sr	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 360,720,morning1 1260,360,night1
+periods/sv	0,0,midnight 720,1080,afternoon1 1080,1440,evening1 300,600,morning1 600,720,morning2 0,300,night1
+periods/sw	720,720,noon 0,0,midnight 720,960,afternoon1 960,1140,evening1 240,420,morning1 420,720,morning2 1140,240,night1
+periods/ta	720,720,noon 0,0,midnight 720,840,afternoon1 840,960,afternoon2 960,1080,evening1 1080,1260,evening2 180,300,morning1 300,720,morning2 1260,180,night1
+periods/te	0,0,midnight 720,1080,afternoon1 1080,1260,evening1 360,720,morning1 1260,360,night1
+periods/th	720,720,noon 0,0,midnight 720,780,afternoon1 780,960,afternoon2 960,1080,evening1 1080,1260,evening2 360,720,morning1 1260,360,night1
+periods/tr	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1140,afternoon2 1140,1260,evening1 360,660,morning1 660,720,morning2 1260,360,night1
+periods/uk	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1440,evening1 240,720,morning1 0,240,night1
+periods/und	0,720,am 720,1440,pm
+periods/ur	0,0,midnight 720,960,afternoon1 960,1080,afternoon2 1080,1200,evening1 240,720,morning1 1200,240,night1
+periods/uz	720,720,noon 0,0,midnight 660,1080,afternoon1 1080,1320,evening1 360,660,morning1 1320,360,night1
+periods/vi	720,720,noon 0,0,midnight 720,1080,afternoon1 1080,1260,evening1 240,720,morning1 1260,240,night1
+periods/yrl	720,720,noon 0,0,midnight 720,1140,afternoon1 1140,1440,evening1 360,720,morning1 0,360,night1
+periods/yue	0,0,midnight 720,780,afternoon1 780,1140,afternoon2 1140,1440,evening1 300,480,morning1 480,720,morning2 0,300,night1
+periods/zh	0,0,midnight 720,780,afternoon1 780,1140,afternoon2 1140,1440,evening1 300,480,morning1 480,720,morning2 0,300,night1
+periods/zu	600,780,afternoon1 780,1140,evening1 0,360,morning1 360,600,morning2 1140,1440,night1
+range/af/other/one	other
+range/ak/one/one	other
+range/an/other/one	other
+range/ar/one/two	other
+range/ar/other/one	other
+range/ar/other/two	other
+range/ar/zero/one	zero
+range/ar/zero/two	zero
+range/bg/other/one	other
+range/ca/other/one	other
+range/en/other/one	other
+range/es/other/one	other
+range/et/other/one	other
+range/eu/other/one	other
+range/fa/one/one	other
+range/fi/other/one	other
+range/he/one/two	other
+range/he/other/one	other
+range/he/other/two	other
+range/ia/other/one	other
+range/io/other/one	other
+range/ka/one/other	one
+range/ka/other/one	other
+range/lv/one/zero	other
+range/lv/other/zero	other
+range/lv/zero/zero	other
+range/mk/one/one	other
+range/mk/other/one	other
+range/nb/other/one	other
+range/no/other/one	other
+range/or/one/one	other
+range/pcm/other/one	other
+range/ro/few/one	few
+range/sd/one/one	other
+range/si/other/one	other
+range/sl/few/one	few
+range/sl/one/one	few
+range/sl/other/one	few
+range/sl/two/one	few
+range/sv/other/one	other
+range/ur/other/one	other
+rg/cn11	cnbj
+rg/cn12	cntj
+rg/cn13	cnhe
+rg/cn14	cnsx
+rg/cn15	cnmn
+rg/cn21	cnln
+rg/cn22	cnjl
+rg/cn23	cnhl
+rg/cn31	cnsh
+rg/cn32	cnjs
+rg/cn33	cnzj
+rg/cn34	cnah
+rg/cn35	cnfj
+rg/cn36	cnjx
+rg/cn37	cnsd
+rg/cn41	cnha
+rg/cn42	cnhb
+rg/cn43	cnhn
+rg/cn44	cngd
+rg/cn45	cngx
+rg/cn46	cnhi
+rg/cn50	cncq
+rg/cn51	cnsc
+rg/cn52	cngz
+rg/cn53	cnyn
+rg/cn54	cnxz
+rg/cn61	cnsn
+rg/cn62	cngs
+rg/cn63	cnqh
+rg/cn64	cnnx
+rg/cn65	cnxj
+rg/cz10a	cz110
+rg/cz10b	cz111
+rg/cz10c	cz112
+rg/cz10d	cz113
+rg/cz10e	cz114
+rg/cz10f	cz115
+rg/cz611	cz663
+rg/cz612	cz632
+rg/cz613	cz633
+rg/cz614	cz634
+rg/cz615	cz635
+rg/cz621	cz641
+rg/cz622	cz642
+rg/cz623	cz643
+rg/cz624	cz644
+rg/cz626	cz646
+rg/cz627	cz647
+rg/czjc	cz31
+rg/czjm	cz64
+rg/czka	cz41
+rg/czkr	cz52
+rg/czli	cz51
+rg/czmo	cz80
+rg/czol	cz71
+rg/czpa	cz53
+rg/czpl	cz32
+rg/czpr	cz10
+rg/czst	cz20
+rg/czus	cz42
+rg/czvy	cz63
+rg/czzl	cz72
+rg/fra	frges
+rg/frb	frnaq
+rg/frc	frara
+rg/frd	frbfc
+rg/fre	frbre
+rg/frf	frcvl
+rg/frg	frges
+rg/frh	frcor
+rg/fri	frbfc
+rg/frj	fridf
+rg/frk	frocc
+rg/frl	frnaq
+rg/frm	frges
+rg/frn	frocc
+rg/fro	frhdf
+rg/frp	frnor
+rg/frq	frnor
+rg/frr	frpdl
+rg/frs	frhdf
+rg/frt	frnaq
+rg/fru	frpac
+rg/frv	frara
+rg/laxn	laxs
+rg/lud	lucl
+rg/lug	luec
+rg/lul	luca
+rg/mrnkc	mr13
+rg/no23	no50
+rg/nzn	nzauk
+rg/nzs	nzcan
+rg/omba	ombj
+rg/omsh	omsj
+rg/plds	pl02
+rg/plkp	pl04
+rg/pllb	pl08
+rg/plld	pl10
+rg/pllu	pl06
+rg/plma	pl12
+rg/plmz	pl14
+rg/plop	pl16
+rg/plpd	pl20
+rg/plpk	pl18
+rg/plpm	pl22
+rg/plsk	pl26
+rg/plsl	pl24
+rg/plwn	pl28
+rg/plwp	pl30
+rg/plzp	pl32
+rg/tteto	tttob
+rg/ttrcm	ttmrc
+rg/ttwto	tttob
+rg/twkhq	twkhh
+rg/twtnq	twtnn
+rg/twtpq	twnwt
+rg/twtxq	twtxg
+rtl	Adlm Arab Armi Avst Chrs Cprt Elym Gara Hatr Hebr Hung Khar Lydi Mand Mani Mend Merc Mero Narb Nbat Nkoo Orkh Ougr Palm Phli Phlp Phnx Prti Rohg Samr Sarb Sidt Sogd Sogo Syrc Thaa Yezi
+sd/cn11	cnbj
+sd/cn12	cntj
+sd/cn13	cnhe
+sd/cn14	cnsx
+sd/cn15	cnmn
+sd/cn21	cnln
+sd/cn22	cnjl
+sd/cn23	cnhl
+sd/cn31	cnsh
+sd/cn32	cnjs
+sd/cn33	cnzj
+sd/cn34	cnah
+sd/cn35	cnfj
+sd/cn36	cnjx
+sd/cn37	cnsd
+sd/cn41	cnha
+sd/cn42	cnhb
+sd/cn43	cnhn
+sd/cn44	cngd
+sd/cn45	cngx
+sd/cn46	cnhi
+sd/cn50	cncq
+sd/cn51	cnsc
+sd/cn52	cngz
+sd/cn53	cnyn
+sd/cn54	cnxz
+sd/cn61	cnsn
+sd/cn62	cngs
+sd/cn63	cnqh
+sd/cn64	cnnx
+sd/cn65	cnxj
+sd/cz10a	cz110
+sd/cz10b	cz111
+sd/cz10c	cz112
+sd/cz10d	cz113
+sd/cz10e	cz114
+sd/cz10f	cz115
+sd/cz611	cz663
+sd/cz612	cz632
+sd/cz613	cz633
+sd/cz614	cz634
+sd/cz615	cz635
+sd/cz621	cz641
+sd/cz622	cz642
+sd/cz623	cz643
+sd/cz624	cz644
+sd/cz626	cz646
+sd/cz627	cz647
+sd/czjc	cz31
+sd/czjm	cz64
+sd/czka	cz41
+sd/czkr	cz52
+sd/czli	cz51
+sd/czmo	cz80
+sd/czol	cz71
+sd/czpa	cz53
+sd/czpl	cz32
+sd/czpr	cz10
+sd/czst	cz20
+sd/czus	cz42
+sd/czvy	cz63
+sd/czzl	cz72
+sd/fra	frges
+sd/frb	frnaq
+sd/frc	frara
+sd/frd	frbfc
+sd/fre	frbre
+sd/frf	frcvl
+sd/frg	frges
+sd/frh	frcor
+sd/fri	frbfc
+sd/frj	fridf
+sd/frk	frocc
+sd/frl	frnaq
+sd/frm	frges
+sd/frn	frocc
+sd/fro	frhdf
+sd/frp	frnor
+sd/frq	frnor
+sd/frr	frpdl
+sd/frs	frhdf
+sd/frt	frnaq
+sd/fru	frpac
+sd/frv	frara
+sd/laxn	laxs
+sd/lud	lucl
+sd/lug	luec
+sd/lul	luca
+sd/mrnkc	mr13
+sd/no23	no50
+sd/nzn	nzauk
+sd/nzs	nzcan
+sd/omba	ombj
+sd/omsh	omsj
+sd/plds	pl02
+sd/plkp	pl04
+sd/pllb	pl08
+sd/plld	pl10
+sd/pllu	pl06
+sd/plma	pl12
+sd/plmz	pl14
+sd/plop	pl16
+sd/plpd	pl20
+sd/plpk	pl18
+sd/plpm	pl22
+sd/plsk	pl26
+sd/plsl	pl24
+sd/plwn	pl28
+sd/plwp	pl30
+sd/plzp	pl32
+sd/tteto	tttob
+sd/ttrcm	ttmrc
+sd/ttwto	tttob
+sd/twkhq	twkhh
+sd/twtnq	twtnn
+sd/twtpq	twnwt
+sd/twtxq	twtxg
+tz/aqams	aqmcm
+tz/aukns	auhba
+tz/caffs	cawnp
+tz/camtr	cator
+tz/canpg	cator
+tz/capnt	caiql
+tz/cathu	cator
+tz/cayzf	caedm
+tz/cet	bebru
+tz/cnckg	cnsha
+tz/cnhrb	cnsha
+tz/cnkhg	cnurc
+tz/cst6cdt	uschi
+tz/cuba	cuhav
+tz/eet	grath
+tz/egypt	egcai
+tz/eire	iedub
+tz/est	papty
+tz/est5edt	usnyc
+tz/factory	unk
+tz/gaza	gazastrp
+tz/gmt0	gmt
+tz/hongkong	hkhkg
+tz/hst	ushnl
+tz/iceland	isrey
+tz/iran	irthr
+tz/israel	jeruslm
+tz/jamaica	jmkin
+tz/japan	jptyo
+tz/libya	lytip
+tz/met	bebru
+tz/mncoq	mnuln
+tz/mst	usphx
+tz/mst7mdt	usden
+tz/mxstis	mxtij
+tz/navajo	usden
+tz/poland	plwaw
+tz/portugal	ptlis
+tz/prc	cnsha
+tz/pst8pdt	uslax
+tz/roc	twtpe
+tz/rok	krsel
+tz/turkey	trist
+tz/uaozh	uaiev
+tz/uauzh	uaiev
+tz/uct	utc
+tz/umjon	ushnl
+tz/usnavajo	usden
+tz/wet	ptlis
+tz/zulu	utc
+weekendEnd/001	sun
+weekendEnd/AF	fri
+weekendEnd/BH	sat
+weekendEnd/DZ	sat
+weekendEnd/EG	sat
+weekendEnd/IL	sat
+weekendEnd/IQ	sat
+weekendEnd/IR	fri
+weekendEnd/JO	sat
+weekendEnd/KW	sat
+weekendEnd/LY	sat
+weekendEnd/OM	sat
+weekendEnd/QA	sat
+weekendEnd/SA	sat
+weekendEnd/SD	sat
+weekendEnd/SY	sat
+weekendEnd/YE	sat
+weekendStart/001	sat
+weekendStart/AF	thu
+weekendStart/BH	fri
+weekendStart/DZ	fri
+weekendStart/EG	fri
+weekendStart/IL	fri
+weekendStart/IN	sun
+weekendStart/IQ	fri
+weekendStart/IR	fri
+weekendStart/JO	fri
+weekendStart/KW	fri
+weekendStart/LY	fri
+weekendStart/OM	fri
+weekendStart/QA	fri
+weekendStart/SA	fri
+weekendStart/SD	fri
+weekendStart/SY	fri
+weekendStart/UG	sun
+weekendStart/YE	fri
+zoneName/Africa/Asmara	Africa/Asmera
+zoneName/Africa/Timbuktu	Africa/Bamako
+zoneName/America/Argentina/Buenos_Aires	America/Buenos_Aires
+zoneName/America/Argentina/Catamarca	America/Catamarca
+zoneName/America/Argentina/ComodRivadavia	America/Catamarca
+zoneName/America/Argentina/Cordoba	America/Cordoba
+zoneName/America/Argentina/Jujuy	America/Jujuy
+zoneName/America/Argentina/Mendoza	America/Mendoza
+zoneName/America/Atikokan	America/Coral_Harbour
+zoneName/America/Atka	America/Adak
+zoneName/America/Ensenada	America/Tijuana
+zoneName/America/Fort_Wayne	America/Indianapolis
+zoneName/America/Indiana/Indianapolis	America/Indianapolis
+zoneName/America/Kentucky/Louisville	America/Louisville
+zoneName/America/Knox_IN	America/Indiana/Knox
+zoneName/America/Montreal	America/Toronto
+zoneName/America/Nipigon	America/Toronto
+zoneName/America/Nuuk	America/Godthab
+zoneName/America/Pangnirtung	America/Iqaluit
+zoneName/America/Porto_Acre	America/Rio_Branco
+zoneName/America/Rainy_River	America/Winnipeg
+zoneName/America/Rosario	America/Cordoba
+zoneName/America/Santa_Isabel	America/Tijuana
+zoneName/America/Shiprock	America/Denver
+zoneName/America/Thunder_Bay	America/Toronto
+zoneName/America/Virgin	America/St_Thomas
+zoneName/America/Yellowknife	America/Edmonton
+zoneName/Antarctica/South_Pole	Antarctica/McMurdo
+zoneName/Asia/Ashkhabad	Asia/Ashgabat
+zoneName/Asia/Choibalsan	Asia/Ulaanbaatar
+zoneName/Asia/Chongqing	Asia/Shanghai
+zoneName/Asia/Chungking	Asia/Shanghai
+zoneName/Asia/Dacca	Asia/Dhaka
+zoneName/Asia/Harbin	Asia/Shanghai
+zoneName/Asia/Ho_Chi_Minh	Asia/Saigon
+zoneName/Asia/Istanbul	Europe/Istanbul
+zoneName/Asia/Kashgar	Asia/Urumqi
+zoneName/Asia/Kathmandu	Asia/Katmandu
+zoneName/Asia/Kolkata	Asia/Calcutta
+zoneName/Asia/Macao	Asia/Macau
+zoneName/Asia/Tel_Aviv	Asia/Jerusalem
+zoneName/Asia/Thimbu	Asia/Thimphu
+zoneName/Asia/Ujung_Pandang	Asia/Makassar
+zoneName/Asia/Ulan_Bator	Asia/Ulaanbaatar
+zoneName/Asia/Yangon	Asia/Rangoon
+zoneName/Atlantic/Faroe	Atlantic/Faeroe
+zoneName/Atlantic/Jan_Mayen	Arctic/Longyearbyen
+zoneName/Australia/ACT	Australia/Sydney
+zoneName/Australia/Canberra	Australia/Sydney
+zoneName/Australia/Currie	Australia/Hobart
+zoneName/Australia/LHI	Australia/Lord_Howe
+zoneName/Australia/NSW	Australia/Sydney
+zoneName/Australia/North	Australia/Darwin
+zoneName/Australia/Queensland	Australia/Brisbane
+zoneName/Australia/South	Australia/Adelaide
+zoneName/Australia/Tasmania	Australia/Hobart
+zoneName/Australia/Victoria	Australia/Melbourne
+zoneName/Australia/West	Australia/Perth
+zoneName/Australia/Yancowinna	Australia/Broken_Hill
+zoneName/Brazil/Acre	America/Rio_Branco
+zoneName/Brazil/DeNoronha	America/Noronha
+zoneName/Brazil/East	America/Sao_Paulo
+zoneName/Brazil/West	America/Manaus
+zoneName/CET	Europe/Brussels
+zoneName/CST6CDT	America/Chicago
+zoneName/Canada/Atlantic	America/Halifax
+zoneName/Canada/Central	America/Winnipeg
+zoneName/Canada/East-Saskatchewan	America/Regina
+zoneName/Canada/Eastern	America/Toronto
+zoneName/Canada/Mountain	America/Edmonton
+zoneName/Canada/Newfoundland	America/St_Johns
+zoneName/Canada/Pacific	America/Vancouver
+zoneName/Canada/Saskatchewan	America/Regina
+zoneName/Canada/Yukon	America/Whitehorse
+zoneName/Chile/Continental	America/Santiago
+zoneName/Chile/EasterIsland	Pacific/Easter
+zoneName/Cuba	America/Havana
+zoneName/EET	Europe/Athens
+zoneName/EST	America/Panama
+zoneName/EST5EDT	America/New_York
+zoneName/Egypt	Africa/Cairo
+zoneName/Eire	Europe/Dublin
+zoneName/Etc/GMT+0	Etc/GMT
+zoneName/Etc/GMT-0	Etc/GMT
+zoneName/Etc/GMT0	Etc/GMT
+zoneName/Etc/Greenwich	Etc/GMT
+zoneName/Etc/UCT	Etc/UTC
+zoneName/Etc/Universal	Etc/UTC
+zoneName/Etc/Zulu	Etc/UTC
+zoneName/Europe/Belfast	Europe/London
+zoneName/Europe/Kyiv	Europe/Kiev
+zoneName/Europe/Nicosia	Asia/Nicosia
+zoneName/Europe/Tiraspol	Europe/Chisinau
+zoneName/Europe/Uzhgorod	Europe/Kiev
+zoneName/Europe/Zaporozhye	Europe/Kiev
+zoneName/GB	Europe/London
+zoneName/GB-Eire	Europe/London
+zoneName/GMT	Etc/GMT
+zoneName/GMT+0	Etc/GMT
+zoneName/GMT-0	Etc/GMT
+zoneName/GMT0	Etc/GMT
+zoneName/Greenwich	Etc/GMT
+zoneName/HST	Pacific/Honolulu
+zoneName/Hongkong	Asia/Hong_Kong
+zoneName/Iceland	Atlantic/Reykjavik
+zoneName/Iran	Asia/Tehran
+zoneName/Israel	Asia/Jerusalem
+zoneName/Jamaica	America/Jamaica
+zoneName/Japan	Asia/Tokyo
+zoneName/Kwajalein	Pacific/Kwajalein
+zoneName/Libya	Africa/Tripoli
+zoneName/MET	Europe/Brussels
+zoneName/MST	America/Phoenix
+zoneName/MST7MDT	America/Denver
+zoneName/Mexico/BajaNorte	America/Tijuana
+zoneName/Mexico/BajaSur	America/Mazatlan
+zoneName/Mexico/General	America/Mexico_City
+zoneName/NZ	Pacific/Auckland
+zoneName/NZ-CHAT	Pacific/Chatham
+zoneName/Navajo	America/Denver
+zoneName/PRC	Asia/Shanghai
+zoneName/PST8PDT	America/Los_Angeles
+zoneName/Pacific/Chuuk	Pacific/Truk
+zoneName/Pacific/Johnston	Pacific/Honolulu
+zoneName/Pacific/Kanton	Pacific/Enderbury
+zoneName/Pacific/Pohnpei	Pacific/Ponape
+zoneName/Pacific/Samoa	Pacific/Pago_Pago
+zoneName/Pacific/Yap	Pacific/Truk
+zoneName/Poland	Europe/Warsaw
+zoneName/Portugal	Europe/Lisbon
+zoneName/ROC	Asia/Taipei
+zoneName/ROK	Asia/Seoul
+zoneName/Singapore	Asia/Singapore
+zoneName/Turkey	Europe/Istanbul
+zoneName/UCT	Etc/UTC
+zoneName/US/Alaska	America/Anchorage
+zoneName/US/Aleutian	America/Adak
+zoneName/US/Arizona	America/Phoenix
+zoneName/US/Central	America/Chicago
+zoneName/US/East-Indiana	America/Indianapolis
+zoneName/US/Eastern	America/New_York
+zoneName/US/Hawaii	Pacific/Honolulu
+zoneName/US/Indiana-Starke	America/Indiana/Knox
+zoneName/US/Michigan	America/Detroit
+zoneName/US/Mountain	America/Denver
+zoneName/US/Pacific	America/Los_Angeles
+zoneName/US/Pacific-New	America/Los_Angeles
+zoneName/US/Samoa	Pacific/Pago_Pago
+zoneName/UTC	Etc/UTC
+zoneName/Universal	Etc/UTC
+zoneName/W-SU	Europe/Moscow
+zoneName/WET	Europe/Lisbon
+zoneName/Zulu	Etc/UTC
+zones	Africa/Abidjan Africa/Accra Africa/Addis_Ababa Africa/Algiers Africa/Asmara Africa/Bamako Africa/Bangui Africa/Banjul Africa/Bissau Africa/Blantyre Africa/Brazzaville Africa/Bujumbura Africa/Cairo Africa/Casablanca Africa/Ceuta Africa/Conakry Africa/Dakar Africa/Dar_es_Salaam Africa/Djibouti Africa/Douala Africa/El_Aaiun Africa/Freetown Africa/Gaborone Africa/Harare Africa/Johannesburg Africa/Juba Africa/Kampala Africa/Khartoum Africa/Kigali Africa/Kinshasa Africa/Lagos Africa/Libreville Africa/Lome Africa/Luanda Africa/Lubumbashi Africa/Lusaka Africa/Malabo Africa/Maputo Africa/Maseru Africa/Mbabane Africa/Mogadishu Africa/Monrovia Africa/Nairobi Africa/Ndjamena Africa/Niamey Africa/Nouakchott Africa/Ouagadougou Africa/Porto-Novo Africa/Sao_Tome Africa/Tripoli Africa/Tunis Africa/Windhoek America/Adak America/Anchorage America/Anguilla America/Antigua America/Araguaina America/Argentina/Buenos_Aires America/Argentina/Catamarca America/Argentina/Cordoba America/Argentina/Jujuy America/Argentina/La_Rioja America/Argentina/Mendoza America/Argentina/Rio_Gallegos America/Argentina/Salta America/Argentina/San_Juan America/Argentina/San_Luis America/Argentina/Tucuman America/Argentina/Ushuaia America/Aruba America/Asuncion America/Atikokan America/Bahia America/Bahia_Banderas America/Barbados America/Belem America/Belize America/Blanc-Sablon America/Boa_Vista America/Bogota America/Boise America/Cambridge_Bay America/Campo_Grande America/Cancun America/Caracas America/Cayenne America/Cayman America/Chicago America/Chihuahua America/Ciudad_Juarez America/Costa_Rica America/Coyhaique America/Creston America/Cuiaba America/Curacao America/Danmarkshavn America/Dawson America/Dawson_Creek America/Denver America/Detroit America/Dominica America/Edmonton America/Eirunepe America/El_Salvador America/Fort_Nelson America/Fortaleza America/Glace_Bay America/Goose_Bay America/Grand_Turk America/Grenada America/Guadeloupe America/Guatemala America/Guayaquil America/Guyana America/Halifax America/Havana America/Hermosillo America/Indiana/Indianapolis America/Indiana/Knox America/Indiana/Marengo America/Indiana/Petersburg America/Indiana/Tell_City America/Indiana/Vevay America/Indiana/Vincennes America/Indiana/Winamac America/Inuvik America/Iqaluit America/Jamaica America/Juneau America/Kentucky/Louisville America/Kentucky/Monticello America/Kralendijk America/La_Paz America/Lima America/Los_Angeles America/Lower_Princes America/Maceio America/Managua America/Manaus America/Marigot America/Martinique America/Matamoros America/Mazatlan America/Menominee America/Merida America/Metlakatla America/Mexico_City America/Miquelon America/Moncton America/Monterrey America/Montevideo America/Montserrat America/Nassau America/New_York America/Nome America/Noronha America/North_Dakota/Beulah America/North_Dakota/Center America/North_Dakota/New_Salem America/Nuuk America/Ojinaga America/Panama America/Paramaribo America/Phoenix America/Port-au-Prince America/Port_of_Spain America/Porto_Velho America/Puerto_Rico America/Punta_Arenas America/Rankin_Inlet America/Recife America/Regina America/Resolute America/Rio_Branco America/Santarem America/Santiago America/Santo_Domingo America/Sao_Paulo America/Scoresbysund America/Sitka America/St_Barthelemy America/St_Johns America/St_Kitts America/St_Lucia America/St_Thomas America/St_Vincent America/Swift_Current America/Tegucigalpa America/Thule America/Tijuana America/Toronto America/Tortola America/Vancouver America/Whitehorse America/Winnipeg America/Yakutat Antarctica/Casey Antarctica/Davis Antarctica/DumontDUrville Antarctica/Macquarie Antarctica/Mawson Antarctica/McMurdo Antarctica/Palmer Antarctica/Rothera Antarctica/Syowa Antarctica/Troll Antarctica/Vostok Arctic/Longyearbyen Asia/Aden Asia/Almaty Asia/Amman Asia/Anadyr Asia/Aqtau Asia/Aqtobe Asia/Ashgabat Asia/Atyrau Asia/Baghdad Asia/Bahrain Asia/Baku Asia/Bangkok Asia/Barnaul Asia/Beirut Asia/Bishkek Asia/Brunei Asia/Chita Asia/Colombo Asia/Damascus Asia/Dhaka Asia/Dili Asia/Dubai Asia/Dushanbe Asia/Famagusta Asia/Gaza Asia/Hebron Asia/Ho_Chi_Minh Asia/Hong_Kong Asia/Hovd Asia/Irkutsk Asia/Jakarta Asia/Jayapura Asia/Jerusalem Asia/Kabul Asia/Kamchatka Asia/Karachi Asia/Kathmandu Asia/Khandyga Asia/Kolkata Asia/Krasnoyarsk Asia/Kuala_Lumpur Asia/Kuching Asia/Kuwait Asia/Macau Asia/Magadan Asia/Makassar Asia/Manila Asia/Muscat Asia/Nicosia Asia/Novokuznetsk Asia/Novosibirsk Asia/Omsk Asia/Oral Asia/Phnom_Penh Asia/Pontianak Asia/Pyongyang Asia/Qatar Asia/Qostanay Asia/Qyzylorda Asia/Riyadh Asia/Sakhalin Asia/Samarkand Asia/Seoul Asia/Shanghai Asia/Singapore Asia/Srednekolymsk Asia/Taipei Asia/Tashkent Asia/Tbilisi Asia/Tehran Asia/Thimphu Asia/Tokyo Asia/Tomsk Asia/Ulaanbaatar Asia/Urumqi Asia/Ust-Nera Asia/Vientiane Asia/Vladivostok Asia/Yakutsk Asia/Yangon Asia/Yekaterinburg Asia/Yerevan Atlantic/Azores Atlantic/Bermuda Atlantic/Canary Atlantic/Cape_Verde Atlantic/Faroe Atlantic/Madeira Atlantic/Reykjavik Atlantic/South_Georgia Atlantic/St_Helena Atlantic/Stanley Australia/Adelaide Australia/Brisbane Australia/Broken_Hill Australia/Darwin Australia/Eucla Australia/Hobart Australia/Lindeman Australia/Lord_Howe Australia/Melbourne Australia/Perth Australia/Sydney Etc/GMT+1 Etc/GMT+10 Etc/GMT+11 Etc/GMT+12 Etc/GMT+2 Etc/GMT+3 Etc/GMT+4 Etc/GMT+5 Etc/GMT+6 Etc/GMT+7 Etc/GMT+8 Etc/GMT+9 Etc/GMT-1 Etc/GMT-10 Etc/GMT-11 Etc/GMT-12 Etc/GMT-13 Etc/GMT-14 Etc/GMT-2 Etc/GMT-3 Etc/GMT-4 Etc/GMT-5 Etc/GMT-6 Etc/GMT-7 Etc/GMT-8 Etc/GMT-9 Europe/Amsterdam Europe/Andorra Europe/Astrakhan Europe/Athens Europe/Belgrade Europe/Berlin Europe/Bratislava Europe/Brussels Europe/Bucharest Europe/Budapest Europe/Busingen Europe/Chisinau Europe/Copenhagen Europe/Dublin Europe/Gibraltar Europe/Guernsey Europe/Helsinki Europe/Isle_of_Man Europe/Istanbul Europe/Jersey Europe/Kaliningrad Europe/Kirov Europe/Kyiv Europe/Lisbon Europe/Ljubljana Europe/London Europe/Luxembourg Europe/Madrid Europe/Malta Europe/Mariehamn Europe/Minsk Europe/Monaco Europe/Moscow Europe/Oslo Europe/Paris Europe/Podgorica Europe/Prague Europe/Riga Europe/Rome Europe/Samara Europe/San_Marino Europe/Sarajevo Europe/Saratov Europe/Simferopol Europe/Skopje Europe/Sofia Europe/Stockholm Europe/Tallinn Europe/Tirane Europe/Ulyanovsk Europe/Vaduz Europe/Vatican Europe/Vienna Europe/Vilnius Europe/Volgograd Europe/Warsaw Europe/Zagreb Europe/Zurich Indian/Antananarivo Indian/Chagos Indian/Christmas Indian/Cocos Indian/Comoro Indian/Kerguelen Indian/Mahe Indian/Maldives Indian/Mauritius Indian/Mayotte Indian/Reunion Pacific/Apia Pacific/Auckland Pacific/Bougainville Pacific/Chatham Pacific/Chuuk Pacific/Easter Pacific/Efate Pacific/Fakaofo Pacific/Fiji Pacific/Funafuti Pacific/Galapagos Pacific/Gambier Pacific/Guadalcanal Pacific/Guam Pacific/Honolulu Pacific/Kanton Pacific/Kiritimati Pacific/Kosrae Pacific/Kwajalein Pacific/Majuro Pacific/Marquesas Pacific/Midway Pacific/Nauru Pacific/Niue Pacific/Norfolk Pacific/Noumea Pacific/Pago_Pago Pacific/Palau Pacific/Pitcairn Pacific/Pohnpei Pacific/Port_Moresby Pacific/Rarotonga Pacific/Saipan Pacific/Tahiti Pacific/Tarawa Pacific/Tongatapu Pacific/Wake Pacific/Wallis UTC
+zones/001	UTC
+zones/AD	Europe/Andorra
+zones/AE	Asia/Dubai
+zones/AF	Asia/Kabul
+zones/AG	America/Antigua
+zones/AI	America/Anguilla
+zones/AL	Europe/Tirane
+zones/AM	Asia/Yerevan
+zones/AN	America/Curacao
+zones/AO	Africa/Luanda
+zones/AQ	Antarctica/Casey Antarctica/Davis Antarctica/DumontDUrville Antarctica/Mawson Antarctica/McMurdo Antarctica/Palmer Antarctica/Rothera Antarctica/Syowa Antarctica/Troll Antarctica/Vostok
+zones/AR	America/Argentina/Buenos_Aires America/Argentina/Catamarca America/Argentina/Cordoba America/Argentina/Jujuy America/Argentina/La_Rioja America/Argentina/Mendoza America/Argentina/Rio_Gallegos America/Argentina/Salta America/Argentina/San_Juan America/Argentina/San_Luis America/Argentina/Tucuman America/Argentina/Ushuaia
+zones/AS	Pacific/Pago_Pago
+zones/AT	Europe/Vienna
+zones/AU	Antarctica/Macquarie Australia/Adelaide Australia/Brisbane Australia/Broken_Hill Australia/Darwin Australia/Eucla Australia/Hobart Australia/Lindeman Australia/Lord_Howe Australia/Melbourne Australia/Perth Australia/Sydney
+zones/AW	America/Aruba
+zones/AZ	Asia/Baku
+zones/BA	Europe/Sarajevo
+zones/BB	America/Barbados
+zones/BD	Asia/Dhaka
+zones/BE	Europe/Brussels
+zones/BF	Africa/Ouagadougou
+zones/BG	Europe/Sofia
+zones/BH	Asia/Bahrain
+zones/BI	Africa/Bujumbura
+zones/BJ	Africa/Porto-Novo
+zones/BM	Atlantic/Bermuda
+zones/BN	Asia/Brunei
+zones/BO	America/La_Paz
+zones/BQ	America/Kralendijk
+zones/BR	America/Araguaina America/Bahia America/Belem America/Boa_Vista America/Campo_Grande America/Cuiaba America/Eirunepe America/Fortaleza America/Maceio America/Manaus America/Noronha America/Porto_Velho America/Recife America/Rio_Branco America/Santarem America/Sao_Paulo
+zones/BS	America/Nassau
+zones/BT	Asia/Thimphu
+zones/BW	Africa/Gaborone
+zones/BY	Europe/Minsk
+zones/BZ	America/Belize
+zones/CA	America/Atikokan America/Blanc-Sablon America/Cambridge_Bay America/Creston America/Dawson America/Dawson_Creek America/Edmonton America/Fort_Nelson America/Glace_Bay America/Goose_Bay America/Halifax America/Inuvik America/Iqaluit America/Moncton America/Rankin_Inlet America/Regina America/Resolute America/St_Johns America/Swift_Current America/Toronto America/Vancouver America/Whitehorse America/Winnipeg
+zones/CC	Indian/Cocos
+zones/CD	Africa/Kinshasa Africa/Lubumbashi
+zones/CF	Africa/Bangui
+zones/CG	Africa/Brazzaville
+zones/CH	Europe/Zurich
+zones/CI	Africa/Abidjan
+zones/CK	Pacific/Rarotonga
+zones/CL	America/Coyhaique America/Punta_Arenas America/Santiago Pacific/Easter
+zones/CM	Africa/Douala
+zones/CN	Asia/Shanghai Asia/Urumqi
+zones/CO	America/Bogota
+zones/CR	America/Costa_Rica
+zones/CU	America/Havana
+zones/CV	Atlantic/Cape_Verde
+zones/CX	Indian/Christmas
+zones/CY	Asia/Famagusta Asia/Nicosia
+zones/CZ	Europe/Prague
+zones/DE	Europe/Berlin Europe/Busingen
+zones/DJ	Africa/Djibouti
+zones/DK	Europe/Copenhagen
+zones/DM	America/Dominica
+zones/DO	America/Santo_Domingo
+zones/DZ	Africa/Algiers
+zones/EC	America/Guayaquil Pacific/Galapagos
+zones/EE	Europe/Tallinn
+zones/EG	Africa/Cairo
+zones/EH	Africa/El_Aaiun
+zones/ER	Africa/Asmara
+zones/ES	Africa/Ceuta Atlantic/Canary Europe/Madrid
+zones/ET	Africa/Addis_Ababa
+zones/FI	Europe/Helsinki Europe/Mariehamn
+zones/FJ	Pacific/Fiji
+zones/FK	Atlantic/Stanley
+zones/FM	Pacific/Chuuk Pacific/Kosrae Pacific/Pohnpei
+zones/FO	Atlantic/Faroe
+zones/FR	Europe/Paris
+zones/GA	Africa/Libreville Asia/Gaza
+zones/GB	Europe/London
+zones/GD	America/Grenada
+zones/GE	Asia/Tbilisi
+zones/GF	America/Cayenne
+zones/GG	Europe/Guernsey
+zones/GH	Africa/Accra
+zones/GI	Europe/Gibraltar
+zones/GL	America/Danmarkshavn America/Nuuk America/Scoresbysund America/Thule
+zones/GM	Africa/Banjul
+zones/GN	Africa/Conakry
+zones/GP	America/Guadeloupe America/Marigot America/St_Barthelemy
+zones/GQ	Africa/Malabo
+zones/GR	Europe/Athens
+zones/GS	Atlantic/South_Georgia
+zones/GT	America/Guatemala
+zones/GU	Pacific/Guam
+zones/GW	Africa/Bissau
+zones/GY	America/Guyana
+zones/HE	Asia/Hebron
+zones/HK	Asia/Hong_Kong
+zones/HN	America/Tegucigalpa
+zones/HR	Europe/Zagreb
+zones/HT	America/Port-au-Prince
+zones/HU	Europe/Budapest
+zones/ID	Asia/Jakarta Asia/Jayapura Asia/Makassar Asia/Pontianak
+zones/IE	Europe/Dublin
+zones/IM	Europe/Isle_of_Man
+zones/IN	Asia/Kolkata
+zones/IO	Indian/Chagos
+zones/IQ	Asia/Baghdad
+zones/IR	Asia/Tehran
+zones/IS	Atlantic/Reykjavik
+zones/IT	Europe/Rome
+zones/JE	Asia/Jerusalem Europe/Jersey
+zones/JM	America/Jamaica
+zones/JO	Asia/Amman
+zones/JP	Asia/Tokyo
+zones/KE	Africa/Nairobi
+zones/KG	Asia/Bishkek
+zones/KH	Asia/Phnom_Penh
+zones/KI	Pacific/Kanton Pacific/Kiritimati Pacific/Tarawa
+zones/KM	Indian/Comoro
+zones/KN	America/St_Kitts
+zones/KP	Asia/Pyongyang
+zones/KR	Asia/Seoul
+zones/KW	Asia/Kuwait
+zones/KY	America/Cayman
+zones/KZ	Asia/Almaty Asia/Aqtau Asia/Aqtobe Asia/Atyrau Asia/Oral Asia/Qostanay Asia/Qyzylorda
+zones/LA	Asia/Vientiane
+zones/LB	Asia/Beirut
+zones/LC	America/St_Lucia
+zones/LI	Europe/Vaduz
+zones/LK	Asia/Colombo
+zones/LR	Africa/Monrovia
+zones/LS	Africa/Maseru
+zones/LT	Europe/Vilnius
+zones/LU	Europe/Luxembourg
+zones/LV	Europe/Riga
+zones/LY	Africa/Tripoli
+zones/MA	Africa/Casablanca
+zones/MC	Europe/Monaco
+zones/MD	Europe/Chisinau
+zones/ME	Europe/Podgorica
+zones/MG	Indian/Antananarivo
+zones/MH	Pacific/Kwajalein Pacific/Majuro
+zones/MK	Europe/Skopje
+zones/ML	Africa/Bamako
+zones/MM	Asia/Yangon
+zones/MN	Asia/Hovd Asia/Ulaanbaatar
+zones/MO	Asia/Macau
+zones/MP	Pacific/Saipan
+zones/MQ	America/Martinique
+zones/MR	Africa/Nouakchott
+zones/MS	America/Montserrat
+zones/MT	Europe/Malta
+zones/MU	Indian/Mauritius
+zones/MV	Indian/Maldives
+zones/MW	Africa/Blantyre
+zones/MX	America/Bahia_Banderas America/Cancun America/Chihuahua America/Ciudad_Juarez America/Hermosillo America/Matamoros America/Mazatlan America/Merida America/Mexico_City America/Monterrey America/Ojinaga America/Tijuana
+zones/MY	Asia/Kuala_Lumpur Asia/Kuching
+zones/MZ	Africa/Maputo
+zones/NA	Africa/Windhoek
+zones/NC	Pacific/Noumea
+zones/NE	Africa/Niamey
+zones/NF	Pacific/Norfolk
+zones/NG	Africa/Lagos
+zones/NI	America/Managua
+zones/NL	Europe/Amsterdam
+zones/NO	Europe/Oslo
+zones/NP	Asia/Kathmandu
+zones/NR	Pacific/Nauru
+zones/NU	Pacific/Niue
+zones/NZ	Pacific/Auckland Pacific/Chatham
+zones/OM	Asia/Muscat
+zones/PA	America/Panama
+zones/PE	America/Lima
+zones/PF	Pacific/Gambier Pacific/Marquesas Pacific/Tahiti
+zones/PG	Pacific/Bougainville Pacific/Port_Moresby
+zones/PH	Asia/Manila
+zones/PK	Asia/Karachi
+zones/PL	Europe/Warsaw
+zones/PM	America/Miquelon
+zones/PN	Pacific/Pitcairn
+zones/PR	America/Puerto_Rico
+zones/PT	Atlantic/Azores Atlantic/Madeira Europe/Lisbon
+zones/PW	Pacific/Palau
+zones/PY	America/Asuncion
+zones/QA	Asia/Qatar
+zones/RE	Indian/Reunion
+zones/RO	Europe/Bucharest
+zones/RS	Europe/Belgrade
+zones/RU	Asia/Anadyr Asia/Barnaul Asia/Chita Asia/Irkutsk Asia/Kamchatka Asia/Khandyga Asia/Krasnoyarsk Asia/Magadan Asia/Novokuznetsk Asia/Novosibirsk Asia/Omsk Asia/Sakhalin Asia/Srednekolymsk Asia/Tomsk Asia/Ust-Nera Asia/Vladivostok Asia/Yakutsk Asia/Yekaterinburg Europe/Astrakhan Europe/Kaliningrad Europe/Kirov Europe/Moscow Europe/Samara Europe/Saratov Europe/Ulyanovsk Europe/Volgograd
+zones/RW	Africa/Kigali
+zones/SA	Asia/Riyadh
+zones/SB	Pacific/Guadalcanal
+zones/SC	Indian/Mahe
+zones/SD	Africa/Khartoum
+zones/SE	Europe/Stockholm
+zones/SG	Asia/Singapore
+zones/SH	Atlantic/St_Helena
+zones/SI	Europe/Ljubljana
+zones/SJ	Arctic/Longyearbyen
+zones/SK	Europe/Bratislava
+zones/SL	Africa/Freetown
+zones/SM	Europe/San_Marino
+zones/SN	Africa/Dakar
+zones/SO	Africa/Mogadishu
+zones/SR	America/Paramaribo
+zones/SS	Africa/Juba
+zones/ST	Africa/Sao_Tome
+zones/SV	America/El_Salvador
+zones/SX	America/Lower_Princes
+zones/SY	Asia/Damascus
+zones/SZ	Africa/Mbabane
+zones/TC	America/Grand_Turk
+zones/TD	Africa/Ndjamena
+zones/TF	Indian/Kerguelen
+zones/TG	Africa/Lome
+zones/TH	Asia/Bangkok
+zones/TJ	Asia/Dushanbe
+zones/TK	Pacific/Fakaofo
+zones/TL	Asia/Dili
+zones/TM	Asia/Ashgabat
+zones/TN	Africa/Tunis
+zones/TO	Pacific/Tongatapu
+zones/TR	Europe/Istanbul
+zones/TT	America/Port_of_Spain
+zones/TV	Pacific/Funafuti
+zones/TW	Asia/Taipei
+zones/TZ	Africa/Dar_es_Salaam
+zones/UA	Europe/Kyiv Europe/Simferopol
+zones/UG	Africa/Kampala
+zones/UM	Pacific/Midway Pacific/Wake
+zones/US	America/Adak America/Anchorage America/Boise America/Chicago America/Denver America/Detroit America/Indiana/Indianapolis America/Indiana/Knox America/Indiana/Marengo America/Indiana/Petersburg America/Indiana/Tell_City America/Indiana/Vevay America/Indiana/Vincennes America/Indiana/Winamac America/Juneau America/Kentucky/Louisville America/Kentucky/Monticello America/Los_Angeles America/Menominee America/Metlakatla America/New_York America/Nome America/North_Dakota/Beulah America/North_Dakota/Center America/North_Dakota/New_Salem America/Phoenix America/Sitka America/Yakutat Pacific/Honolulu
+zones/UT	Etc/GMT+1 Etc/GMT+10 Etc/GMT+11 Etc/GMT+12 Etc/GMT+2 Etc/GMT+3 Etc/GMT+4 Etc/GMT+5 Etc/GMT+6 Etc/GMT+7 Etc/GMT+8 Etc/GMT+9 Etc/GMT-1 Etc/GMT-10 Etc/GMT-11 Etc/GMT-12 Etc/GMT-13 Etc/GMT-14 Etc/GMT-2 Etc/GMT-3 Etc/GMT-4 Etc/GMT-5 Etc/GMT-6 Etc/GMT-7 Etc/GMT-8 Etc/GMT-9
+zones/UY	America/Montevideo
+zones/UZ	Asia/Samarkand Asia/Tashkent
+zones/VA	Europe/Vatican
+zones/VC	America/St_Vincent
+zones/VE	America/Caracas
+zones/VG	America/Tortola
+zones/VI	America/St_Thomas
+zones/VN	Asia/Ho_Chi_Minh
+zones/VU	Pacific/Efate
+zones/WF	Pacific/Wallis
+zones/WS	Pacific/Apia
+zones/YE	Asia/Aden
+zones/YT	Indian/Mayotte
+zones/ZA	Africa/Johannesburg
+zones/ZM	Africa/Lusaka
+zones/ZW	Africa/Harare

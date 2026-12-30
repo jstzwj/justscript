@@ -76,6 +76,8 @@ struct Body {
     class_constructor: bool,
     #[serde(default)]
     templates: Vec<TemplateSite>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    array_segments: Vec<Vec<js_bytecode::module::ArrayPart>>,
     #[serde(default)]
     eval_sites: Vec<EvalEnvironmentSite>,
     #[serde(default)]
@@ -115,6 +117,7 @@ impl Body {
             method: f.is_method,
             class_constructor: f.is_class_constructor,
             templates: f.template_sites.clone(),
+            array_segments: f.array_segments.clone(),
             eval_sites: f.eval_environments.clone(),
             refs: f.ref_count,
             captures: f.upvalues.clone(),
@@ -164,6 +167,7 @@ impl Body {
         f.is_method = self.method;
         f.is_class_constructor = self.class_constructor;
         f.template_sites = self.templates;
+        f.array_segments = self.array_segments;
         f.eval_environments = self.eval_sites;
         f.ref_count = self.refs;
         f.upvalues = self.captures;
@@ -309,7 +313,9 @@ pub fn decode_bundle(data: &[u8]) -> Result<Vec<super::BundleEntry<BytecodeModul
 }
 
 fn decode_body(script: Script) -> Result<BytecodeModule, AotError> {
-    if script.version != BYTECODE_FORMAT_VERSION {
+    // V20 omitted array segments. V20 and v21 name lookups have a zero
+    // fourth operand and use the original direct-eval binding variants.
+    if !(20..=BYTECODE_FORMAT_VERSION).contains(&script.version) {
         return Err(AotError::Unsupported(format!(
             "AOT bytecode version {} differs from runtime {BYTECODE_FORMAT_VERSION}",
             script.version

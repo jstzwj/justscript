@@ -23,6 +23,8 @@ fn annotate(ins: &Instruction, slot_name: char, value: u16, role: OpRole) -> Str
         }
         OpRole::Const => format!("{slot_name}=k{value}"),
         OpRole::Local => format!("{slot_name}=l{value}"),
+        OpRole::FallbackLocal if value == 0 => String::new(),
+        OpRole::FallbackLocal => format!("{slot_name}=l{}", value - 1),
         OpRole::Upvalue => format!("{slot_name}=u{value}"),
         OpRole::Func => format!("{slot_name}=fn{value}"),
         OpRole::Jump => format!("{slot_name}=>{value}"),

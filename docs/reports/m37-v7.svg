@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="682" viewBox="0 0 1000 682" role="img" aria-labelledby="title desc">
+<title id="title">M37 warm execution time relative to V8 on the ten v7 workloads</title>
+<desc id="desc">Logarithmic axis with V8 at one. The geometric means are 62.41 for the interpreter, 45.97 for JIT and 50.15 for linked AOT. The largest gap is DeltaBlue.</desc>
+<rect width="1000" height="682" fill="#fbfcfe"/>
+<g font-family="DejaVu Sans, sans-serif">
+<text x="25" y="39" fill="#162638" font-size="24" font-weight="700" text-anchor="start">Warm execution time relative to V8</text>
+<text x="25" y="65" fill="#42586a" font-size="15" font-weight="400" text-anchor="start">Ten v7 workloads   /   Log scale   /   Lower is faster</text>
+<text x="970" y="38" fill="#42586a" font-size="16" font-weight="700" text-anchor="end">M37</text>
+<text x="970" y="64" fill="#42586a" font-size="14" font-weight="400" text-anchor="end">Node.js 22.17.1 = 1×</text>
+<path d="M24 82 L976 82" fill="none" stroke="#cad4de" stroke-width="1"/>
+<text x="25" y="111" fill="#42586a" font-size="14" font-weight="700" text-anchor="start">Workload</text>
+<rect x="16" y="573" width="968" height="46" rx="6" fill="#e4edf6"/>
+<path d="M197.0 121 L197.0 617" fill="none" stroke="#8293a4" stroke-width="1.5"/>
+<text x="197.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">1×</text>
+<path d="M250.0 121 L250.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="250.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">2×</text>
+<path d="M303.0 121 L303.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="303.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">4×</text>
+<path d="M356.0 121 L356.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="356.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">8×</text>
+<path d="M409.0 121 L409.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="409.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">16×</text>
+<path d="M462.0 121 L462.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="462.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">32×</text>
+<path d="M515.0 121 L515.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="515.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">64×</text>
+<path d="M568.0 121 L568.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="568.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">128×</text>
+<path d="M621.0 121 L621.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="621.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">256×</text>
+<path d="M674.0 121 L674.0 617" fill="none" stroke="#dce3ec" stroke-width="1"/>
+<text x="674.0" y="111" fill="#42586a" font-size="13" font-weight="400" text-anchor="middle">512×</text>
+<text x="819" y="111" fill="#275fb2" font-size="14" font-weight="700" text-anchor="end">Interpreter</text>
+<text x="894" y="111" fill="#067763" font-size="14" font-weight="700" text-anchor="end">JIT</text>
+<text x="966" y="111" fill="#ad4e06" font-size="14" font-weight="700" text-anchor="end">AOT</text>
+<rect x="16" y="124" width="968" height="44" fill="#dce6f2" opacity="0.28"/>
+<text x="25" y="151" fill="#162638" font-size="15" font-weight="400" text-anchor="start">DeltaBlue</text>
+<path d="M197 136 L652.43 136" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="652.43" cy="136" r="4.1" fill="#275fb2"><title>DeltaBlue Interpreter 386.13×</title></circle>
+<text x="819" y="151" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">386.13</text>
+<path d="M197 146 L624.4 146" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="624.4" cy="146" r="4.1" fill="#067763"><title>DeltaBlue JIT 267.62×</title></circle>
+<text x="894" y="151" fill="#067763" font-size="15" font-weight="400" text-anchor="end">267.62</text>
+<path d="M197 156 L641.97 156" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="641.97" cy="156" r="4.1" fill="#ad4e06"><title>DeltaBlue AOT 336.80×</title></circle>
+<text x="966" y="151" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">336.80</text>
+<text x="25" y="196" fill="#162638" font-size="15" font-weight="400" text-anchor="start">Richards</text>
+<path d="M197 181 L580.87 181" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="580.87" cy="181" r="4.1" fill="#275fb2"><title>Richards Interpreter 151.46×</title></circle>
+<text x="819" y="196" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">151.46</text>
+<path d="M197 191 L582.77 191" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="582.77" cy="191" r="4.1" fill="#067763"><title>Richards JIT 155.27×</title></circle>
+<text x="894" y="196" fill="#067763" font-size="15" font-weight="400" text-anchor="end">155.27</text>
+<path d="M197 201 L580.1 201" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="580.1" cy="201" r="4.1" fill="#ad4e06"><title>Richards AOT 149.94×</title></circle>
+<text x="966" y="196" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">149.94</text>
+<rect x="16" y="214" width="968" height="44" fill="#dce6f2" opacity="0.28"/>
+<text x="25" y="241" fill="#162638" font-size="15" font-weight="400" text-anchor="start">Earley</text>
+<path d="M197 226 L573.61 226" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="573.61" cy="226" r="4.1" fill="#275fb2"><title>Earley Interpreter 137.74×</title></circle>
+<text x="819" y="241" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">137.74</text>
+<path d="M197 236 L593.3 236" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="593.3" cy="236" r="4.1" fill="#067763"><title>Earley JIT 178.21×</title></circle>
+<text x="894" y="241" fill="#067763" font-size="15" font-weight="400" text-anchor="end">178.21</text>
+<path d="M197 246 L558.57 246" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="558.57" cy="246" r="4.1" fill="#ad4e06"><title>Earley AOT 113.15×</title></circle>
+<text x="966" y="241" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">113.15</text>
+<text x="25" y="286" fill="#162638" font-size="15" font-weight="400" text-anchor="start">Boyer</text>
+<path d="M197 271 L589.57 271" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="589.57" cy="271" r="4.1" fill="#275fb2"><title>Boyer Interpreter 169.73×</title></circle>
+<text x="819" y="286" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">169.73</text>
+<path d="M197 281 L554.68 281" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="554.68" cy="281" r="4.1" fill="#067763"><title>Boyer JIT 107.54×</title></circle>
+<text x="894" y="286" fill="#067763" font-size="15" font-weight="400" text-anchor="end">107.54</text>
+<path d="M197 291 L560.88 291" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="560.88" cy="291" r="4.1" fill="#ad4e06"><title>Boyer AOT 116.61×</title></circle>
+<text x="966" y="286" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">116.61</text>
+<rect x="16" y="304" width="968" height="44" fill="#dce6f2" opacity="0.28"/>
+<text x="25" y="331" fill="#162638" font-size="15" font-weight="400" text-anchor="start">RayTrace</text>
+<path d="M197 316 L558.04 316" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="558.04" cy="316" r="4.1" fill="#275fb2"><title>RayTrace Interpreter 112.37×</title></circle>
+<text x="819" y="331" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">112.37</text>
+<path d="M197 326 L544.9 326" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="544.9" cy="326" r="4.1" fill="#067763"><title>RayTrace JIT 94.62×</title></circle>
+<text x="894" y="331" fill="#067763" font-size="15" font-weight="400" text-anchor="end">94.62</text>
+<path d="M197 336 L533.44 336" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="533.44" cy="336" r="4.1" fill="#ad4e06"><title>RayTrace AOT 81.45×</title></circle>
+<text x="966" y="331" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">81.45</text>
+<text x="25" y="376" fill="#162638" font-size="15" font-weight="400" text-anchor="start">Decrypt</text>
+<path d="M197 361 L500.73 361" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="500.73" cy="361" r="4.1" fill="#275fb2"><title>Decrypt Interpreter 53.10×</title></circle>
+<text x="819" y="376" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">53.10</text>
+<path d="M197 371 L452.6 371" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="452.6" cy="371" r="4.1" fill="#067763"><title>Decrypt JIT 28.30×</title></circle>
+<text x="894" y="376" fill="#067763" font-size="15" font-weight="400" text-anchor="end">28.30</text>
+<path d="M197 381 L477.16 381" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="477.16" cy="381" r="4.1" fill="#ad4e06"><title>Decrypt AOT 39.02×</title></circle>
+<text x="966" y="376" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">39.02</text>
+<rect x="16" y="394" width="968" height="44" fill="#dce6f2" opacity="0.28"/>
+<text x="25" y="421" fill="#162638" font-size="15" font-weight="400" text-anchor="start">Encrypt</text>
+<path d="M197 406 L472.26 406" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="472.26" cy="406" r="4.1" fill="#275fb2"><title>Encrypt Interpreter 36.59×</title></circle>
+<text x="819" y="421" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">36.59</text>
+<path d="M197 416 L422.42 416" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="422.42" cy="416" r="4.1" fill="#067763"><title>Encrypt JIT 19.07×</title></circle>
+<text x="894" y="421" fill="#067763" font-size="15" font-weight="400" text-anchor="end">19.07</text>
+<path d="M197 426 L464.41 426" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="464.41" cy="426" r="4.1" fill="#ad4e06"><title>Encrypt AOT 33.02×</title></circle>
+<text x="966" y="421" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">33.02</text>
+<text x="25" y="466" fill="#162638" font-size="15" font-weight="400" text-anchor="start">RegExp</text>
+<path d="M197 451 L425.98 451" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="425.98" cy="451" r="4.1" fill="#275fb2"><title>RegExp Interpreter 19.98×</title></circle>
+<text x="819" y="466" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">19.98</text>
+<path d="M197 461 L432.67 461" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="432.67" cy="461" r="4.1" fill="#067763"><title>RegExp JIT 21.80×</title></circle>
+<text x="894" y="466" fill="#067763" font-size="15" font-weight="400" text-anchor="end">21.80</text>
+<path d="M197 471 L432.45 471" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="432.45" cy="471" r="4.1" fill="#ad4e06"><title>RegExp AOT 21.74×</title></circle>
+<text x="966" y="466" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">21.74</text>
+<rect x="16" y="484" width="968" height="44" fill="#dce6f2" opacity="0.28"/>
+<text x="25" y="511" fill="#162638" font-size="15" font-weight="400" text-anchor="start">Splay</text>
+<path d="M197 496 L388.04 496" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="388.04" cy="496" r="4.1" fill="#275fb2"><title>Splay Interpreter 12.16×</title></circle>
+<text x="819" y="511" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">12.16</text>
+<path d="M197 506 L390.12 506" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="390.12" cy="506" r="4.1" fill="#067763"><title>Splay JIT 12.50×</title></circle>
+<text x="894" y="511" fill="#067763" font-size="15" font-weight="400" text-anchor="end">12.50</text>
+<path d="M197 516 L413.34 516" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="413.34" cy="516" r="4.1" fill="#ad4e06"><title>Splay AOT 16.94×</title></circle>
+<text x="966" y="511" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">16.94</text>
+<text x="25" y="556" fill="#162638" font-size="15" font-weight="400" text-anchor="start">NavierStokes</text>
+<path d="M197 541 L389.29 541" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="389.29" cy="541" r="4.1" fill="#275fb2"><title>NavierStokes Interpreter 12.36×</title></circle>
+<text x="819" y="556" fill="#275fb2" font-size="15" font-weight="400" text-anchor="end">12.36</text>
+<path d="M197 551 L299.13 551" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="299.13" cy="551" r="4.1" fill="#067763"><title>NavierStokes JIT 3.80×</title></circle>
+<text x="894" y="556" fill="#067763" font-size="15" font-weight="400" text-anchor="end">3.80</text>
+<path d="M197 561 L301.15 561" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="301.15" cy="561" r="4.1" fill="#ad4e06"><title>NavierStokes AOT 3.90×</title></circle>
+<text x="966" y="556" fill="#ad4e06" font-size="15" font-weight="400" text-anchor="end">3.90</text>
+<text x="25" y="601" fill="#162638" font-size="15" font-weight="700" text-anchor="start">Geometric mean</text>
+<path d="M197 586 L513.08 586" fill="none" stroke="#275fb2" stroke-width="2"/>
+<circle cx="513.08" cy="586" r="4.1" fill="#275fb2"><title>Geometric mean Interpreter 62.41×</title></circle>
+<text x="819" y="601" fill="#275fb2" font-size="15" font-weight="700" text-anchor="end">62.41</text>
+<path d="M197 596 L489.7 596" fill="none" stroke="#067763" stroke-width="2"/>
+<circle cx="489.7" cy="596" r="4.1" fill="#067763"><title>Geometric mean JIT 45.97×</title></circle>
+<text x="894" y="601" fill="#067763" font-size="15" font-weight="700" text-anchor="end">45.97</text>
+<path d="M197 606 L496.35 606" fill="none" stroke="#ad4e06" stroke-width="2"/>
+<circle cx="496.35" cy="606" r="4.1" fill="#ad4e06"><title>Geometric mean AOT 50.15×</title></circle>
+<text x="966" y="601" fill="#ad4e06" font-size="15" font-weight="700" text-anchor="end">50.15</text>
+<text x="25" y="652" fill="#42586a" font-size="14" font-weight="400" text-anchor="start">Median per case across three processes. Warm times exclude AOT compilation and linking.</text>
+</g></svg>

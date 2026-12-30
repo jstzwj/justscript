@@ -32,7 +32,22 @@ impl Emitter<'_> {
 
     pub(super) fn local_branch(&mut self, pc: usize) {
         let zero = self.constant(0);
-        let status = self.call(Request::LocalBranch, 0, zero);
+        // A loop may use different registers for the update and header.
+        // Then LoopStep cannot fuse them, but the header is still eligible.
+        let end = self.code[pc + 3].a as usize;
+        let hint = if (pc + 12..=pc + 56).contains(&end)
+            && self
+                .code
+                .get(end - 1)
+                .is_some_and(|i| i.op == Opcode::Jump && i.a as usize == pc)
+            && self.code[pc + 3].op == Opcode::JumpIfFalse
+            && self.code[pc].a != self.code[end - 5].a
+        {
+            end as u32
+        } else {
+            0
+        };
+        let status = self.call_packed(Request::LocalBranch, hint, zero);
         self.branch_result(pc, status);
     }
 

@@ -7,8 +7,10 @@ use crate::frame::NativeAction;
 
 use js_codegen::abi::{self, Entry, Host, Scratch, Status};
 
+#[cfg(any(feature = "jit", feature = "aot"))]
+mod fold_loop;
 mod loops;
-#[cfg(feature = "jit")]
+#[cfg(any(feature = "jit", feature = "aot"))]
 mod region;
 
 enum Exit {
@@ -37,6 +39,43 @@ struct FrameHost<'a> {
 
 impl Host for FrameHost<'_> {
     #[cfg(feature = "jit")]
+    fn try_hot_call(&mut self, pc: u32, remaining: &mut u64) -> Status {
+        if self.hot_call(pc, remaining).is_none() {
+            return Status::Call;
+        }
+        // The completed call has published its result. Poll here before
+        // another call would need a full frame solely for a safe point.
+        if self.vm.dispatch_depth == 1 && self.vm.poll_countdown <= 2 {
+            Status::Poll
+        } else {
+            Status::Ok
+        }
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn try_receiver(&mut self, kind: u32, dst: usize, slot: usize) -> bool {
+        let f = self.vm.top();
+        let cell = match kind {
+            0 => f.captured_this.as_ref().unwrap_or(&f.this_binding),
+            1 => &f.locals[slot],
+            _ => &f.upvalues[slot],
+        };
+        let Ok(value) = cell.get() else { return false };
+        f.registers[dst] = value;
+        true
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn try_named(&mut self, pc: u32, src: usize, dst: usize) -> bool {
+        self.with_properties(|cache, f| cache.named(f, pc, src, dst))
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn try_indexed(&mut self, pc: u32, base: usize, index: usize, reg: usize, store: bool) -> bool {
+        self.with_properties(|cache, f| cache.indexed(f, pc, base, index, reg, store))
+    }
+
+    #[cfg(feature = "jit")]
     fn prepare_call(&mut self, pc: u32, len: u32) -> bool {
         let Some(NativeAction::ResumeJit(slot, _)) = self.action else {
             return false;
@@ -50,17 +89,27 @@ impl Host for FrameHost<'_> {
             .is_some()
     }
 
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", feature = "aot"))]
     fn trace(&mut self, pc: u32, remaining: &mut u64) -> Status {
-        let Some(NativeAction::ResumeJit(slot, _)) = self.action else {
-            return Status::Ok;
-        };
         let frame = self.vm.frames.last_mut().expect("active native frame");
-        self.vm
-            .persistent
-            .borrow_mut()
-            .jit
-            .trace(*slot, frame, pc, remaining)
+        match self.action {
+            #[cfg(feature = "jit")]
+            Some(NativeAction::ResumeJit(slot, _)) => self
+                .vm
+                .persistent
+                .borrow_mut()
+                .jit
+                .trace(*slot, frame, pc, remaining),
+            #[cfg(feature = "aot")]
+            Some(NativeAction::Linked { slot, .. }) => {
+                let linked = self.vm.linked.as_mut().unwrap();
+                let Some(site) = linked.traces[*slot].iter().find(|t| t.head == pc) else {
+                    return Status::Fault;
+                };
+                site.run(frame, remaining, &mut linked.optimizations[*slot])
+            }
+            _ => Status::Ok,
+        }
     }
 
     #[cfg(feature = "jit")]
@@ -91,6 +140,11 @@ impl Host for FrameHost<'_> {
         &mut self.vm.top().registers
     }
 
+    fn frame_slots(&mut self) -> (&mut [Value], &mut [js_runtime::value::Cell]) {
+        let frame = self.vm.top();
+        (&mut frame.registers, &mut frame.locals)
+    }
+
     #[inline(always)]
     fn try_load_local(&mut self, dst: usize, slot: usize) -> bool {
         let frame = self.vm.top();
@@ -108,7 +162,16 @@ impl Host for FrameHost<'_> {
 
     #[cfg(any(feature = "jit", feature = "aot"))]
     fn try_inline(&mut self, pc: u32, index: u32, steps: u32) -> bool {
-        self.guard_inline(pc, index, steps)
+        self.guard_inline(pc, &[(index, steps)]).is_some()
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn try_inline_pair(&mut self, pc: u32, arms: [(u32, u32); 2]) -> Option<(bool, bool)> {
+        let arm = self.guard_inline(pc, &arms)?;
+        Some((
+            arm == 1,
+            self.vm.dispatch_depth == 1 && self.vm.poll_countdown <= 2,
+        ))
     }
 
     #[inline(always)]
@@ -126,11 +189,29 @@ impl Host for FrameHost<'_> {
         )
     }
 
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn loop_step_with_budget(&mut self, pc: u32, head: u32, remaining: &mut u64) -> Option<bool> {
+        let jump = self.try_loop_step(pc, head)?;
+        // Preserve ordinary call-site warmup and all short-loop statistics.
+        if !jump {
+            self.fold_header(pc + 4, head, remaining);
+        }
+        Some(jump)
+    }
+
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    fn fold_header(&mut self, back: u32, head: u32, remaining: &mut u64) {
+        // Retry once after function-level object feedback has warmed.
+        if matches!(counted::heat(self.vm.top(), back as usize), 64 | 512) {
+            self.fold_loop(back as usize, head as usize, remaining);
+        }
+    }
+
     fn try_loop_step(&mut self, pc: u32, head: u32) -> Option<bool> {
         let frame = self.vm.top();
         // The fused update normally jumps directly to the loop body. Only
         // transient misses need another trip through the guarded header.
-        #[cfg(feature = "jit")]
+        #[cfg(any(feature = "jit", feature = "aot"))]
         if frame.retry_header == head {
             frame.retry_header = u32::MAX;
             return None;
@@ -138,21 +219,43 @@ impl Host for FrameHost<'_> {
         loops::step(frame, pc as usize, head as usize)
     }
 
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", feature = "aot"))]
     fn begin_region(&mut self, id: u32, pc: u32, remaining: &mut u64) -> Option<abi::RegionInputs> {
-        let NativeAction::ResumeJit(slot, code) = self.action? else {
-            return None;
-        };
-        region::prepare(self.vm, *slot, code.region(id)?, pc, remaining)
+        let action = self.action?;
+        match action {
+            #[cfg(feature = "jit")]
+            NativeAction::ResumeJit(_, code) => {
+                region::prepare(self.vm, action, code.region(id)?, pc, remaining)
+            }
+            #[cfg(feature = "aot")]
+            NativeAction::Linked { slot, .. } => {
+                let guard = self.vm.linked.as_ref()?.regions[*slot]
+                    .get(id as usize)?
+                    .clone();
+                region::prepare(self.vm, action, &guard, pc, remaining)
+            }
+            #[cfg(feature = "jit")]
+            NativeAction::SelectJit => None,
+        }
     }
 
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", feature = "aot"))]
     fn end_region(&mut self, id: u32, stop: i32, value: f64) -> bool {
-        let Some(NativeAction::ResumeJit(_, code)) = self.action else {
-            return false;
+        let plan = match self.action {
+            #[cfg(feature = "jit")]
+            Some(NativeAction::ResumeJit(_, code)) => code.region(id),
+            #[cfg(feature = "aot")]
+            Some(NativeAction::Linked { slot, .. }) => self
+                .vm
+                .linked
+                .as_ref()
+                .and_then(|linked| linked.regions[*slot].get(id as usize))
+                .map(Rc::as_ref),
+            _ => None,
         };
-        code.region(id)
-            .is_some_and(|plan| region::finish(self.vm.top(), plan, stop, value).is_some())
+        plan.is_some_and(|plan| {
+            counted::finish(self.vm.frames.last().unwrap(), plan, stop, value).is_some()
+        })
     }
 
     fn loop_inputs(&mut self, pc: u32) -> Option<abi::LoopInputs> {
@@ -213,7 +316,7 @@ impl Host for FrameHost<'_> {
 
     fn execute(&mut self, pc: u32, remaining: &mut u64) -> Status {
         let depth = self.vm.frames.len();
-        if self.vm.frame_operation(pc as usize).is_some() {
+        if self.vm.frame_operation(pc as usize, &mut self.ran_vm).is_some() {
             return Status::Ok;
         }
         self.ran_vm = true;
@@ -256,7 +359,7 @@ impl Interpreter {
     // Complete common frame operations without calling step() or refreshing
     // the interpreter's dispatch cache. A rejected binding operation must
     // leave the cell untouched so the VM can raise the original JS error.
-    fn frame_operation(&mut self, pc: usize) -> Option<()> {
+    fn frame_operation(&mut self, pc: usize, ran_vm: &mut bool) -> Option<()> {
         use Opcode::*;
         let frame = self.frames.last()?;
         let module = frame.stored_module()?;
@@ -271,16 +374,51 @@ impl Interpreter {
                 .unwrap_or(&frame.this_binding)
                 .get()
                 .ok()?,
+            NewObject => {
+                // Keep the same post-native GC poll as the step() fallback.
+                *ran_vm = true;
+                self.object_literal()
+            }
+            NewArray => {
+                *ran_vm = true;
+                self.array_literal(&frame.registers[b..b + ins.c as usize])
+            }
+            DefineDataProperty => return fields::define_data(
+                &frame.registers[a],
+                &frame.registers[b],
+                &frame.registers[ins.c as usize],
+            ),
+            Mov => frame.registers[b].clone(),
+            LdaUndefined => Value::undefined(),
+            LdaTrue => Value::boolean(true),
+            LdaFalse => Value::boolean(false),
+            LdaNull => Value::null(),
+            GetNamedProp => {
+                let ValueData::String(name) = module.constants.get(ins.c).data() else {
+                    return None;
+                };
+                self.named_data(&frame.registers[b], name.as_str())?
+            }
             GetGlobal => {
                 let ValueData::String(key) = module.constants.get(ins.b).data() else {
                     return None;
                 };
                 self.global_data(key.as_str())?
             }
+            PrepareNameRef | PrepareNameRefStrict | GetNameRef | PutNameRef => {
+                return self.try_global_reference(ins.op, ins.a, ins.b, ins.c);
+            }
+            PrepareMemberRef => return self.top().prepare_simple_key(a, b),
+            LdaRefKey => frame.member_keys.get(b)?.clone(),
             LdaConst => module.constants.get(ins.b).clone(),
             LdaLocal => frame.locals[b].get().ok()?,
             LdaUpvalue => frame.upvalues[b].get().ok()?,
             LdaNewTarget => frame.new_target.clone().unwrap_or_else(Value::undefined),
+            RenewLocal => {
+                let kind = js_bytecode::local::BindingKind::from_u8(ins.b as u8);
+                self.top().locals[a] = fusion::fresh_binding(kind);
+                return Some(());
+            }
             InitLocal => return frame.locals[a].initialize(frame.registers[b].clone()).ok(),
             StaLocal | StaUpvalue => {
                 let cell = if ins.op == StaLocal {
@@ -295,10 +433,15 @@ impl Interpreter {
                     )
                     .ok();
             }
-            StrictEq => Value::boolean(eq_strict(
-                frame.registers[b].clone(),
-                frame.registers[ins.c as usize].clone(),
-            )),
+            Instanceof => Value::boolean(self.ordinary_instanceof(
+                &frame.registers[b],
+                &frame.registers[ins.c as usize],
+            )?),
+            Eq | StrictEq => short_call::compare(
+                ins.op,
+                &frame.registers[b],
+                &frame.registers[ins.c as usize],
+            )?,
             Not => Value::boolean(is_falsy(&frame.registers[b])),
             Void => Value::undefined(),
             LoadCompletionValue => frame
@@ -318,23 +461,6 @@ impl Interpreter {
         };
         self.top().registers[a] = value;
         Some(())
-    }
-
-    // A dynamic or lexical declaration hides even a non-configurable
-    // global property. Accessors and inherited values need the full VM.
-    pub(crate) fn global_data(&self, name: &str) -> Option<Value> {
-        if self.dynamic_binding_cell(name).is_some() {
-            return None;
-        }
-        let realm = self.ctx.realm.borrow();
-        if realm.global_lexical.borrow().get(name).is_some() {
-            return None;
-        }
-        let global = realm.global_object.borrow();
-        match global.properties.get(name)? {
-            PropertyDescriptor::Data { value, .. } => Some(value.clone()),
-            _ => None,
-        }
     }
 
     /// Run one already-compiled ordinary frame. The caller must route the
@@ -575,17 +701,21 @@ impl Interpreter {
             args,
             upvalues: &f.upvalues,
             direct: true,
-            allow_inline: false,
+            allow_inline: self.frames.len() + 1 < MAX_FRAMES
+                && (self.dispatch_depth != 1 || self.poll_countdown > 8),
             remaining: self.max_steps.saturating_sub(self.steps),
         };
-        let result =
+        let (result, ticks) =
             self.persistent
                 .borrow_mut()
                 .jit
                 .prepared_constructor(f.code, f.id as usize, input)?;
+        if let Some(NativeAction::ResumeJit(_, code)) = &frame.native_action {
+            code.hint_call(frame.pc.saturating_sub(1) as u32);
+        }
         self.steps += result.steps;
         if self.dispatch_depth == 1 {
-            self.poll_countdown -= 1
+            self.poll_countdown -= 1 + ticks
         }
         Some(if result.result.is_object() {
             result.result
@@ -797,7 +927,9 @@ impl Interpreter {
                 }
                 Ok(Exit::Call(ins)) => {
                     self.top().native_action = Some(action);
+                    let depth = self.frames.len();
                     if let Some(next) = self.direct_call(ins)? {
+                        self.finish_tail_call(modules, depth);
                         action = next;
                     } else {
                         self.dispatch_call(modules, ins)?;
@@ -862,12 +994,17 @@ impl Interpreter {
         self.activate_realm(realm)?;
         let mut scratch = Scratch::default();
         let mut host = FrameHost::new(self, modules);
+        #[cfg(feature = "jit")]
+        if let NativeAction::ResumeJit(_, code) = action {
+            scratch.hot_calls = code.hot_calls();
+        }
         host.action = Some(action);
         // SAFETY: the selected Rc owns the JIT entry, or the synchronous
         // linked invocation owns the matching table. Both use the verified
         // module of this frame. All cache and frame borrows end before entry.
         let result = unsafe { host.segment(entry, &mut scratch) };
         if scratch.numeric_slow_paths
+            | scratch.method_calls
             | scratch.loop_iterations
             | scratch.integer_branches
             | scratch.field_updates
@@ -897,8 +1034,6 @@ impl Interpreter {
 
 #[cfg(any(feature = "jit", feature = "aot"))]
 mod direct;
-#[cfg(feature = "jit")]
-pub(crate) use direct::ordinary_target;
 
 #[cfg(feature = "aot")]
 pub(super) struct LinkedCode {
@@ -907,6 +1042,8 @@ pub(super) struct LinkedCode {
     // share the identity of one of these live allocations.
     modules: Vec<(Rc<BytecodeModule>, usize)>,
     entries: Vec<Entry>,
+    traces: Vec<Vec<crate::trace::LinkedLoop>>,
+    regions: Vec<Vec<Rc<js_bytecode::region::Region>>>,
     counts: Vec<u64>,
     properties: Vec<crate::property_ic::PropertyCache>,
     sites: Vec<crate::call_ic::CallCache>,
@@ -935,6 +1072,21 @@ impl Interpreter {
         modules: &[Rc<BytecodeModule>],
         entries: &[Entry],
     ) -> Result<(), &'static str> {
+        // SAFETY: the legacy table carries no separate numeric loops.
+        unsafe { self.install_aot_traces(modules, entries, &[]) }
+    }
+
+    /// Install an AOT v9 table and its separately compiled numeric loops.
+    ///
+    /// # Safety
+    /// The entry contract of [Self::install_aot] applies to both tables.
+    /// Each loop pointer must be the kernel for its given slot and PC.
+    pub unsafe fn install_aot_traces(
+        &mut self,
+        modules: &[Rc<BytecodeModule>],
+        entries: &[Entry],
+        kernels: &[js_codegen::trace::LinkedTrace],
+    ) -> Result<(), &'static str> {
         let mut offset = 0;
         let mut records = Vec::with_capacity(modules.len());
         for module in modules {
@@ -944,9 +1096,39 @@ impl Interpreter {
         if offset != entries.len() || records.is_empty() || self.linked.is_some() {
             return Err("invalid AOT entry table");
         }
+        let mut traces = (0..offset).map(|_| Vec::new()).collect::<Vec<_>>();
+        for k in kernels {
+            let slot = k.slot as usize;
+            let sites = traces.get_mut(slot).ok_or("invalid AOT loop slot")?;
+            let (module, base) = &records[records.partition_point(|(_, base)| *base <= slot) - 1];
+            let plan = js_codegen::trace::Plan::new(module, slot - base, k.head as usize)
+                .ok_or("invalid AOT loop header")?;
+            // SAFETY: the trusted same-version object was generated from
+            // these exact instructions and stays linked until VM teardown.
+            let kernel = unsafe { k.bind(&plan) };
+            sites.push(crate::trace::LinkedLoop {
+                head: k.head,
+                plan,
+                kernel,
+            });
+        }
         self.linked = Some(LinkedCode {
+            traces,
             modules: records,
             entries: entries.to_vec(),
+            regions: modules
+                .iter()
+                .flat_map(|module| {
+                    std::iter::once(&module.main)
+                        .chain(&module.functions)
+                        .map(|func| {
+                            js_bytecode::region::plans(module, func)
+                                .into_iter()
+                                .map(|(_, guard)| Rc::new(guard))
+                                .collect()
+                        })
+                })
+                .collect(),
             counts: vec![0; offset],
             properties: entries.iter().map(|_| Default::default()).collect(),
             sites: entries.iter().map(|_| Default::default()).collect(),

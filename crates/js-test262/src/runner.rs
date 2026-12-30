@@ -36,7 +36,7 @@ impl Variant {
         }
     }
 
-    fn source<'a>(self, src: &'a str) -> Cow<'a, str> {
+    pub(crate) fn source<'a>(self, src: &'a str) -> Cow<'a, str> {
         match self {
             Variant::Strict => Cow::Owned(format!("\"use strict\";\n{src}")),
             _ => Cow::Borrowed(src),
@@ -281,6 +281,8 @@ pub enum RuntimeMode {
     Interpret,
     #[cfg(feature = "jit")]
     Jit,
+    #[cfg(all(feature = "aot", target_os = "linux"))]
+    Aot,
 }
 
 impl RuntimeMode {
@@ -291,8 +293,12 @@ impl RuntimeMode {
             "jit" => Ok(Self::Jit),
             #[cfg(not(feature = "jit"))]
             "jit" => Err("JIT runner disabled, rebuild js-test262 with --features jit".into()),
+            #[cfg(all(feature = "aot", target_os = "linux"))]
+            "aot" => Ok(Self::Aot),
+            #[cfg(not(all(feature = "aot", target_os = "linux")))]
+            "aot" => Err("AOT tests require Linux and js-test262 --features aot".into()),
             _ => Err(format!(
-                "unsupported runtime mode {name:?}, expected interpret or jit"
+                "unsupported runtime mode {name:?}, expected interpret, jit or aot"
             )),
         }
     }
@@ -302,13 +308,37 @@ impl RuntimeMode {
             Self::Interpret => "interpret",
             #[cfg(feature = "jit")]
             Self::Jit => "jit",
+            #[cfg(all(feature = "aot", target_os = "linux"))]
+            Self::Aot => "aot",
         }
     }
+}
+
+/// Counts from a linked test object, excluding the host harness.
+/// A resolution error can precede execution of a module body.
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
+pub struct AotCounts {
+    pub object_bytes: usize,
+    pub compiled_bodies: usize,
+    pub root_entries: u64,
+    pub native_entries: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum NativeCounts {
+    Jit(JitCounts),
+    Aot(AotCounts),
 }
 
 /// Totals for one isolated realm, including its Test262 harness scripts.
 #[derive(Clone, Copy, Debug, Default, Serialize, serde::Deserialize)]
 pub struct JitCounts {
+    /// Entries with the test's own source identity. Harness scripts, evals
+    /// and imported fixtures remain visible only in the full realm totals.
+    #[serde(default)]
+    pub test_native_entries: u64,
+    #[serde(default)]
+    pub test_root_entries: u64,
     pub compilation_attempts: u64,
     pub native_entries: u64,
     pub interpreted_calls: u64,
@@ -336,7 +366,11 @@ pub struct JitCounts {
     #[serde(default)]
     pub leaf_calls: u64,
     #[serde(default)]
+    pub compact_methods: u64,
+    #[serde(default)]
     pub inlined_calls: u64,
+    #[serde(default)]
+    pub initializer_inlines: u64,
     #[serde(default)]
     pub loop_iterations: u64,
     #[serde(default)]
@@ -352,11 +386,17 @@ pub struct JitCounts {
 }
 
 impl JitCounts {
-    fn collect(engine: &js_engine::Engine) -> Option<Self> {
+    fn collect(engine: &js_engine::Engine, path: &Path) -> Option<Self> {
         #[cfg(feature = "jit")]
         if engine.config().mode == js_engine::ExecutionMode::Jit {
             let mut counts = Self::default();
             for f in engine.jit_stats() {
+                if f.source.as_deref().map(Path::new) == Some(path) {
+                    counts.test_native_entries += f.native_entries;
+                    if f.function_index == 0 {
+                        counts.test_root_entries += f.native_entries;
+                    }
+                }
                 counts.compilation_attempts += f.compilation_attempts;
                 counts.native_entries += f.native_entries;
                 counts.interpreted_calls += f.interpreted_calls;
@@ -372,7 +412,9 @@ impl JitCounts {
                 counts.call_ic_misses += f.call_ic.misses;
                 counts.call_ic_fills += f.call_ic.fills;
                 counts.leaf_calls += f.call_ic.leaf_calls;
+                counts.compact_methods += f.call_ic.compact_methods;
                 counts.inlined_calls += f.optimizations.inlined_calls;
+                counts.initializer_inlines += f.optimizations.initializer_inlines;
                 counts.loop_iterations += f.optimizations.loop_iterations;
                 counts.integer_branches += f.optimizations.integer_branches;
                 counts.field_updates += f.optimizations.field_updates;
@@ -383,7 +425,7 @@ impl JitCounts {
             return Some(counts);
         }
         #[cfg(not(feature = "jit"))]
-        let _ = engine;
+        let _ = (engine, path);
         None
     }
 }
@@ -414,6 +456,8 @@ pub struct RuntimeResult {
     pub outcome: RuntimeOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jit: Option<JitCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aot: Option<AotCounts>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -431,6 +475,10 @@ fn test262_engine(mode: RuntimeMode) -> js_engine::Engine {
             RuntimeMode::Interpret => js_engine::ExecutionMode::Interpret,
             #[cfg(feature = "jit")]
             RuntimeMode::Jit => js_engine::ExecutionMode::Jit,
+            // Harness includes use the host VM. Only the test itself is
+            // compiled and entered through the linked object ABI.
+            #[cfg(all(feature = "aot", target_os = "linux"))]
+            RuntimeMode::Aot => js_engine::ExecutionMode::Interpret,
         },
         // Legacy URI/Unicode conformance tests deliberately enumerate more
         // than one million scalar values. Keep the VM's deterministic budget,
@@ -441,54 +489,38 @@ fn test262_engine(mode: RuntimeMode) -> js_engine::Engine {
     })
 }
 
-/// The harness helper files whose API we provide natively (`assert.js`,
-/// `sta.js`, `compareArray.js`) or execute as an independent Script
-/// (`asyncHelpers.js`, `testTypedArray.js`).
-/// `compareArray.js` is a deprecated empty stub upstream — `compareArray` is
-/// defined natively (and on `assert`) — so listing it here only stops the
-/// include gate from skipping tests that pull it in. `deepEqual.js` /
-/// `propertyHelper.js` and `isConstructor.js` are executed verbatim: their
-/// current upstream implementations only depend on the native assertion core
-/// and ordinary reflection APIs the engine already provides.
-const SUPPORTED_INCLUDES: &[&str] = &[
-    "assert.js",
-    "sta.js",
-    "compareArray.js",
-    "compareIterator.js",
-    "regExpUtils.js",
-    "asyncHelpers.js",
-    "testTypedArray.js",
-    "resizableArrayBufferUtils.js",
-    "decimalToHexString.js",
-    "propertyHelper.js",
-    "isConstructor.js",
-    "deepEqual.js",
-    "testAtomics.js",
-    "nans.js",
-    "nativeErrors.js",
-    "temporalHelpers.js",
-    "detachArrayBuffer.js",
-    "promiseHelper.js",
-    "dateConstants.js",
-    "assertRelativeDateMs.js",
-    "wellKnownIntrinsicObjects.js",
-    "iteratorZipUtils.js",
-    "proxyTrapsHelper.js",
-];
+/// A real checkout supplies the reference assertion library. Small standalone
+/// fixtures can still run without it. Never substitute a native assertion for
+/// one being tested by the upstream harness self-tests.
+pub fn use_js_harness(root: &Path, path: &Path) -> bool {
+    if path.starts_with(root.join("test/harness")) {
+        return true;
+    }
+    match std::env::var_os("JUSTSCRIPT_TEST262_JS_HARNESS") {
+        Some(value) => value != "0",
+        None => root.join("harness").is_dir(),
+    }
+}
 
-/// Harness files that must be evaluated as independent Scripts before the test
-/// source, as opposed to those provided natively (`assert.js`, `sta.js`).
+/// Additional harness files evaluated as independent Scripts in include order.
 const PREAMBLE_INCLUDES: &[&str] = &[
     "compareIterator.js",
+    "fnGlobalObject.js",
+    "nativeFunctionMatcher.js",
+    "byteConversionValues.js",
+    "testIntl.js",
+    "tcoHelper.js",
     "regExpUtils.js",
     "asyncHelpers.js",
     "testTypedArray.js",
+    "testIntlNumberFormat.js",
     "resizableArrayBufferUtils.js",
     "decimalToHexString.js",
     "propertyHelper.js",
     "isConstructor.js",
     "deepEqual.js",
     "testAtomics.js",
+    "atomicsHelper.js",
     "nans.js",
     "nativeErrors.js",
     "temporalHelpers.js",
@@ -499,17 +531,18 @@ const PREAMBLE_INCLUDES: &[&str] = &[
     "wellKnownIntrinsicObjects.js",
     "iteratorZipUtils.js",
     "proxyTrapsHelper.js",
+    "sm/assertThrowsValue.js",
+    "sm/non262-Date-shell.js",
+    "sm/non262-JSON-shell.js",
+    "sm/non262-Math-shell.js",
+    "sm/non262-Reflect-shell.js",
+    "sm/non262-Set-shell.js",
+    "sm/non262-Temporal-PlainMonthDay-shell.js",
+    "sm/non262-TypedArray-shell.js",
+    "sm/non262-expressions-shell.js",
+    "sm/non262-generators-shell.js",
+    "sm/non262-strict-shell.js",
 ];
-
-/// Features backed by proposals this engine has not implemented. Tests
-/// requiring them are skipped up front rather than run into an `Incomplete`
-/// (the proposal's machinery is absent, so they cannot pass and only muddy the
-/// incomplete count). `import-bytes` — the `type: "bytes"` module type
-/// (`sec-create-bytes-module`, a 2025 proposal) — is the current entry: its
-/// tests `include compareArray.js`, so they stopped being skipped on the
-/// include once `compareArray` was provided natively, and instead surfaced as
-/// link-time incompletes.
-const UNSUPPORTED_FEATURES: &[&str] = &["import-bytes"];
 
 /// Whether `include` names a harness file that must run as a JS preamble before
 /// the test source.
@@ -566,6 +599,10 @@ impl js_engine::ModuleLoader for Test262ModuleLoader {
             return Ok(std::sync::Arc::<str>::from(""));
         }
         self.fs.load(key)
+    }
+
+    fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
+        self.fs.load_bytes(key)
     }
 
     fn module_source_available(&self, key: &str) -> bool {
@@ -627,6 +664,7 @@ pub fn run_runtime_with_mode(
                 stats.total += 1;
                 results.push(RuntimeResult {
                     jit: None,
+                    aot: None,
                     path,
                     variant: Variant::Sloppy,
                     features: Vec::new(),
@@ -642,6 +680,7 @@ pub fn run_runtime_with_mode(
                 stats.total += 1;
                 results.push(RuntimeResult {
                     jit: None,
+                    aot: None,
                     path,
                     variant: Variant::Sloppy,
                     features: Vec::new(),
@@ -664,6 +703,7 @@ pub fn run_runtime_with_mode(
             let result_index = results.len();
             results.push(RuntimeResult {
                 jit: None,
+                aot: None,
                 path: path.clone(),
                 variant,
                 features: fm.features.clone(),
@@ -679,8 +719,12 @@ pub fn run_runtime_with_mode(
     let outcomes = parallel_map_ordered(&tasks, jobs, |(_, path, variant)| {
         spawn_execute_one(&exe, &test262_root, path, *variant, mode)
     });
-    for ((result_index, _, _), (outcome, jit)) in tasks.into_iter().zip(outcomes) {
-        results[result_index].jit = jit;
+    for ((result_index, _, _), (outcome, counters)) in tasks.into_iter().zip(outcomes) {
+        match counters {
+            Some(NativeCounts::Jit(c)) => results[result_index].jit=Some(c),
+            Some(NativeCounts::Aot(c)) => results[result_index].aot=Some(c),
+            None => (),
+        }
         results[result_index].outcome = outcome;
     }
     for result in &results {
@@ -746,7 +790,7 @@ fn spawn_execute_one(
     path: &Path,
     variant: Variant,
     mode: RuntimeMode,
-) -> (RuntimeOutcome, Option<JitCounts>) {
+) -> (RuntimeOutcome, Option<NativeCounts>) {
     let relpath = match path.strip_prefix(root) {
         Ok(r) => r.to_path_buf(),
         Err(_) => path.to_path_buf(),
@@ -789,23 +833,19 @@ fn spawn_execute_one(
     const TIMEOUT_SECS: u64 = 60;
     let outcome = wait_with_timeout(child, TIMEOUT_SECS);
     let result = parse_child_reply(&outcome);
-    // Keep the original first-line protocol for execute-one users. A JIT
-    // worker also sends a second line containing actual engine counters.
+    // Only accept counters belonging to the selected backend.
     if mode != RuntimeMode::Interpret {
         if let ChildExit::Output(output) = &outcome {
-            let counts = output
-                .lines()
-                .nth(1)
-                .and_then(|line| line.strip_prefix("JIT\t"))
-                .and_then(|json| serde_json::from_str(json).ok());
-            if counts.is_none() && matches!(result, RuntimeOutcome::Pass | RuntimeOutcome::Fail(_))
-            {
-                return (
-                    RuntimeOutcome::Incomplete("missing JIT worker counters".into()),
-                    None,
-                );
+            let counts=output.lines().nth(1).and_then(|line|line.split_once('\t'))
+                .and_then(|(tag,json)| match (mode.name(),tag){
+                    ("jit","JIT")=>serde_json::from_str(json).ok().map(NativeCounts::Jit),
+                    ("aot","AOT")=>serde_json::from_str(json).ok().map(NativeCounts::Aot),
+                    _=>None
+                });
+            if counts.is_none() && matches!(result, RuntimeOutcome::Pass | RuntimeOutcome::Fail(_)) {
+                return (RuntimeOutcome::Incomplete(format!("missing {} worker counters",mode.name())),None);
             }
-            return (result, counts);
+            return (result,counts);
         }
     }
     (result, None)
@@ -894,37 +934,10 @@ pub fn classify_runtime(fm: &Option<FrontMatter>) -> (Option<RuntimeExpect>, Opt
         Some(NegativePhase::Resolution) => {}
         _ => {}
     }
-    // Flags we can't honour. `CanBlock` is host capability: this engine runs
-    // single-threaded and cannot suspend an agent, so `[[CanBlock]]` is false.
-    // Tests that require a blockable agent (`CanBlockIsTrue`, e.g. waiting for a
-    // real timeout) are skipped up front; `CanBlockIsFalse` tests run and the
-    // engine throws the AgentCanSuspend TypeError.
-    for flag in &f.flags {
-        match flag.as_str() {
-            "module" => {}
-            "async" => {}
-            "raw" | "onlyStrict" | "noStrict" => {}
-            "CanBlockIsTrue" => {
-                return (
-                    None,
-                    Some("requires a blockable agent (CanBlockIsTrue)".into()),
-                )
-            }
-            "CanBlockIsFalse" => {}
-            _ => {}
-        }
-    }
-    // Harness helper includes: we provide assert/sta natively; anything else we lack.
+    // assert.js includes compareArray. The base assertions and sta.js are implicit.
     for inc in &f.includes {
-        if !SUPPORTED_INCLUDES.contains(&inc.as_str()) {
+        if !matches!(inc.as_str(), "assert.js" | "sta.js" | "compareArray.js") && !is_preamble_include(inc) {
             return (None, Some(format!("unsupported include: {inc}")));
-        }
-    }
-    // Features backed by unimplemented proposals — skip up front rather than
-    // surface an Incomplete from the missing machinery.
-    for feature in &f.features {
-        if UNSUPPORTED_FEATURES.contains(&feature.as_str()) {
-            return (None, Some(format!("unsupported feature: {feature}")));
         }
     }
     let expect = match &f.negative_phase {
@@ -993,6 +1006,7 @@ pub fn execute_test_file(
             path,
             src,
             includes,
+            false,
             native_regexp_utils,
             expect,
             variant,
@@ -1008,16 +1022,29 @@ impl RuntimeMode {
         path: &Path,
         src: &str,
         includes: &[String],
+        js_harness: bool,
         native_regexp_utils: bool,
         expect: &Option<RuntimeExpect>,
         variant: Variant,
         async_test: bool,
-    ) -> (RuntimeOutcome, Option<JitCounts>) {
+    ) -> (RuntimeOutcome, Option<NativeCounts>) {
         let mut counts = None;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut engine = test262_engine(self);
             if variant != Variant::Raw {
-                engine.install_test262_harness();
+                if js_harness {
+                    engine.install_test262_host(async_test);
+                } else {
+                    engine.install_test262_harness();
+                }
+            }
+            if let Some(metadata) = FrontMatter::parse(src) {
+                let uses_agents = metadata.includes.iter().any(|v| v == "atomicsHelper.js")
+                    || metadata.flags.iter().any(|v| v == "CanBlockIsTrue");
+                if uses_agents {
+                    let can_block = !metadata.flags.iter().any(|v| v == "CanBlockIsFalse");
+                    engine.install_test262_agents(can_block, async_test);
+                }
             }
             // Harness includes run as independent Scripts in the same realm, in
             // order, BEFORE the entry. A failure here is a harness problem, not a
@@ -1031,19 +1058,30 @@ impl RuntimeMode {
                 engine.install_test262_regexp_utils();
             }
             let loader = Test262ModuleLoader::new();
-            let execution = if variant == Variant::Module {
-                match engine.run_module(&path.display().to_string(), &loader) {
-                    Ok(result) => js_engine::ExecutionOutcome::Completed(result.value),
-                    Err(error) => js_engine::ExecutionOutcome::Failed(error),
+            let execution=match self {
+                #[cfg(all(feature="aot",target_os="linux"))]
+                RuntimeMode::Aot=>{
+                    let (exec,linked)=crate::aot::execute(&mut engine,&loader,path,src,variant)?;
+                    counts=Some(NativeCounts::Aot(linked));
+                    exec
                 }
-            } else {
-                engine.execute_script_with_loader(
-                    path.display().to_string(),
-                    &variant.source(src),
-                    &loader,
-                )
+                _=>{
+                    let execution = if variant == Variant::Module {
+                        match engine.run_module(&path.display().to_string(), &loader) {
+                            Ok(result) => js_engine::ExecutionOutcome::Completed(result.value),
+                            Err(error) => js_engine::ExecutionOutcome::Failed(error),
+                        }
+                    } else {
+                        engine.execute_script_with_loader(
+                            path.display().to_string(),
+                            &variant.source(src),
+                            &loader,
+                        )
+                    };
+                    counts = JitCounts::collect(&engine, path).map(NativeCounts::Jit);
+                    execution
+                }
             };
-            counts = JitCounts::collect(&engine);
             Ok((
                 execution,
                 engine.test262_done_called(),
@@ -1073,6 +1111,10 @@ fn classify_async_outcome(
     // signal — it must force a FAIL even when the top-level script completed.
     if let Some(error) = done_error {
         let name = error.error_name().unwrap_or_else(|| "Error".into());
+        if std::env::var_os("JUSTSCRIPT_TEST262_TRACE").is_some() {
+            let message = error.error_message().unwrap_or_default();
+            eprintln!("async {name} {message:?}");
+        }
         return RuntimeOutcome::Fail(format!("async $DONE({name})"));
     }
     let outcome = classify_outcome(exec, expect);
@@ -1093,6 +1135,12 @@ fn classify_outcome(
             ExecutionOutcome::Completed(_) => RuntimeOutcome::Pass,
             ExecutionOutcome::Failed(EngineError::Exception(error)) => {
                 let name = error.value.error_name().unwrap_or_else(|| "Error".into());
+                // Keep the line protocol and JSON reason stable. Direct
+                // execute-one runs can opt into assertion details on stderr.
+                if std::env::var_os("JUSTSCRIPT_TEST262_TRACE").is_some() {
+                    let message = error.value.error_message().unwrap_or_default();
+                    eprintln!("{name} {message:?} at {:?}", error.span());
+                }
                 RuntimeOutcome::Fail(format!("threw {name}"))
             }
             ExecutionOutcome::Failed(EngineError::Compile(report)) => {
@@ -1215,7 +1263,14 @@ mod tests {
     #[test]
     fn reflection_harness_helpers_run_as_script_preambles() {
         for helper in ["propertyHelper.js", "isConstructor.js", "deepEqual.js"] {
-            assert!(SUPPORTED_INCLUDES.contains(&helper), "{helper}");
+            let metadata = FrontMatter {
+                includes: vec![helper.to_owned()],
+                ..FrontMatter::default()
+            };
+            assert!(matches!(
+                classify_runtime(&Some(metadata)),
+                (Some(RuntimeExpect::CleanRun), None)
+            ), "{helper}");
             assert!(is_preamble_include(helper), "{helper}");
         }
     }

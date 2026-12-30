@@ -198,8 +198,8 @@ pub fn number_coerce(
     }
 }
 
-/// `%BigInt%(value)` (§21.2.1.1). This is a callable coercion function but not
-/// a constructor. It shares the engine's exact decimal `JsBigInt` domain and
+/// `%BigInt%(value)` (§21.2.1.1). The call path shares the exact
+/// decimal `JsBigInt` domain with the abstract operation ToBigInt and
 /// performs observable ToPrimitive(number) before applying the constructor's
 /// special allowance for integral Number values.
 pub fn bigint_coerce(
@@ -207,9 +207,25 @@ pub fn bigint_coerce(
     module: &BytecodeGraph<'_>,
     value: Option<Value>,
 ) -> Result<NativeResult, InterpError> {
+    let bigint = to_bigint(interp, module, value, true)?;
+    Ok(NativeResult::Value(Value::bigint(bigint)))
+}
+
+/// ToBigInt (§7.1.13). Only a call to BigInt itself permits Number primitives.
+pub(super) fn to_bigint(
+    interp: &mut Interpreter,
+    module: &BytecodeGraph<'_>,
+    value: Option<Value>,
+    allow_number: bool,
+) -> Result<js_runtime::value::JsBigInt, InterpError> {
     let value = value.unwrap_or_else(Value::undefined);
     let primitive = interp.to_primitive(module, value, crate::interp::ToPrimitiveHint::Number)?;
     let bigint = match primitive.data() {
+        ValueData::Integer(_) | ValueData::Number(_) if !allow_number => {
+            return Err(InterpError::Throw(type_error_value(
+                "cannot convert a Number to BigInt",
+            )));
+        }
         ValueData::BigInt(value) => js_runtime::value::bigint_ref(value).clone(),
         ValueData::Boolean(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
         ValueData::Integer(value) => js_runtime::value::JsBigInt::from_i64(i64::from(*value)),
@@ -236,7 +252,7 @@ pub fn bigint_coerce(
             )))
         }
     };
-    Ok(NativeResult::Value(Value::bigint(bigint)))
+    Ok(bigint)
 }
 
 /// ToPropertyKey the property-key argument (at `index`) of a builtin that
@@ -266,7 +282,7 @@ pub fn to_property_key_arg(
 /// observable contract — read/write/call throws — is preserved, and minting
 /// keeps `ArgumentsData` self-contained).
 pub fn make_throw_type_error() -> Value {
-    native_fn("%ThrowTypeError%", id::THROW_TYPE_ERROR)
+    native_fn("", id::THROW_TYPE_ERROR)
 }
 
 /// Apply §10.2.1.3's invariants to the realm's `%ThrowTypeError%` singleton:
@@ -348,8 +364,27 @@ pub fn get_options_object<'v>(
 // ---- native 函数与 namespace 工厂 ---------------------------------------
 
 /// Build a native function value for builtin `id`.
+/// Builtins installed after Function.prototype has been created must
+/// inherit the function prototype of the realm in which they are defined.
+pub fn native_method(
+    realm: &js_runtime::Realm,
+    name: &str,
+    native: u16,
+    length: u16,
+) -> Value {
+    let value = native_fn_with_length(name, native, length);
+    if let Some(f) = value.as_function() {
+        f.object.borrow_mut().proto = realm.function_proto.clone();
+    }
+    value
+}
+
 pub fn native_fn(name: &str, id: u16) -> Value {
-    let mut f = JsFunction::new(name, 0, 0);
+    native_fn_with_length(name, id, 0)
+}
+
+pub fn native_fn_with_length(name: &str, id: u16, length: u16) -> Value {
+    let mut f = JsFunction::new_with_length(name, 0, length, length);
     f.native = Some(id);
     f.is_constructor = native_has_construct(id);
     // `%Proxy%` is constructable but deliberately has no own `prototype`.
@@ -365,28 +400,16 @@ pub fn native_fn(name: &str, id: u16) -> Value {
     Value::function(f)
 }
 
-pub fn native_fn_with_length(name: &str, id: u16, length: u16) -> Value {
-    let mut f = JsFunction::new_with_length(name, 0, length, length);
-    f.native = Some(id);
-    f.is_constructor = native_has_construct(id);
-    if !f.is_constructor {
-        f.object.borrow_mut().remove_string_property("prototype");
-    } else if let Some(PropertyDescriptor::Data { attr, .. }) =
-        f.object.borrow_mut().properties.get_mut("prototype")
-    {
-        *attr = Attribute::read_only();
-    }
-    Value::function(f)
-}
-
 pub fn native_has_construct(id: u16) -> bool {
     use self::id::*;
     matches!(
         id,
-        NUMBER_FN
+        INTL_LOCALE_CTOR..=INTL_LAST_CTOR
+            | NUMBER_FN
             | STRING_FN
             | BOOLEAN_FN
             | SYMBOL_FN
+            | BIGINT_FN
             | ERROR_CTOR
             | TYPE_ERROR_CTOR
             | RANGE_ERROR_CTOR
@@ -412,6 +435,7 @@ pub fn native_has_construct(id: u16) -> bool {
             | UINT16_ARRAY_CTOR
             | INT32_ARRAY_CTOR
             | UINT32_ARRAY_CTOR
+            | FLOAT16_ARRAY_CTOR
             | FLOAT32_ARRAY_CTOR
             | FLOAT64_ARRAY_CTOR
             | BIGINT64_ARRAY_CTOR
